@@ -17,6 +17,20 @@ use crate::util::interning::InternedString;
 
 use super::{Artifact, DiagDedupe, Job, JobId, Message};
 
+/// Lifecycle of pipelined `.rmeta` notification for a [`JobState`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RmetaState {
+    /// No pipelined metadata notification is required (and none emitted yet).
+    NotRequired,
+    /// Awaiting `rmeta_produced()`; must synthesize `Finish(Metadata)` on `Ok`
+    /// if it is never called.
+    Pending,
+    /// `rmeta_produced()` has been called; downstream dependents may be reading
+    /// `.rmeta`, so a later failure must downgrade the unit lock to shared
+    /// instead of unlocking it.
+    Emitted,
+}
+
 /// A `JobState` is constructed by `JobQueue::run` and passed to `Job::run`. It includes everything
 /// necessary to communicate between the main thread and the execution of the job.
 ///
@@ -48,10 +62,8 @@ pub struct JobState<'a, 'gctx> {
     /// messages back to the main thread.
     id: JobId,
 
-    /// Whether or not we're expected to have a call to `rmeta_produced`. Once
-    /// that method is called this is dynamically set to `false` to prevent
-    /// sending a double message later on.
-    rmeta_required: Cell<bool>,
+    /// Tracks pipelined `.rmeta` notification state for this job.
+    rmeta_state: Cell<RmetaState>,
 
     warning_handling: WarningHandling,
 
@@ -68,11 +80,16 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         rmeta_required: bool,
         warning_handling: WarningHandling,
     ) -> Self {
+        let rmeta_state = if rmeta_required {
+            RmetaState::Pending
+        } else {
+            RmetaState::NotRequired
+        };
         Self {
             id,
             messages,
             output,
-            rmeta_required: Cell::new(rmeta_required),
+            rmeta_state: Cell::new(rmeta_state),
             warning_handling,
             _marker: marker::PhantomData,
         }
@@ -148,7 +165,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
     /// This should only be called once because a metadata file can only be
     /// produced once!
     pub fn rmeta_produced(&self) {
-        self.rmeta_required.set(false);
+        self.rmeta_state.set(RmetaState::Emitted);
         self.messages
             .push(Message::Finish(self.id, Artifact::Metadata, Ok(())));
     }
@@ -179,20 +196,35 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             self.messages
                 .push(Message::Finish(self.id, Artifact::All, err));
         });
+        let on_lock_exit = DropGuard::new(exclusive_lock, |guard| {
+            // A dirty job holds its unit exclusively until it finishes. If it
+            // fails or panics before then, release the exclusive lock promptly
+            // so peer builds (and --keep-going runs) do not stay blocked on it.
+            // If metadata was already emitted for pipelined dependents,
+            // downgrade to shared instead of unlocking so another Cargo cannot
+            // overwrite `.rmeta` while dependents read it.
+            if let Some(guard) = guard {
+                if self.rmeta_state.get() == RmetaState::Emitted {
+                    if let Ok(shared) = guard.downgrade_to_shared() {
+                        shared.keep_for_build();
+                    }
+                }
+            }
+        });
         let mut result = job.run(&self);
         if result.is_ok() {
-            if let Some(guard) = exclusive_lock {
+            if let Some(guard) = DropGuard::dismiss(on_lock_exit) {
                 match guard.downgrade_to_shared() {
                     Ok(shared) => shared.keep_for_build(),
                     Err(err) => result = Err(err),
                 }
             }
         } else {
-            drop(exclusive_lock);
+            drop(on_lock_exit);
         }
 
-        // If the `rmeta_required` wasn't consumed but it was set
-        // previously, then we either have:
+        // If `rmeta_produced` wasn't called while `RmetaState::Pending`, then
+        // we either have:
         //
         // 1. The `job` didn't do anything because it was "fresh".
         // 2. The `job` returned an error and didn't reach the point where
@@ -203,7 +235,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         // we'll just naturally abort the compilation operation but for 1
         // we need to make sure that the metadata is flagged as produced so
         // send a synthetic message here.
-        if self.rmeta_required.get() && result.is_ok() {
+        if self.rmeta_state.get() == RmetaState::Pending && result.is_ok() {
             self.messages
                 .push(Message::Finish(self.id, Artifact::Metadata, Ok(())));
         }

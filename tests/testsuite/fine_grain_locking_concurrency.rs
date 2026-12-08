@@ -758,3 +758,200 @@ fn staggered_build_does_not_block_in_planning_on_busy_unit() {
     .with_stdout_data("1-1\n")
     .run();
 }
+
+/// When a dirty unit fails (for example under `--keep-going`), its exclusive
+/// unit lock must be released immediately while peer units are still running.
+#[cargo_test]
+fn failed_dirty_unit_releases_exclusive_lock_immediately() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["broken", "slow"]
+                resolver = "3"
+            "#,
+        )
+        .file("broken/Cargo.toml", &basic_manifest("broken", "0.1.0"))
+        .file("broken/src/lib.rs", "this is a syntax error;")
+        .file("slow/Cargo.toml", &basic_manifest("slow", "0.1.0"))
+        .file(
+            "slow/build.rs",
+            r#"
+                use std::path::Path;
+                use std::time::{Duration, Instant};
+                fn main() {
+                    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+                    std::fs::write(root.join("slow.started"), "1").unwrap();
+                    let release = root.join("slow.release");
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while !release.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            "#,
+        )
+        .file("slow/src/lib.rs", "")
+        .build();
+
+    let started_marker = p.root().join("slow.started");
+    let release_marker = p.root().join("slow.release");
+
+    let mut cmd = p
+        .cargo("check --workspace --keep-going -j 2")
+        .arg("-Zfine-grain-locking")
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .build_command();
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = ChildGuard::spawn(&mut cmd);
+    let stderr = StderrStream::start(child.take_stderr());
+
+    // Wait until `slow` is actively blocked AND `broken` has already failed.
+    wait_for_file(&started_marker, Some(&mut child), "slow build script start");
+    stderr.wait_for_contains("could not compile `broken`", "broken crate failure");
+    assert!(
+        child.try_wait().is_none(),
+        "cargo exited before `slow.release` was written"
+    );
+
+    let lock_path = find_file_named(&p.build_dir().join("debug/build/broken"), ".lock")
+        .expect("expected lock file for broken crate");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    let acquired = file.try_lock().is_ok();
+    drop(file);
+    assert!(
+        child.try_wait().is_none(),
+        "cargo exited while checking whether `broken`'s lock was released"
+    );
+
+    std::fs::write(&release_marker, "1").unwrap();
+    let out = child.wait_with_output();
+    let full_stderr = stderr.finish();
+    assert!(
+        !out.status.success(),
+        "expected broken crate to fail:\n{full_stderr}"
+    );
+    assert!(
+        acquired,
+        "broken crate's exclusive unit lock stayed held while slow peer unit was still running"
+    );
+}
+
+/// If a pipelined library fails during codegen *after* emitting `.rmeta`, its
+/// exclusive unit lock must be downgraded to shared (not fully unlocked) so
+/// downstream dependents in this build can keep reading `.rmeta` safely while
+/// other processes cannot overwrite it.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+))]
+#[cargo_test]
+fn failed_unit_after_rmeta_downgrades_lock_to_shared() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["mid", "downstream", "slow"]
+                resolver = "3"
+            "#,
+        )
+        .file("mid/Cargo.toml", &basic_manifest("mid", "0.1.0"))
+        .file(
+            "mid/src/lib.rs",
+            r#"
+                pub fn trigger() {
+                    // Fails in LLVM codegen *after* rustc emits `.rmeta`.
+                    unsafe { core::arch::asm!("definitely_not_a_real_opcode_xyz"); }
+                }
+            "#,
+        )
+        .file(
+            "downstream/Cargo.toml",
+            r#"
+                [package]
+                name = "downstream"
+                edition = "2021"
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file("downstream/src/lib.rs", "pub fn call() { mid::trigger(); }")
+        .file("slow/Cargo.toml", &basic_manifest("slow", "0.1.0"))
+        .file(
+            "slow/build.rs",
+            r#"
+                use std::path::Path;
+                use std::time::{Duration, Instant};
+                fn main() {
+                    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+                    std::fs::write(root.join("slow.started"), "1").unwrap();
+                    let release = root.join("slow.release");
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while !release.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            "#,
+        )
+        .file("slow/src/lib.rs", "")
+        .build();
+
+    let started_marker = p.root().join("slow.started");
+    let release_marker = p.root().join("slow.release");
+
+    let mut cmd = p
+        .cargo("build --workspace --keep-going -j 3")
+        .arg("-Zfine-grain-locking")
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .build_command();
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = ChildGuard::spawn(&mut cmd);
+    let stderr = StderrStream::start(child.take_stderr());
+
+    wait_for_file(&started_marker, Some(&mut child), "slow build script start");
+    stderr.wait_for_contains("could not compile `mid`", "post-rmeta mid codegen failure");
+    assert!(
+        child.try_wait().is_none(),
+        "cargo exited before `slow.release` was written"
+    );
+
+    let lock_path = find_file_named(&p.build_dir().join("debug/build/mid"), ".lock")
+        .expect("expected lock file for mid");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    let exclusive_blocked = matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+    let shared_acquired = file.try_lock_shared().is_ok();
+    drop(file);
+    assert!(
+        child.try_wait().is_none(),
+        "cargo exited while checking whether `mid`'s lock was downgraded to shared"
+    );
+
+    std::fs::write(&release_marker, "1").unwrap();
+    let out = child.wait_with_output();
+    let full_stderr = stderr.finish();
+    assert!(
+        !out.status.success(),
+        "expected mid codegen failure to fail build:\n{full_stderr}"
+    );
+    assert!(
+        exclusive_blocked,
+        "mid's unit lock was fully unlocked after emitting .rmeta instead of staying shared:\n{full_stderr}"
+    );
+    assert!(
+        shared_acquired,
+        "mid's exclusive unit lock was not downgraded to shared after post-.rmeta failure:\n{full_stderr}"
+    );
+}

@@ -1758,6 +1758,17 @@ panic = "immediate-abort"
 
 Use fine grain locking instead of locking the entire build cache.
 
+When enabled, Cargo locks individual build units without blocking during
+planning and execution so concurrent Cargo invocations sharing a build
+directory can make progress in parallel and reuse units built with matching
+inputs by another process. If a build is blocked only on units held by other
+processes with different inputs, it releases its locks and retries with an
+exclusive lock on the build directory.
+
+When that conflict fallback retry occurs with `--message-format=json`,
+`compiler-artifact` messages for units already completed before the retry may
+be emitted again on the retry pass.
+
 ## Path Bases
 
 * Tracking Issue: [#14355](https://github.com/rust-lang/cargo/issues/14355)
