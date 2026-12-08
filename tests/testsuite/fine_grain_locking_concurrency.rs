@@ -599,3 +599,162 @@ fn changed_build_script_rerun_directives_do_not_panic() {
         .with_stderr_does_not_contain("[COMPILING] [..]")
         .run();
 }
+
+/// A staggered second build must not block in planning on a unit another Cargo
+/// process is actively compiling: it must compile independent units immediately
+/// and reuse the busy unit once its peer finishes.
+#[cargo_test]
+fn staggered_build_does_not_block_in_planning_on_busy_unit() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["app", "slow", "fast"]
+                resolver = "3"
+            "#,
+        )
+        .file("slow/Cargo.toml", &basic_manifest("slow", "0.1.0"))
+        .file(
+            "slow/build.rs",
+            r#"
+                use std::io::Write as _;
+                use std::path::Path;
+                use std::time::{Duration, Instant};
+                fn main() {
+                    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+                    let mut runs = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(root.join("slow.runs"))
+                        .unwrap();
+                    writeln!(runs, "1").unwrap();
+                    drop(runs);
+                    std::fs::write(root.join("slow.started"), "1").unwrap();
+                    let release = root.join("slow.release");
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while !release.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    println!("cargo::rustc-env=SLOW_OK=1");
+                }
+            "#,
+        )
+        .file(
+            "slow/src/lib.rs",
+            r#"pub const SLOW: &str = env!("SLOW_OK");"#,
+        )
+        .file("fast/Cargo.toml", &basic_manifest("fast", "0.1.0"))
+        .file(
+            "fast/build.rs",
+            r#"
+                use std::path::Path;
+                fn main() {
+                    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+                    std::fs::write(root.join("fast.ran"), "1").unwrap();
+                    println!("cargo::rustc-env=FAST_OK=1");
+                }
+            "#,
+        )
+        .file(
+            "fast/src/lib.rs",
+            r#"pub const FAST: &str = env!("FAST_OK");"#,
+        )
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                edition = "2021"
+                [dependencies]
+                slow = { path = "../slow" }
+                fast = { path = "../fast" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}-{}", slow::SLOW, fast::FAST); }"#,
+        )
+        .build();
+
+    let started_marker = p.root().join("slow.started");
+    let release_marker = p.root().join("slow.release");
+    let fast_marker = p.root().join("fast.ran");
+    let runs_marker = p.root().join("slow.runs");
+    let shared_build_dir = p.root().join("shared-build-dir");
+    let target_a = p.root().join("target-a");
+    let target_b = p.root().join("target-b");
+
+    let mut first_cmd = p
+        .cargo("build -p slow")
+        .arg("-Zfine-grain-locking")
+        .arg("--target-dir")
+        .arg(&target_a)
+        .env("CARGO_BUILD_BUILD_DIR", &shared_build_dir)
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .build_command();
+    first_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut first = ChildGuard::spawn(&mut first_cmd);
+
+    // Wait until process A is actively executing `slow`'s build script (holding
+    // its exclusive unit lock).
+    wait_for_file(&started_marker, Some(&mut first), "slow build script start");
+
+    // Start process B while `slow` is locked exclusively by process A.
+    let mut second_cmd = p
+        .cargo("build -p app")
+        .arg("-Zfine-grain-locking")
+        .arg("--target-dir")
+        .arg(&target_b)
+        .env("CARGO_BUILD_BUILD_DIR", &shared_build_dir)
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .build_command();
+    second_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut second = ChildGuard::spawn(&mut second_cmd);
+
+    // Process B must NOT block in planning on `slow`: it must finish planning
+    // and run `fast` while `slow` is still held by process A.
+    wait_for_file(
+        &fast_marker,
+        Some(&mut second),
+        "independent `fast` build script while `slow` is busy",
+    );
+    assert!(
+        first.try_wait().is_none(),
+        "process A exited before `slow.release` was written"
+    );
+
+    // Release `slow` so both builds finish cleanly.
+    std::fs::write(&release_marker, "1").unwrap();
+    let first_out = first.wait_with_output();
+    let second_out = second.wait_with_output();
+    assert!(
+        first_out.status.success(),
+        "first failed: {}",
+        String::from_utf8_lossy(&first_out.stderr)
+    );
+    let second_stderr = String::from_utf8_lossy(&second_out.stderr);
+    assert!(
+        second_out.status.success(),
+        "second failed: {second_stderr}"
+    );
+    assert!(
+        !second_stderr.contains("Blocking waiting for file lock"),
+        "staggered build unexpectedly blocked on a unit lock:\n{second_stderr}"
+    );
+    // Confirm process B reused `slow`'s build script output from process A
+    // instead of running it a second time.
+    let runs = std::fs::read_to_string(&runs_marker).unwrap();
+    assert_eq!(
+        runs.lines().count(),
+        1,
+        "expected `slow` build script to run once and be reused by process B, got:\n{runs}"
+    );
+    p.process(
+        target_b
+            .join("debug")
+            .join(format!("app{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .with_stdout_data("1-1\n")
+    .run();
+}

@@ -204,11 +204,9 @@ fn compile<'gctx>(
     }
 
     let fine_grain_locking = build_runner.bcx.gctx.cli_unstable().fine_grain_locking;
-    let lock = if fine_grain_locking {
-        Some(build_runner.lock_manager.lock_shared(build_runner, unit)?)
-    } else {
-        None
-    };
+    if fine_grain_locking {
+        build_runner.acquire_planning_lock(unit)?;
+    }
 
     match build_runner
         .bcx
@@ -334,14 +332,9 @@ fn compile<'gctx>(
         // (rust-lang/cargo#17508). Release the shared lock now; the job queue
         // acquires the exclusive lock without blocking, rechecks freshness, and
         // defers the job while another process is compiling the unit.
-        if fine_grain_locking {
-            if let Some((key, guard)) = lock {
-                if job.freshness().is_dirty() {
-                    drop(guard);
-                    job.set_unit_lock(key);
-                } else {
-                    guard.keep_for_build();
-                }
+        if fine_grain_locking && job.freshness().is_dirty() {
+            if let Some(lock) = build_runner.take_dirty_unit_lock(unit) {
+                job.set_unit_lock(lock);
             }
         }
 

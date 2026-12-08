@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::compiler::compilation::{self, UnitOutput};
-use crate::compiler::locking::LockManager;
+use crate::compiler::locking::{LockKey, LockManager, SharedLockGuard};
 use crate::compiler::{self, Unit, UserIntent, artifact};
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
+use crate::util::flock::TryFileLockOutcome;
 use crate::workspace::PackageId;
 use anyhow::{Context as _, bail};
 use cargo_util::paths;
@@ -100,6 +101,13 @@ pub struct BuildRunner<'a, 'gctx> {
     /// during the build.
     pub object_storage_outputs: BTreeSet<String>,
 
+    /// Per-unit planning lock outcomes under `-Zfine-grain-locking`. Units with
+    /// `Acquired(guard)` keep their shared lock held until either released for
+    /// a dirty job or `BuildRunner` drops; units with `WouldBlock` were held
+    /// exclusively by another Cargo process during planning and are deferred
+    /// to the job queue without blocking planning.
+    pub(crate) planning_locks: HashMap<Unit, TryFileLockOutcome<SharedLockGuard>>,
+
     /// Lock the build directory exclusively even with fine grain locking,
     /// after a build gave up on units held with different inputs.
     pub(crate) exclusive_build_dir: bool,
@@ -145,8 +153,46 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             unused_dep_state: UnusedDepState::new(bcx),
             lock_manager: Arc::new(LockManager::new()),
             object_storage_outputs: BTreeSet::new(),
+            planning_locks: HashMap::default(),
             exclusive_build_dir: false,
         })
+    }
+
+    /// Acquires or records the planning-phase shared unit lock without blocking.
+    /// Idempotent per unit within a single planning pass.
+    pub(crate) fn acquire_planning_lock(&mut self, unit: &Unit) -> CargoResult<()> {
+        if self.planning_locks.contains_key(unit) {
+            return Ok(());
+        }
+        let key = LockKey::from_unit(self, unit);
+        let outcome = self.lock_manager.try_lock_shared(key)?;
+        self.planning_locks.insert(unit.clone(), outcome);
+        Ok(())
+    }
+
+    /// Whether `unit` was already locked exclusively by another Cargo process
+    /// during planning, so its on-disk outputs must not be read until the job
+    /// queue acquires its lock.
+    pub(crate) fn is_planning_unit_busy(&self, unit: &Unit) -> bool {
+        matches!(
+            self.planning_locks.get(unit),
+            Some(TryFileLockOutcome::WouldBlock)
+        )
+    }
+
+    /// Releases any planning-phase shared lock held for a dirty unit and
+    /// returns the [`LockKey`] the job queue must acquire exclusively, or
+    /// `None` if file locking is unsupported on this unit's filesystem.
+    pub(crate) fn take_dirty_unit_lock(&mut self, unit: &Unit) -> Option<LockKey> {
+        let outcome = self.planning_locks.remove(unit)?;
+        match outcome {
+            TryFileLockOutcome::Acquired(guard) => {
+                drop(guard);
+                Some(LockKey::from_unit(self, unit))
+            }
+            TryFileLockOutcome::WouldBlock => Some(LockKey::from_unit(self, unit)),
+            TryFileLockOutcome::Unsupported => None,
+        }
     }
 
     /// Dry-run the compilation without actually running it.

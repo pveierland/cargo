@@ -43,43 +43,6 @@ impl LockManager {
         }
     }
 
-    /// Takes a blocking shared lock on a given [`Unit`], returning a
-    /// [`SharedLockGuard`] that releases it when dropped unless retained via
-    /// [`SharedLockGuard::keep_for_build`].
-    #[instrument(skip_all, fields(key))]
-    pub(crate) fn lock_shared(
-        self: &Arc<Self>,
-        build_runner: &BuildRunner<'_, '_>,
-        unit: &Unit,
-    ) -> CargoResult<(LockKey, SharedLockGuard)> {
-        let key = LockKey::from_unit(build_runner, unit);
-        tracing::Span::current().record("key", key.0.to_str());
-
-        let mut locks = self.locks.write().unwrap();
-        if let Some(entry) = locks.get_mut(&key) {
-            entry.lock.downgrade_to_shared()?;
-            entry.shared_holders += 1;
-        } else {
-            let fs = Filesystem::new(key.0.clone());
-            let lock_msg = format!(
-                "{} ({})",
-                unit.pkg.name(),
-                build_runner.files().unit_hash(unit)
-            );
-            let lock = fs.open_ro_shared_create(&key.0, build_runner.bcx.gctx, &lock_msg)?;
-            locks.insert(
-                key.clone(),
-                LockEntry {
-                    lock,
-                    shared_holders: 1,
-                },
-            );
-        }
-
-        let guard = SharedLockGuard::new(Arc::clone(self), key.clone());
-        Ok((key, guard))
-    }
-
     /// Attempts to take a shared lock on `key` without blocking.
     ///
     /// Returns [`TryFileLockOutcome::WouldBlock`] while another process (or a

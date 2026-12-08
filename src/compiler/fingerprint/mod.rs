@@ -475,10 +475,20 @@ pub fn prepare_target(
     // information about failed comparisons to aid in debugging.
     let fingerprint = calculate(build_runner, unit)?;
     let mtime_on_use = build_runner.bcx.gctx.cli_unstable().mtime_on_use;
-    let dirty_reason = match compare_old_fingerprint(unit, &loc, &*fingerprint, mtime_on_use, force)
-    {
-        FingerprintComparison::Fresh => None,
-        FingerprintComparison::Dirty { reason } => Some(reason),
+    let dirty_reason = if build_runner.is_planning_unit_busy(unit) {
+        // Another Cargo process holds this unit exclusively while compiling it.
+        // Do not read its in-flight fingerprint; mark dirty so the job queue
+        // can defer and reuse it via `recheck_fresh` once that build finishes.
+        Some(if force {
+            DirtyReason::Forced
+        } else {
+            DirtyReason::FreshBuild
+        })
+    } else {
+        match compare_old_fingerprint(unit, &loc, &*fingerprint, mtime_on_use, force) {
+            FingerprintComparison::Fresh => None,
+            FingerprintComparison::Dirty { reason } => Some(reason),
+        }
     };
 
     if let Some(logger) = bcx.logger {
@@ -1668,6 +1678,9 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     if let Some(s) = build_runner.fingerprints.get(unit) {
         return Ok(Arc::clone(s));
     }
+    if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
+        build_runner.acquire_planning_lock(unit)?;
+    }
     let mut fingerprint = if unit.mode.is_run_custom_build() {
         calculate_run_custom_build(build_runner, unit)?
     } else if unit.mode.is_doc_test() {
@@ -1677,21 +1690,25 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     };
 
     // After we built the initial `Fingerprint` be sure to update the
-    // `fs_status` field of it.
-    let build_root = build_root(build_runner);
-    let ws_root = build_runner.bcx.ws.root();
-    let cargo_exe = build_runner.bcx.gctx.cargo_exe()?;
-    let timestamp_file = build_runner.files().timestamp_file(unit);
-    fingerprint.check_filesystem(
-        &mut build_runner.mtime_cache,
-        &mut build_runner.checksum_cache,
-        &unit.pkg,
-        &build_root,
-        ws_root,
-        cargo_exe,
-        build_runner.bcx.gctx,
-        &timestamp_file,
-    )?;
+    // `fs_status` field of it, unless another Cargo process is actively
+    // compiling this unit right now (leaving `fs_status` stale avoids reading
+    // half-written outputs and propagates dirtiness to dependents).
+    if !build_runner.is_planning_unit_busy(unit) {
+        let build_root = build_root(build_runner);
+        let ws_root = build_runner.bcx.ws.root();
+        let cargo_exe = build_runner.bcx.gctx.cargo_exe()?;
+        let timestamp_file = build_runner.files().timestamp_file(unit);
+        fingerprint.check_filesystem(
+            &mut build_runner.mtime_cache,
+            &mut build_runner.checksum_cache,
+            &unit.pkg,
+            &build_root,
+            ws_root,
+            cargo_exe,
+            build_runner.bcx.gctx,
+            &timestamp_file,
+        )?;
+    }
 
     let fingerprint = Arc::new(fingerprint);
     build_runner

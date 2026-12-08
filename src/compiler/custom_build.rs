@@ -511,7 +511,14 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     let json_messages = bcx.build_config.emit_json();
     let extra_verbose = bcx.gctx.extra_verbose();
     let capture_rusage = bcx.capture_rusage();
-    let (prev_output, prev_script_out_dir) = prev_build_output(build_runner, unit);
+    if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
+        build_runner.acquire_planning_lock(unit)?;
+    }
+    let (prev_output, prev_script_out_dir) = if build_runner.is_planning_unit_busy(unit) {
+        (None, script_out_dir.clone())
+    } else {
+        prev_build_output(build_runner, unit)
+    };
     let metadata_hash = build_runner.get_run_build_script_metadata(unit);
 
     paths::create_dir_all(&script_dir)?;
