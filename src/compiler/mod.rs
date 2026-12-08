@@ -41,7 +41,7 @@ pub mod future_incompat;
 pub(crate) mod job_queue;
 pub(crate) mod layout;
 mod links;
-mod locking;
+pub(crate) mod locking;
 mod lto;
 mod output_depinfo;
 mod output_sbom;
@@ -102,7 +102,6 @@ use self::trim_paths::trim_paths_args_rustdoc;
 use self::unit_graph::UnitDep;
 
 use crate::compiler::future_incompat::FutureIncompatReport;
-use crate::compiler::locking::LockKey;
 use crate::compiler::timings::SectionTiming;
 pub use crate::compiler::unit::Unit;
 pub use crate::compiler::unit::UnitIndex;
@@ -204,7 +203,8 @@ fn compile<'gctx>(
         return Ok(());
     }
 
-    let lock = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
+    let fine_grain_locking = build_runner.bcx.gctx.cli_unstable().fine_grain_locking;
+    let lock = if fine_grain_locking {
         Some(build_runner.lock_manager.lock_shared(build_runner, unit)?)
     } else {
         None
@@ -310,19 +310,24 @@ fn compile<'gctx>(
             job
         };
 
-        // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive
-        // lock before starting, then downgrade to a shared lock after the job is finished.
-        if build_runner.bcx.gctx.cli_unstable().fine_grain_locking && job.freshness().is_dirty() {
-            if let Some(lock) = lock {
-                // Here we unlock the current shared lock to avoid deadlocking with other cargo
-                // processes. Then we configure our compile job to take an exclusive lock
-                // before starting. Once we are done compiling (including both rmeta and rlib)
-                // we downgrade to a shared lock to allow other cargo's to read the build unit.
-                // We will hold this shared lock for the remainder of compilation to prevent
-                // other cargo from re-compiling while we are still using the unit.
-                build_runner.lock_manager.unlock(&lock)?;
-                job.before(prebuild_lock_exclusive(lock.clone()));
-                job.after(downgrade_lock_to_shared(lock));
+        // With -Zfine-grain-locking, a dirty job must hold its unit exclusively
+        // while it writes the unit, then keeps a shared lock for the rest of the
+        // build so no other Cargo rewrites what this build still reads.
+        //
+        // Never block on that exclusive lock here or in the job: this process
+        // already holds shared locks on other units, and another process
+        // blocking the same way on one of those deadlocks both
+        // (rust-lang/cargo#17508). Release the shared lock now; the job queue
+        // acquires the exclusive lock without blocking, rechecks freshness, and
+        // defers the job while another process is compiling the unit.
+        if fine_grain_locking {
+            if let Some((key, guard)) = lock {
+                if job.freshness().is_dirty() {
+                    drop(guard);
+                    job.set_unit_lock(key);
+                } else {
+                    guard.keep_for_build();
+                }
             }
         }
 
@@ -666,20 +671,6 @@ fn verbose_if_simple_exit_code(err: Error) -> Error {
         Some(n) if cargo_util::is_simple_exit_code(n) => VerboseError::new(err).into(),
         _ => err,
     }
-}
-
-fn prebuild_lock_exclusive(lock: LockKey) -> Work {
-    Work::new(move |state| {
-        state.lock_exclusive(&lock)?;
-        Ok(())
-    })
-}
-
-fn downgrade_lock_to_shared(lock: LockKey) -> Work {
-    Work::new(move |state| {
-        state.downgrade_to_shared(&lock)?;
-        Ok(())
-    })
 }
 
 fn should_dedup_out_dir(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {

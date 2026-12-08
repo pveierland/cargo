@@ -5,6 +5,7 @@ use std::mem;
 
 use super::JobState;
 use crate::compiler::fingerprint::DirtyReason;
+use crate::compiler::locking::LockKey;
 use crate::util::CargoResult;
 
 /// Represents a unit of [`Work`] with a [`Freshness`] for caller
@@ -12,6 +13,9 @@ use crate::util::CargoResult;
 pub struct Job {
     work: Work,
     fresh: Freshness,
+    /// With `-Zfine-grain-locking`, the build unit lock a dirty job must hold
+    /// exclusively before it runs. The job queue acquires it without blocking.
+    unit_lock: Option<LockKey>,
 }
 
 /// The basic unit of work.
@@ -56,6 +60,7 @@ impl Job {
         Job {
             work: Work::noop(),
             fresh: Freshness::Fresh,
+            unit_lock: None,
         }
     }
 
@@ -64,7 +69,18 @@ impl Job {
         Job {
             work,
             fresh: Freshness::Dirty(dirty_reason),
+            unit_lock: None,
         }
+    }
+
+    /// Requires the job queue to hold `lock` exclusively before running this
+    /// dirty job.
+    pub fn set_unit_lock(&mut self, lock: LockKey) {
+        self.unit_lock = Some(lock);
+    }
+
+    pub fn unit_lock(&self) -> Option<&LockKey> {
+        self.unit_lock.as_ref()
     }
 
     /// Consumes this job by running it, returning the result of the

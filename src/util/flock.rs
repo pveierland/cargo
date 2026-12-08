@@ -19,13 +19,24 @@ use crate::util::style;
 use anyhow::Context as _;
 use cargo_util::paths;
 
-pub(crate) use self::imp::lock_exclusive;
-pub(crate) use self::imp::lock_shared;
-#[expect(unused_imports, reason = "for non-blocking lock callers")]
-pub(crate) use self::imp::try_lock_exclusive;
-#[expect(unused_imports, reason = "for non-blocking lock callers")]
-pub(crate) use self::imp::try_lock_shared;
-pub(crate) use self::imp::unlock;
+/// Mode of an OS file lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileLockMode {
+    Shared,
+    Exclusive,
+}
+
+/// Outcome of a non-blocking file lock attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TryFileLockOutcome<T> {
+    /// The OS file lock was acquired.
+    Acquired(T),
+    /// Locking is not supported on this filesystem (e.g. NFS or `ENOLCK`),
+    /// so no OS lock is held and the caller may proceed unlocked.
+    Unsupported,
+    /// Another process currently holds a conflicting lock.
+    WouldBlock,
+}
 
 /// A locked file.
 ///
@@ -43,12 +54,44 @@ pub(crate) use self::imp::unlock;
 pub struct FileLock {
     f: Option<File>,
     path: PathBuf,
+    mode: FileLockMode,
 }
 
 impl FileLock {
     /// Returns the underlying file handle of this lock.
     pub fn file(&self) -> &File {
         self.f.as_ref().unwrap()
+    }
+
+    pub(crate) fn mode(&self) -> FileLockMode {
+        self.mode
+    }
+
+    /// Downgrades an exclusive lock to a shared lock in place.
+    pub(crate) fn downgrade_to_shared(&mut self) -> CargoResult<()> {
+        imp::lock_shared(self.file())
+            .with_context(|| format!("failed to lock file: {}", self.path.display()))?;
+        self.mode = FileLockMode::Shared;
+        Ok(())
+    }
+
+    /// Attempts to upgrade a shared lock to an exclusive lock without blocking.
+    ///
+    /// Consumes `self`: because non-blocking `flock` conversions are not atomic,
+    /// a `WouldBlock` or `Unsupported` result drops the underlying handle rather
+    /// than retaining an unlocked [`FileLock`].
+    pub(crate) fn try_upgrade_to_exclusive(mut self) -> CargoResult<TryFileLockOutcome<FileLock>> {
+        match raw_try_acquire(&self.path, &|| imp::try_lock_exclusive(self.file()))? {
+            RawTryAcquire::Acquired => {
+                self.mode = FileLockMode::Exclusive;
+                Ok(TryFileLockOutcome::Acquired(self))
+            }
+            RawTryAcquire::Unsupported => {
+                self.f = None;
+                Ok(TryFileLockOutcome::Unsupported)
+            }
+            RawTryAcquire::WouldBlock => Ok(TryFileLockOutcome::WouldBlock),
+        }
     }
 
     /// Returns the underlying path that this lock points to.
@@ -250,7 +293,11 @@ impl Filesystem {
         acquire(gctx, msg, &path, &|| imp::try_lock_exclusive(&f), &|| {
             imp::lock_exclusive(&f)
         })?;
-        Ok(FileLock { f: Some(f), path })
+        Ok(FileLock {
+            f: Some(f),
+            path,
+            mode: FileLockMode::Exclusive,
+        })
     }
 
     /// A non-blocking version of [`Filesystem::open_rw_exclusive_create`].
@@ -265,7 +312,11 @@ impl Filesystem {
         opts.read(true).write(true).create(true);
         let (path, f) = self.open(path.as_ref(), &opts, true)?;
         if try_acquire(&path, &|| imp::try_lock_exclusive(&f))? {
-            Ok(Some(FileLock { f: Some(f), path }))
+            Ok(Some(FileLock {
+                f: Some(f),
+                path,
+                mode: FileLockMode::Exclusive,
+            }))
         } else {
             Ok(None)
         }
@@ -293,7 +344,11 @@ impl Filesystem {
         acquire(gctx, msg, &path, &|| imp::try_lock_shared(&f), &|| {
             imp::lock_shared(&f)
         })?;
-        Ok(FileLock { f: Some(f), path })
+        Ok(FileLock {
+            f: Some(f),
+            path,
+            mode: FileLockMode::Shared,
+        })
     }
 
     /// Opens read-only shared access to a file, returning the locked version of a file.
@@ -313,7 +368,11 @@ impl Filesystem {
         acquire(gctx, msg, &path, &|| imp::try_lock_shared(&f), &|| {
             imp::lock_shared(&f)
         })?;
-        Ok(FileLock { f: Some(f), path })
+        Ok(FileLock {
+            f: Some(f),
+            path,
+            mode: FileLockMode::Shared,
+        })
     }
 
     /// A non-blocking version of [`Filesystem::open_ro_shared_create`].
@@ -328,9 +387,38 @@ impl Filesystem {
         opts.read(true).write(true).create(true);
         let (path, f) = self.open(path.as_ref(), &opts, true)?;
         if try_acquire(&path, &|| imp::try_lock_shared(&f))? {
-            Ok(Some(FileLock { f: Some(f), path }))
+            Ok(Some(FileLock {
+                f: Some(f),
+                path,
+                mode: FileLockMode::Shared,
+            }))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Opens (creating if needed) `path` and attempts to acquire an OS lock in
+    /// `mode` without blocking, preserving [`FileLock`]'s locked invariant.
+    pub(crate) fn try_open_create_lock<P: AsRef<Path>>(
+        &self,
+        path: P,
+        mode: FileLockMode,
+    ) -> CargoResult<TryFileLockOutcome<FileLock>> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        let (path, f) = self.open(path.as_ref(), &opts, true)?;
+        let outcome = match mode {
+            FileLockMode::Shared => raw_try_acquire(&path, &|| imp::try_lock_shared(&f))?,
+            FileLockMode::Exclusive => raw_try_acquire(&path, &|| imp::try_lock_exclusive(&f))?,
+        };
+        match outcome {
+            RawTryAcquire::Acquired => Ok(TryFileLockOutcome::Acquired(FileLock {
+                f: Some(f),
+                path,
+                mode,
+            })),
+            RawTryAcquire::Unsupported => Ok(TryFileLockOutcome::Unsupported),
+            RawTryAcquire::WouldBlock => Ok(TryFileLockOutcome::WouldBlock),
         }
     }
 
@@ -366,7 +454,16 @@ impl PartialEq<Filesystem> for Path {
     }
 }
 
-fn try_acquire(path: &Path, lock_try: &dyn Fn() -> Result<(), TryLockError>) -> CargoResult<bool> {
+enum RawTryAcquire {
+    Acquired,
+    Unsupported,
+    WouldBlock,
+}
+
+fn raw_try_acquire(
+    path: &Path,
+    lock_try: &dyn Fn() -> Result<(), TryLockError>,
+) -> CargoResult<RawTryAcquire> {
     // File locking on Unix is currently implemented via `flock`, which is known
     // to be broken on NFS. We could in theory just ignore errors that happen on
     // NFS, but apparently the failure mode [1] for `flock` on NFS is **blocking
@@ -379,16 +476,16 @@ fn try_acquire(path: &Path, lock_try: &dyn Fn() -> Result<(), TryLockError>) -> 
     // [1]: https://github.com/rust-lang/cargo/issues/2615
     if is_on_nfs_mount(path) {
         tracing::debug!("{path:?} appears to be an NFS mount, not trying to lock");
-        return Ok(true);
+        return Ok(RawTryAcquire::Unsupported);
     }
 
     match lock_try() {
-        Ok(()) => Ok(true),
+        Ok(()) => Ok(RawTryAcquire::Acquired),
 
         // In addition to ignoring NFS which is commonly not working we also
         // just ignore locking on filesystems that look like they don't
         // implement file locking.
-        Err(TryLockError::Error(e)) if error_unsupported(&e) => Ok(true),
+        Err(TryLockError::Error(e)) if error_unsupported(&e) => Ok(RawTryAcquire::Unsupported),
 
         Err(TryLockError::Error(e)) => {
             let e = anyhow::Error::from(e);
@@ -396,8 +493,15 @@ fn try_acquire(path: &Path, lock_try: &dyn Fn() -> Result<(), TryLockError>) -> 
             Err(e.context(cx))
         }
 
-        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(RawTryAcquire::WouldBlock),
     }
+}
+
+fn try_acquire(path: &Path, lock_try: &dyn Fn() -> Result<(), TryLockError>) -> CargoResult<bool> {
+    Ok(matches!(
+        raw_try_acquire(path, lock_try)?,
+        RawTryAcquire::Acquired | RawTryAcquire::Unsupported
+    ))
 }
 
 /// Acquires a lock on a file in a "nice" manner.

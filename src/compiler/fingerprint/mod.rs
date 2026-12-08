@@ -544,7 +544,10 @@ pub fn prepare_target(
     // But the executable is corrupt and needs to be rebuilt. Clearing the
     // fingerprint at step 3 ensures that Cargo never mistakes a partially
     // written output as up-to-date.
-    if loc.exists() {
+    // With -Zfine-grain-locking this process holds only a shared lock here,
+    // and another Cargo may be using this unit, so the job queue calls
+    // `invalidate` instead once it holds the unit exclusively.
+    if loc.exists() && !bcx.gctx.cli_unstable().fine_grain_locking {
         // Truncate instead of delete so that compare_old_fingerprint will
         // still log the reason for the fingerprint failure instead of just
         // reporting "failed to read fingerprint" during the next build if
@@ -590,6 +593,18 @@ pub fn prepare_target(
     };
 
     Ok(Job::new_dirty(write_fingerprint, dirty_reason))
+}
+
+/// Clears a dirty unit's fingerprint before it is rebuilt.
+///
+/// With `-Zfine-grain-locking` this replaces the truncation in
+/// [`prepare_target`], and runs once the job queue holds the unit exclusively.
+pub fn invalidate(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<()> {
+    let loc = build_runner.files().fingerprint_file_path(unit, "");
+    if loc.exists() {
+        paths::write(&loc, b"")?;
+    }
+    Ok(())
 }
 
 /// Dependency edge information for fingerprints. This is generated for each

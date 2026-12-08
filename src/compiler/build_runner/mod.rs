@@ -99,6 +99,10 @@ pub struct BuildRunner<'a, 'gctx> {
     /// The hashes of the unit outputs (not the individual objects) that were used
     /// during the build.
     pub object_storage_outputs: BTreeSet<String>,
+
+    /// Lock the build directory exclusively even with fine grain locking,
+    /// after a build gave up on units held with different inputs.
+    pub(crate) exclusive_build_dir: bool,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -141,6 +145,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             unused_dep_state: UnusedDepState::new(bcx),
             lock_manager: Arc::new(LockManager::new()),
             object_storage_outputs: BTreeSet::new(),
+            exclusive_build_dir: false,
         })
     }
 
@@ -434,8 +439,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             | UserIntent::Doctest
             | UserIntent::Bench => true,
         };
-        let host_layout =
-            Layout::new(self.bcx.ws, None, &dest, must_take_artifact_dir_lock, false)?;
+        let host_layout = Layout::new(
+            self.bcx.ws,
+            None,
+            &dest,
+            must_take_artifact_dir_lock,
+            self.exclusive_build_dir,
+        )?;
         let mut targets = HashMap::default();
         for kind in self.bcx.all_kinds.iter() {
             if let CompileKind::Target(target) = *kind {
@@ -444,7 +454,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     Some(target),
                     &dest,
                     must_take_artifact_dir_lock,
-                    false,
+                    self.exclusive_build_dir,
                 )?;
                 targets.insert(target, layout);
             }

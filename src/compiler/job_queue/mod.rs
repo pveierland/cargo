@@ -137,6 +137,7 @@ use super::CompileMode;
 use super::Unit;
 use super::UnitIndex;
 use super::custom_build::Severity;
+use super::locking::ExclusiveLockGuard;
 use super::timings::SectionTiming;
 use super::timings::Timings;
 use crate::compiler::descriptive_pkg_name;
@@ -148,6 +149,7 @@ use crate::resolver::ResolveBehavior;
 use crate::util::CargoResult;
 use crate::util::diagnostic_server::{self, DiagnosticPrinter};
 use crate::util::errors::AlreadyPrintedError;
+use crate::util::flock::TryFileLockOutcome;
 use crate::util::interning::InternedString;
 use crate::util::machine_message::{self, Message as _};
 use crate::util::{self, internal};
@@ -203,6 +205,11 @@ struct DrainState<'gctx> {
     /// single rustc process.
     tokens: Vec<Acquired>,
 
+    /// Number of jobserver token requests currently in flight with the helper
+    /// thread, used to avoid piling up unbounded requests when deferred units
+    /// are retried.
+    outstanding_token_requests: usize,
+
     /// The list of jobs that we have not yet started executing, but have
     /// retrieved from the `queue`. We eagerly pull jobs off the main queue to
     /// allow us to request jobserver tokens pretty early.
@@ -214,7 +221,61 @@ struct DrainState<'gctx> {
     per_package_future_incompat_reports: Vec<FutureIncompatReportPackage>,
 
     object_storage_outputs: BTreeSet<String>,
+
+    /// With `-Zfine-grain-locking`: dirty jobs whose build unit another Cargo
+    /// process holds. They are retried without blocking, so this process
+    /// keeps building other units meanwhile.
+    lock_deferred: Vec<(Unit, Job, usize)>,
+    unit_locks: UnitLockCoordination,
 }
+
+/// State for coordinating build units with other Cargo processes under
+/// `-Zfine-grain-locking`.
+#[derive(Default)]
+struct UnitLockCoordination {
+    /// Deferred units held by processes that built them from different inputs,
+    /// and when that was first observed.
+    conflicting_since: HashMap<Unit, std::time::Instant>,
+    /// When a job last started or finished in this process.
+    last_progress: Option<std::time::Instant>,
+    /// Earliest time to retry deferred units.
+    retry_at: Option<std::time::Instant>,
+    /// Gave up waiting on conflicting units; the build is retried with the
+    /// build directory locked exclusively.
+    gave_up: bool,
+}
+
+/// Why a queued job was deferred under `-Zfine-grain-locking`.
+enum JobDeferReason {
+    /// Another process (or a sibling unit sharing this `LockKey`) is compiling
+    /// the unit.
+    Busy,
+    /// Other processes hold a shared lock on the unit built from different
+    /// inputs.
+    Conflict,
+}
+
+/// Decision from preparing a queued job for execution under
+/// `-Zfine-grain-locking`.
+enum JobDispatch {
+    /// Run the job now, carrying an exclusive lock guard when the unit is held
+    /// exclusively.
+    Run {
+        job: Job,
+        guard: Option<ExclusiveLockGuard>,
+    },
+    /// Defer the job and retry later.
+    Defer { job: Job, reason: JobDeferReason },
+}
+
+/// How long the job queue keeps deferring units held by other processes with
+/// different inputs, while it has nothing else to do, before giving up and
+/// rebuilding with the build directory locked exclusively. A process using
+/// those units may itself be waiting for a unit this process holds.
+const UNIT_LOCK_CONFLICT_GRACE: Duration = Duration::from_secs(1);
+
+/// Polling interval for deferred units.
+const UNIT_LOCK_RETRY: Duration = Duration::from_millis(10);
 
 /// Count of warnings, used to print a summary after the job succeeds
 #[derive(Default, Clone)]
@@ -523,6 +584,7 @@ impl<'gctx> JobQueue<'gctx> {
                 .map(|(unit, &index)| (index, unit.clone()))
                 .collect(),
             tokens: Vec::new(),
+            outstanding_token_requests: 0,
             pending_queue: Vec::new(),
             print: DiagnosticPrinter::new(
                 build_runner.bcx.gctx,
@@ -531,6 +593,8 @@ impl<'gctx> JobQueue<'gctx> {
             finished: 0,
             per_package_future_incompat_reports: Vec::new(),
             object_storage_outputs: build_runner.object_storage_outputs.clone(),
+            lock_deferred: Vec::new(),
+            unit_locks: UnitLockCoordination::default(),
         };
 
         // Create a helper thread for acquiring jobserver tokens
@@ -587,7 +651,24 @@ impl<'gctx> DrainState<'gctx> {
             self.pending_queue.insert(idx, (unit, job, priority));
             if self.active.len() + self.pending_queue.len() > 1 {
                 jobserver_helper.request_token();
+                self.outstanding_token_requests += 1;
             }
+        }
+
+        // Retry units deferred because another Cargo process held them.
+        if !self.lock_deferred.is_empty()
+            && self
+                .unit_locks
+                .retry_at
+                .is_none_or(|at| std::time::Instant::now() >= at)
+        {
+            for (unit, job, priority) in std::mem::take(&mut self.lock_deferred) {
+                let idx = self
+                    .pending_queue
+                    .partition_point(|&(_, _, p)| p <= priority);
+                self.pending_queue.insert(idx, (unit, job, priority));
+            }
+            self.request_needed_tokens(jobserver_helper);
         }
 
         // Now that we've learned of all possible work that we can execute
@@ -597,26 +678,144 @@ impl<'gctx> DrainState<'gctx> {
         // remove items from its end to schedule the highest priority items
         // sooner.
         while self.has_extra_tokens() && !self.pending_queue.is_empty() {
-            let (unit, job, _) = self.pending_queue.pop().unwrap();
+            let (unit, job, priority) = self.pending_queue.pop().unwrap();
+            let (job, guard) = match self.try_dispatch_job(build_runner, &unit, job)? {
+                JobDispatch::Run { job, guard } => (job, guard),
+                JobDispatch::Defer { job, .. } => {
+                    self.lock_deferred.push((unit, job, priority));
+                    self.unit_locks.retry_at = Some(std::time::Instant::now() + UNIT_LOCK_RETRY);
+                    continue;
+                }
+            };
+            self.unit_locks.last_progress = Some(std::time::Instant::now());
             *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
             // Print out some nice progress information.
-            // NOTE: An error here will drop the job without starting it.
-            // That should be OK, since we want to exit as soon as
-            // possible during an error.
+            // NOTE: An error here will drop the job without starting it, and
+            // `guard` releases any acquired exclusive unit lock.
             self.note_working_on(
                 build_runner.bcx.gctx,
                 build_runner.bcx.ws.root(),
                 &unit,
                 job.freshness(),
             )?;
-            self.run(&unit, job, build_runner, scope);
+            self.run(&unit, job, guard, build_runner, scope);
         }
 
         Ok(())
     }
 
+    /// Requests jobserver tokens until owned and in-flight tokens cover all
+    /// runnable work beyond the implicit token shared with this Cargo process.
+    fn request_needed_tokens(&mut self, jobserver_helper: &HelperThread) {
+        let needed = (self.active.len() + self.pending_queue.len()).saturating_sub(1);
+        while self.tokens.len() + self.outstanding_token_requests < needed {
+            jobserver_helper.request_token();
+            self.outstanding_token_requests += 1;
+        }
+    }
+
     fn has_extra_tokens(&self) -> bool {
         self.active.len() < self.tokens.len() + 1
+    }
+
+    /// Acquires the build unit lock a dirty job needs under
+    /// `-Zfine-grain-locking`, without ever blocking.
+    ///
+    /// Blocking here would deadlock with another Cargo process that holds a
+    /// unit this process needs while waiting for one this process holds
+    /// (rust-lang/cargo#17508). Instead:
+    ///
+    /// * If the unit is free, take it exclusively. If another process built
+    ///   it from the same inputs in the meantime, keep it shared and use it
+    ///   as fresh; otherwise compile it.
+    /// * If only shared holders remain, the unit is complete. Use it as
+    ///   fresh if it matches this build's inputs, else it conflicts.
+    /// * If another process holds it exclusively, it is compiling the unit:
+    ///   defer, build other units, and reuse its result once it finishes.
+    fn try_dispatch_job(
+        &mut self,
+        build_runner: &mut BuildRunner<'_, '_>,
+        unit: &Unit,
+        job: Job,
+    ) -> CargoResult<JobDispatch> {
+        let Some(lock) = job.unit_lock().cloned() else {
+            return Ok(JobDispatch::Run { job, guard: None });
+        };
+        let locks = Arc::clone(&build_runner.lock_manager);
+        let dispatch = match locks.try_lock_exclusive(lock.clone())? {
+            TryFileLockOutcome::Acquired(guard) => {
+                super::fingerprint::invalidate(build_runner, unit)?;
+                JobDispatch::Run {
+                    job,
+                    guard: Some(guard),
+                }
+            }
+            TryFileLockOutcome::Unsupported => {
+                super::fingerprint::invalidate(build_runner, unit)?;
+                JobDispatch::Run { job, guard: None }
+            }
+            TryFileLockOutcome::WouldBlock => match locks.try_lock_shared(lock)? {
+                TryFileLockOutcome::Acquired(shared_guard) => {
+                    drop(shared_guard);
+                    JobDispatch::Defer {
+                        job,
+                        reason: JobDeferReason::Conflict,
+                    }
+                }
+                TryFileLockOutcome::Unsupported => {
+                    super::fingerprint::invalidate(build_runner, unit)?;
+                    JobDispatch::Run { job, guard: None }
+                }
+                TryFileLockOutcome::WouldBlock => JobDispatch::Defer {
+                    job,
+                    reason: JobDeferReason::Busy,
+                },
+            },
+        };
+
+        let coordination = &mut self.unit_locks;
+        match &dispatch {
+            JobDispatch::Run { .. }
+            | JobDispatch::Defer {
+                reason: JobDeferReason::Busy,
+                ..
+            } => {
+                coordination.conflicting_since.remove(unit);
+            }
+            JobDispatch::Defer {
+                reason: JobDeferReason::Conflict,
+                ..
+            } => {
+                coordination
+                    .conflicting_since
+                    .entry(unit.clone())
+                    .or_insert_with(std::time::Instant::now);
+            }
+        }
+        Ok(dispatch)
+    }
+
+    /// Whether this process should stop waiting for units other processes
+    /// hold with different inputs: it has nothing else to run, and has made
+    /// no progress for [`UNIT_LOCK_CONFLICT_GRACE`].
+    fn unit_lock_conflict_stuck(&self) -> bool {
+        if !self.active.is_empty()
+            || !self.pending_queue.is_empty()
+            || self.lock_deferred.is_empty()
+            || self.unit_locks.conflicting_since.len() < self.lock_deferred.len()
+        {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let idle = self
+            .unit_locks
+            .last_progress
+            .is_none_or(|at| now.duration_since(at) >= UNIT_LOCK_CONFLICT_GRACE);
+        idle && self
+            .unit_locks
+            .conflicting_since
+            .values()
+            .all(|since| now.duration_since(*since) >= UNIT_LOCK_CONFLICT_GRACE)
     }
 
     fn handle_event(
@@ -764,6 +963,7 @@ impl<'gctx> DrainState<'gctx> {
                     .record_unused_externs_for_unit(unit, unused_externs);
             }
             Message::Token(acquired_token) => {
+                self.outstanding_token_requests = self.outstanding_token_requests.saturating_sub(1);
                 let token = acquired_token.context("failed to acquire jobserver token")?;
                 self.tokens.push(token);
             }
@@ -793,7 +993,13 @@ impl<'gctx> DrainState<'gctx> {
         if events.is_empty() {
             loop {
                 self.tick_progress();
-                self.tokens.truncate(self.active.len() - 1);
+                self.tokens.truncate(self.active.len().saturating_sub(1));
+                if !self.lock_deferred.is_empty() {
+                    // Return after a short wait to retry units other Cargo
+                    // processes hold.
+                    events.extend(self.messages.pop(UNIT_LOCK_RETRY));
+                    break;
+                }
                 match self.messages.pop(Duration::from_millis(500)) {
                     Some(message) => {
                         events.push(message);
@@ -842,9 +1048,19 @@ impl<'gctx> DrainState<'gctx> {
                 }
             }
 
+            // After an error, units deferred for their locks are abandoned
+            // like other queued work.
+            if errors.count > 0 && !build_runner.bcx.build_config.keep_going {
+                self.lock_deferred.clear();
+            }
+            if self.unit_lock_conflict_stuck() {
+                self.unit_locks.gave_up = true;
+                self.lock_deferred.clear();
+            }
+
             // If after all that we're not actually running anything then we're
             // done!
-            if self.active.is_empty() {
+            if self.active.is_empty() && self.lock_deferred.is_empty() {
                 break;
             }
 
@@ -860,6 +1076,16 @@ impl<'gctx> DrainState<'gctx> {
             }
         }
         self.progress.clear();
+
+        if self.unit_locks.gave_up && errors.count == 0 {
+            tracing::debug!(
+                target: "cargo::compiler::locking",
+                "giving up on conflicting unit locks for exclusive build-dir retry"
+            );
+            return (Err(anyhow::Error::new(
+                crate::compiler::locking::UnitLockConflict,
+            )),);
+        }
 
         let mut global_stats = GlobalDiagnosticStats::new();
         drop(unused_dependencies::lint_build_results(
@@ -1021,6 +1247,7 @@ impl<'gctx> DrainState<'gctx> {
         &mut self,
         unit: &Unit,
         job: Job,
+        exclusive_lock: Option<ExclusiveLockGuard>,
         build_runner: &BuildRunner<'_, '_>,
         scope: &'s Scope<'s, '_>,
     ) {
@@ -1034,19 +1261,11 @@ impl<'gctx> DrainState<'gctx> {
         let messages = self.messages.clone();
         let is_fresh = job.freshness().is_fresh();
         let rmeta_required = build_runner.rmeta_required(unit);
-        let lock_manager = build_runner.lock_manager.clone();
         let warning_handling = build_runner.bcx.gctx.warning_handling().unwrap_or_default();
 
         let doit = move |diag_dedupe| {
-            let state = JobState::new(
-                id,
-                messages,
-                diag_dedupe,
-                rmeta_required,
-                lock_manager,
-                warning_handling,
-            );
-            state.run_to_finish(job);
+            let state = JobState::new(id, messages, diag_dedupe, rmeta_required, warning_handling);
+            state.run_to_finish(job, exclusive_lock);
         };
 
         match is_fresh {
@@ -1224,6 +1443,7 @@ impl<'gctx> DrainState<'gctx> {
         artifact: Artifact,
         build_runner: &mut BuildRunner<'_, '_>,
     ) -> CargoResult<()> {
+        self.unit_locks.last_progress = Some(std::time::Instant::now());
         if unit.mode.is_run_custom_build() {
             self.emit_log_messages(
                 unit,

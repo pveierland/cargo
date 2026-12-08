@@ -205,9 +205,25 @@ fn compile_ws<'a>(
     crate::workspace::gc::auto_gc(bcx.gctx);
     let build_runner = BuildRunner::new(&bcx)?;
     if options.build_config.dry_run {
-        build_runner.dry_run()
-    } else {
-        build_runner.compile(exec)
+        return build_runner.dry_run();
+    }
+    match build_runner.compile(exec) {
+        Err(error)
+            if error
+                .downcast_ref::<crate::compiler::locking::UnitLockConflict>()
+                .is_some() =>
+        {
+            // This build released every lock. Units it completed stay fresh,
+            // so the retry only builds what the conflict blocked.
+            ws.gctx().shell().status(
+                "Blocking",
+                "waiting for other builds using conflicting units to finish",
+            )?;
+            let mut build_runner = BuildRunner::new(&bcx)?;
+            build_runner.exclusive_build_dir = true;
+            build_runner.compile(exec)
+        }
+        result => result,
     }
 }
 

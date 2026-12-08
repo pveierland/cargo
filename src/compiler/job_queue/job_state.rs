@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use cargo_util::ProcessBuilder;
 
+use crate::CargoResult;
 use crate::compiler::future_incompat::FutureBreakageItem;
-use crate::compiler::locking::LockKey;
+use crate::compiler::locking::ExclusiveLockGuard;
 use crate::compiler::timings::SectionTiming;
 use crate::context::WarningHandling;
 use crate::util::Queue;
 use crate::util::interning::InternedString;
-use crate::{CargoResult, compiler::locking::LockManager};
 
 use super::{Artifact, DiagDedupe, Job, JobId, Message};
 
@@ -53,9 +53,6 @@ pub struct JobState<'a, 'gctx> {
     /// sending a double message later on.
     rmeta_required: Cell<bool>,
 
-    /// Manages locks for build units when fine grain locking is enabled.
-    lock_manager: Arc<LockManager>,
-
     warning_handling: WarningHandling,
 
     // Historical versions of Cargo made use of the `'a` argument here, so to
@@ -69,7 +66,6 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         messages: Arc<Queue<Message>>,
         output: Option<&'a DiagDedupe<'gctx>>,
         rmeta_required: bool,
-        lock_manager: Arc<LockManager>,
         warning_handling: WarningHandling,
     ) -> Self {
         Self {
@@ -77,7 +73,6 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             messages,
             output,
             rmeta_required: Cell::new(rmeta_required),
-            lock_manager,
             warning_handling,
             _marker: marker::PhantomData,
         }
@@ -158,14 +153,6 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             .push(Message::Finish(self.id, Artifact::Metadata, Ok(())));
     }
 
-    pub fn lock_exclusive(&self, lock: &LockKey) -> CargoResult<()> {
-        self.lock_manager.lock(lock)
-    }
-
-    pub fn downgrade_to_shared(&self, lock: &LockKey) -> CargoResult<()> {
-        self.lock_manager.downgrade_to_shared(lock)
-    }
-
     pub fn on_section_timing_emitted(&self, section: SectionTiming) {
         self.messages.push(Message::SectionTiming(self.id, section));
     }
@@ -182,7 +169,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
 
     /// Drives a [`Job`] to finish. This ensures that a [`Message::Finish`] is
     /// sent even if our job panics.
-    pub(super) fn run_to_finish(self, job: Job) {
+    pub(super) fn run_to_finish(self, job: Job, exclusive_lock: Option<ExclusiveLockGuard>) {
         // Use a DropGuard to guarantee that
         // a `Finish` message is sent even if our job panics.
         // We shouldn't panic unless there's a bug in Cargo,
@@ -192,7 +179,17 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             self.messages
                 .push(Message::Finish(self.id, Artifact::All, err));
         });
-        let result = job.run(&self);
+        let mut result = job.run(&self);
+        if result.is_ok() {
+            if let Some(guard) = exclusive_lock {
+                match guard.downgrade_to_shared() {
+                    Ok(shared) => shared.keep_for_build(),
+                    Err(err) => result = Err(err),
+                }
+            }
+        } else {
+            drop(exclusive_lock);
+        }
 
         // If the `rmeta_required` wasn't consumed but it was set
         // previously, then we either have:
