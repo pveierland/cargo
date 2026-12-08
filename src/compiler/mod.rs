@@ -243,6 +243,20 @@ fn compile<'gctx>(
         } else {
             let force = exec.force_rebuild(unit) || force_rebuild;
             let mut job = fingerprint::prepare_target(build_runner, unit, force)?;
+            if fine_grain_locking && job.freshness().is_dirty() {
+                // Another Cargo process may produce this unit before the job
+                // queue reaches it; reuse it then instead of compiling again.
+                let output_options = OutputOptions::for_fresh(build_runner, unit);
+                let manifest = ManifestErrorContext::new(build_runner, unit);
+                let work = replay_output_cache(
+                    unit.pkg.package_id(),
+                    manifest,
+                    &unit.target,
+                    build_runner.files().message_cache_path(unit),
+                    output_options,
+                );
+                job.set_fresh_alternative(work.then(link_targets(build_runner, unit, true)?));
+            }
             job.before(if job.freshness().is_dirty() {
                 let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
                     rustdoc(build_runner, unit)?

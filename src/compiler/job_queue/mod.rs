@@ -744,10 +744,24 @@ impl<'gctx> DrainState<'gctx> {
         let locks = Arc::clone(&build_runner.lock_manager);
         let dispatch = match locks.try_lock_exclusive(lock.clone())? {
             TryFileLockOutcome::Acquired(guard) => {
-                super::fingerprint::invalidate(build_runner, unit)?;
-                JobDispatch::Run {
-                    job,
-                    guard: Some(guard),
+                if job.may_become_fresh() && super::fingerprint::recheck_fresh(build_runner, unit)?
+                {
+                    guard.downgrade_to_shared()?.keep_for_build();
+                    tracing::debug!(
+                        target: "cargo::compiler::locking",
+                        ?unit,
+                        "reused concurrently built unit"
+                    );
+                    JobDispatch::Run {
+                        job: job.into_fresh(),
+                        guard: None,
+                    }
+                } else {
+                    super::fingerprint::invalidate(build_runner, unit)?;
+                    JobDispatch::Run {
+                        job,
+                        guard: Some(guard),
+                    }
                 }
             }
             TryFileLockOutcome::Unsupported => {
@@ -756,10 +770,25 @@ impl<'gctx> DrainState<'gctx> {
             }
             TryFileLockOutcome::WouldBlock => match locks.try_lock_shared(lock)? {
                 TryFileLockOutcome::Acquired(shared_guard) => {
-                    drop(shared_guard);
-                    JobDispatch::Defer {
-                        job,
-                        reason: JobDeferReason::Conflict,
+                    if job.may_become_fresh()
+                        && super::fingerprint::recheck_fresh(build_runner, unit)?
+                    {
+                        shared_guard.keep_for_build();
+                        tracing::debug!(
+                            target: "cargo::compiler::locking",
+                            ?unit,
+                            "reused concurrently built unit"
+                        );
+                        JobDispatch::Run {
+                            job: job.into_fresh(),
+                            guard: None,
+                        }
+                    } else {
+                        drop(shared_guard);
+                        JobDispatch::Defer {
+                            job,
+                            reason: JobDeferReason::Conflict,
+                        }
                     }
                 }
                 TryFileLockOutcome::Unsupported => {

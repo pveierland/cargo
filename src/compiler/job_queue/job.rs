@@ -16,6 +16,9 @@ pub struct Job {
     /// With `-Zfine-grain-locking`, the build unit lock a dirty job must hold
     /// exclusively before it runs. The job queue acquires it without blocking.
     unit_lock: Option<LockKey>,
+    /// Work that uses the unit as another Cargo process produced it, run
+    /// instead of `work` if the unit became fresh while this job was queued.
+    fresh_alternative: Option<Work>,
 }
 
 /// The basic unit of work.
@@ -61,6 +64,7 @@ impl Job {
             work: Work::noop(),
             fresh: Freshness::Fresh,
             unit_lock: None,
+            fresh_alternative: None,
         }
     }
 
@@ -70,17 +74,41 @@ impl Job {
             work,
             fresh: Freshness::Dirty(dirty_reason),
             unit_lock: None,
+            fresh_alternative: None,
         }
     }
 
     /// Requires the job queue to hold `lock` exclusively before running this
-    /// dirty job.
+    /// dirty job. If the unit is fresh once the lock is available, `fresh`
+    /// runs instead.
     pub fn set_unit_lock(&mut self, lock: LockKey) {
         self.unit_lock = Some(lock);
     }
 
+    /// See [`Job::set_unit_lock`].
+    pub fn set_fresh_alternative(&mut self, fresh: Work) {
+        self.fresh_alternative = Some(fresh);
+    }
+
     pub fn unit_lock(&self) -> Option<&LockKey> {
         self.unit_lock.as_ref()
+    }
+
+    /// Replaces this dirty job with its fresh alternative.
+    pub fn into_fresh(self) -> Job {
+        Job {
+            work: self.fresh_alternative.expect("job has a fresh alternative"),
+            fresh: Freshness::Fresh,
+            unit_lock: None,
+            fresh_alternative: None,
+        }
+    }
+
+    /// Whether this job may be replaced by its fresh alternative. Forced
+    /// rebuilds, such as for `cargo fix` or `-Zbuild-std`, must run.
+    pub fn may_become_fresh(&self) -> bool {
+        self.fresh_alternative.is_some()
+            && !matches!(self.fresh, Freshness::Dirty(DirtyReason::Forced))
     }
 
     /// Consumes this job by running it, returning the result of the

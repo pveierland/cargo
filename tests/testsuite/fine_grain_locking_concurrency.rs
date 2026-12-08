@@ -157,7 +157,8 @@ fn find_file_named(root: &Path, name: &str) -> Option<PathBuf> {
         .map(|entry| entry.into_path())
 }
 
-/// Concurrent builds of one workspace must all finish without deadlocking.
+/// Concurrent builds of one workspace must all finish (no lock-order
+/// deadlock) and leave every unit fresh.
 #[cargo_test]
 fn concurrent_builds_of_one_workspace_finish() {
     let p = project()
@@ -233,6 +234,11 @@ fn concurrent_builds_of_one_workspace_finish() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    p.cargo("build")
+        .arg("-Zfine-grain-locking")
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
     p.process(p.bin("app")).with_stdout_data("one\n").run();
 }
 
@@ -547,5 +553,49 @@ fn multi_target_cargo_doc_sharing_lock_key_succeeds() {
         .arg("-Zfine-grain-locking")
         .masquerade_as_nightly_cargo(&["fine grain locking"])
         .with_stderr_does_not_contain("[DOCUMENTING] [..]")
+        .run();
+}
+
+/// Changing a build script's `rerun-if-env-changed` directives between builds
+/// must not panic on a stale memoized fingerprint hash cached during
+/// `recheck_fresh`, and a follow-up build must be fresh.
+#[cargo_test]
+fn changed_build_script_rerun_directives_do_not_panic() {
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=OLD");
+                }
+            "#,
+        )
+        .file("src/lib.rs", "pub fn ok() {}")
+        .build();
+
+    p.cargo("build")
+        .arg("-Zfine-grain-locking")
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .run();
+
+    p.change_file(
+        "build.rs",
+        r#"
+            fn main() {
+                println!("cargo::rerun-if-env-changed=NEW");
+            }
+        "#,
+    );
+
+    p.cargo("build")
+        .arg("-Zfine-grain-locking")
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .run();
+
+    p.cargo("build")
+        .arg("-Zfine-grain-locking")
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .with_stderr_does_not_contain("[COMPILING] [..]")
         .run();
 }

@@ -534,6 +534,10 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         .map(|dep| dep.unit.profile.debuginfo.is_turned_on())
         .unwrap_or(false);
 
+    // With -Zfine-grain-locking another Cargo may run this build script before
+    // the job queue reaches it; the fresh alternative then reads its output.
+    let alternative_root_output = run_files.root_output.clone();
+
     // Prepare the unit of "dirty work" which will actually run the custom build
     // command.
     //
@@ -708,6 +712,38 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         Ok(())
     });
 
+    let fresh_alternative = {
+        let (id, library_name, pkg_descr, build_script_outputs, output_file, script_out_dir) =
+            all.clone();
+        let targets = targets_fresh.clone();
+        let msrv = msrv_fresh.clone();
+        Work::new(move |state| {
+            // Unlike `fresh`, never use output parsed while planning: the
+            // process that ran the script may have written different output.
+            let prev_script_out_dir = paths::read_bytes(&alternative_root_output)
+                .and_then(|bytes| paths::bytes2path(&bytes))
+                .unwrap_or_else(|_| script_out_dir.clone());
+            let output = BuildOutput::parse_file(
+                &output_file,
+                library_name,
+                &pkg_descr,
+                &prev_script_out_dir,
+                &script_out_dir,
+                nightly_features_allowed,
+                &targets,
+                &msrv,
+            )?;
+            if json_messages {
+                emit_build_output(state, &output, script_out_dir.as_path(), id)?;
+            }
+            build_script_outputs
+                .lock()
+                .unwrap()
+                .insert(id, metadata_hash, output);
+            Ok(())
+        })
+    };
+
     // Now that we've prepared our work-to-do, we need to prepare the fresh work
     // itself to run when we actually end up just discarding what we calculated
     // above.
@@ -741,6 +777,9 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     let mut job = fingerprint::prepare_target(build_runner, unit, false)?;
     if job.freshness().is_dirty() {
         job.before(dirty);
+        if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
+            job.set_fresh_alternative(fresh_alternative);
+        }
     } else {
         job.before(fresh);
     }
@@ -1379,7 +1418,7 @@ pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
 ///
 /// Also returns the directory containing the output, typically used later in
 /// processing.
-fn prev_build_output(
+pub(crate) fn prev_build_output(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> (Option<BuildOutput>, PathBuf) {
