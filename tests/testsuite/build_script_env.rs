@@ -111,6 +111,66 @@ fn rerun_if_env_or_file_changes() {
 }
 
 #[cargo_test]
+fn replay_build_script_output_after_rerun() {
+    let p = project()
+        .file("input", "file")
+        .file(
+            "build.rs",
+            r#"
+                use std::{env, fs, path::Path};
+                fn main() {
+                    println!("cargo::rerun-if-changed=input");
+                    println!("cargo::rerun-if-env-changed=SCRIPT_INPUT");
+                    println!("cargo::rustc-env=VALUE={}", env::var("SCRIPT_INPUT").unwrap());
+                    let out = env::var_os("OUT_DIR").unwrap();
+                    fs::copy("input", Path::new(&out).join("generated")).unwrap();
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"
+                fn main() {
+                    let generated = include_str!(concat!(env!("OUT_DIR"), "/generated"));
+                    println!("{} {} {}", env!("VALUE"), generated, env!("CONSUMER_INPUT"));
+                }
+            "#,
+        )
+        .build();
+
+    // Only SCRIPT_INPUT changes between the first replay and the second run.
+    for (value, first, second) in [("old", "1", "2"), ("new", "2", "3")] {
+        let mut build = p.cargo("build -v --message-format=json");
+        build.env("SCRIPT_INPUT", value).with_stdout_data(
+            r#"[
+                "{...}",
+                {"reason":"build-script-executed", "env":[["VALUE","$VALUE"]], "...":"{...}"},
+                {"reason":"compiler-artifact", "fresh":false, "target":{"kind":["bin"], "...":"{...}"}, "...":"{...}"},
+                {"reason":"build-finished", "success":true}
+            ]"#
+            .replace("$VALUE", value)
+            .is_json()
+            .against_jsonlines(),
+        );
+        let script = "[RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`";
+        build
+            .clone()
+            .env("CONSUMER_INPUT", first)
+            .with_stderr_contains(script)
+            .run();
+
+        // Rebuild just the consumer so it must use the replayed output.
+        build
+            .env("CONSUMER_INPUT", second)
+            .with_stderr_does_not_contain(script)
+            .run();
+        p.rename_run("foo", value)
+            .with_stdout_data(format!("{value} file {second}\n"))
+            .run();
+    }
+}
+
+#[cargo_test]
 fn rustc_bootstrap() {
     let build_rs = r#"
         fn main() {
