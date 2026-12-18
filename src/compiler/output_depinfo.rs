@@ -178,11 +178,13 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
         return Ok(());
     }
 
-    // The recursive reads need protection. The inputs of skipped roots and
-    // doctests may already be in use by another writer, so none of them can
-    // have a destination.
+    // The recursive reads need protection. The inputs of skipped roots,
+    // doctests and released roots may already be in use by another writer, so
+    // none of them can have a destination.
     if build_runner.locks.keys().is_some()
-        && (unit.skip_non_compile_time_dep || unit.mode.is_doc_test())
+        && (unit.skip_non_compile_time_dep
+            || unit.mode.is_doc_test()
+            || build_runner.locks.is_released(bcx.unit_to_index[unit]))
     {
         return Err(internal(format!(
             "missing protection for dep-info of `{}`",
