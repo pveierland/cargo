@@ -178,6 +178,18 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
         return Ok(());
     }
 
+    // The recursive reads need protection. The inputs of skipped roots and
+    // doctests may already be in use by another writer, so none of them can
+    // have a destination.
+    if build_runner.locks.keys().is_some()
+        && (unit.skip_non_compile_time_dep || unit.mode.is_doc_test())
+    {
+        return Err(internal(format!(
+            "missing protection for dep-info of `{}`",
+            unit.pkg
+        )));
+    }
+
     let mut deps = BTreeSet::new();
     let mut visited = HashSet::default();
     let success = add_deps_for_unit(&mut deps, build_runner, unit, &mut visited).is_ok();
