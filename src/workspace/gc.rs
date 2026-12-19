@@ -114,6 +114,7 @@ pub struct GcOpts {
     pub max_download_size: Option<u64>,
 
     pub max_shared_storage_age: Option<Duration>,
+    pub max_shared_storage_size: Option<u64>,
     /// The `--max-build-age` CLI option.
     pub max_build_age: Option<Duration>,
 }
@@ -142,7 +143,14 @@ impl GcOpts {
 
     /// Returns whether any shared storage cleaning options are set.
     pub fn is_shared_storage_opt_set(&self) -> bool {
-        self.max_shared_storage_age.is_some()
+        self.max_shared_storage_age.is_some() || self.max_shared_storage_size.is_some()
+    }
+
+    /// Returns whether any cleaning option is set.
+    pub fn is_any_opt_set(&self) -> bool {
+        self.is_download_cache_opt_set()
+            || self.is_shared_storage_opt_set()
+            || self.max_build_age.is_some()
     }
 
     /// Updates the `GcOpts` to incorporate the specified max download age.

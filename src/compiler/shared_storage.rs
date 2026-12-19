@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{instrument, trace};
 
 use crate::CargoResult;
-use crate::compiler::layout::SharedStorageLayout;
+use crate::shared_storage::{layout::SharedStorageLayout, locking};
 
-pub const VERSION: &str = "v1";
+pub const VERSION: &str = "v2";
 
 // Bound metadata independently of the size of the artifacts themselves.
 const MAX_METADATA: u64 = 64 << 20;
@@ -33,6 +33,8 @@ enum Installation {
 
 pub struct SharedStorage {
     layout: SharedStorageLayout,
+    // Hold through build manifest publication, including intermediate staging.
+    _pin: locking::StorageLock,
     /// Forces hardlinks instead of reflinks to make testing easier.
     /// Enabled when __CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK=1
     force_hardlink: bool,
@@ -63,8 +65,10 @@ impl SharedStorage {
         let force_hardlink =
             std::env::var_os("__CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK").is_some();
 
+        let layout = SharedStorageLayout::new(&root);
         Ok(Self {
-            layout: SharedStorageLayout::new(&root),
+            _pin: locking::lock(&layout.gc_lock, crate::util::flock::lock_shared)?,
+            layout,
             force_hardlink,
         })
     }
@@ -269,7 +273,7 @@ impl SharedStorage {
                 fs::hard_link(path, staged)?;
             }
             #[cfg(target_os = "linux")]
-            ensure_no_writers(staged)?;
+            locking::ensure_no_writers(&File::open(staged)?)?;
             Ok(())
         })?;
         if let Installation::Existing = installation {
@@ -340,7 +344,7 @@ impl SharedStorage {
             std::fs::hard_link(storage_path, &staged)?;
         }
         #[cfg(target_os = "linux")]
-        ensure_no_writers(&staged)?;
+        locking::ensure_no_writers(&File::open(&staged)?)?;
 
         // Check the actual replacement in case the object changed since lookup.
         ensure!(
@@ -365,7 +369,8 @@ impl SharedStorage {
             // Even a close-on-exec descriptor can still be held by a child
             // forked by another test until that child reaches exec.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while let Err(err) = ensure_no_writers(&path) {
+            let file = File::open(&path).unwrap();
+            while let Err(err) = locking::ensure_no_writers(&file) {
                 assert!(
                     err.kind() == ErrorKind::WouldBlock && std::time::Instant::now() < deadline,
                     "{}: {err}",
@@ -386,27 +391,6 @@ fn hash_file(file: File) -> io::Result<Hash> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(file)?;
     Ok(hasher.finalize())
-}
-
-/// Errors if we cannot get a read lease to a file (ensuring no writers)
-///
-/// On Linux we need this to avoid concurrency issues when deduplicating with reflinks.
-/// During reflinking, there is a brief window where we hold a write lease to the file.
-/// If during this period, another worker fork's (say to spawn a rustc process) that process
-/// will inhierit the writable fd. This is problematic as we cannot execute a file that has a
-/// writable fd which breaks things like executing build scripts.
-#[cfg(target_os = "linux")]
-fn ensure_no_writers(path: &Path) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let file = File::open(path)?;
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 fn is_same_filesystem(dir1: &Path, dir2: &Path) -> std::io::Result<bool> {
@@ -632,6 +616,25 @@ mod tests {
         fs::remove_dir_all(&destination).unwrap();
         assert_eq!(storage.insert_or_dedup_out_dir(&out).unwrap(), digest);
         assert!(storage.unit_output_exists(&digest));
+    }
+
+    /// Another thread can start a child while Cargo writes a file. The child has
+    /// the descriptor until it runs its program.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn storing_a_file_waits_for_a_transient_inherited_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut storage = SharedStorage::new(temp.path().join("storage"), temp.path()).unwrap();
+        storage.force_hardlink = true;
+        let output = temp.path().join("output");
+        let writer = File::create(&output).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                drop(writer);
+            });
+            storage.insert_or_dedup_file(&output).unwrap();
+        });
     }
 
     #[test]
