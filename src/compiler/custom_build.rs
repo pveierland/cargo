@@ -723,7 +723,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     Ok(())
                 },
                 true,
-                capture_rusage,
+                capture_rusage || state.measurement.is_some(),
             );
             let result = result.with_context(|| {
                 let mut build_error_context =
@@ -750,9 +750,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         });
 
         drop(command);
-        if let Some(peak_memory) = stats.peak_rss {
-            state.peak_memory(peak_memory);
-        }
+        state.record_stats(stats);
 
         // If the build failed
         if let Err(error) = output {
