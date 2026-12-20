@@ -108,6 +108,9 @@ impl Inputs {
                 }
             } else {
                 for output in &*runner.outputs(dep).ok()? {
+                    if output.flavor == crate::compiler::FileFlavor::Unremap {
+                        continue;
+                    }
                     let path = &output.path;
                     if !matches!(path.extension()?.to_str()?, "rmeta" | "rlib") {
                         return None;
