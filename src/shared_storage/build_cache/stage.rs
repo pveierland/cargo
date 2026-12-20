@@ -7,6 +7,8 @@ use tempfile::TempDir;
 use super::*;
 
 pub(crate) struct Staged {
+    pub(crate) entry: ContentHash,
+    pub(crate) bytes: u64,
     dir: TempDir,
     raw: PathBuf,
     diagnostics: Diagnostics,
@@ -49,7 +51,7 @@ impl Request {
         cmd: &ProcessBuilder,
         dep_info: &Path,
     ) -> CargoResult<Restore<Staged>> {
-        let manifest = match self.lookup(cmd) {
+        let Matched { entry, manifest } = match self.lookup(cmd) {
             Ok(manifest) => manifest,
             Err(reason) => return Ok(Restore::Miss(reason)),
         };
@@ -63,6 +65,7 @@ impl Request {
             "unexpected compiler outputs"
         );
         let dir = tempfile::tempdir_in(recipe.output.parent().unwrap())?;
+        let mut bytes = 0;
         for (name, file) in &manifest.files {
             if recipe.product == Product::BuildScript {
                 anyhow::ensure!(
@@ -70,7 +73,7 @@ impl Request {
                     "non-executable build script"
                 );
             }
-            recipe
+            bytes += recipe
                 .cache
                 .store
                 .materialize_object(file, &dir.path().join(name))?;
@@ -84,6 +87,8 @@ impl Request {
         }
         recipe.cache.store.touch_index(recipe.key);
         Ok(Restore::Staged(Staged {
+            entry,
+            bytes,
             dir,
             raw,
             diagnostics: manifest.diagnostics,
