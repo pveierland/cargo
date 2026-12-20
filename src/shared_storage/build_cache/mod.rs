@@ -80,6 +80,7 @@ pub(crate) struct UnitCache {
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
     macro_id: Option<String>,
+    generated_packages: BTreeSet<String>,
     excluded: BTreeSet<String>,
     compilations: Outcomes,
     scripts: Outcomes,
@@ -119,6 +120,7 @@ impl UnitCache {
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
             macro_id: super::tier::macro_id(gctx)?,
+            generated_packages: super::tier::generated_packages(gctx)?,
             excluded: gctx
                 .get::<Option<Vec<String>>>(["storage", "build-cache-exclude"])?
                 .unwrap_or_default()
@@ -584,6 +586,8 @@ pub(crate) struct Recipe {
     checkout: Option<PathBuf>,
     cwd: PathBuf,
     dependencies: dependencies::Inputs,
+    /// The package's own script output, if the user permits relocation.
+    generated_root: Option<PathBuf>,
     /// Rustc's private incremental state never enters the cached outputs.
     incremental: Option<PathBuf>,
     source: PathBuf,
@@ -667,8 +671,25 @@ impl Recipe {
         } else {
             None
         };
+        let generated_root = if !product.links_host_tool()
+            && unit.target.is_lib()
+            && !unit.mode.is_rustc_test()
+            && matches!(unit.profile.trim_paths, TomlTrimPaths::All)
+            && cache.generated_packages.contains(unit.pkg.name().as_str())
+            && runner.bcx.ws.is_member(&unit.pkg)
+        {
+            runner
+                .unit_deps(unit)
+                .iter()
+                .map(|edge| &edge.unit)
+                .find(|dep| dep.mode.is_run_custom_build() && dep.pkg == unit.pkg)
+                .map(|dep| runner.files().out_dir(dep))
+        } else {
+            None
+        };
         Some(Self {
             checkout,
+            generated_root,
             incremental: unit
                 .profile
                 .incremental
@@ -1305,23 +1326,51 @@ pub(crate) struct Request {
 enum Diagnostics {
     Silent,
     EmptyUnusedExterns,
+    UnusedExterns(Vec<String>),
 }
 
 impl Diagnostics {
-    const EMPTY_UNUSED_EXTERNS: &str =
-        r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#;
+    const PREFIX: &str =
+        r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":"#;
+    const LIMIT: u64 = 16 * 1024;
 
     fn read(path: &Path) -> Option<Self> {
-        match fs::metadata(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Self::Silent),
-            Ok(meta)
-                if meta.len() <= 256
-                    && fs::read_to_string(path).ok()?.trim_end() == Self::EMPTY_UNUSED_EXTERNS =>
-            {
-                Some(Self::EmptyUnusedExterns)
-            }
-            _ => None,
+        let text = match fs::metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Self::Silent),
+            Ok(meta) if meta.len() <= Self::LIMIT => fs::read_to_string(path).ok()?,
+            _ => return None,
+        };
+        // Refuse additional diagnostics, fields and unexpected lint levels.
+        let array = text
+            .trim_end()
+            .strip_prefix(Self::PREFIX)?
+            .strip_suffix('}')?;
+        let names: Vec<String> = serde_json::from_str(array).ok()?;
+        if names.is_empty() {
+            Some(Self::EmptyUnusedExterns)
+        } else if names.iter().all(|name| valid_env_name(name)) {
+            Some(Self::UnusedExterns(names))
+        } else {
+            None
         }
+    }
+
+    fn message(&self) -> CargoResult<Option<String>> {
+        let names = match self {
+            Self::Silent => return Ok(None),
+            Self::EmptyUnusedExterns => &[][..],
+            Self::UnusedExterns(names) => names.as_slice(),
+        };
+        anyhow::ensure!(
+            names.iter().all(|name| valid_env_name(name)),
+            "invalid extern name"
+        );
+        let message = format!("{}{}}}", Self::PREFIX, serde_json::to_string(names)?);
+        anyhow::ensure!(
+            message.len() as u64 <= Self::LIMIT,
+            "oversized extern report"
+        );
+        Ok(Some(message))
     }
 }
 
@@ -1365,21 +1414,60 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
         .map(|v| ContentHash::of_bytes(v.as_encoded_bytes()))
 }
 
+struct Conditions {
+    digest: ContentHash,
+    out_dir: Option<ContentHash>,
+}
+
+impl Conditions {
+    fn env_digest(&self, cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
+        if name == "OUT_DIR" && self.out_dir.is_some() {
+            return self.out_dir;
+        }
+        env_digest(cmd, name)
+    }
+}
+
 impl Request {
-    // Dep-info cannot distinguish a literal include path from one derived
-    // from OUT_DIR. Moving a generated read to another build root could
-    // silently redirect it. Keep indirect users of generated trees portable.
-    fn input_digest(&self, inputs: &[CandidateFile]) -> ContentHash {
-        if !inputs
+    // Dep-info cannot distinguish literal paths from paths derived from
+    // OUT_DIR. An explicit contract is required even with full trimming.
+    fn conditions(&self, cmd: &ProcessBuilder, inputs: &[CandidateFile]) -> Conditions {
+        let mut generated = inputs
             .iter()
-            .any(|input| matches!(input.path, RootedPath::Build(_)))
-        {
-            return self.digest;
+            .filter_map(|input| match &input.path {
+                RootedPath::Build(path) => Some(path),
+                _ => None,
+            })
+            .peekable();
+        if generated.peek().is_none() {
+            return Conditions {
+                digest: self.digest,
+                out_dir: None,
+            };
         }
         let mut hash = KeyHasher::new(RUSTC_GENERATED_INPUTS_DOMAIN);
         hash.hash_field("request", b"", self.digest);
-        hash.field("build", self.recipe.build.as_os_str().as_encoded_bytes());
-        hash.finish_hash()
+        // Only the package's own generated reads may be relocated. The
+        // snapshot and dep-info checks still require each file by content.
+        let out_dir = self
+            .recipe
+            .generated_root
+            .as_deref()
+            .filter(|root| cmd.get_env("OUT_DIR").as_deref() == Some(root.as_os_str()))
+            .and_then(|root| root.strip_prefix(&self.recipe.build).ok())
+            .filter(|root| {
+                generated
+                    .all(|bytes| paths::bytes2path(bytes).is_ok_and(|path| path.starts_with(root)))
+            });
+        if let Some(root) = out_dir {
+            hash.field("generated-root", root.as_os_str().as_encoded_bytes());
+        } else {
+            hash.field("build", self.recipe.build.as_os_str().as_encoded_bytes());
+        }
+        Conditions {
+            digest: hash.finish_hash(),
+            out_dir: out_dir.map(|root| ContentHash::of_bytes(root.as_os_str().as_encoded_bytes())),
+        }
     }
 
     fn unchanged(&self) -> bool {
@@ -1399,7 +1487,8 @@ impl Request {
         let mut reason = Miss::EmptyIndex;
         let store = &self.recipe.cache.store;
         for candidate in store.read_index(self.recipe.key).candidates {
-            let digest = self.input_digest(&candidate.files);
+            let conditions = self.conditions(cmd, &candidate.files);
+            let digest = conditions.digest;
             if candidate.request != Some(digest) {
                 if matches!(reason, Miss::EmptyIndex) {
                     reason = Miss::RequestMismatch;
@@ -1407,7 +1496,8 @@ impl Request {
                 continue;
             }
             if candidate.env.iter().any(|env| {
-                !valid_env_name(&env.name) || env.value_hash != env_digest(cmd, &env.name)
+                !valid_env_name(&env.name)
+                    || env.value_hash != conditions.env_digest(cmd, &env.name)
             }) {
                 if !matches!(reason, Miss::ManifestUnavailable) {
                     reason = Miss::EnvironmentMismatch;
@@ -1452,7 +1542,7 @@ impl Request {
                 return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
             }
             // OUT_DIR can be nested in the package. Prefer the verified
-            // build tree and retain the exact OUT_DIR environment read.
+            // build tree when validating generated files.
             let (path, digest) = if let Ok(relative) = path.strip_prefix(&recipe.build)
                 && let Some(digest) =
                     verified_input(&recipe.build, relative, &self.dependencies.generated)
@@ -1480,6 +1570,7 @@ impl Request {
             return Ok(Capture::Rejected(PublicationStatus::MissingInputs));
         }
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
+        let conditions = self.conditions(cmd, &inputs);
         let mut env = Vec::new();
         for (name, value) in dep.env {
             if !valid_env_name(&name)
@@ -1488,7 +1579,7 @@ impl Request {
                 return Ok(Capture::Rejected(PublicationStatus::EnvironmentMismatch));
             }
             env.push(CandidateEnv {
-                value_hash: env_digest(cmd, &name),
+                value_hash: conditions.env_digest(cmd, &name),
                 name,
             });
         }
@@ -1509,7 +1600,7 @@ impl Request {
         let manifest = Manifest {
             diagnostics,
             files,
-            request: self.input_digest(&inputs),
+            request: conditions.digest,
             inputs,
             env,
         };
@@ -1718,6 +1809,27 @@ mod tests {
     }
 
     #[test]
+    fn only_replay_path_free_extern_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages");
+        let read = |array: &str| {
+            let report = format!("{}{array}}}", Diagnostics::PREFIX);
+            fs::write(&path, &report).unwrap();
+            Diagnostics::read(&path)
+        };
+        for names in ["[]", r#"["first","second_2"]"#] {
+            let report = read(names).unwrap();
+            assert_eq!(
+                report.message().unwrap().unwrap(),
+                fs::read_to_string(&path).unwrap()
+            );
+        }
+        assert!(read(r#"["/path"]"#).is_none());
+        assert!(read("[]}\n{").is_none());
+        assert!(read(r#"[],"rendered":"a warning""#).is_none());
+    }
+
+    #[test]
     fn recheck_complete_package() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1792,7 +1904,7 @@ mod tests {
             })?)
         };
         let silent = manifest(Diagnostics::Silent, "lib.rlib")?;
-        let unused = Diagnostics::EmptyUnusedExterns;
+        let unused = Diagnostics::UnusedExterns(vec!["dep".to_owned()]);
         assert_eq!(manifest(unused, "lib.rlib")?, silent);
         assert_ne!(manifest(Diagnostics::Silent, "other.rlib")?, silent);
         Ok(())
