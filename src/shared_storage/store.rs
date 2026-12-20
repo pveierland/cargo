@@ -457,6 +457,7 @@ pub(crate) enum LoadedManifest<T> {
 
 #[derive(Debug)]
 pub(crate) struct Store {
+    pub(crate) observer: Option<super::analysis::Sink>,
     pub(crate) layout: SharedStorageLayout,
     pub(super) pin: EntryPin,
 }
@@ -481,7 +482,11 @@ impl Store {
             paths::create_dir_all(dir)?;
             check_directory(dir)?;
         }
-        Ok(Self { layout, pin })
+        Ok(Self {
+            layout,
+            pin,
+            observer: None,
+        })
     }
 
     pub(crate) fn pin(&self, _hash: ContentHash) -> io::Result<EntryPin> {
@@ -544,7 +549,7 @@ impl Store {
 
     /// Callers supply a fresh private destination. Hash the independent copy
     /// before installation because a build may have hard links to the source.
-    pub(crate) fn materialize_object(&self, file: &StoredFile, dst: &Path) -> CargoResult<()> {
+    pub(crate) fn materialize_object(&self, file: &StoredFile, dst: &Path) -> CargoResult<u64> {
         let parent = dst.parent().unwrap();
         paths::create_dir_all(parent)?;
         let src = self.layout.object_path(file.hash);
@@ -568,7 +573,7 @@ impl Store {
             }
         }
         tmp.persist_noclobber(dst)?;
-        Ok(())
+        Ok(hasher.count())
     }
 
     pub(crate) fn write_manifest<T: Serialize>(
