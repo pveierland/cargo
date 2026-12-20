@@ -73,6 +73,7 @@ impl Admission<'_> {
 pub(crate) struct UnitCache {
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
+    macro_id: Option<String>,
     excluded: BTreeSet<String>,
     compilations: Outcomes,
     scripts: Outcomes,
@@ -111,6 +112,7 @@ impl UnitCache {
         Ok(Some(Self {
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
+            macro_id: super::tier::macro_id(gctx)?,
             excluded: gctx
                 .get::<Option<Vec<String>>>(["storage", "build-cache-exclude"])?
                 .unwrap_or_default()
