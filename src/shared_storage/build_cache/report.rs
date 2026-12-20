@@ -144,6 +144,7 @@ impl Measurement {
                     "target": unit.target.name(),
                     "kind": unit.target.kind(),
                     "mode": unit.mode,
+                    "test": unit.mode.is_rustc_test(),
                 })
             }),
             report,
