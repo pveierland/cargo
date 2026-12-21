@@ -3,11 +3,24 @@
 
 use super::*;
 
+use super::super::Diagnostics;
+use crate::compiler::{BuildScriptOutputs, UnitHash};
+
 const GENERATOR_UNIT_DOMAIN: &str = "generator-unit-v1";
 
-#[derive(Default)]
 pub(super) struct Dependencies {
     scripts: BTreeMap<ContentHash, ScriptOutput>,
+    compiler: BTreeMap<ContentHash, (UnitIndex, PathBuf)>,
+    runs: Vec<(UnitHash, PathBuf)>,
+    outputs: Arc<std::sync::Mutex<BuildScriptOutputs>>,
+    nested_plan: bool,
+}
+
+/// Absence means the generator can still replay after ordinary compilation,
+/// but we cannot skip the jobs that produced its executable.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Evidence {
+    externs: Vec<(ContentHash, Vec<String>)>,
 }
 
 struct ScriptOutput {
@@ -17,7 +30,48 @@ struct ScriptOutput {
 
 impl Dependencies {
     pub(super) fn ready_at_planning(&self) -> bool {
-        self.scripts.is_empty()
+        self.runs.is_empty()
+    }
+
+    pub(super) fn evidence(&self) -> Option<Evidence> {
+        // An independently pruned subtree has no local diagnostic files.
+        if self.nested_plan {
+            return None;
+        }
+        for (id, dir) in &self.runs {
+            if !self
+                .outputs
+                .lock()
+                .unwrap()
+                .get(*id)?
+                .log_messages
+                .is_empty()
+                || fs::metadata(dir.join("stderr")).ok()?.len() != 0
+            {
+                return None;
+            }
+        }
+        let mut externs = Vec::new();
+        for (id, (_, messages)) in &self.compiler {
+            match Diagnostics::read(messages)? {
+                Diagnostics::Silent => {}
+                Diagnostics::EmptyUnusedExterns => externs.push((*id, Vec::new())),
+                Diagnostics::UnusedExterns(names) => externs.push((*id, names)),
+            }
+        }
+        Some(Evidence { externs })
+    }
+
+    pub(super) fn reports(&self, evidence: Evidence) -> Option<Vec<(UnitIndex, Vec<String>)>> {
+        evidence
+            .externs
+            .into_iter()
+            .map(|(id, names)| {
+                let (unit, _) = self.compiler.get(&id)?;
+                Diagnostics::UnusedExterns(names.clone()).message().ok()?;
+                Some((*unit, names))
+            })
+            .collect()
     }
 
     // Bind generated inputs from workspace build dependencies independently
@@ -65,7 +119,13 @@ pub(super) fn bind_dependencies(
     }
     inputs.insert(PathBuf::from("Cargo.toml"));
     inputs.insert(PathBuf::from("Cargo.lock"));
-    let mut dependencies = Dependencies::default();
+    let mut dependencies = Dependencies {
+        scripts: BTreeMap::new(),
+        compiler: BTreeMap::new(),
+        runs: Vec::new(),
+        outputs: runner.build_script_outputs.clone(),
+        nested_plan: false,
+    };
     let mut graph = BTreeSet::new();
     let mut pending = vec![script];
     let mut visited = BTreeSet::new();
@@ -77,6 +137,9 @@ pub(super) fn bind_dependencies(
             return None;
         }
         let mut node = KeyHasher::new(GENERATOR_UNIT_DOMAIN);
+        if runner.is_primary_package(unit) {
+            node.field("primary", b"");
+        }
         node.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
         node.str_field("package", unit.pkg.name().as_str());
         node.str_field("version", &unit.pkg.version().to_string());
@@ -103,7 +166,24 @@ pub(super) fn bind_dependencies(
             node.str_field("checksum", checksum);
         }
         let id = node.finish_hash();
-        graph.insert(id);
+        if !graph.insert(id) {
+            return None;
+        }
+        if unit.mode.is_run_custom_build() {
+            dependencies.nested_plan |= runner.planned_scripts.contains_key(unit);
+            dependencies.runs.push((
+                runner.get_run_build_script_metadata(unit),
+                runner.files().build_script_run_dir(unit),
+            ));
+        } else {
+            dependencies.compiler.insert(
+                id,
+                (
+                    runner.bcx.unit_to_index[unit],
+                    runner.files().message_cache_path(unit),
+                ),
+            );
+        }
         if unit.pkg.package_id() != script.pkg.package_id()
             && unit.pkg.package_id().source_id().is_path()
         {
