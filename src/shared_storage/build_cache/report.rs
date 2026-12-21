@@ -40,7 +40,7 @@ pub(crate) enum Miss {
     StageError,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum PublicationStatus {
     Diagnostics,
@@ -52,6 +52,7 @@ pub(crate) enum PublicationStatus {
     EmbeddedPath,
     UnsupportedScript,
     PipelineInputs,
+    Deferred,
     RecordError,
     IndexError,
     Local,
