@@ -16,6 +16,10 @@ struct ScriptOutput {
 }
 
 impl Dependencies {
+    pub(super) fn ready_at_planning(&self) -> bool {
+        self.scripts.is_empty()
+    }
+
     // Bind generated inputs from workspace build dependencies independently
     // of their sources. Rerun directives are local freshness predicates.
     pub(super) fn hash_outputs(
@@ -84,6 +88,19 @@ pub(super) fn bind_dependencies(
         }
         for flag in runner.bcx.extra_args_for(unit).into_iter().flatten() {
             node.str_field("extra", flag);
+        }
+        // Include actual edges, not just the set of reachable nodes.
+        // An alias or reassignment can change generated code with the
+        // same versions, features and set of units.
+        for edge in runner.unit_deps(unit) {
+            node.str_field(
+                "edge",
+                &runner.files().metadata(&edge.unit).unit_id().to_string(),
+            );
+            node.str_field("alias", edge.extern_crate_name.as_str());
+        }
+        if let Some(checksum) = unit.pkg.summary().checksum() {
+            node.str_field("checksum", checksum);
         }
         let id = node.finish_hash();
         graph.insert(id);
