@@ -19,11 +19,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BuildRunner, Candidate, CandidateEnv, ContentHash, KeyHasher, LookupKey, Publication,
-    StoredFile, Unit, UnitCache, UnitIndex, digest_with_buffer, env_digest, file_digest,
+    StoredFile, Unit, UnitCache, UnitIndex, digest_with_buffer, env_digest, file_digest, sharing,
     valid_env_name,
 };
 use crate::CargoResult;
 use crate::compiler::BuildOutput;
+use crate::workspace::BuildCacheSharing;
 
 const SCRIPT_COMMAND_DOMAIN: &str = "script-command-v1";
 const SCRIPT_INPUTS_DOMAIN: &str = "script-inputs-v1";
@@ -56,7 +57,7 @@ pub(crate) struct Recipe {
 impl Recipe {
     pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let cache = runner.unit_cache.clone()?;
-        if cache.excludes(unit) {
+        if sharing::policy(runner, unit) == BuildCacheSharing::Local {
             return None;
         }
         let bcx = runner.bcx;

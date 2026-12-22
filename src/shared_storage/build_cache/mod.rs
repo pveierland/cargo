@@ -16,6 +16,7 @@ mod pipeline;
 mod prefetch;
 pub(crate) mod report;
 pub(crate) mod script;
+mod sharing;
 mod stage;
 mod toolchain;
 
@@ -40,6 +41,7 @@ use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store
 use super::tier::Persistence;
 use crate::compiler::{BuildRunner, CompileMode, Unit, UnitIndex, fingerprint};
 use crate::config::Env;
+use crate::workspace::BuildCacheSharing;
 use crate::{CargoResult, GlobalContext};
 
 const GENERATED_PACKAGE_DOMAIN: &str = "cargo-generated-package-v1";
@@ -87,7 +89,6 @@ pub(crate) struct UnitCache {
     host_link_id: Option<String>,
     macro_id: Option<String>,
     generated_packages: super::tier::GeneratedPackages,
-    excluded: BTreeSet<String>,
     compilations: Outcomes,
     scripts: Outcomes,
     persistence: Option<Persistence>,
@@ -131,11 +132,6 @@ impl UnitCache {
             host_link_id: super::tier::host_link_id(gctx)?,
             macro_id: super::tier::macro_id(gctx)?,
             generated_packages: super::tier::generated_packages(gctx)?,
-            excluded: gctx
-                .get::<Option<Vec<String>>>(["storage", "build-cache-exclude"])?
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
             compilations: Outcomes::default(),
             scripts: Outcomes::default(),
             lookups: OnceLock::new(),
@@ -165,10 +161,6 @@ impl UnitCache {
             })?;
         }
         Ok(())
-    }
-
-    fn excludes(&self, unit: &Unit) -> bool {
-        self.excluded.contains(unit.pkg.name().as_str())
     }
 
     fn generated_root(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<GeneratedRoot> {
@@ -344,7 +336,9 @@ pub(crate) enum Bypass {
     ScriptPolicy,
     RequestRejected,
     UnsupportedCommand,
-    ExcludedPackage,
+    /// Records of older clients name the setting that this one replaces.
+    #[serde(alias = "excluded-package")]
+    SharingPolicy,
     ExecutableLinkInputs,
     TargetKind,
     Primary,
@@ -376,12 +370,8 @@ struct Lookup {
 
 /// A coarse lookup needs no source reads or dependency observations.
 fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
-    if runner
-        .unit_cache
-        .as_ref()
-        .is_some_and(|cache| cache.excludes(unit))
-    {
-        return Err(Bypass::ExcludedPackage);
+    if sharing::policy(runner, unit) == BuildCacheSharing::Local {
+        return Err(Bypass::SharingPolicy);
     }
     let bcx = runner.bcx;
     let compiler = bcx.rustc();
