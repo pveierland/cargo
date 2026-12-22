@@ -43,12 +43,12 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
                 return None;
             }
             if dep.target.proc_macro() {
-                // Expansion loads the finished host library. Its link inputs
-                // aren't read by rustc, but its runtime inputs may be opaque.
+                // Expansion loads the finished host library. Publication
+                // depends on what the library does in the compiler, which
+                // can only be observed on this host.
                 if dep.mode != CompileMode::Build
                     || !dep.kind.is_host()
                     || runner.bcx.rustc().host.as_str() != "x86_64-unknown-linux-gnu"
-                    || runner.unit_cache.as_ref()?.macro_id.is_none()
                 {
                     return None;
                 }
@@ -79,7 +79,6 @@ pub(super) struct Inputs {
     // A link or macro expansion cannot run against provisional evidence.
     required: BTreeSet<UnitIndex>,
     pub(super) producers: BTreeSet<UnitIndex>,
-    macro_identity: Option<ContentHash>,
     macros: Macros,
     /// Package roots whose contents a registry or Git revision pins.
     immutable_sources: BTreeSet<PathBuf>,
@@ -147,7 +146,6 @@ impl Inputs {
             consumption,
             required: BTreeSet::new(),
             producers: BTreeSet::new(),
-            macro_identity: None,
             macros: Macros::default(),
             immutable_sources: BTreeSet::new(),
             artifacts: BTreeMap::new(),
@@ -225,8 +223,6 @@ impl Inputs {
                     return None;
                 }
             } else if dep.target.proc_macro() {
-                let id = runner.unit_cache.as_ref()?.macro_id.as_deref()?;
-                inputs.macro_identity = Some(ContentHash::of_bytes(id.as_bytes()));
                 let outputs = runner.outputs(dep).ok()?;
                 let mut libraries = outputs.iter().filter(|output| {
                     !matches!(
@@ -360,9 +356,6 @@ impl Inputs {
             Consumption::Metadata => RUSTC_METADATA_DEPENDENCIES_DOMAIN,
             Consumption::Objects => LIBRARY_DEPENDENCIES_DOMAIN,
         });
-        if let Some(identity) = self.macro_identity {
-            hash.hash_field("macro-environment", b"", identity);
-        }
         if !self.macros.is_empty() {
             // Older clients also published results they had not reviewed.
             hash.str_field("macro-inputs", "reviewed");
@@ -488,7 +481,6 @@ mod tests {
             consumption: Consumption::Metadata,
             required: BTreeSet::new(),
             producers: BTreeSet::new(),
-            macro_identity: None,
             macros: Macros::default(),
             immutable_sources: BTreeSet::new(),
             generated: BTreeMap::new(),
