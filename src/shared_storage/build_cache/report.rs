@@ -43,6 +43,8 @@ pub(crate) enum Miss {
     EnvironmentMismatch,
     ManifestUnavailable,
     ChangedInputs,
+    /// The macros of a restored result expand differently in a rebuild.
+    RebuildDiffers,
     StageError,
 }
 
