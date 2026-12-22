@@ -12,7 +12,7 @@ use super::super::{
 use cargo_util::ExecStats;
 use serde::{Deserialize, Serialize};
 
-use super::{BuildRunner, Bypass, Unit, UnitIndex};
+use super::{BuildRunner, Bypass, Unit, UnitIndex, macros::Withheld};
 
 const SUMMARY_RECORD: &str = "build-cache-summary-v1";
 const UNIT_RECORD: &str = "build-cache-unit-v1";
@@ -56,6 +56,7 @@ pub(crate) enum PublicationStatus {
     EnvironmentMismatch,
     OutputLayout,
     EmbeddedPath,
+    MacroInputs,
     UnsupportedScript,
     PipelineInputs,
     Deferred,
@@ -148,6 +149,7 @@ pub(crate) struct Measurement {
     decision: Cell<Option<(Decision, Duration)>>,
     pub(crate) timings: Timings,
     pub(crate) publication: Cell<Option<PublicationStatus>>,
+    withheld: Cell<Option<Withheld>>,
 }
 
 impl Measurement {
@@ -202,7 +204,13 @@ impl Measurement {
             decision: Cell::new(None),
             timings: Timings::default(),
             publication: Cell::new(None),
+            withheld: Cell::new(None),
         }))
+    }
+
+    pub(crate) fn withhold(&self, withheld: Withheld) {
+        self.publication.set(Some(PublicationStatus::MacroInputs));
+        self.withheld.set(Some(withheld));
     }
 
     pub(crate) fn metadata_ready(&self) {
@@ -227,6 +235,7 @@ impl Measurement {
                 mode: self.mode,
                 decision,
                 publication: self.publication.get(),
+                withheld: self.withheld.take(),
                 entry: self.entry.get(),
                 restored_bytes: self.restored_bytes.get(),
                 success,
