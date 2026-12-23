@@ -27,14 +27,33 @@ const GRACE: Duration = Duration::from_secs(1);
 /// contain `..` and symbolic links.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Access {
-    /// Open a file or a directory.
+    /// Open a file or a directory for reading.
     Open(PathBuf),
+    /// Read the names in a directory.
+    List(PathBuf),
+    /// Open a file for writing. With [`Scope::Changes`], this also covers
+    /// changing its attributes.
+    Modify(PathBuf),
+    /// Create, rename or remove a path or change the attributes of a symbolic
+    /// link, without following it. Requires [`Scope::Changes`].
+    Replace(PathBuf),
     /// Query the existence, attributes or link target of a path.
     Inspect(PathBuf),
     /// Try to start a program. A search through `PATH` makes several attempts.
     Execute(PathBuf),
     /// Create a network or local socket.
     Socket,
+}
+
+/// The kinds of requests to record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything that can reveal the contents or existence of a file.
+    #[default]
+    Inputs,
+    /// Also requests that change the file system without opening a file.
+    /// Moving to another root or mount ends the observation.
+    Changes,
 }
 
 /// Why the accesses of a command are not known.
@@ -66,6 +85,7 @@ pub enum Observation {
 /// [`ProcessBuilder::exec_with_streaming`]: crate::ProcessBuilder::exec_with_streaming
 #[derive(Clone, Debug, Default)]
 pub struct AccessRecorder {
+    scope: Scope,
     delegates: Vec<PathBuf>,
     observation: Arc<Mutex<Option<Receiver<Observation>>>>,
 }
@@ -73,6 +93,12 @@ pub struct AccessRecorder {
 impl AccessRecorder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record the given kinds of requests instead of [`Scope::Inputs`].
+    pub fn scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Omit `program` and everything it does or starts. Use this for a tool
@@ -84,7 +110,7 @@ impl AccessRecorder {
 
     /// Prepare to observe the next process that `command` spawns.
     pub(crate) fn attach(&self, command: &mut Command) {
-        *self.observation.lock().unwrap() = imp::attach(command, &self.delegates);
+        *self.observation.lock().unwrap() = imp::attach(command, self.scope, &self.delegates);
     }
 
     /// Return the observation once the command has exited.

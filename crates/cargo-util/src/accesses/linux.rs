@@ -19,7 +19,7 @@ use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
-use super::{Access, Observation, Unavailable};
+use super::{Access, Observation, Scope, Unavailable};
 
 /// `AUDIT_ARCH_X86_64` from `linux/audit.h`.
 const NATIVE_ARCH: u32 = 0xc000_003e;
@@ -47,13 +47,16 @@ const X32_BIT: u32 = 0x4000_0000;
 /// Room for one file descriptor in a control message.
 type Control = [u64; 4];
 
-const OBSERVED: [c_long; 18] = [
+/// Calls that can reveal the contents or existence of a file.
+const INPUTS: [c_long; 20] = [
     libc::SYS_access,
     libc::SYS_creat,
     libc::SYS_execve,
     libc::SYS_execveat,
     libc::SYS_faccessat,
     libc::SYS_faccessat2,
+    libc::SYS_getdents,
+    libc::SYS_getdents64,
     libc::SYS_io_uring_setup,
     libc::SYS_lstat,
     libc::SYS_newfstatat,
@@ -68,8 +71,57 @@ const OBSERVED: [c_long; 18] = [
     libc::SYS_uselib,
 ];
 
+/// `SYS_fchmodat2` from `asm/unistd_64.h`, which `libc` does not define.
+const SYS_FCHMODAT2: c_long = 452;
+
+/// Calls that change the file system or the meaning of later paths.
+const CHANGES: [c_long; 41] = [
+    libc::SYS_chmod,
+    libc::SYS_chown,
+    libc::SYS_chroot,
+    libc::SYS_fchmod,
+    libc::SYS_fchmodat,
+    SYS_FCHMODAT2,
+    libc::SYS_fchown,
+    libc::SYS_fchownat,
+    libc::SYS_fremovexattr,
+    libc::SYS_fsetxattr,
+    libc::SYS_futimesat,
+    libc::SYS_lchown,
+    libc::SYS_link,
+    libc::SYS_linkat,
+    libc::SYS_lremovexattr,
+    libc::SYS_lsetxattr,
+    libc::SYS_mkdir,
+    libc::SYS_mkdirat,
+    libc::SYS_mknod,
+    libc::SYS_mknodat,
+    libc::SYS_mount,
+    libc::SYS_move_mount,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_open_tree,
+    libc::SYS_pivot_root,
+    libc::SYS_removexattr,
+    libc::SYS_rename,
+    libc::SYS_renameat,
+    libc::SYS_renameat2,
+    libc::SYS_rmdir,
+    libc::SYS_setns,
+    libc::SYS_setxattr,
+    libc::SYS_symlink,
+    libc::SYS_symlinkat,
+    libc::SYS_truncate,
+    libc::SYS_umount2,
+    libc::SYS_unlink,
+    libc::SYS_unlinkat,
+    libc::SYS_utime,
+    libc::SYS_utimensat,
+    libc::SYS_utimes,
+];
+
 pub(super) fn attach(
     command: &mut Command,
+    scope: Scope,
     delegates: &[PathBuf],
 ) -> Option<Receiver<Observation>> {
     let (sender, observation) = channel();
@@ -89,7 +141,7 @@ pub(super) fn attach(
     if supervisor.is_err() {
         return Some(observation);
     }
-    let filter = filter();
+    let filter = filter(scope);
     // SAFETY: the closure runs between fork and exec, where another thread may
     // have held any lock. It only makes system calls and does not allocate.
     unsafe {
@@ -108,7 +160,7 @@ pub(super) fn attach(
 
 /// Suspend the observed calls and allow every other call of the native ABI.
 /// Suspend all calls of another ABI, since their numbers mean something else.
-fn filter() -> Vec<libc::sock_filter> {
+fn filter(scope: Scope) -> Vec<libc::sock_filter> {
     const ARCH: u32 = std::mem::offset_of!(libc::seccomp_data, arch) as u32;
     const NUMBER: u32 = std::mem::offset_of!(libc::seccomp_data, nr) as u32;
     let load = |offset| statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, offset);
@@ -121,8 +173,12 @@ fn filter() -> Vec<libc::sock_filter> {
         jump(libc::BPF_JGE, X32_BIT, 0, 1),
         suspend,
     ];
-    for number in OBSERVED {
-        filter.extend([jump(libc::BPF_JEQ, number as u32, 0, 1), suspend]);
+    let changes: &[c_long] = match scope {
+        Scope::Inputs => &[],
+        Scope::Changes => &CHANGES,
+    };
+    for number in INPUTS.iter().chain(changes) {
+        filter.extend([jump(libc::BPF_JEQ, *number as u32, 0, 1), suspend]);
     }
     filter.push(statement(
         libc::BPF_RET | libc::BPF_K,
@@ -318,67 +374,128 @@ impl Supervisor {
             return;
         }
         let task = request.pid as libc::pid_t;
-        let access = if self.is_delegated(task) {
-            Some(None)
+        let decoded = if self.is_delegated(task) {
+            Some(Vec::new())
         } else {
             self.decode(task, &request.data)
         };
-        match (access, &mut self.accesses) {
-            (Some(Some(access)), Ok(accesses)) => accesses.push(access),
-            (Some(None), _) | (_, Err(_)) => {}
+        match (decoded, &mut self.accesses) {
+            (Some(decoded), Ok(accesses)) => accesses.extend(decoded),
+            (_, Err(_)) => {}
             (None, accesses) => *accesses = Err(Unavailable::Undecodable),
         }
     }
 
-    /// Return `None` for a request that cannot be decoded, and `Some(None)`
-    /// for one without any effect.
-    fn decode(&mut self, task: libc::pid_t, call: &libc::seccomp_data) -> Option<Option<Access>> {
+    /// Return `None` for a request that cannot be decoded.
+    fn decode(&mut self, task: libc::pid_t, call: &libc::seccomp_data) -> Option<Vec<Access>> {
         if call.arch != NATIVE_ARCH {
             return None;
         }
-        let direct = PathArgument::Direct(call.args[0]);
-        let at = PathArgument::At {
-            directory: call.args[0] as c_int,
-            path: call.args[1],
+        let direct = |path: usize| Some(resolve(task, PathArgument::Direct(call.args[path]))?.path);
+        let at = |directory: usize| {
+            let argument = PathArgument::At {
+                directory: call.args[directory] as c_int,
+                path: call.args[directory + 1],
+            };
+            resolve(task, argument)
+        };
+        let descriptor = || {
+            let argument = PathArgument::At {
+                directory: call.args[0] as c_int,
+                path: 0,
+            };
+            Some(resolve(task, argument)?.path)
         };
         let access = match c_long::from(call.nr) {
-            libc::SYS_open | libc::SYS_creat | libc::SYS_uselib => {
-                Access::Open(resolve(task, direct)?.path)
+            libc::SYS_open => open(direct(0)?, call.args[1]),
+            libc::SYS_uselib => Access::Open(direct(0)?),
+            libc::SYS_openat => open(at(0)?.path, call.args[2]),
+            libc::SYS_openat2 => {
+                // The flags are the first member of `struct open_how`.
+                let mut flags = [0; size_of::<u64>()];
+                read_memory(task, call.args[2], &mut flags).filter(|read| *read == flags.len())?;
+                open(at(0)?.path, u64::from_ne_bytes(flags))
             }
-            libc::SYS_openat | libc::SYS_openat2 => Access::Open(resolve(task, at)?.path),
             libc::SYS_access | libc::SYS_lstat | libc::SYS_readlink | libc::SYS_stat => {
-                Access::Inspect(resolve(task, direct)?.path)
+                Access::Inspect(direct(0)?)
             }
             libc::SYS_faccessat
             | libc::SYS_faccessat2
             | libc::SYS_newfstatat
             | libc::SYS_readlinkat
-            | libc::SYS_statx => match resolve(task, at)? {
+            | libc::SYS_statx => match at(0)? {
                 // The process already holds this file.
                 Resolved {
                     target: Target::Descriptor,
                     ..
-                } => return Some(None),
+                } => return Some(Vec::new()),
                 resolved => Access::Inspect(resolved.path),
             },
-            libc::SYS_execve => return self.execute(task, resolve(task, direct)?.path),
-            libc::SYS_execveat => return self.execute(task, resolve(task, at)?.path),
+            libc::SYS_execve => return self.execute(task, direct(0)?),
+            libc::SYS_execveat => return self.execute(task, at(0)?.path),
+            libc::SYS_getdents | libc::SYS_getdents64 => Access::List(descriptor()?),
             libc::SYS_socket => Access::Socket,
-            // A ring can open files without another system call.
+
+            libc::SYS_chmod
+            | libc::SYS_chown
+            | libc::SYS_creat
+            | libc::SYS_removexattr
+            | libc::SYS_setxattr
+            | libc::SYS_truncate
+            | libc::SYS_utime
+            | libc::SYS_utimes => Access::Modify(direct(0)?),
+            libc::SYS_fchmodat | libc::SYS_futimesat => Access::Modify(at(0)?.path),
+            SYS_FCHMODAT2 | libc::SYS_utimensat => attributes(at(0)?.path, call.args[3]),
+            libc::SYS_fchownat => attributes(at(0)?.path, call.args[4]),
+            libc::SYS_fchmod | libc::SYS_fchown | libc::SYS_fremovexattr | libc::SYS_fsetxattr => {
+                Access::Modify(descriptor()?)
+            }
+            libc::SYS_lchown
+            | libc::SYS_lremovexattr
+            | libc::SYS_lsetxattr
+            | libc::SYS_mkdir
+            | libc::SYS_mknod
+            | libc::SYS_rmdir
+            | libc::SYS_unlink => Access::Replace(direct(0)?),
+            libc::SYS_mkdirat | libc::SYS_mknodat | libc::SYS_unlinkat => {
+                Access::Replace(at(0)?.path)
+            }
+            // The target is only text.
+            libc::SYS_symlink => Access::Replace(direct(1)?),
+            libc::SYS_symlinkat => Access::Replace(at(1)?.path),
+            // Another name also changes the attributes of the original.
+            libc::SYS_link | libc::SYS_rename => {
+                return Some(vec![
+                    Access::Replace(direct(0)?),
+                    Access::Replace(direct(1)?),
+                ]);
+            }
+            libc::SYS_linkat | libc::SYS_renameat | libc::SYS_renameat2 => {
+                return Some(vec![
+                    Access::Replace(at(0)?.path),
+                    Access::Replace(at(2)?.path),
+                ]);
+            }
+            // A ring can open files without another system call. The other
+            // calls change what a path means.
             _ => return None,
         };
-        Some(Some(access))
+        Some(vec![access])
     }
 
-    fn execute(&mut self, task: libc::pid_t, program: PathBuf) -> Option<Option<Access>> {
+    fn execute(&mut self, task: libc::pid_t, program: PathBuf) -> Option<Vec<Access>> {
         if self.delegates.contains(&program) {
             self.delegated.insert(Status::read(task)?.process);
-            return Some(None);
+            return Some(Vec::new());
         }
         // A search for the delegate can fail in other directories first.
         let searching = !program.exists()
             && (self.delegates.iter()).any(|delegate| delegate.file_name() == program.file_name());
-        Some((!searching).then_some(Access::Execute(program)))
+        Some(if searching {
+            Vec::new()
+        } else {
+            vec![Access::Execute(program)]
+        })
     }
 
     fn is_delegated(&self, task: libc::pid_t) -> bool {
@@ -418,6 +535,26 @@ impl Status {
             process: field("Tgid:")?,
             parent: field("PPid:")?,
         })
+    }
+}
+
+/// Classify a call that opens `path`.
+fn open(path: PathBuf, flags: u64) -> Access {
+    let flags = flags as c_int;
+    let creates = flags & (libc::O_CREAT | libc::O_TRUNC) != 0;
+    if creates || flags & libc::O_ACCMODE != libc::O_RDONLY {
+        Access::Modify(path)
+    } else {
+        Access::Open(path)
+    }
+}
+
+/// Classify a call that changes the attributes of `path`.
+fn attributes(path: PathBuf, flags: u64) -> Access {
+    if flags as c_int & libc::AT_SYMLINK_NOFOLLOW != 0 {
+        Access::Replace(path)
+    } else {
+        Access::Modify(path)
     }
 }
 
@@ -473,31 +610,36 @@ fn resolve(task: libc::pid_t, argument: PathArgument) -> Option<Resolved> {
 fn read_path(task: libc::pid_t, address: u64) -> Option<PathBuf> {
     const PAGE: usize = 4096;
     let mut bytes = Vec::new();
-    let mut address = usize::try_from(address).ok()?;
+    let mut address = address;
     while bytes.len() < libc::PATH_MAX as usize {
         // The next page may not be mapped. Never ask for more than this one.
-        let mut chunk = [0_u8; PAGE];
-        let length = PAGE - address % PAGE;
-        let local = libc::iovec {
-            iov_base: chunk.as_mut_ptr().cast(),
-            iov_len: length,
-        };
-        let remote = libc::iovec {
-            iov_base: address as *mut _,
-            iov_len: length,
-        };
-        // SAFETY: `local` describes writable memory. The kernel validates the
-        // address in the other process.
-        let read = unsafe { libc::process_vm_readv(task, &local, 1, &remote, 1, 0) };
-        let read = usize::try_from(read).ok().filter(|read| *read != 0)?;
-        if let Some(end) = chunk[..read].iter().position(|byte| *byte == 0) {
-            bytes.extend_from_slice(&chunk[..end]);
+        let mut page = [0_u8; PAGE];
+        let length = PAGE - usize::try_from(address).ok()? % PAGE;
+        let read = read_memory(task, address, &mut page[..length])?;
+        if let Some(end) = page[..read].iter().position(|byte| *byte == 0) {
+            bytes.extend_from_slice(&page[..end]);
             return Some(PathBuf::from(OsString::from_vec(bytes)));
         }
-        bytes.extend_from_slice(&chunk[..read]);
-        address += read;
+        bytes.extend_from_slice(&page[..read]);
+        address += read as u64;
     }
     None
+}
+
+/// Copy at least one byte out of a suspended process and return the length.
+fn read_memory(task: libc::pid_t, address: u64, buffer: &mut [u8]) -> Option<usize> {
+    let local = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: usize::try_from(address).ok()? as *mut _,
+        iov_len: buffer.len(),
+    };
+    // SAFETY: `local` describes writable memory. The kernel validates the
+    // address in the other process.
+    let read = unsafe { libc::process_vm_readv(task, &local, 1, &remote, 1, 0) };
+    usize::try_from(read).ok().filter(|read| *read != 0)
 }
 
 #[cfg(test)]
@@ -537,7 +679,7 @@ mod tests {
         fs::write(&file, "").unwrap();
         let cat = program("cat");
         let script = format!(
-            "test -e {}; cd {}; read x < present; {} present",
+            "test -e {}; cd {}; read x < present; {} present; echo *",
             missing.display(),
             dir.path().display(),
             cat.display()
@@ -545,12 +687,50 @@ mod tests {
         let accesses = accesses(&script, &AccessRecorder::new());
         assert!(accesses.contains(&Access::Inspect(missing)), "{accesses:?}");
         assert!(accesses.contains(&Access::Execute(cat)), "{accesses:?}");
+        let listed = Access::List(dir.path().canonicalize().unwrap());
+        assert!(accesses.contains(&listed), "{accesses:?}");
         // Both the shell and its child resolve the name in the new directory.
         let opened = accesses
             .iter()
             .filter(|access| **access == Access::Open(file.clone()))
             .count();
         assert_eq!(opened, 2, "{accesses:?}");
+    }
+
+    #[test]
+    fn changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("input"), "").unwrap();
+        let script = format!(
+            "cd {}; read x < input; echo x > created; {} dir; {} created moved; {} moved; {} -s input link",
+            dir.path().display(),
+            program("mkdir").display(),
+            program("mv").display(),
+            program("rm").display(),
+            program("ln").display(),
+        );
+        let modified = |scope| -> BTreeSet<PathBuf> {
+            fs::remove_file(path("link")).ok();
+            fs::remove_dir(path("dir")).ok();
+            let recorder = AccessRecorder::new().scope(scope);
+            accesses(&script, &recorder)
+                .into_iter()
+                .filter_map(|access| match access {
+                    Access::Modify(path) | Access::Replace(path)
+                        if path.starts_with(dir.path()) =>
+                    {
+                        Some(path)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(modified(Scope::Inputs), BTreeSet::from([path("created")]));
+        assert_eq!(
+            modified(Scope::Changes),
+            BTreeSet::from(["created", "dir", "link", "moved"].map(path))
+        );
     }
 
     #[test]
