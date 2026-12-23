@@ -756,6 +756,27 @@ fn storage_report_rejects_limits() {
 }
 
 #[cargo_test]
+fn storage_flush_rejects_limits() {
+    let p = project().file("src/lib.rs", "").build();
+    for limit in [
+        "--max-download-age=1day",
+        "--max-shared-storage-age=1day",
+        "--max-build-age=1day",
+    ] {
+        p.cargo("clean gc --storage-flush")
+            .arg(limit)
+            .args(&["-Zgc", "-Zshared-object-storage"])
+            .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+            .with_status(101)
+            .with_stderr_data(str![[r#"
+[ERROR] `--storage-flush` cannot be combined with collection limits
+
+"#]])
+            .run();
+    }
+}
+
+#[cargo_test]
 fn storage_report_counts_only_managed_content() {
     let p = project().file("src/lib.rs", "").build();
     let root = shared_storage();
@@ -768,7 +789,7 @@ fn storage_report_counts_only_managed_content() {
         .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
         .with_stdout_data(
             str![[r#"
-{"build_roots":0,"named_roots":0,"objects":1,"manifests":0,"content_bytes":8}
+{"build_roots":0,"named_roots":0,"objects":1,"manifests":0,"content_bytes":8,"pending_uploads":0}
 "#]]
             .is_json(),
         )
