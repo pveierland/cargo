@@ -102,7 +102,7 @@ Each new feature described below should explain how to use it.
     * [json-target-spec](#json-target-spec) --- Allows the use of `.json` custom target specs.
     * [hint-msrv](#hint-msrv) --- Allows Cargo to set `-Zhint-msrv`
     * [shared-object-storage](#shared-object-storage) --- Deduplicates build artifacts between workspaces
-    * [source-cache](#source-cache) --- Shares registry archives and offline index data.
+    * [source-cache](#source-cache) --- Shares registry archives, offline index data and pinned Git sources.
 * Configuration
     * [config-root](#config-root) --- Stops the search for config files at a chosen directory.
 * rustdoc
@@ -2220,8 +2220,8 @@ finish publishing to its original destination before retiring it.
 
 ## source-cache
 
-With `-Zsource-cache`, Cargo can recover missing registry archives from
-shared storage. Use the same trusted [directory](#sharing-compiled-libraries-through-a-directory)
+With `-Zsource-cache`, Cargo can recover missing registry archives and
+pinned Git dependencies from shared storage. Use the same trusted [directory](#sharing-compiled-libraries-through-a-directory)
 or [local service](#sharing-compiled-libraries-through-a-local-service)
 to share sources across Cargo homes. The store can contain private source
 code. Only share it with readers and publishers you trust.
@@ -2238,7 +2238,21 @@ index updates still use the registry. A missing or invalid snapshot leaves
 the usual fetch path and offline restrictions in effect. Offline builds
 can read local directories and never contact the storage service.
 
-Keep a normal source of dependencies available when resolving new revisions.
+Git snapshots contain the pinned commit, trees and blobs. Cargo checks the
+full object IDs, constructs a local repository and checks out the requested
+revision. Each submodule needs its own matching revision. Snapshots do not
+supply repository history, hooks or configuration. Cargo skips unsupported
+sources, including URLs containing credentials and checkouts using `-Zgit=checkout`.
+The `git` transport account in `ssh://git@host/path` is supported. The
+snapshot key includes the parsed remote URL, including its scheme, account,
+port and path. Other usernames, passwords, queries and fragments prevent
+reuse. Authentication settings remain local. `net.git-fetch-with-cli`
+and Gitoxide fetch work with the same snapshots as libgit2.
+On Unix a symbolic link may point directly to a tracked regular file in
+the same repository. Link paths and targets must use ASCII. Absolute links,
+chains, directory links and links through submodules prevent reuse.
+Keep a normal source of dependencies
+available when resolving new revisions.
 
 ### Choosing a trust boundary
 
