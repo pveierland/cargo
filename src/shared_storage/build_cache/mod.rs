@@ -5,6 +5,7 @@
 mod components;
 mod dependencies;
 mod diagnostics;
+pub(crate) mod effects;
 mod environment;
 mod external;
 #[cfg(target_os = "linux")]

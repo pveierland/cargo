@@ -12,7 +12,8 @@ use super::super::{
 use cargo_util::ExecStats;
 use serde::{Deserialize, Serialize};
 
-use super::{BuildRunner, Bypass, Unit, UnitIndex, macros::Withheld};
+use super::macros::{Program, Withheld};
+use super::{BuildRunner, Bypass, Unit, UnitIndex};
 
 const SUMMARY_RECORD: &str = "build-cache-summary-v1";
 const UNIT_RECORD: &str = "build-cache-unit-v1";
@@ -211,7 +212,10 @@ impl Measurement {
     }
 
     pub(crate) fn withhold(&self, withheld: Withheld) {
-        self.publication.set(Some(PublicationStatus::MacroInputs));
+        self.publication.set(Some(match withheld.program {
+            Program::Macros(_) => PublicationStatus::MacroInputs,
+            Program::BuildScript {} => PublicationStatus::UnsupportedScript,
+        }));
         self.withheld.set(Some(withheld));
     }
 

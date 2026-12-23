@@ -588,6 +588,22 @@ fn report_names_the_input() {
     assert!(json["withheld"][0]["input"]["file"].is_string());
     assert!(!output.contains("private"));
     assert!(!output.contains("probe"));
+
+    // The same history can also contain a script with a private effect.
+    p.change_file(
+        "build.rs",
+        r#"fn main() { std::fs::write("generated", "").unwrap(); }"#,
+    );
+    cargo(&p, "check -Zbuild-analysis")
+        .masquerade_as_nightly_cargo(&["build-analysis", "build-cache"])
+        .args(&["--config", "storage.history=true"])
+        .run();
+    report("")
+        .with_stdout_contains("Results kept local")
+        .with_stdout_does_not_contain("Not shared because of a macro")
+        .with_stdout_contains("[..]app@0.1.0: its build script changed [..]generated[..]")
+        .with_stdout_contains("[..]consumer@0.1.0: its macro (probe@0.1.0) used [..]")
+        .run();
 }
 
 /// The policy for a library extends to macros that contain it.

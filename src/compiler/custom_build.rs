@@ -43,6 +43,7 @@ use cargo_util::collections::HashMap;
 use cargo_util::collections::HashSet;
 use cargo_util::paths;
 use cargo_util_schemas::manifest::RustVersion;
+use cargo_util_terminal::Verbosity;
 
 use super::{BuildRunner, Job, Unit, Work, fingerprint, get_dynamic_search_path};
 use crate::compiler::CompileMode;
@@ -590,6 +591,11 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 Bypass::CacheDisabled
             }
         });
+    // The user vouches for a script with a recipe of its own.
+    let surroundings = recipe
+        .is_err()
+        .then(|| crate::shared_storage::build_cache::effects::Surroundings::new(build_runner, unit))
+        .flatten();
     let dependencies = build_runner.unit_deps(unit);
     let script_out_dir = build_runner.files().out_dir(unit);
     let mut cmd = script_command(build_runner, unit)?;
@@ -638,6 +644,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
     let build_scripts = build_runner.build_scripts.get(unit).cloned();
     let json_messages = bcx.build_config.emit_json();
     let extra_verbose = bcx.gctx.extra_verbose();
+    let verbosity = bcx.gctx.shell().verbosity();
     let capture_rusage = bcx.capture_rusage();
     let metadata_hash = build_runner.get_run_build_script_metadata(unit);
 
@@ -793,6 +800,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         if planned.is_some() {
             return Err(GeneratorChanged.into());
         }
+        let watch = surroundings
+            .map(|surroundings| surroundings.watch(&mut cmd))
+            .transpose()?;
         state.running(&cmd);
         let mut log_messages_in_case_of_panic = Vec::new();
         let span = tracing::debug_span!("build_script", process = cmd.to_string());
@@ -889,6 +899,23 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         run_files.write(&output.stdout, &output.stderr, &script_out_dir, timestamp)?;
         let parsed_output = parse(&output.stdout)?;
 
+        if let Some(watch) = watch {
+            let _record = state
+                .measurement
+                .as_ref()
+                .map(|r| timer(&r.timings.record_us));
+            match watch.finish(&output.stdout, &output.stderr, timestamp) {
+                Ok(inputs) => tracing::trace!(%id, ?inputs, "observed build script"),
+                Err(withheld) => {
+                    if verbosity == Verbosity::Verbose {
+                        state.stderr(format!("note: `{id}` is not shared because {withheld}"))?;
+                    }
+                    if let Some(report) = &state.measurement {
+                        report.withhold(withheld);
+                    }
+                }
+            }
+        }
         if let Some(request) = request {
             let _record = state
                 .measurement
