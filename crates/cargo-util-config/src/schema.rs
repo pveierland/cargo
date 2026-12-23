@@ -263,6 +263,8 @@ pub struct GlobalCleanConfig {
     pub max_git_co_age: Option<String>,
     /// Any git clone older than this duration will be deleted from the git cache.
     pub max_git_db_age: Option<String>,
+    /// Size limit for the shared storage.
+    pub max_shared_storage_size: Option<String>,
 }
 
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]

@@ -684,6 +684,13 @@
             "string",
             "null"
           ]
+        },
+        "max-shared-storage-size": {
+          "description": "Size limit for the shared storage.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
