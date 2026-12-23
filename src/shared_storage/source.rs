@@ -157,6 +157,12 @@ impl SourceCache {
         Ok(())
     }
 
+    /// Let the source worker overlap the compiler worker as it drains its
+    /// outbox. Resolution can run again, so keep the worker open until exit.
+    pub(crate) fn schedule(&self, wait: Duration) {
+        self.publish(Some(wait));
+    }
+
     pub(crate) fn finish(&self, wait: Option<Duration>) -> CargoResult<()> {
         let started = Instant::now();
         self.publish(wait);

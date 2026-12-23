@@ -593,6 +593,13 @@ impl<'gctx> JobQueue<'gctx> {
         Ok(())
     }
 
+    /// Finalize the graph once so speculative reads can use the same
+    /// priorities as the scheduler, including transitive consumers.
+    pub(super) fn finish_planning(&mut self) -> impl Fn(&Unit) -> usize + '_ {
+        self.queue.queue_finished();
+        |unit| self.queue.priority(unit)
+    }
+
     /// Executes all jobs necessary to build the dependency graph.
     ///
     /// This function will spawn off `config.jobs()` workers to build all of the
@@ -600,11 +607,9 @@ impl<'gctx> JobQueue<'gctx> {
     /// possible along each dependency chain.
     #[tracing::instrument(skip_all)]
     pub(super) fn execute(
-        mut self,
+        self,
         build_runner: &mut BuildRunner<'_, '_>,
     ) -> CargoResult<Option<RetryReason>> {
-        self.queue.queue_finished();
-
         let progress =
             Progress::with_style("Building", ProgressStyle::Ratio, build_runner.bcx.gctx);
         let state = DrainState {
@@ -734,6 +739,11 @@ impl<'gctx> DrainState<'gctx> {
     ) -> Result<Option<RetryReason>, ErrorToHandle> {
         if std::mem::take(&mut self.queue_changed) {
             while let Some((unit, job, priority)) = self.queue.dequeue() {
+                if job.is_dirty()
+                    && let Some(cache) = &runner.unit_cache
+                {
+                    cache.runnable(runner.bcx.unit_to_index[&unit], priority, unit.mode);
+                }
                 self.enqueue_ready(
                     runner,
                     Pending {
@@ -1135,6 +1145,11 @@ impl<'gctx> DrainState<'gctx> {
                 };
                 debug!("end ({:?}): {:?}", unit, result);
                 if result.is_ok() {
+                    if let Some(index) = published
+                        && let Some(cache) = &build_runner.unit_cache
+                    {
+                        cache.completed(index);
+                    }
                     self.finish(id, &unit, artifact, build_runner)?;
                 }
                 if let Some(index) = published {
@@ -1542,8 +1557,12 @@ impl<'gctx> DrainState<'gctx> {
         let build = matches!(job, ReadyJob::Build { .. });
         let rmeta_required = build_runner.rmeta_required(unit);
         let warning_handling = self.warning_handling;
+        let measurement =
+            crate::shared_storage::build_cache::report::Measurement::start(build_runner, unit);
         let doit = move |diag_dedupe| {
-            let state = JobState::new(id, messages, diag_dedupe, rmeta_required, warning_handling);
+            let mut state =
+                JobState::new(id, messages, diag_dedupe, rmeta_required, warning_handling);
+            state.measurement = measurement;
             state.run_to_finish(job);
         };
         if build {
@@ -1980,6 +1999,9 @@ mod tests {
         let unit = TestUnit::new(dir.path());
         let id = JobId(1);
         let body = Work::new(|state| {
+            // Fill the bounded diagnostic queue. Neither metadata nor
+            // terminal failure may need capacity to release the owner.
+            state.stderr("diagnostic".into())?;
             state.rmeta_produced();
             state.rmeta_produced();
             panic!("worker failure after metadata");
@@ -1994,6 +2016,7 @@ mod tests {
         assert!(matches!(
             &messages.try_pop_all()[..],
             [
+                Message::Stderr(_),
                 Message::Finish(JobId(1), Artifact::Metadata, Ok(None)),
                 Message::Finish(JobId(1), Artifact::All, Err(_)),
             ]

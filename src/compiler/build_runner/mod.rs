@@ -77,6 +77,8 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Only the built-in executor can postpone command construction without
     /// changing when clients see their initialization callbacks.
     command_preparation: CommandPreparation,
+    /// Only the built-in executor may substitute a cached compilation.
+    pub(crate) unit_cache: Option<Arc<crate::shared_storage::build_cache::UnitCache>>,
     /// A large collection of information about the result of the entire compilation.
     pub compilation: Compilation<'gctx>,
     /// Output from build scripts, updated after each build script runs.
@@ -220,6 +222,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             bcx,
             build_dir_use,
             command_preparation: CommandPreparation::Eager,
+            unit_cache: None,
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
             build_explicit_deps: HashMap::default(),
@@ -279,6 +282,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // Both attempts use the same resolved packages. Keep their sources
         // protected even while replacing the runner and its directory locks.
         let _cache_lock = bcx.gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
+        let unit_cache = self.unit_cache.clone();
         match self.compile_attempt(exec, None)? {
             BuildAttemptOutcome::Complete { compilation } => Ok(compilation),
             BuildAttemptOutcome::RetryExclusively {
@@ -300,6 +304,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 })?;
                 // Keep the caller's jobserver pool and implicit slot.
                 let mut runner = Self::with_jobserver(bcx, BuildDirUse::Exclusive, jobserver)?;
+                if let Some(cache) = &unit_cache {
+                    cache.reset_attempt();
+                }
+                runner.unit_cache = unit_cache;
                 runner.collisions = collisions;
                 runner.fingerprint_log = fingerprint_log;
                 match runner.compile_attempt(exec, Some(recovery))? {
@@ -321,6 +329,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     ) -> CargoResult<BuildAttemptOutcome<'a, 'gctx>> {
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
+        let prefetch = self
+            .unit_cache
+            .clone()
+            .filter(|cache| recovery.is_none() && cache.has_provider());
         if let Some(recovery) = recovery {
             self.require_exclusive(&recovery.reason)?;
             self.locks.recover(recovery, self.files().layouts().count());
@@ -353,7 +365,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             RustdocFingerprint::check_rustdoc_fingerprint(&self)?
         }
 
-        if let super::PlanOutcome::RetryForSkippedInput = super::plan(&mut self, &mut queue, exec)?
+        if let super::PlanOutcome::RetryForSkippedInput =
+            super::plan(&mut self, &mut queue, exec, prefetch.as_deref())?
         {
             return Ok(self.retry(RetryReason::SkippedInput));
         }
@@ -383,7 +396,20 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         if self.build_dir_use == BuildDirUse::FineGrained {
             self.command_preparation = CommandPreparation::Deferred;
         }
-        self.compile(&exec)
+        if self.bcx.gctx.cli_unstable().build_cache {
+            self.unit_cache =
+                crate::shared_storage::build_cache::UnitCache::new(self.bcx.gctx)?.map(Arc::new);
+        }
+        // Keep the persistence worker alive across both attempts. Flush
+        // after the runners and their unit guards are gone, including on
+        // errors and before a caller can replace the process with a binary.
+        let cache = self.unit_cache.clone();
+        let gctx = self.bcx.gctx;
+        let result = self.compile(&exec)?;
+        if let Some(cache) = cache {
+            cache.finish(gctx)?;
+        }
+        Ok(result)
     }
 
     /// Collect the result before reporting success, with all late inputs protected.

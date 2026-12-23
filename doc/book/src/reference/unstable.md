@@ -102,6 +102,7 @@ Each new feature described below should explain how to use it.
     * [json-target-spec](#json-target-spec) --- Allows the use of `.json` custom target specs.
     * [hint-msrv](#hint-msrv) --- Allows Cargo to set `-Zhint-msrv`
     * [shared-object-storage](#shared-object-storage) --- Deduplicates build artifacts between workspaces
+    * [build-cache](#build-cache) --- Reuses compiled libraries across build directories.
     * [source-cache](#source-cache) --- Shares registry archives, offline index data and pinned Git sources.
 * Configuration
     * [config-root](#config-root) --- Stops the search for config files at a chosen directory.
@@ -2221,7 +2222,8 @@ finish publishing to its original destination before retiring it.
 ## source-cache
 
 With `-Zsource-cache`, Cargo can recover missing registry archives and
-pinned Git dependencies from shared storage. Use the same trusted [directory](#sharing-compiled-libraries-through-a-directory)
+pinned Git dependencies from shared storage. This works independently of
+[build caching](#build-cache). Use the same trusted [directory](#sharing-compiled-libraries-through-a-directory)
 or [local service](#sharing-compiled-libraries-through-a-local-service)
 to share sources across Cargo homes. The store can contain private source
 code. Only share it with readers and publishers you trust.
@@ -2250,9 +2252,222 @@ reuse. Authentication settings remain local. `net.git-fetch-with-cli`
 and Gitoxide fetch work with the same snapshots as libgit2.
 On Unix a symbolic link may point directly to a tracked regular file in
 the same repository. Link paths and targets must use ASCII. Absolute links,
-chains, directory links and links through submodules prevent reuse.
+chains, directory links and links through submodules prevent reuse. The
+build cache checks both the link text and file contents for Git packages.
 Keep a normal source of dependencies
 available when resolving new revisions.
+
+## build-cache
+
+With `-Zbuild-cache`, Cargo can skip a rustc invocation by restoring a matching
+library from `$CARGO_HOME/storage`. Each workspace keeps its own target and
+build directories. This option works independently of
+[shared object storage](#shared-object-storage).
+
+```console
+$ cargo +nightly build -Zbuild-cache
+```
+
+The experiment covers `build` and `check` for non-incremental library
+dependencies. These may be registry libraries with a package checksum, or
+Git libraries resolved to a full commit and workspace libraries with
+`trim-paths = "all"`. A workspace library can be a primary target, including
+at the workspace root. Target and build directories can be outside the
+package or direct children of its root. Cargo omits these output directories
+from the package snapshot. Reading untracked source inputs there prevents
+publication.
+Compilations with companion path mapping files still run normally. Explicit
+reads of `CARGO_MANIFEST_DIR` remain sensitive to relocation.
+With `trim-paths = "object"`, Cargo can reuse workspace
+libraries across output directories at the same source location, including
+with an explicit target triple. Metadata can retain absolute paths, so
+moving the workspace still requires compilation in this profile.
+This also applies to builds with debug information. A configured target
+linker can be used with library checks that emit metadata alone. Changing
+its argument invalidates a match, including when checking another target.
+
+Cargo accepts `--cfg` rustflags such as `--cfg foo`, `--cfg=foo`, and
+`--cfg key="value"`. For library compilations that emit only an rlib or
+metadata, Cargo also accepts one linker selection such as
+`-C link-arg=-fuse-ld=mold` or `-Clink-arg=-fuse-ld=lld`. The supported
+names are `mold`, `lld`, and `bfd`. These compilations do not invoke the
+native linker. Cargo compares the exact spelling and order of the flags,
+including flags supplied by a profile. Other rustflags prevent reuse.
+
+Cargo can reuse libraries whose dependencies include Rust libraries and
+build scripts. It compares the finished dependencies' artifacts,
+script directives and generated files by content. Generated sources listed
+in compiler dep-info must belong to a verified script output tree. An
+`env!("OUT_DIR")` read still binds the result to that exact location.
+When only metadata is available, Cargo can start the compiler immediately to preserve pipelining.
+If the dependencies finish before that compilation ends, Cargo can record
+the result after verifying the original metadata against the finished files.
+Cargo compiles other units normally. Compiler wrappers, custom rustflags,
+and inputs outside the package can also prevent reuse. Cargo checks the
+compiler, command, package contents, and environment variables reported
+by rustc before accepting a match.
+
+By default, Cargo links host executables and procedural macros normally.
+On `x86_64-unknown-linux-gnu`, users with a reproducible native toolchain
+can opt into reusing build script executables and procedural macros
+compiled with `trim-paths = "all"`. Embedded debug information is supported.
+Split debug information and runtime library paths prevent reuse. Set
+`storage.build-cache-host-link-id` in Cargo home configuration, via
+`CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID` or on the command line. A project
+cannot set this value.
+
+The nonempty string identifies **all native link inputs**. Use a digest of
+an immutable environment that covers the linker, system libraries, native
+objects and linker configuration, including inputs referenced by Rust
+dependencies. Change it whenever any input changes. Omit this setting when
+inputs can change independently. Reusing an identifier for different
+native inputs can cause a stale executable to be restored.
+The compilation can depend on completed Rust libraries, including transitive
+dependencies with build scripts. Native links declared in a manifest,
+script directives such as `rustc-link-lib` and custom compiler options
+prevent reuse.
+Scripts still run under the usual freshness rules. Cargo compiles consumers
+of procedural macros normally so macro expansion can observe the current
+build environment. Only share linked outputs between
+hosts with the same system libraries and default linker installation.
+An explicit selection of `cc` or its absolute path is supported when
+it matches the default driver. A `-C link-arg=-fuse-ld=` selection of
+`mold`, `lld` or `bfd` also requires an executable `ld.mold`, `ld.lld` or
+`ld.bfd` on `PATH`. Cargo checks that executable in addition to the driver
+and bundled tools. Repeated identical selections are supported. Conflicting
+selections, relative `PATH` entries and custom library search paths prevent
+reuse. Include any wrappers and tools located through the driver's internal
+search paths in the native link identity.
+Cargo checks the compiler driver, linker binaries, and search paths, but
+does not track every native library or linker configuration file. Application
+binaries and test harnesses still require ordinary linking.
+
+The registry source path normally affects the result. To make results portable
+across registry directories, consider setting
+[`trim-paths`](profiles.md#trim-paths) to `"all"` in the selected profile.
+Cargo preserves the requested path and debugging settings.
+
+Only use a cache whose writers you trust to supply executable code. Cargo
+checks stored files for corruption. Anyone able to replace both the files and
+their recorded hashes can supply a different build. Compiled artifacts can
+also contain paths or values read from the environment.
+
+`cargo clean` removes local build outputs and leaves the shared cache available.
+To force a local rebuild, clean the workspace and build with the cache disabled.
+If you enabled it in Cargo configuration, set `unstable.build-cache = false`.
+
+### Concurrent builds
+
+Builds with the same inputs can produce different files, for example if a
+procedural macro iterates over a hash table. If two such results meet, Cargo
+shares neither of them and records both in the index, so that a repeated
+upload cannot restore one. Another result for the same inputs can be shared
+later. Compiler messages can differ without a conflict.
+
+For per-worker counters, set `CARGO_LOG=cargo::storage_summary=debug`.
+Read the JSON object following `storage-summary-v1 ` on stderr. Ignore
+unknown fields. The record contains no paths, package names or cache keys.
+`writable` indicates whether Cargo opened an outbox. `pending` counts
+outstanding intents and `unqueued` counts failed attempts to enqueue.
+`totals` contains worker counts, including `index_reads`, `index_writes`,
+`blob_reads`, `blob_writes`, `bytes_read`, `bytes_written`, `misses`,
+`conflicts` and `uploads`. If no worker result arrived, `totals` is null.
+A build without a storage worker has no such record. A successful prefetch
+does not guarantee that Cargo reused a compilation.
+
+Use `-v` to see which commands actually run. With
+`CARGO_LOG=cargo::shared_storage=trace`, Cargo also reports skipped
+lookups, hashing and storage transfers. The `build cache bypass` event
+identifies the package, target, mode, kind and first exclusion. An eligible
+unit can still report `build cache request rejected` under its lookup key
+when Cargo cannot verify the final command or its inputs. At shutdown the storage worker
+reports bytes read and written, uploads, misses, conflicts, cancellations
+and pending work. Read and write counts include completed index and blob
+operations, including absent keys and conflicting writes. I/O time sums the
+time spent on each operation, including failures. At most four concurrent
+readers prefetch later results, bounded by the build's job count. Cargo
+reduces concurrency on sustained latency, falling throughput with rising
+latency, or repeated failures. Bytes count payloads, excluding framing.
+By default Cargo waits up to 250 ms for the first four lookups. It can continue
+prefetching in groups of 128 while compilation runs. Cargo ranks up to
+4,096 pending keys at a time and admits another key as each read starts.
+The first reads favor ready units with more transitive consumers,
+then code generation and linking. Newly runnable units can move ahead
+of speculative work. Each request is independent.
+A prefetch only makes a candidate available for checking.
+The `build cache summary` reports compiler hits after installation
+and misses when an eligible request falls back to execution. Locally fresh
+units and unsupported commands count as neither. A hit saves one command,
+even if a later step in the build fails.
+
+### Measuring build cache effectiveness
+
+Run a producer, a build in another checkout and a warm repeat with the
+same flags. Capture stderr separately for each invocation. For example:
+
+```console
+$ CARGO_LOG=cargo::build_cache_report=debug cargo +nightly build -Zbuild-cache 2>producer.log
+```
+
+Read the JSON following each `build-cache-unit-v1 ` marker. This target
+exposes package names, versions, target names, kinds and compile modes in
+`identity`. The numeric `identity.unit` is local to the graph. Compare
+packages across builds by name, version, target and mode. Separate feature
+sets or profiles can produce multiple units. The records omit paths,
+arguments, environment values and cache keys. Other stderr messages can
+include private information.
+
+`decision.outcome` records the action taken for each dispatched job:
+
+* `fresh` reuses local outputs, including work completed by a concurrent build.
+* `bypass` gives the exclusion in `decision.reason`. For example,
+  `request-rejected` means Cargo could not verify the final request.
+* `miss` runs an eligible command. For compiler candidates Cargo reports
+  the furthest match, from `empty-index` through `request-mismatch`,
+  `environment-mismatch` and `manifest-unavailable`. A request includes
+  compiler, arguments, dependencies and source snapshots. Other reasons
+  include `changed-inputs`, `stage-error` and `pipelined` when dependencies
+  are still producing objects.
+* `installed` replaces one compiler command.
+* `undecided` includes other jobs and failures before a decision.
+
+`success` describes the job result. A later failure can follow an installation.
+`job_us` measures elapsed microseconds from dispatch through job completion.
+`decision_us` measures the portion through the decision, including startup,
+final command preparation and any synchronous lookup and installation.
+It is zero for undecided jobs. Within `timings`, `request_us` covers final
+request verification, `restore_us` covers lookup through staging and
+installation, `command_us` covers compiler execution, and
+`record_us` covers capturing a result. Skipped phases report zero.
+Background transfers overlap jobs. Use the separate storage summary for
+worker totals because several units can share a transfer.
+
+`publication` reports local publication (`local`), submission to the storage
+worker (`submitted`), or a reason Cargo could not record or publish an
+eligible result, such as `embedded-path`, `unverified-input` or
+`diagnostics`. Submission does not confirm delivery. A null value means
+no publication decision was recorded.
+
+The `build-cache-summary-v1 ` JSON groups job counts (`jobs`) and sums of both
+durations by outcome. Absent groups have zero jobs. Divide installed jobs
+by installed plus missed jobs to measure reuse among eligible commands
+when that denominator is positive. Group misses and bypasses by package
+and sort by total job time to identify expensive work across a large graph.
+Retries can dispatch a unit again. Parallel jobs overlap, so use a separate
+wall clock for build duration and compare repeated runs to measure savings.
+For example, group compiler time by package and target kind:
+
+```console
+$ sed -n 's/^.*build-cache-unit-v1 //p' producer.log | jq -s 'group_by(.identity.package,.identity.kind) | map({package: .[0].identity.package, kind: .[0].identity.kind, command_us: map(.timings.command_us) | add}) | sort_by(.command_us) | reverse'
+```
+
+For packages that cost less to compile than to verify and transfer, set
+`storage.build-cache-exclude` to a list of exact package names. For example,
+`cargo build -Zbuild-cache --config 'storage.build-cache-exclude=["tiny"]'`
+skips compilation caching for every version of `tiny`. Cargo still checks
+local freshness and can reuse other packages. Removing the setting makes
+existing entries eligible again. Compare clean builds with the same inputs
+and a primed cache before choosing exclusions.
 
 ### Choosing a trust boundary
 
@@ -2354,6 +2569,29 @@ destination. Only eligible results are captured. A publication does not
 guarantee retention or a future hit. When a source snapshot already exists,
 Cargo checks the current index and reads and verifies its manifest and object
 before skipping duplicate writes. Missing data can be uploaded again.
+
+For daily use in a trusted environment, put both switches in a dedicated
+Cargo home's `config.toml` and enable strict completion only for producers
+that need it. For example, on nightly:
+
+```toml
+[unstable]
+build-cache = true
+source-cache = true
+
+[storage]
+dir = "/absolute/path/to/trusted/cache"
+```
+
+```console
+$ cargo +nightly build --config storage.build-cache-wait=30
+$ cargo +nightly clean gc -Zgc -Zshared-object-storage --storage-report
+$ cargo +nightly clean gc -Zgc -Zshared-object-storage --max-shared-storage-size=2GiB --dry-run
+```
+
+Inspect `pending_uploads` and the collection preview before removing
+`--dry-run`. A [build cache report](#measuring-build-cache-effectiveness)
+shows which work the consumer reused.
 
 To retry queued uploads without building or collecting anything, select the
 same destination and use the same Cargo home. This also works outside a

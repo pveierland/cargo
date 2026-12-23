@@ -277,6 +277,7 @@ fn plan<'gctx>(
     build_runner: &mut BuildRunner<'_, 'gctx>,
     jobs: &mut JobQueue<'gctx>,
     exec: &Arc<dyn Executor>,
+    prefetch: Option<&crate::shared_storage::build_cache::UnitCache>,
 ) -> CargoResult<PlanOutcome> {
     let bcx = build_runner.bcx;
     let mut planned = Vec::with_capacity(bcx.unit_to_index.len());
@@ -347,8 +348,15 @@ fn plan<'gctx>(
         }
     }
 
+    // Include provisional consumers, whose earlier observations are no
+    // longer protected. Wait until after releasing the speculative locks
+    // before asking the provider for any data.
+    let mut dirty = Vec::new();
     let shared = shared_outputs(build_runner, &planned)?;
     for PlannedJob { unit, index, work } in planned {
+        if prefetch.is_some() && work.is_dirty() {
+            dirty.push(unit.clone());
+        }
         let job = match work {
             PlannedWork::Doctest => Job::noop(),
             PlannedWork::BuildScript { observation } => {
@@ -414,6 +422,10 @@ fn plan<'gctx>(
                 build_runner.locks.release(inspection::LockKey(key));
             }
         }
+    }
+    let priority = jobs.finish_planning();
+    if let Some(cache) = prefetch {
+        cache.prefetch(build_runner, &dirty, priority);
     }
     Ok(PlanOutcome::Ready)
 }
@@ -639,6 +651,16 @@ fn rustc(
     if hide_diagnostics_for_scrape_unit {
         output_options.show_diagnostics = false;
     }
+    // Restoring a library must never bypass an auxiliary output.
+    use crate::shared_storage::build_cache::{
+        Bypass, Capture, Restore,
+        report::{Decision, Miss, PublicationStatus, timer},
+    };
+    let cache_recipe = if sbom.is_none() && unremap_content.is_none() {
+        crate::shared_storage::build_cache::Recipe::prepare(build_runner, unit)
+    } else {
+        Err(Bypass::AuxiliaryOutput)
+    };
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
     return Ok(Work::new(move |state| {
         prepare_out_dir(&root, incremental)?;
@@ -667,8 +689,69 @@ fn rustc(
             add_custom_flags(&mut rustc, &script_outputs, script_metadatas)?;
         }
 
-        state.running(&rustc);
+        let translate = |raw: &Path, dest: &Path| {
+            fingerprint::translate_dep_info(
+                raw,
+                dest,
+                &cwd,
+                &pkg_root,
+                &build_dir,
+                &ws_root,
+                &rustc,
+                // Registry source files do not enter the local fingerprint.
+                is_local,
+                &env_config,
+            )
+        };
+        let prepare = state
+            .measurement
+            .as_ref()
+            .map(|r| timer(&r.timings.request_us));
+        let request = cache_recipe
+            .and_then(|recipe| recipe.request(&rustc).ok_or(Bypass::RequestRejected))
+            .inspect_err(|&reason| {
+                if let Some(report) = &state.measurement {
+                    report.decide(Decision::Bypass(reason));
+                }
+            })
+            .ok();
+        drop(prepare);
+        // An edit during the last input check must be newer than the
+        // dep-info timestamp, just like an edit while rustc is running.
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
+        if let Some(request) = &request {
+            let _restore = state
+                .measurement
+                .as_ref()
+                .map(|r| timer(&r.timings.restore_us));
+            let staged = request.stage(&rustc, &rustc_dep_info_loc);
+            let miss = match staged {
+                Ok(Restore::Staged(staged)) => {
+                    let message = staged.install(&root, &dep_info_loc, translate)?;
+                    paths::set_file_time_no_err(dep_info_loc, timestamp);
+                    if let Some(line) = message {
+                        on_stderr_line(
+                            state,
+                            line,
+                            package_id,
+                            &manifest,
+                            &target,
+                            &mut output_options,
+                        )?;
+                    }
+                    request.outcomes().hit(state.measurement.as_deref());
+                    tracing::trace!(%package_id, "restored cached compilation");
+                    return Ok(());
+                }
+                Ok(Restore::Miss(miss)) => miss,
+                Err(error) => {
+                    tracing::debug!(%error, "failed to stage cached compilation");
+                    Miss::StageError
+                }
+            };
+            request.outcomes().miss(state.measurement.as_deref(), miss);
+        }
+        state.running(&rustc);
         if let Some(sbom) = sbom {
             for file in sbom_files {
                 tracing::debug!("writing sbom to {}", file.display());
@@ -684,6 +767,10 @@ fn rustc(
             }
         }
 
+        let command = state
+            .measurement
+            .as_ref()
+            .map(|r| timer(&r.timings.command_us));
         let (stats, result) = exec.exec(
             &rustc,
             package_id,
@@ -702,6 +789,7 @@ fn rustc(
             },
             capture_rusage,
         );
+        drop(command);
         let result = result
             .map_err(|e| {
                 if output_options.errors_seen == 0 {
@@ -746,19 +834,7 @@ fn rustc(
         debug_assert_eq!(output_options.errors_seen, 0);
 
         if rustc_dep_info_loc.exists() {
-            fingerprint::translate_dep_info(
-                &rustc_dep_info_loc,
-                &dep_info_loc,
-                &cwd,
-                &pkg_root,
-                &build_dir,
-                &ws_root,
-                &rustc,
-                // Do not track source files in the fingerprint for registry dependencies.
-                is_local,
-                &env_config,
-            )
-            .with_context(|| {
+            translate(&rustc_dep_info_loc, &dep_info_loc).with_context(|| {
                 internal(format!(
                     "could not parse/generate dep info at: {}",
                     rustc_dep_info_loc.display()
@@ -767,6 +843,28 @@ fn rustc(
             // This mtime shift allows Cargo to detect if a source file was
             // modified in the middle of the build.
             paths::set_file_time_no_err(dep_info_loc, timestamp);
+            if let Some(request) = request {
+                let _record = state
+                    .measurement
+                    .as_ref()
+                    .map(|r| timer(&r.timings.record_us));
+                match request.record(&rustc, &rustc_dep_info_loc, timestamp) {
+                    Ok(Capture::Prepared(publication)) => {
+                        state.cache_publication.set(Some(Box::new(publication)))
+                    }
+                    Ok(Capture::Rejected(reason)) => {
+                        if let Some(report) = &state.measurement {
+                            report.publication.set(Some(reason));
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(report) = &state.measurement {
+                            report.publication.set(Some(PublicationStatus::RecordError));
+                        }
+                        tracing::debug!(%error, "failed to record compilation inputs");
+                    }
+                }
+            }
         }
 
         Ok(())

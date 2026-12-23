@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::ensure;
 use git2::{ObjectType, Oid, Repository};
@@ -283,6 +283,52 @@ fn check_link_target(tree: &git2::Tree<'_>, target: &str) -> CargoResult<()> {
     Ok(())
 }
 
+/// Check a compiler input against the checked-out tree too. Compilation
+/// can use a pre-existing checkout without ever requesting a snapshot.
+pub(crate) struct CheckoutLinks<'a> {
+    root: &'a Path,
+    repo: Repository,
+    tree: Oid,
+}
+
+impl<'a> CheckoutLinks<'a> {
+    pub(crate) fn new(root: &'a Path) -> Option<Self> {
+        let repo = Repository::open(root).ok()?;
+        let tree = repo.head().ok()?.peel_to_tree().ok()?.id();
+        Some(Self { root, repo, tree })
+    }
+
+    pub(crate) fn open(&self, link: &Path, payload: &Path) -> Option<fs::File> {
+        let relative = link.strip_prefix(self.root).ok()?;
+        let target = symlink_target(relative.to_str()?, payload.to_str()?).ok()?;
+        let tree = self.repo.find_tree(self.tree).ok()?;
+        if tree.get_path(relative).ok()?.filemode_raw() != 0o120000 {
+            return None;
+        }
+        check_link_target(&tree, &target).ok()?;
+
+        // A local edit may have redirected either side of the link.
+        // Check from the checkout root, including ancestors of the package.
+        self.checked_path(relative)?;
+        let path = self.checked_path(Path::new(&target))?;
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        fs::File::open(path).ok()
+    }
+
+    fn checked_path(&self, relative: &Path) -> Option<PathBuf> {
+        let mut path = self.root.to_owned();
+        for component in relative {
+            if !path.symlink_metadata().ok()?.is_dir() {
+                return None;
+            }
+            path.push(component);
+        }
+        Some(path)
+    }
+}
+
 fn safe_component(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
@@ -379,6 +425,31 @@ mod tests {
         ] {
             assert!(!safe_component(name), "{name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_cache_rejects_redirected_checkout_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = init(root, false).unwrap();
+        let sig = git2::Signature::now("author", "author@example.org").unwrap();
+        fs::create_dir_all(root.join("a/pkg")).unwrap();
+        fs::write(root.join("answer"), b"42").unwrap();
+        let link = root.join("a/pkg/value");
+        let target = Path::new("../../answer");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a/pkg/value")).unwrap();
+        index.add_path(Path::new("answer")).unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "message", &tree, &[])
+            .unwrap();
+        let links = CheckoutLinks::new(root).unwrap();
+        assert!(links.open(&link, target).is_some());
+        fs::rename(root.join("a"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink("moved", root.join("a")).unwrap();
+        assert!(links.open(&link, target).is_none());
     }
 
     #[cfg(unix)]

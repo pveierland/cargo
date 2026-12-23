@@ -1,0 +1,1634 @@
+//! Input identities for rustc invocations. The index key is deliberately
+//! computable without constructing a command. Only the full request and the
+//! predicates from the compiler's dep-info can authorize reuse.
+
+mod dependencies;
+#[cfg(target_os = "linux")]
+mod file_identity;
+#[cfg(target_os = "linux")]
+mod memo;
+mod options;
+mod prefetch;
+pub(crate) mod report;
+mod stage;
+mod toolchain;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use cargo_util::collections::HashSet;
+use cargo_util::{ProcessBuilder, paths};
+use cargo_util_schemas::core::CrateType;
+use cargo_util_schemas::manifest::TomlTrimPaths;
+use serde::{Deserialize, Serialize};
+
+use self::report::{Miss, PublicationStatus};
+use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
+use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
+use super::tier::Persistence;
+use crate::compiler::{BuildRunner, CompileMode, Unit, UnitIndex, fingerprint};
+use crate::{CargoResult, GlobalContext};
+
+/// Count decisions only when the worker installs a result or commits to
+/// running the command. Speculative lookups do neither.
+#[derive(Default)]
+pub(crate) struct Outcomes {
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+/// Correlate speculative I/O with command admission without exposing command
+/// arguments, paths or environment values. One lookup can serve several jobs.
+pub(crate) struct Admission<'a> {
+    key: LookupKey,
+    outcomes: &'a Outcomes,
+}
+
+impl Admission<'_> {
+    pub(crate) fn hit(self, report: Option<&report::Measurement>) {
+        if let Some(report) = report {
+            report.decide(report::Decision::Installed);
+        }
+        self.outcomes.hits.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(key = %self.key, "build cache installed");
+    }
+
+    pub(crate) fn miss(self, report: Option<&report::Measurement>, reason: report::Miss) {
+        if let Some(report) = report {
+            report.decide(report::Decision::Miss(reason));
+        }
+        self.outcomes.misses.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(key = %self.key, "build cache executing");
+    }
+}
+
+pub(crate) struct UnitCache {
+    report: Option<Arc<report::Report>>,
+    host_link_id: Option<String>,
+    excluded: BTreeSet<String>,
+    compilations: Outcomes,
+    persistence: Option<Persistence>,
+    publication_wait: Option<std::time::Duration>,
+    lookups: OnceLock<BTreeMap<UnitIndex, LookupKey>>,
+    store: Arc<Store>,
+    toolchains: toolchain::Toolchains,
+    /// Metadata readiness does not imply that all objects have been published.
+    completed: Mutex<BTreeSet<UnitIndex>>,
+    artifacts: dependencies::Artifacts,
+}
+
+impl Drop for UnitCache {
+    fn drop(&mut self) {
+        tracing::debug!(
+            compiler_hits = self.compilations.hits.load(Ordering::Relaxed),
+            compiler_misses = self.compilations.misses.load(Ordering::Relaxed),
+            "build cache summary"
+        );
+    }
+}
+
+impl UnitCache {
+    pub(crate) fn new(gctx: &GlobalContext) -> CargoResult<Option<Self>> {
+        let publication_wait = super::tier::publication_wait(gctx)?;
+        let Some(store) = gctx.shared_store().cloned() else {
+            anyhow::ensure!(
+                publication_wait.is_none(),
+                "build cache unavailable for publication"
+            );
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            report: report::Report::enabled(),
+            host_link_id: super::tier::host_link_id(gctx)?,
+            excluded: gctx
+                .get::<Option<Vec<String>>>(["storage", "build-cache-exclude"])?
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            compilations: Outcomes::default(),
+            lookups: OnceLock::new(),
+            publication_wait,
+            persistence: Persistence::start(gctx, store.clone())?,
+            store,
+            toolchains: toolchain::Toolchains::default(),
+            completed: Mutex::default(),
+            artifacts: dependencies::Artifacts::default(),
+        }))
+    }
+
+    pub(crate) fn finish(&self, gctx: &GlobalContext) -> CargoResult<()> {
+        if let Some(wait) = self.publication_wait {
+            let tier = self.persistence.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("storage.build-cache-wait requires an enabled storage destination")
+            })?;
+            gctx.with_publication_budget(wait, |remaining| {
+                let started = std::time::Instant::now();
+                if let Some(source) = gctx.active_source_cache() {
+                    source.schedule(remaining);
+                }
+                tier.finish(remaining.saturating_sub(started.elapsed()))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn excludes(&self, unit: &Unit) -> bool {
+        self.excluded.contains(unit.pkg.name().as_str())
+    }
+
+    pub(crate) fn completed(&self, index: UnitIndex) {
+        let first = self.completed.lock().unwrap().insert(index);
+        if first
+            && let Some(tier) = &self.persistence
+            && let Some(&key) = self.lookups.get().and_then(|keys| keys.get(&index))
+        {
+            tier.completed(key);
+        }
+    }
+
+    pub(crate) fn reset_attempt(&self) {
+        if let Some(tier) = &self.persistence {
+            tier.cancel_prefetch();
+        }
+        self.completed.lock().unwrap().clear();
+        self.artifacts.clear();
+    }
+
+    pub(crate) fn has_provider(&self) -> bool {
+        self.persistence.is_some()
+    }
+
+    pub(crate) fn runnable(&self, index: UnitIndex, priority: usize, mode: CompileMode) {
+        if let Some(tier) = &self.persistence
+            && let Some(key) = self.lookups.get().and_then(|keys| keys.get(&index))
+        {
+            // Favor units on long dependency paths. Within a path, a
+            // code-generating invocation typically costs more than a check.
+            let cost = priority
+                .saturating_mul(2)
+                .saturating_add(if mode.is_check() { 1 } else { 2 });
+            tier.prioritize(*key, cost);
+        }
+    }
+
+    pub(crate) fn prefetch(
+        &self,
+        runner: &BuildRunner<'_, '_>,
+        units: &[Unit],
+        priority: impl Fn(&Unit) -> usize,
+    ) {
+        if let Some(tier) = &self.persistence {
+            // Inspection visits consumers first. A limited prefetch budget
+            // is more useful to commands that can start immediately. Use
+            // stable discovery order for equally expensive ready units.
+            let dirty: HashSet<_> = units.iter().collect();
+            let (mut ready, mut waiting): (Vec<_>, Vec<_>) = units.iter().partition(|unit| {
+                runner
+                    .unit_deps(unit)
+                    .iter()
+                    .all(|dep| !dirty.contains(&dep.unit))
+            });
+            for group in [&mut ready, &mut waiting] {
+                group.sort_by_cached_key(|unit| {
+                    // Code generation and linking are more expensive than
+                    // metadata alone. Break dependency-cost ties only.
+                    let work = if unit.mode.is_check() {
+                        0
+                    } else if unit.target.proc_macro() || unit.target.is_custom_build() {
+                        2
+                    } else {
+                        1
+                    };
+                    std::cmp::Reverse((priority(unit), work))
+                });
+            }
+            let mut lookups = BTreeMap::new();
+            let mut hints = BTreeMap::new();
+            let mut keys = Vec::new();
+            for unit in ready.into_iter().chain(waiting) {
+                let key = if let Ok(lookup) = lookup(runner, unit) {
+                    if let Some(hint) = prefetch::Source::new(unit) {
+                        hints.insert(lookup.key, hint);
+                    }
+                    lookup.key
+                } else {
+                    continue;
+                };
+                lookups.insert(runner.bcx.unit_to_index[unit], key);
+                tracing::trace!(target = %unit.target.name(), %key, "build cache lookup");
+                keys.push(key);
+            }
+            let jobs = runner.bcx.build_config.jobs;
+            // Apply the same user overrides as command preparation. A build
+            // script could supply its own values, so leave those graphs to
+            // the final command check. Windows names are case insensitive.
+            let inherited = runner.bcx.gctx.env_snapshot();
+            let overrides = runner.bcx.gctx.env_config().ok().cloned().filter(|values| {
+                (!cfg!(windows) || values.is_empty())
+                    && !runner
+                        .bcx
+                        .unit_graph
+                        .keys()
+                        .any(|unit| unit.mode.is_run_custom_build())
+            });
+            tier.prefetch_matching(
+                &self.store,
+                keys.into_iter(),
+                jobs,
+                move |key, candidate| {
+                    overrides.as_ref().is_none_or(|values| {
+                        matches_inherited_env(candidate, |name| {
+                            values
+                                .get(name)
+                                .map(|value| value.as_os_str())
+                                .or_else(|| inherited.get_env_os(name))
+                                .map(|value| ContentHash::of_bytes(value.as_encoded_bytes()))
+                        })
+                    }) && hints
+                        .get(&key)
+                        .is_none_or(|source| source.matches(&candidate.files))
+                },
+            );
+            let _ = self.lookups.set(lookups);
+        }
+    }
+}
+
+/// The first rule that excludes a unit. Avoid logging the command,
+/// source paths or inherited environment when explaining a bypass.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Bypass {
+    AuxiliaryOutput,
+    RequestRejected,
+    UnsupportedCommand,
+    ExcludedPackage,
+    ExecutableLinkInputs,
+    TargetKind,
+    Primary,
+    Dependencies,
+    NativeLinks,
+    HostLinkIdentity,
+    HostPlatform,
+    HostOutputLayout,
+    HostDependency,
+    OutputLayout,
+    Wrapper,
+    CompilerOptions,
+    Incremental,
+    Fingerprinting,
+    RegistryChecksum,
+    GitRevision,
+    SourceUrl,
+    UntrimmedPaths,
+    PackageLayout,
+    SourceKind,
+}
+
+struct Lookup {
+    key: LookupKey,
+    product: Product,
+    linker: options::LinkerSelection,
+    excluded: Vec<PathBuf>,
+}
+
+/// A coarse lookup needs no source reads or dependency observations.
+fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
+    if runner
+        .unit_cache
+        .as_ref()
+        .is_some_and(|cache| cache.excludes(unit))
+    {
+        return Err(Bypass::ExcludedPackage);
+    }
+    let bcx = runner.bcx;
+    let compiler = bcx.rustc();
+    let id = unit.pkg.package_id();
+    // Neither the rustc command nor dep-info describes the full link.
+    // A tool digest cannot identify startup objects, linker scripts or
+    // archives selected by native search paths, including those supplied
+    // by dependencies. Keep application and test links on the normal path.
+    if unit.mode == CompileMode::Test || (unit.mode == CompileMode::Build && unit.target.is_bin()) {
+        return Err(Bypass::ExecutableLinkInputs);
+    }
+    let product = Product::classify(runner, unit)?;
+    if unit.pkg.manifest().metabuild().is_some() || unit.artifact.is_true() || unit.is_std {
+        return Err(Bypass::TargetKind);
+    }
+    // A mandatory root invocation or primary compiler override (such
+    // as the fix proxy) can have effects beyond the compiler outputs.
+    let primary = runner.is_primary_package(unit);
+    let root = bcx.roots.contains(unit);
+    if (primary && bcx.build_config.primary_unit_rustc.is_some())
+        || (root && bcx.build_config.force_rebuild)
+        || ((primary || root) && !bcx.ws.is_member(&unit.pkg))
+    {
+        return Err(Bypass::Primary);
+    }
+    if unit.pkg.manifest().links().is_some() {
+        return Err(Bypass::NativeLinks);
+    }
+    // Host links have already validated every producer in classify.
+    if product == Product::Library && dependencies::producers(runner, unit).is_none() {
+        return Err(Bypass::Dependencies);
+    }
+    if compiler.wrapper.is_some() || compiler.workspace_wrapper.is_some() {
+        return Err(Bypass::Wrapper);
+    }
+    let linker = options::classify(unit).ok_or(Bypass::CompilerOptions)?;
+    if unit.profile.codegen_backend.is_some() || bcx.extra_args_for(unit).is_some() {
+        return Err(Bypass::CompilerOptions);
+    }
+    if unit.profile.incremental {
+        return Err(Bypass::Incremental);
+    }
+    if bcx.gctx.cli_unstable().binary_dep_depinfo || bcx.gctx.cli_unstable().checksum_freshness {
+        return Err(Bypass::Fingerprinting);
+    }
+    let mut excluded = Vec::new();
+    let mut key = if id.source_id().is_registry() {
+        super::source::identity(&id.source_id()).ok_or(Bypass::SourceUrl)?;
+        let mut key = KeyHasher::new("cargo-registry-library-v2");
+        key.str_field("package", &id.to_string());
+        key.str_field("source", id.source_id().url().as_str());
+        key.str_field(
+            "checksum",
+            unit.pkg
+                .summary()
+                .checksum()
+                .ok_or(Bypass::RegistryChecksum)?,
+        );
+        key
+    } else if id.source_id().is_git() && matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
+        // The checkout name and remapped paths use abbreviated object IDs.
+        // Always key the full revision resolved for this package.
+        let revision = id
+            .source_id()
+            .precise_git_fragment()
+            .ok_or(Bypass::GitRevision)?;
+        if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Bypass::GitRevision);
+        }
+        let source = id.source_id();
+        let remote = super::source::identity(&source).ok_or(Bypass::SourceUrl)?;
+        let mut key = KeyHasher::new("cargo-git-library-v1");
+        key.str_field("source", remote);
+        key.str_field("revision", revision);
+        key.str_field("name", &id.name());
+        key.str_field("version", &id.version().to_string());
+        key
+    } else if id.source_id().is_path() {
+        // With object-only trimming rustc can retain absolute paths in
+        // metadata and debug sections. Bind both the package and the
+        // working directory even if the source argument is relative.
+        match unit.profile.trim_paths {
+            TomlTrimPaths::All => {}
+            TomlTrimPaths::Object => {}
+            _ => return Err(Bypass::UntrimmedPaths),
+        }
+        let root = unit.pkg.root();
+        let relative = root
+            .strip_prefix(bcx.ws.root())
+            .map_err(|_| Bypass::PackageLayout)?;
+        // Only omit actual output directories, never a common ancestor.
+        // A compiler read below one cannot be published because dep-info
+        // must resolve every file to a digest in the package snapshot.
+        for path in [bcx.ws.build_dir(), bcx.ws.target_dir()] {
+            let path = path.into_path_unlocked();
+            if path.starts_with(root) {
+                if product != Product::Library || path.parent() != Some(root) {
+                    return Err(Bypass::PackageLayout);
+                }
+                excluded.push(path);
+            }
+        }
+        let mut key = KeyHasher::new("cargo-workspace-library-v1");
+        key.str_field("name", &id.name());
+        key.str_field("version", &id.version().to_string());
+        key.field("package", relative.as_os_str().as_encoded_bytes());
+        for path in &excluded {
+            key.field("excluded", path.file_name().unwrap().as_encoded_bytes());
+        }
+        key
+    } else {
+        return Err(Bypass::SourceKind);
+    };
+    if product != Product::Library {
+        let id = runner
+            .unit_cache
+            .as_ref()
+            .and_then(|cache| cache.host_link_id.as_deref())
+            .ok_or(Bypass::HostLinkIdentity)?;
+        key.str_field("host-link-id", id);
+    }
+    match product {
+        Product::Library => {}
+        Product::BuildScript => key.str_field("product", "build-script"),
+        Product::ProcMacro => key.str_field("product", "proc-macro"),
+    }
+    key.str_field("version", &compiler.verbose_version);
+    key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
+    Ok(Lookup {
+        key: key.finish_key(),
+        product,
+        linker,
+        excluded,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Product {
+    Library,
+    BuildScript,
+    ProcMacro,
+}
+
+impl Product {
+    fn classify(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Self, Bypass> {
+        if matches!(
+            unit.mode,
+            CompileMode::Build | CompileMode::Check { test: false }
+        ) && unit.target.is_lib()
+            && matches!(
+                unit.target.rustc_crate_types().as_slice(),
+                [CrateType::Lib | CrateType::Rlib]
+            )
+        {
+            return Ok(Self::Library);
+        }
+        let product = if unit.target.is_custom_build() {
+            Self::BuildScript
+        } else if unit.target.proc_macro()
+            && matches!(
+                unit.target.rustc_crate_types().as_slice(),
+                [CrateType::ProcMacro]
+            )
+        {
+            Self::ProcMacro
+        } else {
+            return Err(Bypass::TargetKind);
+        };
+        if unit.mode != CompileMode::Build
+            || !unit.kind.is_host()
+            || runner.bcx.rustc().host.as_str() != "x86_64-unknown-linux-gnu"
+        {
+            return Err(Bypass::HostPlatform);
+        }
+        // GNU DWARF is embedded by default. Split debug companions
+        // and runtime paths require additional output and path checks.
+        if unit.profile.rpath
+            || unit
+                .profile
+                .split_debuginfo
+                .is_some_and(|mode| mode.as_str() != "off")
+        {
+            return Err(Bypass::HostOutputLayout);
+        }
+        if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
+            return Err(Bypass::UntrimmedPaths);
+        }
+        // Reject native links and custom code generation throughout the graph.
+        // Script directives and generated files are checked at request time.
+        for dep in dependencies::producers(runner, unit).ok_or(Bypass::Dependencies)? {
+            if (dep.mode != CompileMode::Build && !dep.mode.is_run_custom_build())
+                || dep.pkg.manifest().links().is_some()
+                || options::classify(dep).is_none()
+                || dep.profile.codegen_backend.is_some()
+                || dep
+                    .profile
+                    .split_debuginfo
+                    .is_some_and(|mode| mode.as_str() != "off")
+                || (dep.profile.debuginfo.is_turned_on()
+                    && !matches!(dep.profile.trim_paths, TomlTrimPaths::All))
+                || runner.bcx.extra_args_for(dep).is_some()
+            {
+                return Err(Bypass::HostDependency);
+            }
+        }
+        Ok(product)
+    }
+
+    fn accepts(self, unit: &Unit, name: &Path) -> bool {
+        match self {
+            Self::Library => matches!(
+                name.extension().and_then(|ext| ext.to_str()),
+                Some("rlib" | "rmeta")
+            ),
+            Self::ProcMacro => name.extension().is_some_and(|ext| ext == "so"),
+            Self::BuildScript => name == Path::new(unit.target.crate_name().as_str()),
+        }
+    }
+}
+
+pub(crate) struct Recipe {
+    mode: CompileMode,
+    excluded: Vec<PathBuf>,
+    product: Product,
+    linker: options::LinkerSelection,
+    cache: Arc<UnitCache>,
+    key: LookupKey,
+    package: PathBuf,
+    checkout: Option<PathBuf>,
+    cwd: PathBuf,
+    dependencies: dependencies::Inputs,
+    source: PathBuf,
+    build: PathBuf,
+    output: PathBuf,
+    outputs: BTreeSet<PathBuf>,
+    sysroot: PathBuf,
+    target_libdir: PathBuf,
+    trim: TomlTrimPaths,
+    messages: PathBuf,
+}
+
+impl Recipe {
+    pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Self, Bypass> {
+        let cache = runner
+            .unit_cache
+            .clone()
+            .ok_or(Bypass::UnsupportedCommand)?;
+        let lookup = lookup(runner, unit).and_then(|lookup| {
+            Self::from_lookup(runner, unit, cache, lookup).ok_or(Bypass::OutputLayout)
+        });
+        match lookup {
+            Ok(recipe) => {
+                tracing::trace!(key = %recipe.key, package = %unit.pkg.name(), target = %unit.target.name(), mode = ?unit.mode, kind = ?unit.target.kind(), "build cache eligible");
+                Ok(recipe)
+            }
+            Err(reason) => {
+                tracing::trace!(?reason, package = %unit.pkg.name(), target = %unit.target.name(), mode = ?unit.mode, kind = ?unit.target.kind(), "build cache bypass");
+                Err(reason)
+            }
+        }
+    }
+
+    fn from_lookup(
+        runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        cache: Arc<UnitCache>,
+        lookup: Lookup,
+    ) -> Option<Self> {
+        let Lookup {
+            key,
+            product,
+            linker,
+            excluded,
+        } = lookup;
+        let output = runner.files().output_dir(unit);
+        let mut outputs = BTreeSet::new();
+        for file in &*runner.outputs(unit).ok()? {
+            // The target description lists a possible .dwp companion
+            // even with split debuginfo disabled.
+            if product != Product::Library && file.flavor == crate::compiler::FileFlavor::DebugInfo
+            {
+                continue;
+            }
+            let name = file.path.strip_prefix(&output).ok()?;
+            if name.components().count() != 1 || !product.accepts(unit, name) {
+                return None;
+            }
+            outputs.insert(name.to_owned());
+        }
+        if outputs.is_empty() {
+            return None;
+        }
+        let (source, cwd) = crate::util::path_args(runner.bcx.ws, unit);
+        if unit.is_local() && cwd != runner.bcx.ws.root() {
+            return None;
+        }
+        // A Git package may be nested below the checkout. Resolve
+        // relative links against the repository, not the package root.
+        let checkout = if unit.pkg.package_id().source_id().is_git() {
+            let base = runner.bcx.gctx.git_checkouts_path().into_path_unlocked();
+            let mut parts = unit.pkg.root().strip_prefix(&base).ok()?.iter();
+            Some(base.join(parts.next()?).join(parts.next()?))
+        } else {
+            None
+        };
+        Some(Self {
+            checkout,
+            product,
+            linker,
+            excluded,
+            mode: unit.mode,
+            dependencies: dependencies::Inputs::prepare(runner, unit)?,
+            cwd,
+            cache,
+            outputs,
+            key,
+            package: unit.pkg.root().to_owned(),
+            source,
+            build: runner.bcx.ws.build_dir().into_path_unlocked(),
+            output,
+            sysroot: runner.bcx.target_data.info(unit.kind).sysroot.clone(),
+            target_libdir: runner
+                .bcx
+                .target_data
+                .info(unit.kind)
+                .sysroot_target_libdir
+                .clone(),
+            trim: unit.profile.trim_paths.clone(),
+            messages: runner.files().message_cache_path(unit),
+        })
+    }
+
+    pub(crate) fn request(self, cmd: &ProcessBuilder) -> Option<Compilation> {
+        let key = self.key;
+        let request = self.prepare_request(cmd);
+        if request.is_none() {
+            tracing::trace!(%key, "build cache request rejected");
+        }
+        request
+    }
+
+    fn prepare_request(self, cmd: &ProcessBuilder) -> Option<Compilation> {
+        if self.dependencies.complete(&self.cache) {
+            return Some(Compilation::Ready(self.ready(cmd)?));
+        }
+        // Never wait for object files, or restore on provisional evidence.
+        // Only pure library builds can use metadata for every extern.
+        if self.product != Product::Library {
+            return None;
+        }
+        let metadata = self.dependencies.metadata()?;
+        let sources = package_snapshot(&self.package, &self.excluded, self.checkout.as_deref())?;
+        tracing::trace!("build cache deferring publication until dependencies finish");
+        Some(Compilation::Pipelined {
+            recipe: self,
+            metadata,
+            sources,
+        })
+    }
+
+    fn ready(self, cmd: &ProcessBuilder) -> Option<Request> {
+        if cmd.get_cwd()? != self.cwd
+            || self.output.to_str()?.contains(['\n', '\r'])
+            || self.package.to_str()?.contains(['\n', '\r', '='])
+        {
+            return None;
+        }
+        let Some(dependencies) = self.dependencies.snapshot(&self.cache) else {
+            tracing::trace!("build cache bypass: dependency inputs not ready");
+            return None;
+        };
+        let compiler = self.cache.toolchains.digest(
+            cmd,
+            &self.sysroot,
+            &self.target_libdir,
+            &self.cache.store.layout.root,
+        )?;
+        let mut hash = KeyHasher::new("rustc-request-v1");
+        hash.hash_field("index", b"", self.key.as_hash());
+        hash.hash_field("compiler", b"", compiler);
+        if !self.dependencies.is_empty() {
+            hash.hash_field("dependencies", b"", dependencies.digest);
+        }
+        hash_arguments(&mut hash, cmd, &self)?;
+        if self.product != Product::Library {
+            hash_linker(&mut hash, cmd, &self.sysroot, self.linker)?;
+        }
+        // Other environment reads are reported in dep-info by env!/option_env!.
+        for key in [
+            "RUSTC_BOOTSTRAP",
+            "SOURCE_DATE_EPOCH",
+            "MACOSX_DEPLOYMENT_TARGET",
+            "IPHONEOS_DEPLOYMENT_TARGET",
+            "TVOS_DEPLOYMENT_TARGET",
+            "WATCHOS_DEPLOYMENT_TARGET",
+            "XROS_DEPLOYMENT_TARGET",
+            "SDKROOT",
+            "DEVELOPER_DIR",
+            "RUSTC_FORCE_UNSTABLE",
+        ] {
+            let value = cmd.get_env(key);
+            hash.opt_str_field(
+                "env",
+                key,
+                match &value {
+                    Some(v) => Some(v.to_str()?),
+                    None => None,
+                },
+            );
+        }
+        for name in &self.outputs {
+            hash.field("output", name.as_os_str().as_encoded_bytes());
+        }
+        let sources = package_snapshot(&self.package, &self.excluded, self.checkout.as_deref())?;
+        for (path, target) in &sources.links {
+            hash.field("symlink", path.as_os_str().as_encoded_bytes());
+            hash.field("target", target.as_encoded_bytes());
+        }
+        for (path, digest) in &sources.files {
+            hash.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
+        }
+        Some(Request {
+            dependencies,
+            recipe: self,
+            digest: hash.finish_hash(),
+            sources,
+        })
+    }
+}
+
+// Normalize only complete arguments in positions controlled by Cargo. Literal
+// user strings cannot collide with a path by spelling a replacement token.
+fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> Option<()> {
+    let mut args = cmd.get_args();
+    let mut portable = false;
+    while let Some(arg) = args.next() {
+        let value = arg.to_str()?;
+        if value == "--cfg" {
+            // A literal cfg such as `linker="foo"` must not be treated as
+            // a linker selection or normalized as a source path.
+            let cfg = args.next()?.to_str()?;
+            if cfg.starts_with('@') {
+                return None;
+            }
+            hash.str_field("arg", value);
+            hash.str_field("arg", cfg);
+        } else if value == "--out-dir" {
+            if Path::new(args.next()?) != recipe.output {
+                return None;
+            }
+            hash.field("out-dir", b"");
+        } else if value == "--extern" {
+            let value = args.next()?.to_str()?;
+            // Cargo injects this sysroot crate when compiling a macro.
+            if recipe.product == Product::ProcMacro && value == "proc_macro" {
+                hash.str_field("sysroot-extern", value);
+                continue;
+            }
+            let (name, path) = value.split_once('=')?;
+            let path = Path::new(path);
+            if !recipe.dependencies.contains(path) {
+                return None;
+            }
+            hash.str_field("extern", name);
+            hash.field(
+                "artifact",
+                path.strip_prefix(&recipe.build)
+                    .ok()?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+        } else if value == "-L" {
+            let path = Path::new(args.next()?.to_str()?.strip_prefix("dependency=")?);
+            hash.field(
+                "dependency",
+                path.strip_prefix(&recipe.build)
+                    .ok()?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+        } else if Path::new(arg) == recipe.source {
+            let source = recipe.cwd.join(&recipe.source);
+            hash.field(
+                "input",
+                source
+                    .strip_prefix(&recipe.package)
+                    .ok()?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+        } else if let Some(rule) = value.strip_prefix("--remap-path-prefix=") {
+            let (from, to) = rule.rsplit_once('=')?;
+            let from = Path::new(from);
+            if let Ok(suffix) = recipe.package.strip_prefix(from)
+                && (to.starts_with("/cargo/registry/")
+                    || to.starts_with("/cargo/git/")
+                    || (from == recipe.cwd && to == "."))
+                && matches!(recipe.trim, TomlTrimPaths::All)
+            {
+                hash.field("registry", suffix.as_os_str().as_encoded_bytes());
+                hash.str_field("mapped", to);
+                portable = true;
+            } else if from == recipe.build {
+                hash.str_field("mapped-build", to);
+            } else {
+                hash.str_field("arg", value);
+            }
+        } else if let Some(driver) = value.strip_prefix("linker=")
+            && recipe.product != Product::Library
+        {
+            // Only accept an explicit selection of the same GNU driver
+            // we fingerprint below. Preserve its spelling in the request.
+            if driver != "cc"
+                && Path::new(driver) != paths::resolve_executable(Path::new("cc")).ok()?
+            {
+                return None;
+            }
+            hash.str_field("host-linker", driver);
+        } else if value.starts_with('@')
+            // A configured cross linker is never invoked when emitting
+            // metadata alone. Still key its full argument below.
+            || (value.starts_with("linker=") && !recipe.mode.is_check())
+            || value == "-l"
+            || value.ends_with(".json")
+        {
+            return None;
+        } else {
+            hash.str_field("arg", value);
+        }
+    }
+    // Even an empty rlib can embed absolute source paths in metadata.
+    if !portable {
+        hash.field("cwd", recipe.package.as_os_str().as_encoded_bytes());
+        if matches!(recipe.trim, TomlTrimPaths::Object) {
+            hash.field("workspace", recipe.cwd.as_os_str().as_encoded_bytes());
+        }
+    }
+    Some(())
+}
+
+fn file_digest(path: &Path) -> Option<ContentHash> {
+    digest_with_buffer(fs::File::open(path).ok()?, &mut [0; 64 * 1024])
+}
+
+fn digest_with_buffer(file: fs::File, buffer: &mut [u8]) -> Option<ContentHash> {
+    Some(hash_input(file, buffer)?.finalize().into())
+}
+
+fn hash_input(file: fs::File, buffer: &mut [u8]) -> Option<blake3::Hasher> {
+    let started = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
+    let hasher = super::store::copy_and_hash(file, io::sink(), buffer).ok()?;
+    if let Some(started) = started {
+        tracing::trace!(bytes = hasher.count(), elapsed = ?started.elapsed(), "build cache input hashed");
+    }
+    Some(hasher)
+}
+
+// Restrict host linking to the verified default driver and tool search path.
+// As for rustc itself, require a stable installation during the build.
+fn hash_linker(
+    hash: &mut KeyHasher,
+    cmd: &ProcessBuilder,
+    sysroot: &Path,
+    selection: options::LinkerSelection,
+) -> Option<()> {
+    // The compiler can run in a different working directory. Only resolve
+    // the inherited search path when every entry is absolute.
+    let path = cmd.get_env("PATH")?;
+    if cmd.get_envs().contains_key("PATH")
+        || std::env::split_paths(&path).any(|entry| !entry.is_absolute())
+    {
+        return None;
+    }
+    // A custom search path can select tools or archives outside the
+    // installation we verified, even for a dependency-free crate.
+    for name in [
+        "COMPILER_PATH",
+        "GCC_EXEC_PREFIX",
+        "LIBRARY_PATH",
+        "LD_RUN_PATH",
+        "LD_PRELOAD",
+    ] {
+        if cmd.get_env(name).is_some() {
+            return None;
+        }
+    }
+    hash.field("link-path", path.as_encoded_bytes());
+    // On GNU hosts rustc can prepend its own driver shim to the
+    // linker's search path. Fingerprint both the shim and rust-lld.
+    let bin = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
+    // The user-supplied native identity must also cover any implicit
+    // driver search paths, wrappers, startup objects and libraries. Never
+    // run a discovered tool to ask it which linker it would invoke.
+    let selected = match selection {
+        options::LinkerSelection::Default => None,
+        options::LinkerSelection::Mold => Some("ld.mold"),
+        options::LinkerSelection::Lld => Some("ld.lld"),
+        options::LinkerSelection::Bfd => Some("ld.bfd"),
+    };
+    let selected = selected
+        .map(|name| paths::resolve_executable(Path::new(name)))
+        .transpose()
+        .ok()?;
+    for tool in [
+        paths::resolve_executable(Path::new("cc")).ok()?,
+        paths::resolve_executable(Path::new("ld")).ok()?,
+        bin.join("gcc-ld/ld.lld"),
+        bin.join("rust-lld"),
+    ]
+    .into_iter()
+    .chain(selected)
+    {
+        #[cfg(target_os = "linux")]
+        if !can_execute(&tool) {
+            return None;
+        }
+        hash.hash_field(
+            "linker",
+            tool.as_os_str().as_encoded_bytes(),
+            file_digest(&tool)?,
+        );
+    }
+    Some(())
+}
+
+/// A driver can skip a PATH candidate that the current user cannot run.
+/// Checking mode bits alone ignores ownership, ACLs and noexec mounts.
+#[cfg(target_os = "linux")]
+fn can_execute(path: &Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: the NUL-terminated path stays alive for the duration of the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PackageSources {
+    files: BTreeMap<PathBuf, ContentHash>,
+    large_files: BTreeMap<PathBuf, u64>,
+    links: BTreeMap<PathBuf, OsString>,
+}
+
+/// Capture the entire unpacked package before invoking rustc. This covers
+/// newly discovered reads, deletions and changes to shadowing module paths.
+fn package_snapshot(
+    root: &Path,
+    excluded: &[PathBuf],
+    checkout: Option<&Path>,
+) -> Option<PackageSources> {
+    // The checkout's administrative files contain machine-local data. A
+    // compiler read there cannot be recorded because it won't have a digest.
+    if !unambiguous_modules(excluded) {
+        return None;
+    }
+    let mut sources = PackageSources::default();
+    visit_inputs(
+        root,
+        checkout,
+        |entry| package_entry(entry, excluded),
+        |relative, file, link, buffer| {
+            if let Some(link) = link {
+                sources.links.insert(relative.to_owned(), link.to_owned());
+            }
+            let hasher = hash_input(file, buffer)?;
+            if hasher.count() >= 64 * 1024 {
+                sources
+                    .large_files
+                    .insert(relative.to_owned(), hasher.count());
+            }
+            sources
+                .files
+                .insert(relative.to_owned(), hasher.finalize().into());
+            Some(())
+        },
+    )?;
+    Some(sources)
+}
+
+// A sibling foo.rs may be the only input in dep-info. Adding foo/mod.rs
+// under an omitted output directory makes that module ambiguous to rustc.
+// Check both before reuse and after compilation, including read errors.
+fn unambiguous_modules(excluded: &[PathBuf]) -> bool {
+    excluded.iter().all(|dir| {
+        matches!(dir.join("mod.rs").try_exists(), Ok(false))
+            && matches!(dir.with_added_extension("rs").try_exists(), Ok(false))
+    })
+}
+
+fn package_entry(entry: &walkdir::DirEntry, excluded: &[PathBuf]) -> bool {
+    entry.depth() != 1
+        || (entry.file_name() != ".git"
+            && !(entry.file_type().is_dir() && excluded.iter().any(|path| entry.path() == path)))
+}
+
+fn snapshot(
+    root: &Path,
+    include: impl FnMut(&walkdir::DirEntry) -> bool,
+) -> Option<BTreeMap<PathBuf, ContentHash>> {
+    let mut sources = BTreeMap::new();
+    visit_inputs(root, None, include, |relative, file, _, buffer| {
+        let digest = digest_with_buffer(file, buffer)?;
+        sources.insert(relative.to_owned(), digest);
+        Some(())
+    })?;
+    Some(sources)
+}
+
+/// Re-read the tree without allocating a second map. Stop on the first
+/// addition or changed input. The final count also catches deletions.
+fn unchanged_inputs(
+    root: &Path,
+    excluded: &[PathBuf],
+    checkout: Option<&Path>,
+    expected: &PackageSources,
+) -> bool {
+    if !unambiguous_modules(excluded) {
+        return false;
+    }
+    visit_inputs(
+        root,
+        checkout,
+        |entry| package_entry(entry, excluded),
+        |relative, file, link, buffer| {
+            if expected.links.get(relative).map(OsString::as_os_str) != link {
+                return None;
+            }
+            let digest = expected.files.get(relative)?;
+            // Reject a resized large input before rereading it. Metadata alone
+            // cannot prove equality. A writer with an existing writable mapping
+            // can change bytes without another timestamp update.
+            if let Some(&size) = expected.large_files.get(relative)
+                && file.metadata().ok()?.len() != size
+            {
+                tracing::trace!("build cache input size changed");
+                return None;
+            }
+            (*digest == digest_with_buffer(file, buffer)?).then_some(())
+        },
+    ) == Some(expected.files.len())
+}
+
+fn visit_inputs(
+    root: &Path,
+    checkout: Option<&Path>,
+    include: impl FnMut(&walkdir::DirEntry) -> bool,
+    mut visit: impl FnMut(&Path, fs::File, Option<&OsStr>, &mut [u8]) -> Option<()>,
+) -> Option<usize> {
+    // Avoid clearing a large buffer for each file in packages with many
+    // small modules.
+    let mut buffer = vec![0; 64 * 1024];
+    let mut count = 0;
+    let links = std::cell::OnceCell::new();
+    for entry in walkdir::WalkDir::new(root)
+        .follow_root_links(false)
+        .into_iter()
+        .filter_entry(include)
+    {
+        let entry = entry.ok()?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        if count >= 4096 {
+            return None;
+        }
+        let relative = entry.path().strip_prefix(root).ok()?;
+        if relative.to_str()?.contains(['\n', '\r']) {
+            return None;
+        }
+        if entry.file_type().is_file() {
+            visit(
+                relative,
+                fs::File::open(entry.path()).ok()?,
+                None,
+                &mut buffer,
+            )?;
+        } else if entry.file_type().is_symlink() {
+            let target = fs::read_link(entry.path()).ok()?;
+            let links = links.get_or_init(|| crate::sources::git::CheckoutLinks::new(checkout?));
+            let file = links.as_ref()?.open(entry.path(), &target)?;
+            visit(relative, file, Some(target.as_os_str()), &mut buffer)?;
+        } else {
+            return None;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
+pub(crate) enum Restore<T> {
+    Staged(T),
+    Miss(Miss),
+}
+
+pub(crate) enum Capture {
+    Prepared(Publication),
+    Rejected(PublicationStatus),
+}
+
+pub(crate) enum Compilation {
+    Ready(Request),
+    Pipelined {
+        recipe: Recipe,
+        metadata: ContentHash,
+        sources: PackageSources,
+    },
+}
+
+impl Compilation {
+    pub(crate) fn outcomes(&self) -> Admission<'_> {
+        let recipe = match self {
+            Self::Ready(request) => &request.recipe,
+            Self::Pipelined { recipe, .. } => recipe,
+        };
+        Admission {
+            key: recipe.key,
+            outcomes: &recipe.cache.compilations,
+        }
+    }
+
+    pub(crate) fn stage(
+        &self,
+        cmd: &ProcessBuilder,
+        dep_info: &Path,
+    ) -> CargoResult<Restore<stage::Staged>> {
+        match self {
+            Self::Ready(request) => request.stage(cmd, dep_info),
+            Self::Pipelined { .. } => Ok(Restore::Miss(Miss::Pipelined)),
+        }
+    }
+
+    pub(crate) fn record(
+        self,
+        cmd: &ProcessBuilder,
+        dep_info: &Path,
+        started: filetime::FileTime,
+    ) -> CargoResult<Capture> {
+        let request = match self {
+            Self::Ready(request) => request,
+            Self::Pipelined {
+                recipe,
+                metadata,
+                sources,
+            } => {
+                let Some(request) = recipe.ready(cmd) else {
+                    return Ok(Capture::Rejected(PublicationStatus::PipelineInputs));
+                };
+                if request.sources.files != sources.files
+                    || request.sources.links != sources.links
+                    || request.recipe.dependencies.metadata() != Some(metadata)
+                {
+                    return Ok(Capture::Rejected(PublicationStatus::PipelineInputs));
+                }
+                tracing::trace!("build cache verified completed pipeline inputs");
+                request
+            }
+        };
+        request.record(cmd, dep_info, started)
+    }
+}
+
+pub(crate) struct Request {
+    recipe: Recipe,
+    dependencies: dependencies::Snapshot,
+    digest: ContentHash,
+    sources: PackageSources,
+}
+
+/// Only a known path-free report may be replayed across worktrees.
+#[derive(Serialize, Deserialize)]
+enum Diagnostics {
+    Silent,
+    EmptyUnusedExterns,
+}
+
+impl Diagnostics {
+    const EMPTY_UNUSED_EXTERNS: &str =
+        r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[]}"#;
+
+    fn read(path: &Path) -> Option<Self> {
+        match fs::metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Self::Silent),
+            Ok(meta)
+                if meta.len() <= 256
+                    && fs::read_to_string(path).ok()?.trim_end() == Self::EMPTY_UNUSED_EXTERNS =>
+            {
+                Some(Self::EmptyUnusedExterns)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    diagnostics: Diagnostics,
+    files: BTreeMap<PathBuf, StoredFile>,
+    request: ContentHash,
+    inputs: Vec<CandidateFile>,
+    env: Vec<CandidateEnv>,
+}
+
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Avoid downloading other variants of the same request. Cargo synthesizes
+/// some variables for the compiler, so their values are unknown here.
+fn matches_inherited_env(
+    candidate: &Candidate,
+    digest: impl Fn(&str) -> Option<ContentHash>,
+) -> bool {
+    candidate.env.iter().all(|env| {
+        let name = env.name.as_str();
+        if !valid_env_name(name) {
+            return false;
+        }
+        if name.starts_with("CARGO")
+            || name.starts_with("RUST")
+            || name == "OUT_DIR"
+            || name == paths::dylib_path_envvar()
+        {
+            return true;
+        }
+        env.value_hash == digest(name)
+    })
+}
+
+fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
+    cmd.get_env(name)
+        .map(|v| ContentHash::of_bytes(v.as_encoded_bytes()))
+}
+
+impl Request {
+    // Dep-info cannot distinguish a literal include path from one derived
+    // from OUT_DIR. Moving a generated read to another build root could
+    // silently redirect it. Keep indirect users of generated trees portable.
+    fn input_digest(&self, inputs: &[CandidateFile]) -> ContentHash {
+        if !inputs
+            .iter()
+            .any(|input| matches!(input.path, RootedPath::Build(_)))
+        {
+            return self.digest;
+        }
+        let mut hash = KeyHasher::new("rustc-generated-inputs-v1");
+        hash.hash_field("request", b"", self.digest);
+        hash.field("build", self.recipe.build.as_os_str().as_encoded_bytes());
+        hash.finish_hash()
+    }
+
+    fn unchanged(&self) -> bool {
+        self.recipe
+            .dependencies
+            .snapshot(&self.recipe.cache)
+            .is_some_and(|current| current.digest == self.dependencies.digest)
+            && unchanged_inputs(
+                &self.recipe.package,
+                &self.recipe.excluded,
+                self.recipe.checkout.as_deref(),
+                &self.sources,
+            )
+    }
+
+    fn lookup(&self, cmd: &ProcessBuilder) -> Result<Manifest, Miss> {
+        let mut reason = Miss::EmptyIndex;
+        let store = &self.recipe.cache.store;
+        for candidate in store.read_index(self.recipe.key).candidates {
+            let digest = self.input_digest(&candidate.files);
+            if candidate.request != Some(digest) {
+                if matches!(reason, Miss::EmptyIndex) {
+                    reason = Miss::RequestMismatch;
+                }
+                continue;
+            }
+            if candidate.env.iter().any(|env| {
+                !valid_env_name(&env.name) || env.value_hash != env_digest(cmd, &env.name)
+            }) {
+                if !matches!(reason, Miss::ManifestUnavailable) {
+                    reason = Miss::EnvironmentMismatch;
+                }
+                continue;
+            }
+            reason = Miss::ManifestUnavailable;
+            if let LoadedManifest::Found(_pin, manifest) =
+                store.load_manifest::<Manifest>(candidate.entry)
+                && manifest.request == digest
+                && manifest.inputs == candidate.files
+                && manifest.env == candidate.env
+            {
+                return Ok(manifest);
+            }
+        }
+        tracing::trace!(key = %self.recipe.key, "build cache miss");
+        Err(reason)
+    }
+
+    pub(crate) fn record(
+        self,
+        cmd: &ProcessBuilder,
+        dep_info: &Path,
+        started: filetime::FileTime,
+    ) -> CargoResult<Capture> {
+        let recipe = &self.recipe;
+        let Some(diagnostics) = Diagnostics::read(&recipe.messages) else {
+            return Ok(Capture::Rejected(PublicationStatus::Diagnostics));
+        };
+        if !self.unchanged() {
+            return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
+        }
+        let dep = fingerprint::parse_rustc_dep_info(dep_info)?;
+        let mut inputs = Vec::new();
+        for path in dep.files.keys() {
+            let path = recipe.cwd.join(path);
+            if paths::mtime(&path)? >= started {
+                return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
+            }
+            // OUT_DIR can be nested in the package. Prefer the verified
+            // build tree and retain the exact OUT_DIR environment read.
+            let (path, digest) = if let Ok(relative) = path.strip_prefix(&recipe.build)
+                && let Some(digest) = self.dependencies.generated.get(relative)
+            {
+                (
+                    RootedPath::Build(paths::path2bytes(relative)?.to_vec()),
+                    digest,
+                )
+            } else if let Ok(relative) = path.strip_prefix(&recipe.package)
+                && let Some(digest) = self.sources.files.get(relative)
+            {
+                (
+                    RootedPath::Pkg(paths::path2bytes(relative)?.to_vec()),
+                    digest,
+                )
+            } else {
+                return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
+            };
+            inputs.push(CandidateFile {
+                path,
+                digest: InputDigest::Blake3(*digest),
+            });
+        }
+        if inputs.is_empty() {
+            return Ok(Capture::Rejected(PublicationStatus::MissingInputs));
+        }
+        inputs.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut env = Vec::new();
+        for (name, value) in dep.env {
+            if !valid_env_name(&name)
+                || cmd.get_env(&name).as_deref() != value.as_deref().map(std::ffi::OsStr::new)
+            {
+                return Ok(Capture::Rejected(PublicationStatus::EnvironmentMismatch));
+            }
+            env.push(CandidateEnv {
+                value_hash: env_digest(cmd, &name),
+                name,
+            });
+        }
+        env.sort_by(|a, b| a.name.cmp(&b.name));
+        let store = &recipe.cache.store;
+        let mut files = BTreeMap::new();
+        for name in &recipe.outputs {
+            let path = recipe.output.join(name);
+            if !path.symlink_metadata()?.is_file() {
+                return Ok(Capture::Rejected(PublicationStatus::OutputLayout));
+            }
+            let Some(hash) = artifact_digest(&path, recipe)? else {
+                return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
+            };
+            let object = store.store_object(&path, hash)?;
+            files.insert(name.clone(), object.file);
+        }
+        let manifest = Manifest {
+            diagnostics,
+            files,
+            request: self.input_digest(&inputs),
+            inputs,
+            env,
+        };
+        let (entry, _pin) = store.write_manifest(&manifest)?;
+        Ok(Capture::Prepared(Publication {
+            cache: recipe.cache.clone(),
+            key: recipe.key,
+            candidate: Candidate {
+                request: Some(manifest.request),
+                entry,
+                files: manifest.inputs,
+                env: manifest.env,
+            },
+        }))
+    }
+}
+
+/// Scan and hash in a single pass, carrying enough bytes between reads
+/// to catch paths split across buffer boundaries.
+fn artifact_digest(path: &Path, recipe: &Recipe) -> io::Result<Option<ContentHash>> {
+    use std::io::Read as _;
+
+    let mut roots = vec![&recipe.build, &recipe.output];
+    if matches!(recipe.trim, TomlTrimPaths::All) {
+        roots.push(&recipe.cwd);
+        roots.push(&recipe.package);
+    }
+    let patterns = roots
+        .iter()
+        .map(|root| memchr::memmem::Finder::new(root.as_os_str().as_encoded_bytes()))
+        .collect::<Vec<_>>();
+    let overlap = patterns
+        .iter()
+        .map(|p| p.needle().len())
+        .max()
+        .unwrap()
+        .saturating_sub(1);
+    let mut bytes = vec![0; 64 * 1024 + overlap];
+    let mut retained = 0;
+    let mut hash = blake3::Hasher::new();
+    let mut file = fs::File::open(path)?;
+    loop {
+        let n = file.read(&mut bytes[retained..])?;
+        if n == 0 {
+            break;
+        }
+        let end = retained + n;
+        if patterns.iter().any(|p| p.find(&bytes[..end]).is_some()) {
+            return Ok(None);
+        }
+        hash.update(&bytes[retained..end]);
+        retained = overlap.min(end);
+        bytes.copy_within(end - retained..end, 0);
+    }
+    Ok(Some(hash.finalize().into()))
+}
+
+/// The store's shared lock keeps the manifest and its objects alive until
+/// the writer publishes the local fingerprint and commits this index update.
+pub(crate) struct Publication {
+    cache: Arc<UnitCache>,
+    key: LookupKey,
+    candidate: Candidate,
+}
+
+impl Publication {
+    pub(crate) fn publish(self) -> PublicationStatus {
+        let upload = (self.cache.persistence.as_ref())
+            .map(|tier| (tier, tier.announce(self.key, &self.candidate)));
+        if let Err(error) = self.cache.store.update_index(self.key, self.candidate) {
+            tracing::debug!(%error, "failed to publish cached compilation");
+            return PublicationStatus::IndexError;
+        }
+        match upload {
+            None => PublicationStatus::Local,
+            Some((_, Err(error))) => {
+                tracing::debug!(%error, "could not queue storage upload");
+                PublicationStatus::QueueError
+            }
+            Some((tier, Ok(upload))) => {
+                tier.submit(upload);
+                PublicationStatus::Submitted
+            }
+        }
+    }
+}
+
+/// Each field is a sequence of length-delimited bytes. Field names define
+/// arity and separate normalized paths from literal command arguments.
+struct KeyHasher(blake3::Hasher);
+
+impl KeyHasher {
+    fn new(domain: &str) -> Self {
+        let mut hash = Self(blake3::Hasher::new());
+        hash.bytes(domain.as_bytes());
+        hash
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0.update(&(bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+
+    fn field(&mut self, tag: &str, value: &[u8]) {
+        self.bytes(tag.as_bytes());
+        self.bytes(value);
+    }
+
+    fn str_field(&mut self, tag: &str, value: &str) {
+        self.field(tag, value.as_bytes());
+    }
+
+    fn opt_str_field(&mut self, tag: &str, key: &str, value: Option<&str>) {
+        self.str_field(tag, key);
+        match value {
+            Some(value) => self.str_field("present", value),
+            None => self.field("absent", b""),
+        }
+    }
+
+    fn hash_field(&mut self, tag: &str, name: &[u8], digest: ContentHash) {
+        self.field(tag, name);
+        self.bytes(digest.to_hex().as_str().as_bytes());
+    }
+
+    fn finish_hash(self) -> ContentHash {
+        self.0.finalize().into()
+    }
+
+    fn finish_key(self) -> LookupKey {
+        LookupKey::from_hash(self.finish_hash())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared_storage::store::{OutputDigest, encode_manifest};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linker_requires_effective_execute_access() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ld.bfd");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!can_execute(&path));
+        // Root can execute a file if any execute bit is set.
+        if path.metadata().unwrap().uid() != 0 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o645)).unwrap();
+            assert!(!can_execute(&path));
+        }
+    }
+
+    #[test]
+    fn command_fields_are_ordered_and_unambiguous() {
+        let digest = |args: &[&str]| {
+            let mut hash = KeyHasher::new("test");
+            for arg in args {
+                hash.str_field("arg", arg);
+            }
+            hash.finish_hash()
+        };
+        assert_ne!(digest(&["a", "bc"]), digest(&["ab", "c"]));
+        assert_ne!(digest(&["a", "b"]), digest(&["b", "a"]));
+        let mut output = KeyHasher::new("test");
+        output.field("out-dir", b"");
+        assert_ne!(output.finish_hash(), digest(&["out-dir"]));
+    }
+
+    #[test]
+    fn recheck_complete_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let module = root.join("module.rs");
+        let extra = root.join("added.rs");
+        let bytes = vec![1; 64 * 1024 + 3];
+        fs::write(&module, &bytes).unwrap();
+        fs::write(root.join("empty"), "").unwrap();
+        let expected = package_snapshot(root, &[], None).unwrap();
+        assert_eq!(
+            expected.files[Path::new("module.rs")],
+            ContentHash::of_bytes(&bytes)
+        );
+        assert!(unchanged_inputs(root, &[], None, &expected));
+        fs::write(&extra, "").unwrap();
+        assert!(!unchanged_inputs(root, &[], None, &expected));
+        fs::remove_file(extra).unwrap();
+        fs::write(&module, vec![2; bytes.len()]).unwrap();
+        assert!(!unchanged_inputs(root, &[], None, &expected));
+        fs::remove_file(module).unwrap();
+        assert!(!unchanged_inputs(root, &[], None, &expected));
+    }
+
+    #[test]
+    fn restored_mtime_does_not_hide_large_package_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        fs::write(&path, vec![1; 128 * 1024]).unwrap();
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        let expected = package_snapshot(dir.path(), &[], None).unwrap();
+        assert!(unchanged_inputs(dir.path(), &[], None, &expected));
+        assert_eq!(expected.large_files[Path::new("input")], 128 * 1024);
+        fs::write(&path, vec![2; 256 * 1024]).unwrap();
+        assert!(!unchanged_inputs(dir.path(), &[], None, &expected));
+        fs::write(&path, vec![2; 128 * 1024]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(!unchanged_inputs(dir.path(), &[], None, &expected));
+    }
+
+    #[test]
+    fn changed_package_bytes_change_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("pkg");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("input"), "one").unwrap();
+        let before = package_snapshot(&package, &[], None).unwrap();
+        fs::write(package.join("input"), "two").unwrap();
+        assert_ne!(
+            before.files,
+            package_snapshot(&package, &[], None).unwrap().files
+        );
+    }
+
+    #[test]
+    fn compiler_messages_do_not_change_the_output() -> CargoResult<()> {
+        let manifest = |diagnostics, name: &str| -> CargoResult<OutputDigest> {
+            let file = StoredFile {
+                hash: ContentHash::of_bytes(b"contents"),
+                mode: None,
+            };
+            OutputDigest::of_manifest(&encode_manifest(&Manifest {
+                diagnostics,
+                files: BTreeMap::from([(name.into(), file)]),
+                request: ContentHash::of_bytes(b"request"),
+                inputs: Vec::new(),
+                env: Vec::new(),
+            })?)
+        };
+        let silent = manifest(Diagnostics::Silent, "lib.rlib")?;
+        let unused = Diagnostics::EmptyUnusedExterns;
+        assert_eq!(manifest(unused, "lib.rlib")?, silent);
+        assert_ne!(manifest(Diagnostics::Silent, "other.rlib")?, silent);
+        Ok(())
+    }
+}
