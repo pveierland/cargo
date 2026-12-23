@@ -166,12 +166,13 @@ impl UnitCache {
         Ok(())
     }
 
-    fn generated_root(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<GeneratedRoot> {
-        // A program only gets here for a check, which doesn't link it.
-        if !(unit.target.is_lib() || unit.target.is_bin())
-            || unit.mode.is_rustc_test()
-            || !matches!(unit.profile.trim_paths, TomlTrimPaths::All)
-        {
+    fn generated_root(
+        &self,
+        runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        product: Product,
+    ) -> Option<GeneratedRoot> {
+        if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
             return None;
         }
         let mut scripts = runner
@@ -191,7 +192,8 @@ impl UnitCache {
                 checksum: unit.pkg.summary().checksum()?.to_owned(),
             })
         } else if unit.pkg.package_id().source_id().is_path()
-            && !unit.target.proc_macro()
+            // Without a pin, only accept outputs that are not linked.
+            && !product.links_host_tool()
             && self.generated_packages.local.contains(&name)
         {
             Some(GeneratedRoot::Local(path))
@@ -737,7 +739,7 @@ impl Recipe {
         } else {
             None
         };
-        let generated_root = cache.generated_root(runner, unit);
+        let generated_root = cache.generated_root(runner, unit, product);
         Some(Self {
             unit: runner.bcx.unit_to_index[unit],
             checkout,

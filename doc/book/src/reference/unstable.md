@@ -2377,8 +2377,8 @@ To reuse code generated in a different worktree, set
 package names. A name applies to a workspace package or a path dependency.
 Supply it on the command line, in Cargo home,
 or via `CARGO_STORAGE_BUILD_CACHE_GENERATED`. It applies to the library of a
-package and to checks of its programs. This asserts that the package
-uses `OUT_DIR` only to locate its own generated files. It must never
+package and to checks of all its targets, including tests and examples. This
+asserts that the package uses `OUT_DIR` only to locate its own generated files. It must never
 compute a value from the absolute directory name or use literal paths
 to read generated inputs. Breaking this promise can silently reuse stale
 code. Full path trimming is required. Cargo checks the current script
