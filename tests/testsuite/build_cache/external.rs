@@ -1,0 +1,324 @@
+//! Reuse of packages that include files of other directories.
+
+use crate::prelude::*;
+use cargo_test_support::registry::Package;
+use cargo_test_support::{Execs, Project, paths, project};
+
+const MEMBER: &str = "[RUNNING] [..]rustc --crate-name member [..]";
+
+/// Create a workspace whose member contains `source`.
+fn workspace(root: &str, source: &str) -> Project {
+    project()
+        .at(root)
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["app", "member"]
+            resolver = "2"
+            [profile.dev]
+            trim-paths = "all"
+            incremental = false
+            "#,
+        )
+        .file(
+            "app/Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            member = { path = "../member" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", member::value().trim()); }"#,
+        )
+        .file(
+            "member/Cargo.toml",
+            r#"
+            [package]
+            name = "member"
+            version = "0.1.0"
+            edition = "2021"
+            "#,
+        )
+        .file("member/src/lib.rs", source)
+        .build()
+}
+
+fn cargo(p: &Project, command: &str) -> Execs {
+    let mut cmd = p.cargo(&format!("{command} -v -Zbuild-cache"));
+    cmd.masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+    cmd
+}
+
+fn compiles(p: &Project) {
+    cargo(p, "build").with_stderr_contains(MEMBER).run();
+}
+
+fn reuses(p: &Project) {
+    cargo(p, "build").with_stderr_does_not_contain(MEMBER).run();
+}
+
+fn assert_value(p: &Project, value: &str) {
+    p.process(p.bin("app"))
+        .with_stdout_data(&format!("{value}\n"))
+        .run();
+}
+
+/// Each worktree has its own version of the file.
+#[cargo_test]
+fn file_of_the_workspace() {
+    const SOURCE: &str = r#"pub fn value() -> &'static str { include_str!("../../notes/a b") }"#;
+    let make = |root: &str, value: &str| {
+        let p = workspace(root, SOURCE);
+        p.change_file("notes/a b", value);
+        p
+    };
+    compiles(&make("first", "old"));
+    let changed = make("changed", "new");
+    compiles(&changed);
+    assert_value(&changed, "new");
+    let same = make("same", "old");
+    reuses(&same);
+    assert_value(&same, "old");
+    cargo(&same, "build")
+        .with_stderr_does_not_contain("[RUNNING] [..]")
+        .run();
+
+    // The restored result depends on the file like a compiled one.
+    same.change_file("notes/a b", "edited");
+    compiles(&same);
+    assert_value(&same, "edited");
+}
+
+/// A path through a missing directory names no file.
+#[cargo_test]
+fn path_through_another_directory() {
+    const SOURCE: &str =
+        r#"pub fn value() -> &'static str { include_str!("../../other/../notes") }"#;
+    let make = |root: &str| {
+        let p = workspace(root, SOURCE);
+        p.change_file("notes", "42");
+        p
+    };
+    let first = make("first");
+    first.change_file("other/file", "");
+    compiles(&first);
+    cargo(&make("missing"), "build")
+        .with_status(101)
+        .with_stderr_contains(MEMBER)
+        .run();
+}
+
+#[cargo_test]
+fn absolute_path() {
+    let input = paths::root().join("shared/value");
+    std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+    std::fs::write(&input, "42").unwrap();
+    let source = format!("pub fn value() -> &'static str {{ include_str!({input:?}) }}");
+    compiles(&workspace("first", &source));
+    let second = workspace("second", &source);
+    reuses(&second);
+    assert_value(&second, "42");
+
+    std::fs::write(&input, "17").unwrap();
+    compiles(&second);
+    assert_value(&second, "17");
+    std::fs::remove_file(&input).unwrap();
+    cargo(&second, "build")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] couldn't read [..]shared/value[..]")
+        .run();
+}
+
+/// The path of another worktree in the source keeps its meaning.
+#[cargo_test]
+fn absolute_path_into_another_worktree() {
+    let input = paths::root().join("first/notes");
+    let source = format!("pub fn value() -> &'static str {{ include_str!({input:?}) }}");
+    let make = |root: &str, value: &str| {
+        let p = workspace(root, &source);
+        p.change_file("notes", value);
+        p
+    };
+    let first = make("first", "42");
+    compiles(&first);
+    let second = make("second", "42");
+    cargo(&second, "build").run();
+    assert_value(&second, "42");
+    first.change_file("notes", "17");
+    cargo(&second, "build").run();
+    assert_value(&second, "17");
+}
+
+#[cargo_test]
+fn registry_package() {
+    Package::new("member", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> &'static str { include_str!(env!("EXTERNAL_INPUT")) }"#,
+        )
+        .publish();
+    let input = paths::root().join("external input.txt");
+    for (root, value) in [("first", "42"), ("same", "42"), ("changed", "17")] {
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+                [dependencies]
+                member = "0.1.0"
+                "#,
+            )
+            .file(
+                "src/main.rs",
+                r#"fn main() { println!("{}", member::value()); }"#,
+            )
+            .build();
+        std::fs::write(&input, value).unwrap();
+        let mut cmd = cargo(&p, "build");
+        cmd.env("EXTERNAL_INPUT", &input);
+        if root == "same" {
+            cmd.with_stderr_does_not_contain(MEMBER);
+        } else {
+            cmd.with_stderr_contains(MEMBER);
+        }
+        cmd.run();
+        assert_value(&p, value);
+    }
+}
+
+/// Another compilation can still be writing to the build directory.
+#[cargo_test]
+fn file_in_the_build_directory() {
+    const SOURCE: &str = r#"pub fn value() -> &'static str { include_str!("../../target/value") }"#;
+    for root in ["first", "second"] {
+        let p = workspace(root, SOURCE);
+        p.change_file("target/value", "42");
+        compiles(&p);
+        assert_value(&p, "42");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+mod macros {
+    use super::*;
+
+    /// Create a workspace whose member expands to the code that `body`
+    /// returns as a string.
+    fn with_macro(root: &str, body: &str) -> Project {
+        let p = workspace(
+            root,
+            "pub fn value() -> &'static str { probe::expression!() }",
+        );
+        let manifest = p.read_file("member/Cargo.toml");
+        p.change_file(
+            "member/Cargo.toml",
+            &format!("{manifest}\n[dependencies]\nprobe = {{ path = '../probe' }}\n"),
+        );
+        p.change_file(
+            "probe/Cargo.toml",
+            r#"
+            [package]
+            name = "probe"
+            version = "0.1.0"
+            edition = "2021"
+            [lib]
+            proc-macro = true
+            "#,
+        );
+        p.change_file(
+            "probe/src/lib.rs",
+            &format!(
+                r#"
+                use proc_macro::TokenStream;
+                use std::path::Path;
+                #[proc_macro]
+                pub fn expression(_: TokenStream) -> TokenStream {{
+                    let code: String = {{ {body} }};
+                    code.parse().unwrap()
+                }}
+                "#
+            ),
+        );
+        p
+    }
+
+    /// Dep-info only contains the computed path.
+    #[cargo_test]
+    fn path_computed_from_the_location() {
+        const BODY: &str = r#"
+            let package = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            let path = Path::new(&package).parent().unwrap().parent().unwrap().join("value");
+            format!("include_str!({path:?})")
+        "#;
+        let make = |parent: &str, value: &str| {
+            let p = with_macro(&format!("{parent}/workspace"), BODY);
+            std::fs::write(p.root().parent().unwrap().join("value"), value).unwrap();
+            p
+        };
+        let first = make("first", "42");
+        compiles(&first);
+        let second = make("second", "17");
+        compiles(&second);
+        assert_value(&second, "17");
+
+        // The same location has the same file.
+        first.cargo("clean").run();
+        reuses(&first);
+        assert_value(&first, "42");
+    }
+
+    #[cargo_test]
+    fn literal_path_outside_of_all_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_name =
+            |path: &std::path::Path| path.components().nth(1).map(|c| c.as_os_str().to_owned());
+        if first_name(dir.path()) == first_name(&paths::root()) {
+            return;
+        }
+        let input = dir.path().join("value");
+        std::fs::write(&input, "42").unwrap();
+        // The macro reads the file as well.
+        let body = format!(
+            r##"
+            assert!(!std::fs::read({input:?}).unwrap().is_empty());
+            String::from(r#"include_str!({input:?})"#)
+            "##
+        );
+        compiles(&with_macro("first", &body));
+        let second = with_macro("second", &body);
+        reuses(&second);
+        assert_value(&second, "42");
+        std::fs::write(&input, "17").unwrap();
+        compiles(&second);
+        assert_value(&second, "17");
+    }
+
+    #[cargo_test]
+    fn verification_finds_the_file() {
+        const BODY: &str = r##"String::from(r#"include_str!("../../notes")"#)"##;
+        let make = |root: &str| {
+            let p = with_macro(root, BODY);
+            p.change_file("notes", "42");
+            p
+        };
+        compiles(&make("first"));
+        cargo(&make("second"), "build")
+            .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 1 equal, 0 different, 0 not comparable",
+            )
+            .run();
+    }
+}

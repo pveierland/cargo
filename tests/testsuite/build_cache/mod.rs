@@ -2,6 +2,7 @@
 
 mod coverage;
 mod directory;
+mod external;
 #[cfg(unix)]
 mod ipc;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
@@ -421,29 +422,6 @@ fn disabled_or_unsupported_commands_run_normally() {
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
         .with_stderr_does_not_contain("[..]build cache input hashed[..]")
         .run();
-}
-
-#[cargo_test]
-fn external_reads_are_not_shared() {
-    Package::new("regdep", "0.1.0")
-        .file(
-            "src/lib.rs",
-            r#"pub fn value() -> &'static str { include_str!(env!("EXTERNAL_INPUT")) }"#,
-        )
-        .publish();
-    let input = cargo_test_support::paths::root().join("external input.txt");
-    for name in ["one", "two"] {
-        let p = app(name);
-        std::fs::write(&input, name).unwrap();
-        p.cargo("build -v -Zbuild-cache")
-            .masquerade_as_nightly_cargo(&["build-cache"])
-            .env("EXTERNAL_INPUT", &input)
-            .with_stderr_contains("[RUNNING] [..]rustc --crate-name regdep [..]")
-            .run();
-        p.process(p.bin("app"))
-            .with_stdout_data(&format!("{name}\n"))
-            .run();
-    }
 }
 
 #[cargo_test]

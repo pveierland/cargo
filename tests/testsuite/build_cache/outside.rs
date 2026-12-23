@@ -163,12 +163,19 @@ fn linked_package() {
 fn file_outside_the_package() {
     const SOURCE: &str =
         r#"pub fn value() -> u32 { include_str!("../../value").trim().parse().unwrap() }"#;
-    for (root, value) in [("first", 42), ("second", 17)] {
+    let build = |root: &str, value: u32| {
         let p = siblings(root, SOURCE);
         p.change_file("value", &value.to_string());
-        cargo(&p, "build").with_stderr_contains(SHARED).run();
+        (cargo(&p, "build"), p)
+    };
+    for (root, value) in [("first", 42), ("changed", 17)] {
+        let (mut cmd, p) = build(root, value);
+        cmd.with_stderr_contains(SHARED).run();
         assert_value(&p, value);
     }
+    let (mut cmd, p) = build("same", 42);
+    cmd.with_stderr_does_not_contain(SHARED).run();
+    assert_value(&p, 42);
 }
 
 #[cargo_test]

@@ -11,6 +11,8 @@ pub(crate) struct Staged {
     pub(crate) bytes: u64,
     /// Variables that the compiler reported in dep-info.
     pub(super) environment: BTreeSet<String>,
+    /// Files outside the package that the compiler reported in dep-info.
+    pub(super) external: Vec<RootedPath>,
     pub(super) dir: TempDir,
     raw: PathBuf,
     message: Option<String>,
@@ -91,6 +93,11 @@ impl Request {
             entry,
             bytes,
             environment: manifest.env.iter().map(|env| env.name.clone()).collect(),
+            external: (manifest.inputs.iter())
+                .map(|input| &input.path)
+                .filter(|path| matches!(path, RootedPath::Cwd(_) | RootedPath::Absolute(_)))
+                .cloned()
+                .collect(),
             dir,
             raw,
             message: manifest.diagnostics.message()?,
@@ -133,6 +140,17 @@ impl Request {
                         "unknown generated source"
                     );
                     self.recipe.build.join(relative)
+                }
+                RootedPath::Cwd(_) | RootedPath::Absolute(_) => {
+                    let path = (self.recipe.recorded_path(&file.path))
+                        .ok_or_else(|| anyhow::anyhow!("invalid external file"))?;
+                    if self.recipe.source.is_relative()
+                        && let Ok(relative) = path.strip_prefix(&self.recipe.cwd)
+                    {
+                        relative.to_owned()
+                    } else {
+                        path
+                    }
                 }
                 // The compiler does not report these files.
                 RootedPath::Ws(_) | RootedPath::BuildScriptOut { .. } => continue,

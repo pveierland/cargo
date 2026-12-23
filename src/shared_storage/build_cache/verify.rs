@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use super::environment::COMPILER_ENVIRONMENT;
 use super::stage::Staged;
-use super::{Recipe, Request};
+use super::{Recipe, Request, RootedPath, within_root};
 use crate::workspace::PackageId;
 use crate::{CargoResult, GlobalContext};
 
@@ -148,6 +148,16 @@ impl Request {
         for source in recipe.dependencies.mutable_sources() {
             if let Some(destination) = copy.path(recipe, source) {
                 self.link_dependency(source, &destination)?;
+            }
+        }
+        // An absolute path leads to the same file.
+        for path in &restored.external {
+            if let RootedPath::Cwd(relative) = path
+                && let relative = paths::bytes2path(relative)?
+                && within_root(&relative)
+            {
+                let relative = paths::normalize_path(&relative);
+                self.link_dependency(&recipe.cwd.join(&relative), &copy.cwd.join(relative))?;
             }
         }
 
