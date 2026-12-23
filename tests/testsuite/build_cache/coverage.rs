@@ -1375,10 +1375,20 @@ fn declared_generated_inputs_follow_the_receiving_worktree() {
     }
 }
 
-/// A check of a program doesn't link, so its generated code can move as well.
+/// A check of any target doesn't link, so its generated code can move as well.
 #[cargo_test]
-fn check_of_a_program_with_generated_code() {
-    const APP: &str = "[RUNNING] [..]rustc --crate-name app [..]";
+fn checks_with_generated_code() {
+    const VALUE: &str = r#"include!(concat!(env!("OUT_DIR"), "/value.rs"))"#;
+    // The harness of a program is another compilation of the same source.
+    let compilations = [
+        "--crate-name app --edition=2021 src/lib.rs [..]--crate-type lib",
+        "--crate-name app --edition=2021 src/lib.rs [..]--test",
+        "--crate-name app --edition=2021 src/main.rs [..]--crate-type bin",
+        "--crate-name app --edition=2021 src/main.rs [..]--test",
+        "--crate-name demo ",
+        "--crate-name integration ",
+        "--crate-name load ",
+    ];
     for (root, value) in [
         ("producer", 42),
         ("consumer", 42),
@@ -1396,22 +1406,27 @@ fn check_of_a_program_with_generated_code() {
             }
         "#,
         );
-        p.change_file(
-            "src/main.rs",
-            r#"
-            const VALUE: u32 = include!(concat!(env!("OUT_DIR"), "/value.rs"));
-            fn main() { println!("{}", VALUE + mid::value()); }
-        "#,
-        );
+        p.change_file("src/lib.rs", &format!("pub const VALUE: u32 = {VALUE};"));
+        let program = format!("fn main() {{ assert_ne!({VALUE}, 0); }}");
+        for path in ["src/main.rs", "examples/demo.rs"] {
+            p.change_file(path, &program);
+        }
+        let test = format!("#[test] fn value() {{ assert_ne!({VALUE}, 0); }}");
+        for path in ["tests/integration.rs", "benches/load.rs"] {
+            p.change_file(path, &test);
+        }
         let mut cmd = check(&p);
-        cmd.env("VALUE", value.to_string());
+        cmd.arg("--all-targets").env("VALUE", value.to_string());
         if root != "untrusted" {
             cmd.env("CARGO_STORAGE_BUILD_CACHE_GENERATED", "app");
         }
-        if root == "consumer" {
-            cmd.with_stderr_does_not_contain(APP);
-        } else {
-            cmd.with_stderr_contains(APP);
+        for compilation in compilations {
+            let running = format!("[RUNNING] [..]rustc {compilation}[..]");
+            if root == "consumer" {
+                cmd.with_stderr_does_not_contain(running);
+            } else {
+                cmd.with_stderr_contains(running);
+            }
         }
         cmd.run();
     }
