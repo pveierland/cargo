@@ -1055,36 +1055,65 @@ fn object_trimming_with_debug_info_is_location_and_profile_specific() {
     }
 }
 
-fn check_target_linker(target: &str) {
-    for (root, linker) in [
-        ("producer", "first"),
-        ("consumer", "first"),
-        ("changed", "second"),
-    ] {
-        let p = fixture(root, SOURCE);
-        let mut cmd = check(&p);
-        cmd.arg("--target")
-            .arg(target)
-            .arg("--config")
-            .arg(format!(r#"target.{target}.linker="{linker}""#));
-        if root == "consumer" {
-            cmd.with_stderr_does_not_contain(LEAF);
-        } else {
-            cmd.with_stderr_contains(LEAF);
+/// Neither metadata nor an rlib is linked.
+fn library_with_target_linker(target: &str) {
+    for command in ["check", "build -p leaf"] {
+        for (index, linker) in ["first", "first", "second"].iter().enumerate() {
+            let p = fixture(&format!("{}-{index}", &command[..5]), SOURCE);
+            let manifest = p.read_file("Cargo.toml");
+            p.change_file("Cargo.toml", &format!("{manifest}\n[workspace]\n"));
+            let mut cmd = p.cargo(&format!("{command} -v -Zbuild-cache"));
+            cmd.masquerade_as_nightly_cargo(&["build-cache"])
+                .arg("--target")
+                .arg(target)
+                .arg("--config")
+                .arg(format!(r#"target.{target}.linker="{linker}""#));
+            if index == 0 {
+                cmd.with_stderr_contains(LEAF);
+            } else {
+                cmd.with_stderr_does_not_contain(LEAF);
+            }
+            cmd.run();
         }
-        cmd.run();
     }
 }
 
 #[cargo_test]
-fn metadata_only_with_target_linker() {
-    check_target_linker(cargo_test_support::rustc_host());
+fn library_with_host_target_linker() {
+    library_with_target_linker(cargo_test_support::rustc_host());
 }
 
 #[cargo_test]
-fn metadata_only_with_cross_linker() {
+fn library_with_cross_linker() {
     if !crate::utils::cross_compile::disabled() {
-        check_target_linker(cargo_test_support::cross_compile::alternate());
+        library_with_target_linker(cargo_test_support::cross_compile::alternate());
+    }
+}
+
+/// A linker that Cargo does not know can add anything to a program.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn build_script_with_another_linker() {
+    const SCRIPT: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
+    let tools = project()
+        .at("tools")
+        .executable("driver", "#!/bin/sh\nexec cc \"$@\"\n")
+        .build();
+    let host = cargo_test_support::rustc_host();
+    for root in ["first", "second"] {
+        let p = fixture(root, SOURCE);
+        p.change_file("leaf/build.rs", "fn main() {}");
+        let linker = tools.root().join("driver");
+        p.cargo("build -v -Zbuild-cache")
+            .masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .arg("--config")
+            .arg(format!("target.{host}.linker={linker:?}"))
+            .with_stderr_contains(SCRIPT)
+            .run();
+        p.process(p.bin("app"))
+            .with_stdout_data(&format!("42 [ROOT]/{root}\n"))
+            .run();
     }
 }
 
