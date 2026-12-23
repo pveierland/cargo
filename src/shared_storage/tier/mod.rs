@@ -1,0 +1,412 @@
+//! Transfer immutable file contents and conditionally replace named roots.
+//!
+//! A backend sees opaque bytes. Only Cargo can merge candidates, determine
+//! which blobs they reference, or decide whether a candidate applies.
+
+mod directory;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use anyhow::ensure;
+use cargo_util::paths;
+use tempfile::NamedTempFile;
+
+use super::keys::{ContentHash, LookupKey};
+use super::layout::SharedStorageLayout;
+use super::store::{
+    Candidate, Index, MAX_CANDIDATES, MAX_INDEX, MAX_MANIFEST, ManifestFiles, OutputDigest, Store,
+    decode_index, decode_manifest,
+};
+use crate::CargoResult;
+
+/// Keep metadata reads bounded even when the source is malformed.
+const MAX_OBJECT: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_RETRIES: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Blob {
+    Object(ContentHash),
+    Manifest(ContentHash),
+}
+
+impl Blob {
+    fn hash(self) -> ContentHash {
+        match self {
+            Self::Object(hash) | Self::Manifest(hash) => hash,
+        }
+    }
+
+    fn path(self, layout: &SharedStorageLayout) -> PathBuf {
+        match self {
+            Self::Object(hash) => layout.object_path(hash),
+            Self::Manifest(hash) => layout.manifest_path(hash),
+        }
+    }
+
+    fn limit(self) -> u64 {
+        match self {
+            Self::Object(_) => MAX_OBJECT,
+            Self::Manifest(_) => MAX_MANIFEST,
+        }
+    }
+}
+
+/// A missing token on a write requires that the root is still absent.
+struct Root {
+    bytes: Vec<u8>,
+    token: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Publication {
+    Committed,
+    Conflict,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Fetch {
+    Present,
+    Missing,
+}
+
+/// A single worker owns the connection. Fetches write only to private files.
+trait Tier: Send {
+    /// Open an independent connection in the same trust domain. Only
+    /// the original worker can start a service.
+    fn fork(&self) -> Option<Box<dyn Tier>> {
+        None
+    }
+
+    /// Stop before doing local work, including checking a cached member
+    /// that may require no request to the provider.
+    fn check_read(&self) -> CargoResult<()> {
+        Ok(())
+    }
+
+    /// Stable repository identity. Read-only tiers have no upload destination.
+    fn repository(&mut self) -> CargoResult<Option<ContentHash>>;
+    fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch>;
+    fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()>;
+    fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>>;
+    fn replace(
+        &mut self,
+        key: LookupKey,
+        expected: Option<&str>,
+        bytes: &[u8],
+    ) -> CargoResult<Publication>;
+}
+
+fn regular_file(path: &Path, limit: u64) -> CargoResult<File> {
+    super::check_partition(path)?;
+    let file = super::open_regular(path)?;
+    ensure!(file.metadata()?.len() <= limit, "oversized storage entry");
+    Ok(file)
+}
+
+fn verify(blob: Blob, path: &Path) -> CargoResult<()> {
+    let mut hasher = blake3::Hasher::new();
+    let file = regular_file(path, blob.limit())?.take(blob.limit() + 1);
+    hasher.update_reader(file)?;
+    let len = hasher.count();
+    ensure!(
+        len <= blob.limit() && ContentHash::from_blake3(hasher.finalize()) == blob.hash(),
+        "invalid storage object {}",
+        blob.hash()
+    );
+    Ok(())
+}
+
+/// The winner of the installation race must satisfy the same checks as
+/// a newly fetched file. A directory or a truncated file is never a hit.
+fn install(
+    blob: Blob,
+    dest: &Path,
+    write: impl FnOnce(&mut File) -> CargoResult<Fetch>,
+) -> CargoResult<Fetch> {
+    if dest.try_exists()? {
+        verify(blob, dest)?;
+        return Ok(Fetch::Present);
+    }
+    let parent = dest.parent().unwrap();
+    paths::create_dir_all(parent)?;
+    super::check_partition(dest)?;
+    let mut staged = NamedTempFile::new_in(parent)?;
+    if write(staged.as_file_mut())? == Fetch::Missing {
+        return Ok(Fetch::Missing);
+    }
+    let staged = staged.into_temp_path();
+    verify(blob, &staged)?;
+    match staged.persist_noclobber(dest) {
+        Ok(()) => {}
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => verify(blob, dest)?,
+        Err(err) => return Err(err.error.into()),
+    }
+    Ok(Fetch::Present)
+}
+
+fn read_manifest(path: &Path, manifest: ContentHash) -> CargoResult<Vec<u8>> {
+    let bytes = super::read_limited(path, MAX_MANIFEST)?;
+    ensure!(
+        ContentHash::of_bytes(&bytes) == manifest,
+        "invalid storage manifest {manifest}"
+    );
+    Ok(bytes)
+}
+
+fn members(
+    layout: &SharedStorageLayout,
+    manifest: ContentHash,
+) -> CargoResult<BTreeSet<ContentHash>> {
+    let bytes = read_manifest(&layout.manifest_path(manifest), manifest)?;
+    let manifest: ManifestFiles = decode_manifest(&bytes)?;
+    Ok(manifest.files.into_values().map(|file| file.hash).collect())
+}
+
+fn present(tier: &mut dyn Tier, local: &SharedStorageLayout, blob: Blob) -> CargoResult<bool> {
+    let mut file = NamedTempFile::new_in(&local.staging)?;
+    if tier.get(blob, file.as_file_mut())? == Fetch::Missing {
+        return Ok(false);
+    }
+    verify(blob, file.path())?;
+    Ok(true)
+}
+
+/// Transfer the exact closure for one candidate, never the entire local
+/// index. A later update may have added candidates we did not upload.
+fn publish(
+    tier: &mut dyn Tier,
+    local: &SharedStorageLayout,
+    key: LookupKey,
+    candidate: Candidate,
+) -> CargoResult<()> {
+    ensure!(
+        !candidate.is_unconditional(),
+        "cannot export a mutable snapshot"
+    );
+    let objects = members(local, candidate.entry)?;
+    // A source snapshot has one object, keyed by the digest of the
+    // captured bytes. A prior acknowledgement alone cannot survive root
+    // eviction or loss of an immutable member. Check the live destination
+    // before suppressing either write, even on a replay after restart.
+    if let Some(hash) = candidate.request
+        && objects.len() == 1
+        && objects.contains(&hash)
+        && candidate.env.is_empty()
+        && candidate.files.is_empty()
+        && let Some(root) = tier.read(key)?
+        && decode_index(&root.bytes)?.candidates.contains(&candidate)
+        && present(tier, local, Blob::Manifest(candidate.entry))?
+        && present(tier, local, Blob::Object(hash))?
+    {
+        tracing::trace!(%key, "verified published source snapshot");
+        return Ok(());
+    }
+    for hash in objects {
+        let blob = Blob::Object(hash);
+        let source = blob.path(local);
+        verify(blob, &source)?;
+        tier.put(blob, &source)?;
+    }
+    tier.put(
+        Blob::Manifest(candidate.entry),
+        &local.manifest_path(candidate.entry),
+    )?;
+    merge(tier, local, key, candidate)
+}
+
+/// Tell the destination which outputs the local index has withdrawn. It can
+/// still list one of them, because an output that conflicts in the local index
+/// is not uploaded.
+fn withdraw(
+    tier: &mut dyn Tier,
+    local: &SharedStorageLayout,
+    key: LookupKey,
+    withdrawn: &Index,
+) -> CargoResult<()> {
+    let mut listed = Listed::new(local);
+    edit_index(tier, key, |tier, current| {
+        let mut next = current.clone();
+        next.add_records(withdrawn);
+        next.discard_withdrawn(&mut |entry| listed.output(tier, entry))?;
+        Ok((next != current).then_some(next))
+    })
+}
+
+fn merge(
+    tier: &mut dyn Tier,
+    local: &SharedStorageLayout,
+    key: LookupKey,
+    candidate: Candidate,
+) -> CargoResult<()> {
+    let bytes = read_manifest(&local.manifest_path(candidate.entry), candidate.entry)?;
+    let mut listed = Listed::new(local);
+    (listed.outputs).insert(candidate.entry, OutputDigest::of_manifest(&bytes)?);
+    edit_index(tier, key, |tier, current| {
+        let mut output = |entry| listed.output(tier, entry);
+        if current.accounts_for(&candidate, &mut output)? {
+            return Ok(None);
+        }
+        let next = Index::new(vec![candidate.clone()]);
+        (current.merge_newer_with_limit(next, MAX_CANDIDATES, &mut output)).map(Some)
+    })
+}
+
+/// What the manifests at the destination provide.
+struct Listed<'a> {
+    local: &'a SharedStorageLayout,
+    outputs: BTreeMap<ContentHash, OutputDigest>,
+}
+
+impl<'a> Listed<'a> {
+    fn new(local: &'a SharedStorageLayout) -> Self {
+        Self {
+            local,
+            outputs: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `None` if a reader cannot use the manifest because it is missing
+    /// or damaged. Another writer can repair it at any time.
+    fn output(
+        &mut self,
+        tier: &mut dyn Tier,
+        entry: ContentHash,
+    ) -> CargoResult<Option<OutputDigest>> {
+        if let Some(output) = self.outputs.get(&entry) {
+            return Ok(Some(*output));
+        }
+        let mut file = NamedTempFile::new_in(&self.local.staging)?;
+        if tier.get(Blob::Manifest(entry), file.as_file_mut())? == Fetch::Missing {
+            return Ok(None);
+        }
+        match read_manifest(file.path(), entry).and_then(|b| OutputDigest::of_manifest(&b)) {
+            Ok(output) => {
+                self.outputs.insert(entry, output);
+                Ok(Some(output))
+            }
+            Err(error) => {
+                tracing::debug!(%entry, %error, "damaged storage manifest");
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Repeat an edit until no other writer interferes. The edit returns `None` if
+/// the index needs no change.
+fn edit_index(
+    tier: &mut dyn Tier,
+    key: LookupKey,
+    mut edit: impl FnMut(&mut dyn Tier, Index) -> CargoResult<Option<Index>>,
+) -> CargoResult<()> {
+    for attempt in 0..MAX_RETRIES {
+        if attempt > 0 {
+            // Contended filesystem locks can otherwise consume the entire
+            // retry budget while the winning writer is still replacing a file.
+            std::thread::sleep(std::time::Duration::from_micros(250 << attempt));
+        }
+        let root = tier.read(key)?;
+        let current = match &root {
+            Some(root) => decode_index(&root.bytes)?,
+            None => Index::default(),
+        };
+        let Some(next) = edit(tier, current)? else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec(&next)?;
+        ensure!(bytes.len() as u64 <= MAX_INDEX, "oversized storage index");
+        let expected = root.as_ref().map(|root| root.token.as_str());
+        if tier.replace(key, expected, &bytes)? == Publication::Committed {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("storage index remains busy")
+}
+
+/// Candidates are counted separately from keys. A single root can contain
+/// a local match, a stale alternative and a new variant worth importing.
+#[derive(Default)]
+struct Lookup {
+    index: Index,
+    filtered: usize,
+    local: usize,
+    incomplete: usize,
+}
+
+/// Make immutable data available first. The caller can then merge the
+/// returned candidates under its short local lock without any provider I/O.
+fn fetch(
+    tier: &mut dyn Tier,
+    store: &Store,
+    key: LookupKey,
+    interested: impl Fn(LookupKey, &Candidate) -> bool,
+) -> CargoResult<Lookup> {
+    let Some(root) = tier.read(key)? else {
+        return Ok(Lookup::default());
+    };
+    let local = &store.layout;
+    let known = store.read_index(key);
+    let mut index = decode_index(&root.bytes)?;
+    let candidates = std::mem::take(&mut index.candidates);
+    let is_complete = |entry| {
+        members(local, entry)
+            .is_ok_and(|files| (files.iter()).all(|hash| local.object_path(*hash).is_file()))
+    };
+    let mut fetched = Lookup {
+        index,
+        ..Lookup::default()
+    };
+    'candidate: for candidate in candidates {
+        tier.check_read()?;
+        if candidate.is_unconditional() || !interested(key, &candidate) {
+            fetched.filtered += 1;
+            continue;
+        }
+        // Checking reachability suffices to skip a redundant transfer. The
+        // consumer still verifies the bytes it actually materializes.
+        if known.candidates.contains(&candidate) && is_complete(candidate.entry) {
+            fetched.local += 1;
+            continue;
+        }
+        let manifest = Blob::Manifest(candidate.entry);
+        if install(manifest, &manifest.path(local), |out| {
+            tier.get(manifest, out)
+        })? == Fetch::Missing
+        {
+            fetched.incomplete += 1;
+            continue;
+        }
+        let mut output = |entry| store.output(entry);
+        if known.has_withdrawn(&candidate, &mut output)?
+            || (fetched.index).has_withdrawn(&candidate, &mut output)?
+        {
+            fetched.filtered += 1;
+            continue;
+        }
+        // Another build of the same output printed other messages.
+        if let Some(own) = known.equivalent(&candidate)
+            && let Some(output) = store.output(own.entry)?
+            && store.output(candidate.entry)? == Some(output)
+            && is_complete(own.entry)
+        {
+            fetched.local += 1;
+            continue;
+        }
+        for hash in members(local, candidate.entry)? {
+            tier.check_read()?;
+            let blob = Blob::Object(hash);
+            if install(blob, &blob.path(local), |out| tier.get(blob, out))? == Fetch::Missing {
+                fetched.incomplete += 1;
+                continue 'candidate;
+            }
+        }
+        fetched.index.candidates.push(candidate);
+    }
+    fetched.index.retain_new_records(&known);
+    Ok(fetched)
+}
