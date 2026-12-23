@@ -1,0 +1,406 @@
+//! Reuse of build script runs between worktrees.
+
+use std::process::Stdio;
+
+use crate::prelude::*;
+use cargo_test_support::registry::Package;
+use cargo_test_support::{Execs, Project, execs, paths, project};
+
+const MANIFEST: &str = r#"
+    [package]
+    name = "member"
+    version = "0.1.0"
+    edition = "2021"
+    [profile.dev]
+    trim-paths = "all"
+"#;
+
+/// Create a worktree whose script runs `body`.
+fn worktree(root: &str, body: &str, library: &str) -> Project {
+    let script = format!(
+        r#"
+        #![allow(unused)]
+        use std::path::{{Path, PathBuf}};
+        fn main() {{
+            println!("cargo::rerun-if-changed=build.rs");
+            println!("cargo::rerun-if-changed=input");
+            let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            {body}
+            println!("the script was here");
+        }}
+        "#
+    );
+    project()
+        .at(root)
+        .file("Cargo.toml", MANIFEST)
+        .file("src/lib.rs", library)
+        .file("input", "42")
+        .file("build.rs", &script)
+        .build()
+}
+
+fn cargo(p: &Project, args: &str) -> Execs {
+    let mut cmd = p.cargo(args);
+    cmd.arg("-v")
+        .arg("-Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"]);
+    cmd
+}
+
+const RUN: &str = "[RUNNING] `[ROOT]/[..]/build_script_build`";
+const COMPILE: &str = "[RUNNING] `rustc --crate-name member --edition[..]";
+
+/// Expect that a build runs the script and compiles the library.
+fn executes(p: &Project) {
+    cargo(p, "check")
+        .with_stderr_contains(RUN)
+        .with_stderr_contains(COMPILE)
+        .run();
+}
+
+/// Expect that a build reuses the result of the script and of its library.
+fn reuses(p: &Project) {
+    cargo(p, "check")
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain(COMPILE)
+        .run();
+    cargo(p, "check")
+        .with_stderr_contains("[FRESH] member v0.1.0 ([ROOT]/[..])")
+        .run();
+}
+
+fn folders() -> Vec<std::path::PathBuf> {
+    let storage = paths::cargo_home().join("storage");
+    let version = std::fs::read_dir(storage).unwrap().next().unwrap().unwrap();
+    let Ok(folders) = std::fs::read_dir(version.path().join("out")) else {
+        return Vec::new();
+    };
+    folders.map(|entry| entry.unwrap().path()).collect()
+}
+
+const GENERATE: &str = r#"
+    let value = std::fs::read_to_string("input").unwrap();
+    std::fs::create_dir(out.join("dir")).unwrap();
+    std::fs::write(out.join("dir/value.rs"), format!("pub const VALUE: u32 = {value};")).unwrap();
+"#;
+const INCLUDE: &str = r#"include!(concat!(env!("OUT_DIR"), "/dir/value.rs"));"#;
+
+#[cargo_test]
+fn generated_source() {
+    let first = worktree("first", GENERATE, INCLUDE);
+    executes(&first);
+    cargo(&first, "check")
+        .with_stderr_contains("[FRESH] member v0.1.0 ([ROOT]/first)")
+        .run();
+    reuses(&worktree("second", GENERATE, INCLUDE));
+
+    // The files have a single place.
+    assert_eq!(folders().len(), 1);
+    assert!(
+        first
+            .glob("target/debug/build/**/value.rs")
+            .next()
+            .is_none()
+    );
+}
+
+#[cargo_test]
+fn changed_input() {
+    executes(&worktree("first", GENERATE, INCLUDE));
+    let second = worktree("second", GENERATE, INCLUDE);
+    second.change_file("input", "43");
+    executes(&second);
+    // The result of the first worktree is still available.
+    second.change_file("input", "42");
+    reuses(&second);
+    assert_eq!(folders().len(), 2);
+}
+
+#[cargo_test]
+fn same_files_from_another_script() {
+    executes(&worktree("first", GENERATE, INCLUDE));
+    let script = format!("{GENERATE} eprintln!(\"message\");");
+    executes(&worktree("second", &script, INCLUDE));
+    assert_eq!(folders().len(), 1);
+}
+
+#[cargo_test]
+fn output_with_locations() {
+    // Each worktree gets its own location, which matters to the library.
+    let script = r#"
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        println!("cargo::rerun-if-changed={dir}/input");
+        println!("cargo::rustc-env=OUTPUT={}", out.display());
+        println!("cargo::warning=in {dir}");
+    "#;
+    let library = r#"pub const OUTPUT: &str = env!("OUTPUT");"#;
+    executes(&worktree("first", script, library));
+    let second = worktree("second", script, library);
+    cargo(&second, "check")
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain(COMPILE)
+        .with_stderr_contains("[WARNING] member@0.1.0: in [ROOT]/second")
+        .run();
+}
+
+/// A script whose files contain the path of `OUT_DIR`.
+const EMBED: &str = r#"
+    let value = out.join("data");
+    std::fs::write(&value, "text").unwrap();
+    std::fs::write(out.join("lib.rs"), format!("pub static DATA: &str = include_str!({value:?});"));
+"#;
+const EMBEDDED: &str = r#"include!(concat!(env!("OUT_DIR"), "/lib.rs"));"#;
+
+#[cargo_test]
+fn files_with_the_output_directory() {
+    let first = worktree("first", EMBED, EMBEDDED);
+    executes(&first);
+    assert!(folders().is_empty());
+    // The files are created again in a place that remains.
+    let second = worktree("second", EMBED, EMBEDDED);
+    executes(&second);
+    assert_eq!(folders().len(), 1);
+    reuses(&worktree("third", EMBED, EMBEDDED));
+    // The first worktree keeps its own files.
+    cargo(&first, "check")
+        .with_stderr_contains("[FRESH] member v0.1.0 ([ROOT]/first)")
+        .run();
+}
+
+#[cargo_test]
+fn script_that_needs_the_build_directory() {
+    let script = r#"
+        std::fs::write(out.join("path"), out.to_str().unwrap()).unwrap();
+        assert!(out.components().any(|part| part.as_os_str() == "target"));
+    "#;
+    let count = |p: &Project| {
+        cargo(p, "check").with_stderr_contains(RUN).run();
+        assert!(folders().is_empty());
+    };
+    count(&worktree("first", script, ""));
+    count(&worktree("second", script, ""));
+    count(&worktree("third", script, ""));
+}
+
+#[cargo_test]
+fn environment() {
+    let script = r#"
+        if let Ok(value) = std::env::var("SCRIPT_OPTION") {
+            std::fs::write(out.join("option"), value).unwrap();
+        }
+    "#;
+    let check = |root: &str, value: Option<&str>| {
+        let mut cmd = cargo(&worktree(root, script, ""), "check");
+        cmd.env("UNRELATED_OPTION", root);
+        if let Some(value) = value {
+            cmd.env("SCRIPT_OPTION", value);
+        }
+        cmd
+    };
+    check("first", None).with_stderr_contains(RUN).run();
+    check("same", None).with_stderr_does_not_contain(RUN).run();
+    // The script never told Cargo about the variable.
+    check("new", Some("1")).with_stderr_contains(RUN).run();
+    check("same-value", Some("1"))
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    check("other-value", Some("2"))
+        .with_stderr_contains(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn missing_folder() {
+    let p = worktree("first", GENERATE, INCLUDE);
+    executes(&p);
+    let [folder] = folders().try_into().unwrap();
+    make_writable(&folder);
+    std::fs::remove_dir_all(&folder).unwrap();
+    // The storage still has the files.
+    reuses(&p);
+    assert_eq!(folders(), [folder]);
+}
+
+#[cargo_test]
+fn incomplete_folder() {
+    executes(&worktree("first", GENERATE, INCLUDE));
+    let [folder] = folders().try_into().unwrap();
+    make_writable(&folder);
+    std::fs::remove_file(folder.join("dir/value.rs")).unwrap();
+    std::fs::write(folder.join("unexpected"), "").unwrap();
+    reuses(&worktree("second", GENERATE, INCLUDE));
+    assert!(folder.join("dir/value.rs").exists());
+    assert!(!folder.join("unexpected").exists());
+}
+
+fn make_writable(folder: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    for directory in [folder.to_owned(), folder.join("dir")] {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[cargo_test]
+fn local_result() {
+    let script = format!("{GENERATE} std::fs::write(\"effect\", \"\").unwrap();");
+    executes(&worktree("first", &script, INCLUDE));
+    // The script runs again, but the library finds the same files.
+    let second = worktree("second", &script, INCLUDE);
+    cargo(&second, "check")
+        .with_stderr_contains(RUN)
+        .with_stderr_does_not_contain(COMPILE)
+        .run();
+    cargo(&second, "check")
+        .with_stderr_contains("[FRESH] member v0.1.0 ([ROOT]/second)")
+        .run();
+    assert_eq!(folders().len(), 1);
+}
+
+#[cargo_test]
+fn effect_in_the_build_directory() {
+    // The other file can depend on the location of `OUT_DIR`.
+    let script = format!("{GENERATE} std::fs::write(out.join(\"../effect\"), \"\").unwrap();");
+    executes(&worktree("first", &script, INCLUDE));
+    executes(&worktree("second", &script, INCLUDE));
+    assert!(folders().is_empty());
+}
+
+#[cargo_test]
+fn failing_script() {
+    let script = format!("{GENERATE} eprintln!(\"some reason\"); std::process::exit(3);");
+    for root in ["first", "second"] {
+        cargo(&worktree(root, &script, INCLUDE), "check")
+            .with_status(101)
+            .with_stderr_contains("[ERROR] failed to run custom build command for `member [..]`")
+            .with_stderr_contains("  process didn't exit successfully: `[..]` ([EXIT_STATUS]: 3)")
+            .with_stderr_contains("  some reason")
+            .run();
+    }
+    assert!(folders().is_empty());
+}
+
+#[cargo_test]
+fn concurrent_builds() {
+    for (case, script, library) in [("generate", GENERATE, INCLUDE), ("embed", EMBED, EMBEDDED)] {
+        let worktrees: Vec<_> = (0..4)
+            .map(|n| worktree(&format!("{case}-{n}"), script, library))
+            .collect();
+        // The second round has a result to reuse.
+        for _ in 0..2 {
+            let builds: Vec<_> = (worktrees.iter())
+                .map(|p| {
+                    p.cargo("clean").run();
+                    let mut build = cargo(p, "check").build_command();
+                    build.stdout(Stdio::piped()).stderr(Stdio::piped());
+                    build.spawn().unwrap()
+                })
+                .collect();
+            for build in builds {
+                execs().run_output(&build.wait_with_output().unwrap());
+            }
+        }
+        reuses(&worktree(&format!("{case}-last"), script, library));
+    }
+    assert_eq!(folders().len(), 2);
+}
+
+#[cargo_test]
+fn sharing_policy() {
+    let policy = "[workspace.build-cache.package.member]\nshare = false";
+    for root in ["first", "second"] {
+        let p = worktree(root, GENERATE, INCLUDE);
+        p.change_file("Cargo.toml", &format!("{MANIFEST}\n{policy}"));
+        executes(&p);
+    }
+}
+
+#[cargo_test]
+fn registry_package() {
+    Package::new("generated", "1.0.0")
+        .file("input", "42")
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                fn main() {{
+                    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                    {GENERATE}
+                }}
+                "#
+            ),
+        )
+        .file("src/lib.rs", INCLUDE)
+        .publish();
+    let worktree = |root: &str| {
+        project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                &format!("{MANIFEST}\n[dependencies]\ngenerated = '1.0'"),
+            )
+            .file("src/lib.rs", "pub use generated::VALUE;")
+            .build()
+    };
+    cargo(&worktree("first"), "check")
+        .with_stderr_contains(RUN)
+        .run();
+    cargo(&worktree("second"), "check")
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain("[RUNNING] `rustc --crate-name generated [..]")
+        .run();
+}
+
+#[cargo_test]
+fn program_and_tests_see_the_folder() {
+    let main = r#"
+        fn main() {
+            let path = std::path::Path::new(env!("OUT_DIR")).join("dir/value.rs");
+            assert!(path.exists(), "{path:?}");
+            println!("{}", std::fs::read_to_string(path).unwrap());
+        }
+    "#;
+    let documentation = r#"
+        /// ```
+        /// mod generated {
+        ///     include!(concat!(env!("OUT_DIR"), "/dir/value.rs"));
+        /// }
+        /// assert_eq!(generated::VALUE, member::VALUE);
+        /// ```
+        pub fn documented() {}
+    "#;
+    for root in ["first", "second"] {
+        let p = worktree(root, GENERATE, INCLUDE);
+        p.change_file("src/main.rs", main);
+        p.change_file("src/lib.rs", &format!("{INCLUDE}\n{documentation}"));
+        cargo(&p, "run")
+            .with_stdout_data("pub const VALUE: u32 = 42;\n")
+            .run();
+        cargo(&p, "test")
+            .with_stdout_contains("test src/lib.rs - documented (line 3) ... ok")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn garbage_collection() {
+    let first = worktree("first", GENERATE, INCLUDE);
+    executes(&first);
+    let collect = || {
+        first
+            .cargo("clean gc -Zgc --max-shared-storage-size=0")
+            .args(&["-Zbuild-cache", "-Zshared-object-storage"])
+            .masquerade_as_nightly_cargo(&["gc", "build-cache", "shared-object-storage"])
+            .run();
+    };
+    let [folder] = folders().try_into().unwrap();
+    collect();
+    // The worktree still uses the folder.
+    assert_eq!(folders(), [folder]);
+    cargo(&first, "check")
+        .with_stderr_contains("[FRESH] member v0.1.0 ([ROOT]/first)")
+        .run();
+    first.build_dir().rm_rf();
+    collect();
+    assert!(folders().is_empty());
+}

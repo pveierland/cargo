@@ -170,8 +170,7 @@ fn warning_in_a_generated_file() {
             "#,
         );
         let mut cmd = cargo(&p, "check");
-        cmd.env("CARGO_STORAGE_BUILD_CACHE_GENERATED", "member")
-            .with_stderr_contains("[..]--> [..]/out/generated.rs:1:4")
+        cmd.with_stderr_contains("[..]--> /cargo/out/[..]-member-0.1.0/generated.rs:1:4")
             .with_stderr_contains(SUMMARY);
         cmd
     };

@@ -438,8 +438,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         for unit in units_with_build_script {
             for dep in &self.bcx.unit_graph[unit] {
                 if dep.unit.mode.is_run_custom_build() {
-                    let out_dir = self.files().out_dir(&dep.unit);
                     let script_meta = self.get_run_build_script_metadata(&dep.unit);
+                    let shared_out_dir = (self.build_script_outputs.lock().unwrap())
+                        .get(script_meta)
+                        .and_then(|output| output.shared_out_dir.clone());
+                    let out_dir = shared_out_dir.unwrap_or_else(|| self.files().out_dir(&dep.unit));
                     self.compilation
                         .extra_env
                         .entry(script_meta)

@@ -74,6 +74,7 @@ fn check(p: &Project) -> Execs {
 }
 
 const SOURCE: &str = "pub const fn value()->u32 {42}";
+const RUN: &str = "[RUNNING] [..]/out/build_script_build[..]";
 const LEAF: &str = "[RUNNING] [..]rustc --crate-name leaf [..]";
 const MID: &str = "[RUNNING] [..]rustc --crate-name mid [..]";
 
@@ -236,20 +237,26 @@ fn executed_script_contributes_files_and_directives() {
         "#,
         );
         let mut cmd = check(&p);
-        cmd.env("INPUT", input)
-            .env("DIRECTIVE", directive)
-            .with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]");
+        cmd.env("INPUT", input).env("DIRECTIVE", directive);
         cmd
     };
-    run("one", "a", "x").with_stderr_contains(LEAF).run();
+    run("one", "a", "x")
+        .with_stderr_contains(RUN)
+        .with_stderr_contains(LEAF)
+        .run();
     run("two", "a", "x")
+        .with_stderr_does_not_contain(RUN)
         .with_stderr_does_not_contain(LEAF)
         .run();
     run("three", "b", "x")
+        .with_stderr_contains(RUN)
         .with_stderr_contains(LEAF)
         .with_stderr_does_not_contain(MID)
         .run();
-    run("four", "a", "y").with_stderr_contains(LEAF).run();
+    run("four", "a", "y")
+        .with_stderr_contains(RUN)
+        .with_stderr_contains(LEAF)
+        .run();
 }
 
 #[cargo_test]
@@ -645,8 +652,10 @@ fn build_script_compilation_is_separate_from_execution() {
         } else {
             cmd.with_stderr_contains(SCRIPT);
         }
-        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
-            .run();
+        if matches!(root, "producer" | "consumer" | "changed") {
+            cmd.with_stderr_contains(RUN);
+        }
+        cmd.run();
 
         let expected = input + offset;
         p.process(p.bin("app"))
@@ -700,8 +709,13 @@ fn build_script_tracks_explicit_linker() {
         } else {
             cmd.with_stderr_contains(SCRIPT);
         }
-        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
-            .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
+        // An executable with the same contents has the same effects.
+        if root == "producer" {
+            cmd.with_stderr_contains(RUN);
+        } else {
+            cmd.with_stderr_does_not_contain(RUN);
+        }
+        cmd.with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
             .run();
         p.process(p.bin("app"))
             .with_stdout_data(&format!("42 [ROOT]/{root}\n"))
@@ -884,8 +898,12 @@ fn build_script_tracks_transitive_build_dependencies() {
         } else {
             cmd.with_stderr_contains(SCRIPT);
         }
-        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
-            .run();
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(RUN);
+        } else {
+            cmd.with_stderr_contains(RUN);
+        }
+        cmd.run();
         p.process(p.bin("app"))
             .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
             .run();
@@ -1203,8 +1221,12 @@ fn shared_host_dependency_feeds_script_and_macro_in_application() {
                 .with_stderr_contains(LEAF)
                 .with_stderr_contains(MID);
         }
-        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
-            .run();
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(RUN);
+        } else {
+            cmd.with_stderr_contains(RUN);
+        }
+        cmd.run();
         p.process(p.bin("app"))
             .with_stdout_data(&format!("{} [ROOT]/{root}\n", value * 2))
             .run();
@@ -1263,8 +1285,12 @@ fn macro_tracks_script_outputs_below_helpers() {
         } else {
             cmd.with_stderr_contains(LEAF).with_stderr_contains(MID);
         }
-        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
-            .run();
+        if root == "consumer" {
+            cmd.with_stderr_does_not_contain(RUN);
+        } else {
+            cmd.with_stderr_contains(RUN);
+        }
+        cmd.run();
         p.process(p.bin("app"))
             .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
             .run();
@@ -1280,6 +1306,8 @@ fn literal_generated_input_keeps_its_original_location() {
         fn main() {
             let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
             std::fs::write(out.join("value.rs"), "42").unwrap();
+            // Another file keeps the result in this build directory.
+            std::fs::write(out.join("../effect"), "").unwrap();
         }
     "#,
     );
@@ -1317,13 +1345,8 @@ fn literal_generated_input_keeps_its_original_location() {
 }
 
 #[cargo_test]
-fn declared_generated_inputs_follow_the_receiving_worktree() {
-    for (root, value) in [
-        ("producer", 42),
-        ("consumer", 42),
-        ("changed", 17),
-        ("untrusted", 42),
-    ] {
+fn generated_inputs_follow_the_receiving_worktree() {
+    for (root, value) in [("producer", 42), ("consumer", 42), ("changed", 17)] {
         let p = fixture(
             root,
             r#"pub fn value()->u32 { include!(concat!(env!("OUT_DIR"), "/value.rs")) }"#,
@@ -1343,9 +1366,6 @@ fn declared_generated_inputs_follow_the_receiving_worktree() {
         let mut cmd = p.cargo("build -v -Zbuild-cache");
         cmd.masquerade_as_nightly_cargo(&["build-cache"])
             .env("VALUE", value.to_string());
-        if root != "untrusted" {
-            cmd.env("CARGO_STORAGE_BUILD_CACHE_GENERATED", "other,leaf");
-        }
         if root == "consumer" {
             cmd.with_stderr_does_not_contain(LEAF);
         } else {
@@ -1355,23 +1375,6 @@ fn declared_generated_inputs_follow_the_receiving_worktree() {
         p.process(p.bin("app"))
             .with_stdout_data(&format!("{value} [ROOT]/{root}\n"))
             .run();
-        if root == "consumer" {
-            let generated = p
-                .glob("target/debug/build/leaf/*/out/value.rs")
-                .next()
-                .unwrap()
-                .unwrap();
-            p.change_file(&generated, "9");
-            p.cargo("build -v -Zbuild-cache")
-                .masquerade_as_nightly_cargo(&["build-cache"])
-                .env("VALUE", "42")
-                .env("CARGO_STORAGE_BUILD_CACHE_GENERATED", "leaf")
-                .with_stderr_contains(LEAF)
-                .run();
-            p.process(p.bin("app"))
-                .with_stdout_data("9 [ROOT]/consumer\n")
-                .run();
-        }
     }
 }
 
@@ -1389,12 +1392,7 @@ fn checks_with_generated_code() {
         "--crate-name integration ",
         "--crate-name load ",
     ];
-    for (root, value) in [
-        ("producer", 42),
-        ("consumer", 42),
-        ("changed", 17),
-        ("untrusted", 42),
-    ] {
+    for (root, value) in [("producer", 42), ("consumer", 42), ("changed", 17)] {
         let p = fixture(root, SOURCE);
         p.change_file(
             "build.rs",
@@ -1417,9 +1415,6 @@ fn checks_with_generated_code() {
         }
         let mut cmd = check(&p);
         cmd.arg("--all-targets").env("VALUE", value.to_string());
-        if root != "untrusted" {
-            cmd.env("CARGO_STORAGE_BUILD_CACHE_GENERATED", "app");
-        }
         for compilation in compilations {
             let running = format!("[RUNNING] [..]rustc {compilation}[..]");
             if root == "consumer" {
@@ -1459,8 +1454,7 @@ fn generated_library_reuses_metadata_and_its_own_script_inputs() {
             r#"pub fn value()->u32 { include!(concat!(env!("OUT_DIR"), "/value.rs")) }"#,
         );
         let mut cmd = p.cargo("build -v -j4 -Zbuild-cache -Zfine-grain-locking");
-        cmd.masquerade_as_nightly_cargo(&["build-cache", "fine-grain-locking"])
-            .env("CARGO_STORAGE_BUILD_CACHE_GENERATED", "mid");
+        cmd.masquerade_as_nightly_cargo(&["build-cache", "fine-grain-locking"]);
         if root == "consumer" {
             cmd.with_stderr_does_not_contain(MID);
         } else {
@@ -1509,7 +1503,7 @@ fn generated_source_preserves_out_dir_and_invalidation() {
     build("17")
         .arg("--target-dir")
         .arg("elsewhere")
-        .with_stderr_contains(LEAF)
+        .with_stderr_does_not_contain(LEAF)
         .run();
 }
 
@@ -1592,8 +1586,12 @@ fn macro_rechecks_indirect_outputs_and_native_directives() {
         } else {
             cmd.with_stderr_contains(LEAF);
         }
-        cmd.with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
-            .run();
+        if matches!(root, "consumer" | "native_again" | "original") {
+            cmd.with_stderr_does_not_contain(RUN);
+        } else {
+            cmd.with_stderr_contains(RUN);
+        }
+        cmd.run();
         p.process(p.bin("app"))
             .with_stdout_data(&format!("42 [ROOT]/{root}\n"))
             .run();
@@ -1802,7 +1800,7 @@ fn incremental_build_script_reuses_only_the_finished_binary() {
         }
         build(&p)
             .with_stderr_does_not_contain(SCRIPT)
-            .with_stderr_contains("[RUNNING] [..]/out/build_script_build[..]")
+            .with_stderr_does_not_contain(RUN)
             .run();
         assert_eq!(
             p.glob("target/debug/incremental/build_script_build-*")

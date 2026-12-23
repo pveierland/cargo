@@ -60,11 +60,11 @@ const STANDARD_LIBRARY: [&str; 4] = [
 
 /// Variables that name the directory for temporary files. A shell can have a
 /// directory of its own. Observation covers the files in it.
-const TEMPORARY_DIRECTORY: [&str; 4] = ["TEMP", "TEMPDIR", "TMP", "TMPDIR"];
+pub(super) const TEMPORARY_DIRECTORY: [&str; 4] = ["TEMP", "TEMPDIR", "TMP", "TMPDIR"];
 
 /// Whether the value of a variable should not matter to a program, unless the
 /// program declares it.
-fn is_irrelevant(name: &str) -> bool {
+pub(super) fn is_irrelevant(name: &str) -> bool {
     [&SESSION[..], &STANDARD_LIBRARY, &TEMPORARY_DIRECTORY]
         .iter()
         .any(|names| names.contains(&name))
@@ -84,7 +84,7 @@ struct Library {
 
 impl Mentions {
     /// Return the `names` that occur in a library with the given digest.
-    fn find(
+    pub(super) fn find(
         &self,
         path: &Path,
         digest: ContentHash,

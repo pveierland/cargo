@@ -24,7 +24,9 @@ pub(super) struct Evidence {
 }
 
 struct ScriptOutput {
+    run: UnitHash,
     stdout: PathBuf,
+    /// The files are here unless they have a permanent folder.
     out: PathBuf,
 }
 
@@ -100,7 +102,14 @@ impl Dependencies {
                     hash.str_field("directive", line);
                 }
             }
-            inputs::hash_tree(&script.out, hash, digest, &mut remaining)?;
+            // The lock must not outlive this statement.
+            let shared = (self.outputs.lock().unwrap().get(script.run)?.shared_out_dir).clone();
+            inputs::hash_tree(
+                shared.as_ref().unwrap_or(&script.out),
+                hash,
+                digest,
+                &mut remaining,
+            )?;
         }
         Some(())
     }
@@ -193,6 +202,7 @@ pub(super) fn bind_dependencies(
             inputs.insert(relative.to_owned());
             if unit.mode.is_run_custom_build() {
                 let output = ScriptOutput {
+                    run: runner.get_run_build_script_metadata(unit),
                     stdout: runner.files().build_script_run_dir(unit).join("stdout"),
                     out: runner.files().out_dir(unit),
                 };

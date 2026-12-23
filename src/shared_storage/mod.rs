@@ -9,6 +9,7 @@
 
 pub(crate) mod analysis;
 pub(crate) mod build_cache;
+pub(crate) mod folders;
 pub(crate) mod health;
 mod inventory;
 pub use inventory::{StorageInventory, inventory};
@@ -35,6 +36,7 @@ use filetime::FileTime;
 use serde::de::DeserializeOwned;
 use walkdir::WalkDir;
 
+use self::folders::{FolderName, Folders};
 use self::keys::ContentHash;
 use self::layout::SharedStorageLayout;
 use crate::ops::CleanContext;
@@ -144,6 +146,14 @@ fn collect_inner(
         .max_shared_storage_age
         .map(|age| now.saturating_sub(age.as_millis()));
     let paths = garbage(&layout, cutoff, opts.max_shared_storage_size)?;
+    if !clean.dry_run {
+        let folders = Folders::new(&layout);
+        for path in &paths {
+            if path.starts_with(folders.root()) {
+                folders::unseal(path)?;
+            }
+        }
+    }
     if clean.dry_run || !health.enabled() {
         clean.remove_paths(&paths)?;
         return Ok(Collection::Finished);
@@ -232,6 +242,7 @@ fn garbage(
             .map(|(h, p)| (Record::Manifest(h), p)),
     );
     let mut live = BTreeSet::new();
+    let mut live_folders = BTreeSet::new();
     let mut retained_indexes = BTreeSet::new();
     let has_outbox = layout.root.join(".outbox").try_exists()?;
     let mut remaining = limit.unwrap_or(u64::MAX);
@@ -240,7 +251,10 @@ fn garbage(
             remove.push(root.path);
             continue;
         }
-        let closure = match root.kind {
+        let Closure {
+            records: closure,
+            folders,
+        } = match root.kind {
             RootKind::Build(hash) => build_objects(layout, hash)?,
             RootKind::Named(_) => named_objects(layout, &root.path)?,
         };
@@ -263,6 +277,7 @@ fn garbage(
                 retained_indexes.insert(key);
             }
             live.extend(closure);
+            live_folders.extend(folders);
             remaining = budget;
         } else {
             remove.push(root.path);
@@ -276,6 +291,7 @@ fn garbage(
     if has_outbox {
         tier::collect_obsolete_intents(layout, &retained_indexes, &mut remove)?;
     }
+    remove.extend(Folders::new(layout).garbage(&live_folders)?);
     Ok(remove)
 }
 
@@ -297,7 +313,14 @@ pub(crate) fn user_root(gctx: &GlobalContext) -> PathBuf {
         .join(crate::compiler::shared_storage::VERSION)
 }
 
-fn build_objects(layout: &SharedStorageLayout, hash: ContentHash) -> CargoResult<BTreeSet<Record>> {
+/// Everything that a root keeps alive.
+#[derive(Default)]
+struct Closure {
+    records: BTreeSet<Record>,
+    folders: BTreeSet<FolderName>,
+}
+
+fn build_objects(layout: &SharedStorageLayout, hash: ContentHash) -> CargoResult<Closure> {
     let mut live = BTreeSet::from([Record::Object(hash)]);
     if let Some(manifest) = read_object::<BuildManifest>(layout, hash)? {
         for hash in manifest.unit_outputs {
@@ -307,11 +330,15 @@ fn build_objects(layout: &SharedStorageLayout, hash: ContentHash) -> CargoResult
             }
         }
     }
-    Ok(live)
+    Ok(Closure {
+        records: live,
+        ..Closure::default()
+    })
 }
 
-fn named_objects(layout: &SharedStorageLayout, path: &Path) -> CargoResult<BTreeSet<Record>> {
+fn named_objects(layout: &SharedStorageLayout, path: &Path) -> CargoResult<Closure> {
     let mut live = BTreeSet::new();
+    let mut folders = BTreeSet::new();
     let index = store::decode_index(&read_limited(path, store::MAX_INDEX)?)?;
     for candidate in index.candidates {
         let hash = candidate.entry;
@@ -324,6 +351,7 @@ fn named_objects(layout: &SharedStorageLayout, path: &Path) -> CargoResult<BTree
         };
         if ContentHash::of_bytes(&bytes) == hash {
             let manifest: store::ManifestFiles = store::decode_manifest(&bytes)?;
+            folders.extend(manifest.folder);
             live.extend(
                 manifest
                     .files
@@ -332,7 +360,10 @@ fn named_objects(layout: &SharedStorageLayout, path: &Path) -> CargoResult<BTree
             );
         }
     }
-    Ok(live)
+    Ok(Closure {
+        records: live,
+        folders,
+    })
 }
 
 fn entries(dir: &Path) -> CargoResult<BTreeMap<ContentHash, PathBuf>> {

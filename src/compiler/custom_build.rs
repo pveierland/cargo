@@ -52,6 +52,7 @@ use crate::compiler::build_runner::UnitHash;
 use crate::compiler::fingerprint::{BuildWork, PreparedUnit, UnitPreparation};
 use crate::compiler::inspection::UnitRead;
 use crate::compiler::job_queue::JobState;
+use crate::shared_storage::folders::Folders;
 use crate::util::errors::CargoResult;
 use crate::util::internal;
 use crate::util::machine_message::{self, Message};
@@ -175,6 +176,9 @@ pub struct BuildOutput {
     /// message of severity `Error` will by itself cause a build error, and will
     /// cause all log messages to be displayed.
     pub log_messages: Vec<LogMessage>,
+    /// The permanent folder with the generated files, if the result is shared
+    /// between build directories. Otherwise, they are in the build directory.
+    pub shared_out_dir: Option<PathBuf>,
 }
 
 /// Map of packages to build script output.
@@ -238,6 +242,8 @@ pub struct BuildDeps {
     pub rerun_if_changed: Vec<PathBuf>,
     /// Environment variables that trigger a rebuild if they change.
     pub rerun_if_env_changed: Vec<String>,
+    /// The permanent folder that the run depends on.
+    pub shared_out_dir: Option<PathBuf>,
 }
 
 /// Represents one of the instructions from `cargo::rustc-link-arg-*` build
@@ -335,7 +341,7 @@ pub fn prepare(
 fn emit_build_output(
     state: &JobState<'_, '_>,
     output: &BuildOutput,
-    out_dir: &Path,
+    local_out_dir: &Path,
     package_id: PackageId,
 ) -> CargoResult<()> {
     let library_paths = output
@@ -350,7 +356,7 @@ fn emit_build_output(
         linked_paths: &library_paths,
         cfgs: &output.cfgs,
         env: &output.env,
-        out_dir,
+        out_dir: output.shared_out_dir.as_deref().unwrap_or(local_out_dir),
     }
     .to_json_string();
     state.stdout(msg)?;
@@ -582,6 +588,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
     use crate::shared_storage::build_cache::{
         Bypass,
         report::{Decision, Miss, PublicationStatus, timer},
+        runs::{self, Plan, Verdict},
     };
     let recipe = crate::shared_storage::build_cache::script::Recipe::prepare(build_runner, unit)
         .ok_or_else(|| {
@@ -592,9 +599,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             }
         });
     // The user vouches for a script with a recipe of its own.
-    let surroundings = recipe
+    let shared_recipe = recipe
         .is_err()
-        .then(|| crate::shared_storage::build_cache::effects::Surroundings::new(build_runner, unit))
+        .then(|| runs::Recipe::prepare(build_runner, unit))
         .flatten();
     let dependencies = build_runner.unit_deps(unit);
     let script_out_dir = build_runner.files().out_dir(unit);
@@ -721,10 +728,13 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             .measurement
             .as_ref()
             .map(|r| timer(&r.timings.request_us));
+        let shared = shared_recipe.and_then(|recipe| recipe.request(&cmd, &script_out_dir));
         let request = recipe
             .and_then(|recipe| recipe.request(&cmd).ok_or(Bypass::RequestRejected))
             .inspect_err(|&reason| {
-                if let Some(report) = &state.measurement {
+                if shared.is_none()
+                    && let Some(report) = &state.measurement
+                {
                     report.decide(Decision::Bypass(reason));
                 }
             })
@@ -733,18 +743,19 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
 
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
         let prefix = format!("[{} {}] ", id.name(), id.version());
-        let parse = |bytes: &[u8]| {
+        let parse_in = |bytes: &[u8], out_dir: &Path| {
             BuildOutput::parse(
                 bytes,
                 library_name.clone(),
                 &pkg_descr,
-                &script_out_dir,
-                &script_out_dir,
+                out_dir,
+                out_dir,
                 nightly_features_allowed,
                 &targets,
                 &msrv,
             )
         };
+        let parse = |bytes: &[u8]| parse_in(bytes, &script_out_dir);
         let finish = |parsed| -> CargoResult<()> {
             if json_messages {
                 emit_build_output(state, &parsed, script_out_dir.as_path(), id)?;
@@ -800,10 +811,115 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         if planned.is_some() {
             return Err(GeneratorChanged.into());
         }
-        let watch = surroundings
-            .map(|surroundings| surroundings.watch(&mut cmd))
-            .transpose()?;
+        // Use the permanent folder of a shared result.
+        let install =
+            |shared: &runs::Request, run: &runs::ScriptOutput| -> CargoResult<BuildOutput> {
+                let parsed = BuildOutput {
+                    shared_out_dir: Some(run.out.clone()),
+                    ..parse_in(run.stdout.as_bytes(), &run.out)?
+                };
+                let bytes = shared.install(run, &run_files.root_output, |run| {
+                    run_files.write(
+                        run.stdout.as_bytes(),
+                        run.stderr.as_bytes(),
+                        &run.out,
+                        timestamp,
+                    )
+                })?;
+                // Files of a local run would stay behind unused.
+                if let Err(error) = paths::remove_dir_all(&script_out_dir) {
+                    tracing::debug!(%error, "failed to remove unused script output");
+                }
+                paths::create_dir_all(&script_out_dir)?;
+                if let Some(report) = &state.measurement {
+                    report.restored_bytes.set(bytes);
+                }
+                Ok(parsed)
+            };
+        let show = |stdout: &str, stderr: &str| -> CargoResult<()> {
+            if extra_verbose {
+                for line in stdout.lines() {
+                    state.stdout(format!("{prefix}{line}"))?;
+                }
+                for line in stderr.lines() {
+                    state.stderr(format!("{prefix}{line}"))?;
+                }
+            }
+            Ok(())
+        };
+        let mut rerun = None;
+        if let Some(shared) = &shared {
+            let _restore = state
+                .measurement
+                .as_ref()
+                .map(|r| timer(&r.timings.restore_us));
+            let miss = match shared.plan(&cmd) {
+                Plan::Restore(run) => match install(shared, &run.output) {
+                    Ok(parsed) => {
+                        if let Some(report) = &state.measurement {
+                            report.entry.set(Some(run.entry));
+                        }
+                        shared.outcomes().hit(state.measurement.as_deref());
+                        tracing::trace!(%id, "reused the run of a build script");
+                        show(&run.output.stdout, &run.output.stderr)?;
+                        return finish(parsed);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "ignoring the shared run of a build script");
+                        Miss::StageError
+                    }
+                },
+                Plan::RunInFolder(folder) => {
+                    rerun = Some(folder);
+                    Miss::NoMatch
+                }
+                Plan::RunLocally => Miss::NoMatch,
+            };
+            shared.outcomes().miss(state.measurement.as_deref(), miss);
+        }
         state.running(&cmd);
+        // The files of the first run contained the path of `OUT_DIR`.
+        if let Some(shared) = &shared
+            && let Some(mut rerun) = rerun
+        {
+            let mut cmd = cmd.clone();
+            let watch = shared.watch_in(&rerun, &mut cmd)?;
+            let judge = |rerun: &mut runs::Rerun<'_>| -> CargoResult<Option<Verdict>> {
+                let (stats, output) = cmd.exec_with_streaming(
+                    &mut |_| Ok(()),
+                    &mut |_| Ok(()),
+                    true,
+                    capture_rusage || state.measurement.is_some(),
+                );
+                state.record_stats(stats);
+                let output = output?;
+                let parsed = parse_in(&output.stdout, rerun.path())?;
+                let measurement = state.measurement.as_deref();
+                shared.finish_in(rerun, watch, &cmd, &output, &parsed, timestamp, measurement)
+            };
+            match judge(&mut rerun) {
+                Ok(Some(Verdict::Shared(run, status))) => {
+                    if let Some(report) = &state.measurement {
+                        report.entry.set(Some(run.entry));
+                        report.publication.set(Some(status));
+                    }
+                    // Installation locks the folder again.
+                    drop(rerun);
+                    let parsed = install(shared, &run.output)?;
+                    show(&run.output.stdout, &run.output.stderr)?;
+                    return finish(parsed);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "a build script failed in its permanent folder");
+                }
+            }
+            shared.reject(rerun, state.measurement.as_deref());
+        }
+        let watch = match &shared {
+            Some(shared) => shared.watch(&mut cmd)?,
+            None => None,
+        };
         let mut log_messages_in_case_of_panic = Vec::new();
         let span = tracing::debug_span!("build_script", process = cmd.to_string());
         let command = state
@@ -897,21 +1013,57 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         // state informing what variables were discovered via our script as
         // well.
         run_files.write(&output.stdout, &output.stderr, &script_out_dir, timestamp)?;
-        let parsed_output = parse(&output.stdout)?;
+        let mut parsed_output = parse(&output.stdout)?;
 
-        if let Some(watch) = watch {
+        if let Some(shared) = &shared
+            && let Some(watch) = watch
+        {
             let _record = state
                 .measurement
                 .as_ref()
                 .map(|r| timer(&r.timings.record_us));
-            match watch.finish(&output.stdout, &output.stderr, timestamp) {
-                Ok(inputs) => tracing::trace!(%id, ?inputs, "observed build script"),
-                Err(withheld) => {
+            let measurement = state.measurement.as_deref();
+            let verdict =
+                shared.finish(watch, &cmd, &output, &parsed_output, timestamp, measurement);
+            let placed = match verdict {
+                Ok(Verdict::Shared(run, status)) => {
+                    if let Some(report) = &state.measurement {
+                        report.entry.set(Some(run.entry));
+                        report.publication.set(Some(status));
+                    }
+                    Some(run.output)
+                }
+                Ok(Verdict::Local) => {
+                    tracing::trace!(%id, "build script not shared yet");
+                    None
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "failed to share a build script");
+                    None
+                }
+                Ok(Verdict::Withheld {
+                    reason,
+                    output: placed,
+                }) => {
                     if verbosity == Verbosity::Verbose {
-                        state.stderr(format!("note: `{id}` is not shared because {withheld}"))?;
+                        let input = &reason.input;
+                        state.stderr(format!(
+                            "note: the build script of `{id}` runs in every worktree because it {input}"
+                        ))?;
                     }
                     if let Some(report) = &state.measurement {
-                        report.withhold(withheld);
+                        report.withhold(reason);
+                    }
+                    placed
+                }
+            };
+            if let Some(placed) = placed {
+                match install(shared, &placed) {
+                    Ok(parsed) => parsed_output = parsed,
+                    Err(error) => {
+                        tracing::debug!(%error, "keeping the local files of a script");
+                        let (stdout, stderr) = (&output.stdout, &output.stderr);
+                        run_files.write(stdout, stderr, &script_out_dir, timestamp)?;
                     }
                 }
             }
@@ -1375,6 +1527,7 @@ impl BuildOutput {
             rerun_if_changed,
             rerun_if_env_changed,
             log_messages,
+            shared_out_dir: None,
         })
     }
 
@@ -1486,6 +1639,7 @@ impl BuildDeps {
                 .map(|p| &p.rerun_if_env_changed)
                 .cloned()
                 .unwrap_or_default(),
+            shared_out_dir: output.and_then(|p| p.shared_out_dir.clone()),
         }
     }
 }
@@ -1654,16 +1808,23 @@ fn prev_build_output(read: UnitRead<'_, '_, '_>) -> CargoResult<BuildOutput> {
         .and_then(|bytes| paths::bytes2path(&bytes))
         .unwrap_or_else(|_| script_out_dir.clone());
 
-    BuildOutput::parse_file(
+    // A permanent folder never moves with the build directory.
+    let shared_out_dir = (Folders::of_user(build_runner.bcx.gctx).name(&prev_script_out_dir))
+        .map(|_| prev_script_out_dir.clone());
+    let output = BuildOutput::parse_file(
         &run_files.stdout,
         unit.pkg.library().map(|t| t.crate_name()),
         &unit.pkg.to_string(),
         &prev_script_out_dir,
-        &script_out_dir,
+        shared_out_dir.as_ref().unwrap_or(&script_out_dir),
         build_runner.bcx.gctx.nightly_features_allowed,
         unit.pkg.targets(),
         &unit.pkg.rust_version().cloned(),
-    )
+    )?;
+    Ok(BuildOutput {
+        shared_out_dir,
+        ..output
+    })
 }
 
 impl BuildScriptOutputs {

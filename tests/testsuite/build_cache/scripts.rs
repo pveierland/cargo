@@ -815,6 +815,7 @@ fn pruned_build_script_replays_unused_dependencies() {
 #[cfg(unix)]
 #[cargo_test]
 fn implementation_pin_keeps_registry_dependency_scripts() {
+    const HELPER_RUN: &str = "[RUNNING] [..]/registry_helper/[..]/out/build_script_build[..]";
     cargo_test_support::registry::Package::new("registry_helper", "1.0.0")
         .file("src/lib.rs", "pub fn library() {}")
         .file("build.rs", "fn main() {}")
@@ -839,10 +840,12 @@ fn implementation_pin_keeps_registry_dependency_scripts() {
             "cargo::shared_storage::build_cache::script=trace",
         )
         .env("GENERATOR_TOOL", &tool)
-        .with_stderr_contains("[RUNNING] [..]/registry_helper/[..]/out/build_script_build[..]")
         .with_stderr_does_not_contain("[..]verified generator plan[..]");
         if root == "seed" {
-            cmd.with_stderr_contains(RECORDED);
+            cmd.with_stderr_contains(RECORDED)
+                .with_stderr_contains(HELPER_RUN);
+        } else {
+            cmd.with_stderr_does_not_contain(HELPER_RUN);
         }
         cmd.run();
     }

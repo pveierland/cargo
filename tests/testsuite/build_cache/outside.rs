@@ -204,7 +204,7 @@ fn partially_trimmed_paths() {
 fn generated_code() {
     const SOURCE: &str =
         r#"pub fn value() -> u32 { include!(concat!(env!("OUT_DIR"), "/value.rs")) }"#;
-    let build = |root: &str, value: u32, granted: &str| {
+    let build = |root: &str, value: u32| {
         let p = siblings(root, SOURCE);
         p.change_file(
             "shared/build.rs",
@@ -216,19 +216,16 @@ fn generated_code() {
             "#,
         );
         let mut cmd = cargo(&p, "build");
-        cmd.env("VALUE", value.to_string())
-            .env("CARGO_STORAGE_BUILD_CACHE_GENERATED", granted);
+        cmd.env("VALUE", value.to_string());
         (p, cmd)
     };
-    build("first", 42, "shared").1.run();
-    let (p, mut cmd) = build("second", 42, "shared");
+    build("first", 42).1.run();
+    let (p, mut cmd) = build("second", 42);
     cmd.with_stderr_does_not_contain(SHARED).run();
     assert_value(&p, 42);
-    for (root, value, granted) in [("changed", 17, "shared"), ("not-granted", 42, "other")] {
-        let (p, mut cmd) = build(root, value, granted);
-        cmd.with_stderr_contains(SHARED).run();
-        assert_value(&p, value);
-    }
+    let (p, mut cmd) = build("changed", 17);
+    cmd.with_stderr_contains(SHARED).run();
+    assert_value(&p, 17);
 }
 
 /// The package can have a build directory of its own.

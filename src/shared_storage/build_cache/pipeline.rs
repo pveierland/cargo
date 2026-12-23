@@ -172,7 +172,6 @@ mod tests {
             report: None,
             host_link_id: None,
             immutable: Default::default(),
-            generated_packages: Default::default(),
             compilations: Default::default(),
             scripts: Default::default(),
             persistence: None,

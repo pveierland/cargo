@@ -191,6 +191,24 @@ pub trait CargoPathExt {
     fn assert_dir_layout(&self, expected: impl snapbox::IntoData, ignored_path_patterns: &[String]);
 }
 
+/// Cargo protects some directories against changes.
+fn make_directories_writable(path: &Path) {
+    // Entries of a directory are only visited after the directory itself.
+    for entry in walkdir::WalkDir::new(path).into_iter().flatten() {
+        if entry.file_type().is_dir() {
+            let mut permissions = t!(entry.metadata()).permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                permissions.set_mode(permissions.mode() | 0o700);
+            }
+            #[cfg(not(unix))]
+            permissions.set_readonly(false);
+            t!(fs::set_permissions(entry.path(), permissions));
+        }
+    }
+}
+
 impl CargoPathExt for Path {
     fn to_url(&self) -> url::Url {
         url::Url::from_file_path(self).ok().unwrap()
@@ -210,7 +228,12 @@ impl CargoPathExt for Path {
         // actually performing the removal, but we don't care all that much
         // for our tests.
         if meta.is_dir() {
-            if let Err(e) = fs::remove_dir_all(self) {
+            let mut removed = fs::remove_dir_all(self);
+            if matches!(&removed, Err(e) if e.kind() == ErrorKind::PermissionDenied) {
+                make_directories_writable(self);
+                removed = fs::remove_dir_all(self);
+            }
+            if let Err(e) = removed {
                 panic!("failed to remove {:?}: {:?}", self, e)
             }
         } else if let Err(e) = fs::remove_file(self) {

@@ -494,6 +494,7 @@ fn is_virtual(path: &Path) -> bool {
         "/cargo/build-dir",
         "/cargo/deps",
         "/cargo/git",
+        "/cargo/out",
         "/cargo/registry",
         "/rustc",
     ]
@@ -511,7 +512,7 @@ fn is_neutral_device(path: &Path) -> bool {
 }
 
 /// Observation is only available on platforms with this format.
-fn is_native_code(path: &Path) -> bool {
+pub(super) fn is_native_code(path: &Path) -> bool {
     use std::io::Read as _;
 
     let mut magic = [0; 4];
