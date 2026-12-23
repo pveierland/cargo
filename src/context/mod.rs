@@ -72,7 +72,7 @@ use std::io::SeekFrom;
 use std::io::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail, format_err};
 use cargo_credential::Secret;
@@ -236,6 +236,9 @@ pub struct GlobalContext {
     pub nightly_features_allowed: bool,
     /// `WorkspaceRootConfigs` that have been found
     ws_roots: Mutex<HashMap<PathBuf, WorkspaceRootConfig>>,
+    source_cache: OnceLock<Option<crate::shared_storage::source::SourceCache>>,
+    publication_waited: Mutex<Duration>,
+    shared_store: OnceLock<Option<Arc<crate::shared_storage::store::Store>>>,
     /// The global cache tracker is a database used to track disk cache usage.
     global_cache_tracker: OnceLock<Mutex<GlobalCacheTracker>>,
     /// A cache of modifications to make to [`GlobalContext::global_cache_tracker`],
@@ -349,6 +352,9 @@ impl GlobalContext {
             env_config: Default::default(),
             nightly_features_allowed: matches!(&*features::channel(), "nightly" | "dev"),
             ws_roots: Default::default(),
+            source_cache: Default::default(),
+            publication_waited: Default::default(),
+            shared_store: Default::default(),
             global_cache_tracker: Default::default(),
             deferred_global_last_use: Default::default(),
         }
@@ -813,6 +819,81 @@ impl GlobalContext {
             .unstable_advanced_env(self.cli_unstable().advanced_env))
     }
 
+    pub(crate) fn source_cache(&self) -> Option<&crate::shared_storage::source::SourceCache> {
+        if !self.cli_unstable().source_cache {
+            return None;
+        }
+        self.source_cache
+            .get_or_init(|| {
+                let store = self.shared_store()?.clone();
+                crate::shared_storage::source::SourceCache::new(self, store)
+                    .map_err(|error| {
+                        crate::display_warning_with_error(
+                            "disabling source cache",
+                            &error,
+                            &mut self.shell(),
+                        );
+                    })
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// A command may compile several packages separately before draining
+    /// source uploads. Charge only time waiting for publication, never time
+    /// spent compiling the next package.
+    pub(crate) fn with_publication_budget(
+        &self,
+        limit: Duration,
+        finish: impl FnOnce(Duration) -> CargoResult<()>,
+    ) -> CargoResult<()> {
+        let mut waited = self.publication_waited.lock().unwrap();
+        let started = Instant::now();
+        let result = finish(limit.saturating_sub(*waited));
+        *waited += started.elapsed();
+        result
+    }
+
+    /// Finish any source uploads before process replacement or exit, where
+    /// the global context may never be dropped.
+    pub fn finish_source_cache(&self) -> CargoResult<()> {
+        if let Some(cache) = self.source_cache.get() {
+            let wait = crate::shared_storage::tier::publication_wait(self)?;
+            match (cache, wait) {
+                (Some(cache), Some(limit)) => {
+                    self.with_publication_budget(limit, |remaining| cache.finish(Some(remaining)))?;
+                }
+                (Some(cache), None) => cache.finish(None)?,
+                (None, Some(_)) => bail!("source cache unavailable for publication"),
+                (None, None) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Open the store at most once across build attempts.
+    pub(crate) fn shared_store(&self) -> Option<&Arc<crate::shared_storage::store::Store>> {
+        self.shared_store
+            .get_or_init(|| {
+                if !self.cli_unstable().source_cache {
+                    return None;
+                }
+                let root = crate::shared_storage::user_root(self);
+                match crate::shared_storage::store::Store::open(&root) {
+                    Ok(store) => Some(Arc::new(store)),
+                    Err(err) => {
+                        crate::display_warning_with_error(
+                            "disabling shared cache",
+                            &err,
+                            &mut self.shell(),
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
     pub fn shared_storage_dir(&self) -> Option<PathBuf> {
         if !self.cli_unstable().shared_object_storage {
             return None;
@@ -949,6 +1030,10 @@ impl GlobalContext {
                 .ok()
                 .and_then(|n| n.offline)
                 .unwrap_or(false);
+        if self.unstable_flags.source_cache {
+            crate::shared_storage::tier::Destination::configured(self)?;
+            crate::shared_storage::tier::publication_wait(self)?;
+        }
         let cli_target_dir = target_dir.as_ref().map(|dir| Filesystem::new(dir.clone()));
         self.target_dir = cli_target_dir;
 
@@ -1852,6 +1937,26 @@ mod tests {
             disables_multiplexing_for_bad_curl(curl_v, &mut http, &gctx);
             assert_eq!(http.multiplexing, result);
         }
+    }
+
+    #[test]
+    fn publication_budget_is_shared_by_all_builds_and_source_uploads() {
+        use std::time::Duration;
+
+        let gctx = GlobalContext::new(Shell::new(), "".into(), "".into());
+        let limit = Duration::from_secs(5);
+        *gctx.publication_waited.lock().unwrap() = Duration::from_secs(2);
+        gctx.with_publication_budget(limit, |remaining| {
+            assert_eq!(remaining, Duration::from_secs(3));
+            Ok(())
+        })
+        .unwrap();
+        *gctx.publication_waited.lock().unwrap() = Duration::from_secs(6);
+        gctx.with_publication_budget(limit, |remaining| {
+            assert_eq!(remaining, Duration::ZERO);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

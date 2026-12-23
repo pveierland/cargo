@@ -792,8 +792,8 @@ Controls how often we display a notification to the terminal when a future incom
 
 ### `[storage]`
 
-The experimental [shared object storage](unstable.md#shared-object-storage)
-can use a shared destination.
+The experimental [source cache](unstable.md#source-cache) can use a shared
+destination.
 Use trusted user configuration for the destination. A project cannot
 select where Cargo sends build products or source snapshots.
 
@@ -811,7 +811,7 @@ For example, to switch between a local directory and a service using an
 environment variable, define both as [named providers](unstable.md#named-storage-providers)
 and set `CARGO_STORAGE_PROVIDER`. Unset `CARGO_STORAGE_DIR` and
 `CARGO_STORAGE_ENDPOINT` first. Selecting a provider does not enable
-shared storage by itself.
+the source cache by itself.
 
 ### `[cache]`
 
