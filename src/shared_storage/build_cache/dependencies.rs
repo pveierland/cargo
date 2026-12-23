@@ -1,7 +1,7 @@
 //! Fingerprint exactly the products visible to this invocation.
 //! Include indirect libraries that rustc can find on its dependency search path.
 
-use crate::compiler::{BuildScriptOutputs, CompileKind, UnitHash};
+use crate::compiler::{BuildScriptOutputs, UnitHash};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -194,8 +194,6 @@ impl Inputs {
             Consumption::Objects
         };
         let mut inputs = Self::empty(consumption);
-        let host = runner.bcx.target_data.info(CompileKind::Host);
-        inputs.macros = Macros::new(host.sysroot_target_libdir.clone());
         for dep in deps {
             // An rmeta doesn't name the private script files of its package,
             // except the source of a declared macro. The consumer's own script
@@ -391,8 +389,9 @@ impl Inputs {
             Consumption::Objects => "library-dependencies-v1",
         });
         if !self.macros.is_empty() {
-            // Older clients also published results they had not reviewed.
-            hash.str_field("macro-inputs", "reviewed");
+            // Older clients also published results they had not reviewed, and
+            // ignored variables whose names occur in the standard library.
+            hash.str_field("macro-inputs", "reviewed-v2");
         }
         for (path, relative) in &self.artifacts {
             hash.hash_field(

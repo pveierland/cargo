@@ -2502,7 +2502,9 @@ consumers normally on other hosts.
 
 The request contains the bytes of each macro library. It also contains the
 value of every environment variable with a name that occurs in one of these
-libraries. Pass `-v` to learn why a package is not shared. With history
+libraries. Variables that describe the terminal or the shell, `PATH`, `TMPDIR` and
+the settings of the standard library such as `RUST_BACKTRACE` are not compared.
+Pass `-v` to learn why a package is not shared. With history
 enabled, `cargo report cache` lists these packages, their macros and the
 first input that was not covered.
 

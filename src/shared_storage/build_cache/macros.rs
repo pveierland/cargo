@@ -20,18 +20,9 @@ use crate::workspace::PackageId;
 pub(super) struct Macros {
     packages: BTreeSet<PackageId>,
     libraries: BTreeSet<PathBuf>,
-    /// The library directory of the host, which macros are linked against.
-    host_libraries: PathBuf,
 }
 
 impl Macros {
-    pub(super) fn new(host_libraries: PathBuf) -> Self {
-        Self {
-            host_libraries,
-            ..Self::default()
-        }
-    }
-
     pub(super) fn names(&self) -> Vec<String> {
         self.packages
             .iter()
@@ -41,10 +32,6 @@ impl Macros {
 
     pub(super) fn libraries(&self) -> impl Iterator<Item = &Path> {
         self.libraries.iter().map(PathBuf::as_path)
-    }
-
-    pub(super) fn host_libraries(&self) -> &Path {
-        &self.host_libraries
     }
 
     pub(super) fn insert(&mut self, package: PackageId, library: PathBuf) {
