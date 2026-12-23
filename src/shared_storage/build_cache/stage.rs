@@ -114,8 +114,13 @@ impl Request {
     ) -> CargoResult<String> {
         let mut inputs = Vec::new();
         for file in &manifest.inputs {
-            let InputDigest::Blake3(digest) = &file.digest else {
-                anyhow::bail!("invalid source digest");
+            let digest = match &file.digest {
+                InputDigest::Blake3(digest) => digest,
+                // Only a macro used it, which the compiler does not report.
+                InputDigest::Immutable(_) => continue,
+                InputDigest::Absent | InputDigest::DirTree(_) => {
+                    anyhow::bail!("invalid source digest")
+                }
             };
             let input = match &file.path {
                 RootedPath::Pkg(bytes) => {

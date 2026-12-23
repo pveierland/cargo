@@ -84,6 +84,26 @@ pub(crate) fn generated_packages(gctx: &GlobalContext) -> CargoResult<GeneratedP
     Ok(packages)
 }
 
+/// Directories whose entries never change. A wrong claim makes Cargo reuse
+/// stale results, so a project cannot make it for the user.
+pub(crate) fn immutable_roots(gctx: &GlobalContext) -> CargoResult<Vec<PathBuf>> {
+    let roots = gctx.get::<Option<Vec<Value<String>>>>(["storage", "immutable-roots"])?;
+    (roots.unwrap_or_default().into_iter())
+        .map(|root| {
+            ensure!(
+                trusted(gctx, &root.definition),
+                "storage.immutable-roots must be configured by the user"
+            );
+            let root = PathBuf::from(root.val);
+            ensure!(
+                root.is_absolute(),
+                "storage.immutable-roots needs absolute paths"
+            );
+            Ok(root)
+        })
+        .collect()
+}
+
 fn identity(gctx: &GlobalContext, key: &str) -> CargoResult<Option<String>> {
     let id = setting(gctx, &["storage", key])?;
     ensure!(

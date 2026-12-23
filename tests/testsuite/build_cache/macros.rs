@@ -9,19 +9,19 @@ use cargo_test_support::{Execs, Project, paths, project};
 
 use crate::prelude::*;
 
-const CONSUMER: &str = "[RUNNING] [..]rustc --crate-name consumer [..]";
+pub(super) const CONSUMER: &str = "[RUNNING] [..]rustc --crate-name consumer [..]";
 const SCRIPT: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
 
 /// How the second worktree obtains the package that expands the macro.
 #[derive(Clone, Copy)]
-enum Reuse {
+pub(super) enum Reuse {
     Shared,
     Local,
 }
 
 /// Create a workspace where `probe::value!()` expands to the `u32` computed
 /// by `body`. The package `consumer` expands it, and `app` prints it.
-fn worktree(root: &str, body: &str) -> Project {
+pub(super) fn worktree(root: &str, body: &str) -> Project {
     project()
         .at(root)
         .file(
@@ -84,7 +84,7 @@ fn worktree(root: &str, body: &str) -> Project {
         .build()
 }
 
-fn cargo(p: &Project, command: &str) -> Execs {
+pub(super) fn cargo(p: &Project, command: &str) -> Execs {
     let mut cmd = p.cargo(&format!("{command} -v -Zbuild-cache"));
     cmd.masquerade_as_nightly_cargo(&["build-cache"])
         .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
@@ -98,7 +98,7 @@ fn expect(cmd: &mut Execs, unit: &str, reuse: Reuse) {
     };
 }
 
-fn assert_value(p: &Project, value: u32) {
+pub(super) fn assert_value(p: &Project, value: u32) {
     p.process(p.bin("app"))
         .with_stdout_data(&format!("{value}\n"))
         .run();
@@ -106,7 +106,7 @@ fn assert_value(p: &Project, value: u32) {
 
 /// Build in one worktree and then in another. `input` prepares each of them.
 /// Return the second for further checks.
-fn build_twice(body: &str, input: impl Fn(&Project, &str), reuse: Reuse) -> Project {
+pub(super) fn build_twice(body: &str, input: impl Fn(&Project, &str), reuse: Reuse) -> Project {
     let producer = worktree("producer", body);
     input(&producer, "42");
     cargo(&producer, "build")

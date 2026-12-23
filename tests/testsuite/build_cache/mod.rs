@@ -5,6 +5,8 @@ mod crate_types;
 mod directory;
 mod external;
 #[cfg(unix)]
+mod immutable;
+#[cfg(unix)]
 mod ipc;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 mod macros;

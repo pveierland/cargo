@@ -8,6 +8,7 @@ mod environment;
 mod external;
 #[cfg(target_os = "linux")]
 mod file_identity;
+mod immutable;
 pub(crate) mod lease;
 pub(crate) mod macros;
 #[cfg(target_os = "linux")]
@@ -91,6 +92,7 @@ impl Admission<'_> {
 pub(crate) struct UnitCache {
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
+    immutable: immutable::ImmutableRoots,
     generated_packages: super::tier::GeneratedPackages,
     compilations: Outcomes,
     scripts: Outcomes,
@@ -134,6 +136,7 @@ impl UnitCache {
         Ok(Some(Self {
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
+            immutable: immutable::ImmutableRoots::configured(gctx)?,
             generated_packages: super::tier::generated_packages(gctx)?,
             compilations: Outcomes::default(),
             scripts: Outcomes::default(),
@@ -791,7 +794,12 @@ impl Recipe {
                 if *producer == package {
                     return Err(Bypass::NativeLinks);
                 }
-                (self.dependencies.native).insert(path, self.product, &self.build)?;
+                (self.dependencies.native).insert(
+                    path,
+                    self.product,
+                    &self.build,
+                    &self.cache.immutable,
+                )?;
             }
         }
         Ok(())
@@ -1679,8 +1687,8 @@ impl Request {
             return Ok(Capture::Rejected(PublicationStatus::MissingInputs));
         }
         let projection = projection.map(dependencies::Projection::directory);
-        let dependency_files = match self.review(observation, projection, &external) {
-            Ok(files) => files,
+        let reviewed = match self.review(observation, projection, &external) {
+            Ok(inputs) => inputs,
             Err(withheld) => return Ok(Capture::Withheld(withheld)),
         };
         // Observe readiness *before* the final snapshot. A producer may
@@ -1692,7 +1700,13 @@ impl Request {
         if !self.unchanged() {
             return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
         }
-        for path in external.into_iter().chain(dependency_files) {
+        for macros::Immutable { path, target } in reviewed.immutable {
+            inputs.push(CandidateFile {
+                path,
+                digest: InputDigest::Immutable(target),
+            });
+        }
+        for path in external.into_iter().chain(reviewed.files) {
             let Some(location) = recipe.recorded_path(&path) else {
                 return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
             };
