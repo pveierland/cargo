@@ -103,6 +103,7 @@ Each new feature described below should explain how to use it.
     * [hint-msrv](#hint-msrv) --- Allows Cargo to set `-Zhint-msrv`
     * [shared-object-storage](#shared-object-storage) --- Deduplicates build artifacts between workspaces
     * [build-cache](#build-cache) --- Reuses compiled libraries across build directories.
+    * [build-cache-script](#trusting-a-deterministic-build-script) --- Allows reuse of a trusted workspace build script's outputs.
     * [source-cache](#source-cache) --- Shares registry archives, offline index data and pinned Git sources.
 * Configuration
     * [config-root](#config-root) --- Stops the search for config files at a chosen directory.
@@ -2362,7 +2363,8 @@ Builds with the same inputs can produce different files, for example if a
 procedural macro iterates over a hash table. If two such results meet, Cargo
 shares neither of them and records both in the index, so that a repeated
 upload cannot restore one. Another result for the same inputs can be shared
-later. Compiler messages can differ without a conflict.
+later. Compiler messages, and build script output that Cargo does not act on,
+can differ without a conflict.
 
 For per-worker counters, set `CARGO_LOG=cargo::storage_summary=debug`.
 Read the JSON object following `storage-summary-v1 ` on stderr. Ignore
@@ -2395,7 +2397,7 @@ The first reads favor ready units with more transitive consumers,
 then code generation and linking. Newly runnable units can move ahead
 of speculative work. Each request is independent.
 A prefetch only makes a candidate available for checking.
-The `build cache summary` reports compiler hits after installation
+The `build cache summary` reports compiler and script hits after installation
 and misses when an eligible request falls back to execution. Locally fresh
 units and unsupported commands count as neither. A hit saves one command,
 even if a later step in the build fails.
@@ -2426,9 +2428,9 @@ include private information.
   the furthest match, from `empty-index` through `request-mismatch`,
   `environment-mismatch` and `manifest-unavailable`. A request includes
   compiler, arguments, dependencies and source snapshots. Other reasons
-  include `changed-inputs`, `stage-error` and `pipelined` when dependencies
-  are still producing objects.
-* `installed` replaces one compiler command.
+  include `changed-inputs`, `stage-error`, `no-match` for scripts and
+  `pipelined` when dependencies are still producing objects.
+* `installed` replaces one compiler or build script command.
 * `undecided` includes other jobs and failures before a decision.
 
 `success` describes the job result. A later failure can follow an installation.
@@ -2437,7 +2439,7 @@ include private information.
 final command preparation and any synchronous lookup and installation.
 It is zero for undecided jobs. Within `timings`, `request_us` covers final
 request verification, `restore_us` covers lookup through staging and
-installation, `command_us` covers compiler execution, and
+installation, `command_us` covers compiler or script execution, and
 `record_us` covers capturing a result. Skipped phases report zero.
 Background transfers overlap jobs. Use the separate storage summary for
 worker totals because several units can share a transfer.
@@ -2455,7 +2457,7 @@ when that denominator is positive. Group misses and bypasses by package
 and sort by total job time to identify expensive work across a large graph.
 Retries can dispatch a unit again. Parallel jobs overlap, so use a separate
 wall clock for build duration and compare repeated runs to measure savings.
-For example, group compiler time by package and target kind:
+For example, group compiler and script time by package and target kind:
 
 ```console
 $ sed -n 's/^.*build-cache-unit-v1 //p' producer.log | jq -s 'group_by(.identity.package,.identity.kind) | map({package: .[0].identity.package, kind: .[0].identity.kind, command_us: map(.timings.command_us) | add}) | sort_by(.command_us) | reverse'
@@ -2464,10 +2466,47 @@ $ sed -n 's/^.*build-cache-unit-v1 //p' producer.log | jq -s 'group_by(.identity
 For packages that cost less to compile than to verify and transfer, set
 `storage.build-cache-exclude` to a list of exact package names. For example,
 `cargo build -Zbuild-cache --config 'storage.build-cache-exclude=["tiny"]'`
-skips compilation caching for every version of `tiny`. Cargo still checks
+skips compilation caching and script replay for every version of `tiny`.
+This also takes precedence over explicit script trust. Cargo still checks
 local freshness and can reuse other packages. Removing the setting makes
 existing entries eligible again. Compare clean builds with the same inputs
 and a primed cache before choosing exclusions.
+
+### Trusting a deterministic build script
+
+`-Zbuild-cache-script=NAME` with `-Zbuild-cache` authorizes Cargo to reuse
+the output of **one trusted workspace member** named `NAME`. The option
+is command-line only. On a match, Cargo restores private writable files
+and replays the script directives and diagnostics. Cargo checks the script executable's contents even when its compilation
+is itself a cache hit. A missing or corrupt cache
+entry, or an existing output tree, causes Cargo to run the script.
+
+This option is an assertion by the user. Cargo cannot sandbox a script or
+infer determinism from its rerun directives. Only use it for a script that:
+
+* Is a pure function of file names and contents inside its package, Cargo's
+  target, feature and profile settings, and declared environment values.
+  It must declare all file and inherited environment reads with
+  `rerun-if-changed` and `rerun-if-env-changed`.
+* Uses `OUT_DIR` and manifest paths only to locate files. It must ignore
+  prior outputs, file metadata, jobserver state, dynamic library paths and
+  other machine-specific settings. It must never depend on the clock,
+  randomness, subprocesses, external tools or the network.
+* Writes only regular UTF-8 files and directories inside `OUT_DIR`, with
+  no other side effects. Its output streams and generated data must be
+  portable and safe to share with all readers of the cache.
+
+Cargo limits this experiment to packages below the workspace root, without
+build dependencies or `links`. It requires an empty output directory and
+at least one relative file watch. Only rerun directives, `rustc-cfg`,
+`rustc-check-cfg`, `rustc-env` and warnings are supported. Cargo checks
+the executable, tools, package contents and directory membership, along
+with the command environment and declared environment values. It leaves
+overrides in effect and ignores scripts outside this subset.
+
+Pass `-Zbuild-cache-script` before a Cargo alias or invoke the built-in
+command directly. A workspace can define aliases, so Cargo rejects this
+option when it appears in the expanded command.
 
 ### Choosing a trust boundary
 
