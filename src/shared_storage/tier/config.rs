@@ -52,38 +52,6 @@ pub(crate) fn host_link_id(gctx: &GlobalContext) -> CargoResult<Option<String>> 
     identity(gctx, "build-cache-host-link-id")
 }
 
-/// Names of path packages are intentionally separate from audited registry
-/// trees. A registry package with the same name must never inherit the grant.
-#[derive(Default)]
-pub(crate) struct GeneratedPackages {
-    pub(crate) local: std::collections::BTreeSet<String>,
-    pub(crate) registry: std::collections::BTreeSet<(String, super::ContentHash)>,
-}
-
-pub(crate) fn generated_packages(gctx: &GlobalContext) -> CargoResult<GeneratedPackages> {
-    let mut packages = GeneratedPackages::default();
-    if let Some(names) = setting(gctx, &["storage", "build-cache-generated"])? {
-        for grant in names.split(',').map(str::trim) {
-            let (name, pin) = grant
-                .split_once('@')
-                .map_or((grant, None), |(name, pin)| (name, Some(pin)));
-            ensure!(
-                !name.is_empty(),
-                "storage.build-cache-generated requires package names"
-            );
-            if let Some(pin) = pin {
-                cargo_util_schemas::manifest::PackageName::new(name)?;
-                packages
-                    .registry
-                    .insert((name.to_owned(), super::ContentHash::from_hex(pin)?));
-            } else {
-                packages.local.insert(name.to_owned());
-            }
-        }
-    }
-    Ok(packages)
-}
-
 /// The store of Nix, which never changes an entry after creating it.
 const NIX_STORE: &str = "/nix/store";
 

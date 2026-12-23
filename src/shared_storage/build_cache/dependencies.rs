@@ -127,6 +127,12 @@ struct Generated {
 }
 
 impl Generated {
+    /// The permanent folder of the files, which never change there.
+    fn shared_folder(&self) -> Option<PathBuf> {
+        let outputs = self.outputs.lock().unwrap();
+        outputs.get(self.unit)?.shared_out_dir.clone()
+    }
+
     /// Hash the effects of the script on the compiler. Metadata, warnings and
     /// watched files matter to Cargo and to other scripts.
     fn directives(&self, native: &native::Directories) -> Option<ContentHash> {
@@ -403,6 +409,10 @@ impl Inputs {
             // Frame each output tree, including empty ones, by producer.
             hash.field("out-dir", relative.as_os_str().as_encoded_bytes());
             hash.hash_field("directives", b"", generated.directives(&self.native)?);
+            if let Some(folder) = generated.shared_folder() {
+                hash.field("shared-out-dir", folder.as_os_str().as_encoded_bytes());
+                continue;
+            }
             for (path, digest) in snapshot(&generated.out_dir, |_| true)? {
                 hash.hash_field("generated", path.as_os_str().as_encoded_bytes(), digest);
                 files.insert(relative.join(path), digest);

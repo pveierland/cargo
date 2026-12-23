@@ -12,6 +12,7 @@ use crate::compiler::LibraryPath;
 
 use super::immutable::ImmutableRoots;
 use super::{Bypass, KeyHasher, Product, snapshot};
+use crate::shared_storage::folders::Folders;
 
 #[derive(Default)]
 pub(super) struct Directories {
@@ -40,6 +41,7 @@ impl Directories {
         product: Product,
         build: &Path,
         immutable: &ImmutableRoots,
+        folders: &Folders,
     ) -> Result<(), Bypass> {
         // Any other kind of directory can also contain Rust libraries.
         let path = path
@@ -52,7 +54,8 @@ impl Directories {
         let identity = relative.unwrap_or(path).to_owned();
         let directory = match product {
             Product::Metadata => Directory {
-                identity,
+                // The name of a permanent folder depends on its contents.
+                identity: folders.without_digest(path).unwrap_or(identity),
                 coverage: Coverage::Location,
             },
             _ if relative.is_some() => Directory {

@@ -88,7 +88,7 @@ fn scan(root: &Path, detail: Detail) -> CargoResult<StorageInventory> {
         .map(|hash| build_objects(&layout, hash))
         .chain(named.values().map(|path| named_objects(&layout, path)));
     for closure in roots {
-        for record in closure? {
+        for record in closure?.records {
             let size = sizes.get(&record);
             if let Some(bytes) = size {
                 result.referenced_content_bytes =

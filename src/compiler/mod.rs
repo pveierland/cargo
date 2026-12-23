@@ -615,6 +615,7 @@ fn rustc(
         .to_path_buf();
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
+    let script_variables = script_variables(build_runner, unit);
     let is_local = unit.is_local();
     let sbom_files = build_runner.sbom_output_files(unit)?;
     let sbom = if !sbom_files.is_empty() {
@@ -693,7 +694,12 @@ fn rustc(
             if let Some(ref root_output) = root_output {
                 add_plugin_deps(&mut rustc, &script_outputs, &build_scripts, root_output)?;
             }
-            add_custom_flags(&mut rustc, &script_outputs, script_metadatas)?;
+            add_custom_flags(
+                &mut rustc,
+                &script_outputs,
+                script_metadatas,
+                &script_variables,
+            )?;
         }
 
         // Path maps are local to this invocation. Generate them even when
@@ -1170,6 +1176,12 @@ fn add_plugin_deps(
             output.library_paths.iter().map(AsRef::as_ref),
             root_output,
         ));
+        if let Some(out_dir) = &output.shared_out_dir {
+            search_path.append(&mut filter_dynamic_search_path(
+                output.library_paths.iter().map(AsRef::as_ref),
+                out_dir,
+            ));
+        }
     }
     let search_path = paths::join_paths(&search_path, var)?;
     rustc.env(var, &search_path);
@@ -1482,6 +1494,7 @@ fn rustdoc(
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
 
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
+    let script_variables = script_variables(build_runner, unit);
     let scrape_outputs = if should_include_scrape_units(build_runner.bcx, unit) {
         Some(
             build_runner
@@ -1522,6 +1535,7 @@ fn rustdoc(
             &mut rustdoc,
             &build_script_outputs.lock().unwrap(),
             script_metadatas,
+            &script_variables,
         )?;
 
         // Add the output of scraped examples to the rustdoc command.
@@ -2092,6 +2106,55 @@ fn lto_args(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Vec<OsString> {
     result
 }
 
+/// A variable that tells a compilation where the files of a build script are.
+struct ScriptDirectory<'a> {
+    variable: String,
+    script: &'a Unit,
+}
+
+fn script_directories<'a>(
+    build_runner: &'a BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> Vec<ScriptDirectory<'a>> {
+    let mut scripts = (build_runner.unit_deps(unit).iter())
+        .map(|dep| &dep.unit)
+        .filter(|dep| dep.mode.is_run_custom_build())
+        .peekable();
+    let mut directories = Vec::new();
+    if let Some(script) = scripts.peek() {
+        directories.push(ScriptDirectory {
+            variable: "OUT_DIR".to_owned(),
+            script,
+        });
+    }
+    let is_multiple_build_scripts_enabled = unit
+        .pkg
+        .manifest()
+        .unstable_features()
+        .require(Feature::multiple_build_scripts())
+        .is_ok();
+    if is_multiple_build_scripts_enabled {
+        directories.extend(scripts.map(|script| {
+            let prefix = script.target.name().trim_prefix("build-script-");
+            ScriptDirectory {
+                variable: format!("{prefix}_OUT_DIR"),
+                script,
+            }
+        }));
+    }
+    directories
+}
+
+/// The variables of [`script_directories`], for use after the scripts ran.
+fn script_variables(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Vec<(String, UnitHash)> {
+    (script_directories(build_runner, unit).into_iter())
+        .map(|directory| {
+            let script = build_runner.get_run_build_script_metadata(directory.script);
+            (directory.variable, script)
+        })
+        .collect()
+}
+
 /// Adds dependency-relevant rustc flags and environment variables
 /// to the command to execute, such as [`-L`] and [`--extern`].
 ///
@@ -2110,32 +2173,10 @@ fn build_deps_args(
 
     let mut unstable_opts = false;
 
-    // Add `OUT_DIR` environment variables for build scripts
-    let first_custom_build_dep = deps.iter().find(|dep| dep.unit.mode.is_run_custom_build());
-    if let Some(dep) = first_custom_build_dep {
-        let out_dir = build_runner.files().out_dir(&dep.unit);
-        cmd.env("OUT_DIR", &out_dir);
+    for ScriptDirectory { variable, script } in script_directories(build_runner, unit) {
+        cmd.env(&variable, build_runner.files().out_dir(script));
     }
 
-    // Adding output directory for each build script
-    let is_multiple_build_scripts_enabled = unit
-        .pkg
-        .manifest()
-        .unstable_features()
-        .require(Feature::multiple_build_scripts())
-        .is_ok();
-
-    if is_multiple_build_scripts_enabled {
-        for dep in deps {
-            if dep.unit.mode.is_run_custom_build() {
-                let out_dir = build_runner.files().out_dir(&dep.unit);
-                let target_name = dep.unit.target.name();
-                let out_dir_prefix = target_name.trim_prefix("build-script-");
-                let out_dir_name = format!("{out_dir_prefix}_OUT_DIR");
-                cmd.env(&out_dir_name, &out_dir);
-            }
-        }
-    }
     for arg in extern_args(build_runner, unit, &mut unstable_opts)? {
         cmd.arg(arg);
     }
@@ -2160,7 +2201,16 @@ fn add_custom_flags(
     cmd: &mut ProcessBuilder,
     build_script_outputs: &BuildScriptOutputs,
     metadata_vec: Option<Vec<UnitHash>>,
+    script_variables: &[(String, UnitHash)],
 ) -> CargoResult<()> {
+    // Only a finished script has a permanent folder.
+    for (variable, script) in script_variables {
+        if let Some(output) = build_script_outputs.get(*script)
+            && let Some(out_dir) = &output.shared_out_dir
+        {
+            cmd.env(variable, out_dir);
+        }
+    }
     if let Some(metadata_vec) = metadata_vec {
         for metadata in metadata_vec {
             if let Some(output) = build_script_outputs.get(metadata) {

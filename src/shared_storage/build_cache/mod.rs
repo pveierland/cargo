@@ -5,7 +5,7 @@
 mod components;
 mod dependencies;
 mod diagnostics;
-pub(crate) mod effects;
+mod effects;
 mod environment;
 mod external;
 #[cfg(target_os = "linux")]
@@ -19,7 +19,9 @@ mod native;
 mod options;
 mod pipeline;
 mod prefetch;
+mod relocation;
 pub(crate) mod report;
+pub(crate) mod runs;
 pub(crate) mod script;
 mod sharing;
 mod stage;
@@ -88,7 +90,6 @@ pub(crate) struct UnitCache {
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
     immutable: immutable::ImmutableRoots,
-    generated_packages: super::tier::GeneratedPackages,
     compilations: Outcomes,
     scripts: Outcomes,
     persistence: Option<Persistence>,
@@ -131,8 +132,7 @@ impl UnitCache {
         Ok(Some(Self {
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
-            immutable: immutable::ImmutableRoots::configured(gctx)?,
-            generated_packages: super::tier::generated_packages(gctx)?,
+            immutable: immutable::ImmutableRoots::configured(gctx, &store.folders())?,
             compilations: Outcomes::default(),
             scripts: Outcomes::default(),
             lookups: OnceLock::new(),
@@ -171,42 +171,6 @@ impl UnitCache {
             })?;
         }
         Ok(())
-    }
-
-    fn generated_root(
-        &self,
-        runner: &BuildRunner<'_, '_>,
-        unit: &Unit,
-        product: Product,
-    ) -> Option<GeneratedRoot> {
-        if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
-            return None;
-        }
-        let mut scripts = runner
-            .unit_deps(unit)
-            .iter()
-            .map(|edge| &edge.unit)
-            .filter(|dep| dep.mode.is_run_custom_build() && dep.pkg == unit.pkg);
-        let path = runner.files().out_dir(scripts.next()?);
-        if scripts.next().is_some() {
-            return None;
-        }
-        let name = unit.pkg.name().to_string();
-        if unit.pkg.package_id().source_id().is_registry() {
-            Some(GeneratedRoot::Registry {
-                path,
-                name,
-                checksum: unit.pkg.summary().checksum()?.to_owned(),
-            })
-        } else if unit.pkg.package_id().source_id().is_path()
-            // A host tool can also use the path when it runs.
-            && !product.is_host_tool()
-            && self.generated_packages.local.contains(&name)
-        {
-            Some(GeneratedRoot::Local(path))
-        } else {
-            None
-        }
     }
 
     pub(crate) fn completed(&self, index: UnitIndex) {
@@ -295,6 +259,8 @@ impl UnitCache {
                     }
                     lookup.key
                 } else if let Some(recipe) = script::Recipe::prepare(runner, unit) {
+                    recipe.lookup_key()
+                } else if let Some(recipe) = runs::Recipe::prepare(runner, unit) {
                     recipe.lookup_key()
                 } else {
                     continue;
@@ -643,15 +609,6 @@ impl Product {
     }
 }
 
-enum GeneratedRoot {
-    Local(PathBuf),
-    Registry {
-        path: PathBuf,
-        name: String,
-        checksum: String,
-    },
-}
-
 pub(crate) struct Recipe {
     unit: UnitIndex,
     excluded: Vec<PathBuf>,
@@ -666,8 +623,6 @@ pub(crate) struct Recipe {
     /// The workspace, or the package itself if it is outside.
     cwd: PathBuf,
     dependencies: dependencies::Inputs,
-    /// The package's own script output, if the user permits relocation.
-    generated_root: Option<GeneratedRoot>,
     /// Rustc's private incremental state never enters the cached outputs.
     incremental: Option<PathBuf>,
     source: PathBuf,
@@ -757,11 +712,9 @@ impl Recipe {
         } else {
             None
         };
-        let generated_root = cache.generated_root(runner, unit, product);
         Some(Self {
             unit: runner.bcx.unit_to_index[unit],
             checkout,
-            generated_root,
             incremental: unit
                 .profile
                 .incremental
@@ -806,6 +759,7 @@ impl Recipe {
                     self.product,
                     &self.build,
                     &self.cache.immutable,
+                    &self.cache.store.folders(),
                 )?;
             }
         }
@@ -1020,6 +974,8 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                 aliases.insert(to);
             } else if from == recipe.build {
                 hash.str_field("mapped-build", to);
+            } else if from == recipe.cache.store.folders().root() {
+                hash.str_field("mapped-out", to);
             } else {
                 hash.str_field("arg", value);
             }
@@ -1429,20 +1385,6 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
         .map(|v| ContentHash::of_bytes(v.as_encoded_bytes()))
 }
 
-struct Conditions {
-    digest: ContentHash,
-    out_dir: Option<ContentHash>,
-}
-
-impl Conditions {
-    fn env_digest(&self, cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
-        if name == "OUT_DIR" && self.out_dir.is_some() {
-            return self.out_dir;
-        }
-        env_digest(cmd, name)
-    }
-}
-
 impl Request {
     pub(crate) fn outcomes(&self) -> Admission<'_> {
         Admission {
@@ -1458,73 +1400,18 @@ impl Request {
         self.recipe.dependencies.project(cmd, &self.recipe.build)
     }
 
-    fn relocation_root(&self) -> Option<&Path> {
-        match self.recipe.generated_root.as_ref()? {
-            GeneratedRoot::Local(path) => Some(path),
-            GeneratedRoot::Registry {
-                path,
-                name,
-                checksum,
-            } => {
-                // Bind both the immutable release and the actual unpacked
-                // tree. A locally edited registry source loses its grant.
-                let mut hash = KeyHasher::new("cargo-generated-package-v1");
-                hash.str_field("checksum", checksum);
-                for (relative, digest) in &self.sources.files {
-                    hash.hash_field("source", relative.as_os_str().as_encoded_bytes(), *digest);
-                }
-                let pin = hash.finish_hash();
-                tracing::trace!(pin = %format_args!("{name}@{pin}"), "generated source pin");
-                self.recipe
-                    .cache
-                    .generated_packages
-                    .registry
-                    .contains(&(name.clone(), pin))
-                    .then_some(path)
-            }
-        }
-    }
-
-    // Dep-info cannot distinguish literal paths from paths derived from
-    // OUT_DIR. An explicit contract is required even with full trimming.
-    fn conditions(&self, cmd: &ProcessBuilder, inputs: &[CandidateFile]) -> Conditions {
-        let mut generated = inputs
-            .iter()
-            .filter_map(|input| match &input.path {
-                RootedPath::Build(path) => Some(path),
-                _ => None,
-            })
-            .peekable();
+    /// Bind the request to the build directory if the compiler read a file of
+    /// it. Dep-info cannot distinguish a literal path from one that the source
+    /// derives from `OUT_DIR`.
+    fn request_digest(&self, inputs: &[CandidateFile]) -> ContentHash {
         let digest = (self.recipe.hash_locations(self.digest, inputs)).unwrap_or(self.digest);
-        if generated.peek().is_none() {
-            return Conditions {
-                digest,
-                out_dir: None,
-            };
+        if !(inputs.iter()).any(|input| matches!(input.path, RootedPath::Build(_))) {
+            return digest;
         }
         let mut hash = KeyHasher::new("rustc-generated-inputs-v1");
         hash.hash_field("request", b"", digest);
-        // Only the package's own generated reads may be relocated. The
-        // snapshot and dep-info checks still require each file by content.
-        let out_dir = self
-            .relocation_root()
-            .filter(|root| cmd.get_env("OUT_DIR").as_deref() == Some(root.as_os_str()))
-            .and_then(|root| root.strip_prefix(&self.recipe.build).ok())
-            .filter(|root| {
-                generated.all(|bytes| {
-                    paths::bytes2path(bytes)
-                        .is_ok_and(|path| path.strip_prefix(root).is_ok_and(within_root))
-                })
-            });
-        if let Some(root) = out_dir {
-            hash.field("generated-root", root.as_os_str().as_encoded_bytes());
-        } else {
-            hash.field("build", self.recipe.build.as_os_str().as_encoded_bytes());
-        }
-        Conditions {
-            digest: hash.finish_hash(),
-            out_dir: out_dir.map(|root| ContentHash::of_bytes(root.as_os_str().as_encoded_bytes())),
-        }
+        hash.field("build", self.recipe.build.as_os_str().as_encoded_bytes());
+        hash.finish_hash()
     }
 
     fn unchanged(&self) -> bool {
@@ -1545,8 +1432,7 @@ impl Request {
         let mut compare = None;
         let store = &self.recipe.cache.store;
         for candidate in store.read_index(self.recipe.key).candidates {
-            let conditions = self.conditions(cmd, &candidate.files);
-            let digest = conditions.digest;
+            let digest = self.request_digest(&candidate.files);
             if candidate.request != Some(digest) {
                 if matches!(reason, Miss::EmptyIndex) {
                     reason = Miss::RequestMismatch;
@@ -1555,8 +1441,7 @@ impl Request {
                 continue;
             }
             if candidate.env.iter().any(|env| {
-                !valid_env_name(&env.name)
-                    || env.value_hash != conditions.env_digest(cmd, &env.name)
+                !valid_env_name(&env.name) || env.value_hash != env_digest(cmd, &env.name)
             }) {
                 if !matches!(reason, Miss::ManifestUnavailable) {
                     reason = Miss::EnvironmentMismatch;
@@ -1683,7 +1568,7 @@ impl Request {
             });
         }
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
-        let conditions = self.conditions(cmd, &inputs);
+        let request = self.request_digest(&inputs);
         let mut env = Vec::new();
         for (name, value) in dep.env {
             if !valid_env_name(&name)
@@ -1692,7 +1577,7 @@ impl Request {
                 return Ok(Capture::Rejected(PublicationStatus::EnvironmentMismatch));
             }
             env.push(CandidateEnv {
-                value_hash: conditions.env_digest(cmd, &name),
+                value_hash: env_digest(cmd, &name),
                 name,
             });
         }
@@ -1713,7 +1598,7 @@ impl Request {
         let manifest = Manifest {
             diagnostics,
             files,
-            request: conditions.digest,
+            request,
             inputs,
             env,
         };

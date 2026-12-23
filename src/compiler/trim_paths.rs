@@ -17,6 +17,7 @@ use tracing::debug;
 
 use super::BuildRunner;
 use super::Unit;
+use crate::shared_storage::folders::Folders;
 use crate::util::errors::CargoResult;
 use crate::util::hex;
 use crate::util::path_args;
@@ -97,6 +98,7 @@ pub(crate) fn trim_paths_args(
 /// | Path dep†    | `<pkg-root>`                                     | `/cargo/deps/<name>-<version>`     |
 /// | Vendored     | `<pkg-root>` (by file location)                  | workspace or path rules above      |
 /// | Build dir    | `<build-dir>`                                    | `/cargo/build-dir`                 |
+/// | Shared OUT_DIR | `$CARGO_HOME/storage/<version>/out`            | `/cargo/out`                       |
 ///
 /// **†**: path dependencies outside the workspace and other uncategorized dependencies.
 ///
@@ -126,11 +128,13 @@ pub(crate) fn remap_path(
 fn remap_pairs(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> impl Iterator<Item = RemapPair> {
     let package = package_remap(build_runner, unit);
     let build_dir = build_dir_remap(build_runner);
+    let shared_out = shared_out_remap(build_runner);
 
     // Treat canonicalized paths as fallback mappings.
     let aliases: Vec<_> = package
         .iter()
         .chain([&build_dir])
+        .chain(&shared_out)
         .flat_map(|(from, to)| canonical_alias_pairs(build_runner, from, to))
         .collect();
 
@@ -141,6 +145,7 @@ fn remap_pairs(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> impl Iterator
     aliases
         .into_iter()
         .chain(package)
+        .chain(shared_out)
         .chain([build_dir, sysroot])
 }
 
@@ -320,6 +325,15 @@ fn build_dir_remap(build_runner: &BuildRunner<'_, '_>) -> RemapPair {
     (from, to)
 }
 
+/// Path prefix remap rule for the permanent folders of build scripts.
+fn shared_out_remap(build_runner: &BuildRunner<'_, '_>) -> Option<RemapPair> {
+    let gctx = build_runner.bcx.gctx;
+    gctx.cli_unstable().build_cache.then(|| {
+        let from = Folders::of_user(gctx).root().to_owned();
+        (from, "/cargo/out".to_owned())
+    })
+}
+
 /// On-disk schema of the unremap file.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -376,6 +390,9 @@ pub(crate) fn write_unremap_file(
 
     insert(sysroot_remap(build_runner, unit));
     insert(build_dir_remap(build_runner));
+    if let Some(shared_out) = shared_out_remap(build_runner) {
+        insert(shared_out);
+    }
 
     let mut seen = HashSet::default();
     let mut stack = vec![unit.clone()];

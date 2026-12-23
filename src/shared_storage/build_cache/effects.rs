@@ -4,7 +4,7 @@
 //! directives it prints only tell Cargo when to run it again. Observe each run
 //! instead and derive the inputs that have to be the same for another worktree
 //! to get the same result. A run stays local if it changes anything besides
-//! its output, or if its output contains the location of the worktree.
+//! its output, or if its files contain the location of the worktree.
 //!
 //! Observation does not reveal the time, randomness or features of the
 //! processor. A script with such inputs has different results in the same
@@ -20,7 +20,9 @@ use cargo_util::{Access, AccessRecorder, Observation, ProcessBuilder, Scope, pat
 use filetime::FileTime;
 use memchr::memmem::Finder;
 
-use super::macros::{Kind, Location, Program, UncoveredInput, Withheld};
+use super::environment::TEMPORARY_DIRECTORY;
+use super::macros::{Kind, Location, Program, UncoveredInput, Withheld, is_native_code};
+use super::relocation::{Relocation, Role};
 use super::{
     BuildRunner, CandidateFile, ContentHash, InputDigest, KeyHasher, RootedPath, Unit, UnitCache,
     file_digest, sharing,
@@ -33,13 +35,12 @@ use crate::workspace::BuildCacheSharing;
 const MAX_INPUTS: usize = 16 * 1024;
 
 /// The directories that a script knows.
-pub(crate) struct Surroundings {
-    cache: Arc<UnitCache>,
+pub(super) struct Surroundings {
+    pub(super) cache: Arc<UnitCache>,
     package: PathBuf,
     source: Source,
     workspace: PathBuf,
     build: PathBuf,
-    out: PathBuf,
 }
 
 /// Whether the files of a package can change.
@@ -51,12 +52,45 @@ enum Source {
 }
 
 /// A run of a script that is being observed.
-pub(crate) struct Watch {
-    surroundings: Surroundings,
+pub(crate) struct Watch<'a> {
+    surroundings: &'a Surroundings,
     recorder: AccessRecorder,
+    out: PathBuf,
     /// The directory for temporary files, so that they are not mistaken for
     /// changes that matter to other programs.
     temporary: tempfile::TempDir,
+}
+
+/// What another worktree needs to know about a run.
+pub(super) struct Evidence {
+    pub(super) inputs: Vec<CandidateFile>,
+    /// The programs and libraries that could read the environment.
+    pub(super) programs: BTreeSet<PathBuf>,
+    pub(super) placement: Placement,
+}
+
+/// A run that another worktree cannot reuse.
+pub(super) struct Unshared {
+    pub(super) reason: Withheld,
+    /// The files can still have a permanent place, if they are valid there.
+    pub(super) placement: Option<Placement>,
+}
+
+/// Where the files of a run are valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Placement {
+    Anywhere,
+    /// The files contain the path of `OUT_DIR`.
+    Fixed,
+}
+
+/// The directories that belong to a single run, with and without links.
+struct Private(Vec<PathBuf>);
+
+impl Private {
+    fn contains(&self, real: &Path) -> bool {
+        self.0.iter().any(|directory| real.starts_with(directory))
+    }
 }
 
 /// What a run read from an input.
@@ -68,7 +102,7 @@ enum Aspect {
 }
 
 impl Surroundings {
-    pub(crate) fn new(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
+    pub(super) fn new(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let cache = runner.unit_cache.clone()?;
         if sharing::policy(runner, unit) == BuildCacheSharing::Local {
             return None;
@@ -84,21 +118,23 @@ impl Surroundings {
             },
             workspace: runner.bcx.ws.root().to_owned(),
             build: runner.bcx.ws.build_dir().into_path_unlocked(),
-            out: runner.files().out_dir(unit),
         })
     }
 
-    /// Observe the next run of `cmd`.
-    pub(crate) fn watch(self, cmd: &mut ProcessBuilder) -> CargoResult<Watch> {
+    /// Observe the next run of `cmd`, which writes to `out`.
+    pub(super) fn watch(&self, cmd: &mut ProcessBuilder, out: &Path) -> CargoResult<Watch<'_>> {
         // A script can create a project here, which must not become a member
         // of the workspace that contains the build directory.
         let temporary = tempfile::Builder::new().prefix("cargo-script").tempdir()?;
         let recorder = AccessRecorder::new().scope(Scope::Changes);
-        cmd.record_accesses(&recorder)
-            .env("TMPDIR", temporary.path());
+        cmd.record_accesses(&recorder);
+        for name in TEMPORARY_DIRECTORY {
+            cmd.env(name, temporary.path());
+        }
         Ok(Watch {
             surroundings: self,
             recorder,
+            out: out.to_owned(),
             temporary,
         })
     }
@@ -111,8 +147,62 @@ impl Surroundings {
             .chain(package)
     }
 
+    /// Replace the locations that differ between worktrees.
+    pub(super) fn relocation(&self, out: Option<&Path>) -> Relocation {
+        let package = (self.source == Source::Editable).then_some((Role::Package, &self.package));
+        let known = [
+            (Role::Build, &self.build),
+            (Role::Workspace, &self.workspace),
+        ];
+        Relocation::new(
+            (out.map(|out| (Role::Out, out.to_owned())).into_iter())
+                .chain((package.into_iter().chain(known)).map(|(role, path)| (role, path.clone()))),
+        )
+    }
+
+    /// Find an input that another worktree recorded.
+    pub(super) fn locate(&self, path: &RootedPath) -> Option<PathBuf> {
+        let below = |root: &Path, relative: &[u8]| {
+            let relative = paths::bytes2path(relative).ok()?;
+            relative.is_relative().then(|| {
+                if relative.as_os_str().is_empty() {
+                    root.to_owned()
+                } else {
+                    root.join(relative)
+                }
+            })
+        };
+        match path {
+            RootedPath::Pkg(relative) => below(&self.package, relative),
+            RootedPath::Build(relative) => below(&self.build, relative),
+            RootedPath::Ws(relative) => below(&self.workspace, relative),
+            RootedPath::Absolute(path) => {
+                (paths::bytes2path(path).ok()).filter(|path| path.is_absolute())
+            }
+            RootedPath::BuildScriptOut { .. } | RootedPath::Cwd(_) => None,
+        }
+    }
+
+    /// Whether an input has the state that another worktree recorded.
+    pub(super) fn has_state(&self, input: &CandidateFile) -> bool {
+        let Some(path) = self.locate(&input.path) else {
+            return false;
+        };
+        let state = match &input.digest {
+            InputDigest::Absent | InputDigest::Kind(_) => self.state(&path, Aspect::Existence),
+            InputDigest::Blake3(_) => self.state(&path, Aspect::Contents),
+            InputDigest::Listing(_) => self.state(&path, Aspect::Names),
+            InputDigest::Link(_) => link(&path),
+            InputDigest::Immutable(_) => (self.cache.immutable.resolve(&path))
+                .and_then(|target| Some(paths::path2bytes(&target).ok()?.to_vec()))
+                .map(InputDigest::Immutable),
+            InputDigest::DirTree(_) => None,
+        };
+        state.as_ref() == Some(&input.digest)
+    }
+
     /// Describe a path so that it can be found from another worktree.
-    fn rooted(&self, path: &Path) -> Option<RootedPath> {
+    pub(super) fn rooted(&self, path: &Path) -> Option<RootedPath> {
         let bytes = |path| Some(paths::path2bytes(path).ok()?.to_vec());
         Some(if let Ok(relative) = path.strip_prefix(&self.package) {
             RootedPath::Pkg(bytes(relative)?)
@@ -129,14 +219,12 @@ impl Surroundings {
     fn inputs(
         &self,
         accesses: Vec<Access>,
-        private: &[&Path],
+        private: &Private,
         started: FileTime,
-    ) -> Result<Vec<CandidateFile>, UncoveredInput> {
-        let private: Vec<_> = (private.iter())
-            .map(|directory| Location::of(directory).path)
-            .collect();
+    ) -> Result<(Vec<CandidateFile>, BTreeSet<PathBuf>), UncoveredInput> {
         let mut seen = HashSet::default();
         let mut used = BTreeSet::new();
+        let mut programs = BTreeSet::new();
         for access in accesses {
             if !seen.insert(access.clone()) {
                 continue;
@@ -145,28 +233,28 @@ impl Surroundings {
                 Access::Socket => return Err(UncoveredInput::Socket),
                 Access::Modify(path) => {
                     let real = Location::of(&path).path;
-                    if !is_device(&path)
-                        && !is_descriptor(&path)
-                        && !private.iter().any(|root| real.starts_with(root))
-                    {
+                    if !is_device(&path) && !is_descriptor(&path) && !private.contains(&real) {
                         return Err(UncoveredInput::Change(path));
                     }
                     continue;
                 }
                 Access::Replace(path) => {
                     let parent = path.parent().map(|parent| Location::of(parent).path);
-                    let is_private =
-                        parent.is_some_and(|dir| private.iter().any(|root| dir.starts_with(root)));
+                    let is_private = parent.is_some_and(|parent| private.contains(&parent));
                     // Creating a directory often starts with its parents,
                     // which fails without an effect if they exist.
-                    if !is_private && !self.leads_to_known(&path, &private) {
+                    if !is_private && !self.leads_to_known(&path, private) {
                         return Err(UncoveredInput::Change(path));
                     }
                     continue;
                 }
                 Access::Inspect(path) => (path, Aspect::Existence),
                 Access::List(path) => (path, Aspect::Names),
-                Access::Open(path) | Access::Execute(path) => (path, Aspect::Contents),
+                Access::Open(path) => (path, Aspect::Contents),
+                Access::Execute(path) => {
+                    programs.insert(path.clone());
+                    (path, Aspect::Contents)
+                }
             };
             used.insert((path, aspect));
         }
@@ -176,14 +264,17 @@ impl Surroundings {
             if is_device(path)
                 || is_descriptor(path)
                 || is_process_state(path)
-                || private.iter().any(|root| location.path.starts_with(root))
+                || private.contains(&location.path)
                 || self.covers(path, &location)
-                || (*aspect != Aspect::Names && self.leads_to_known(path, &private))
+                || (*aspect != Aspect::Names && self.leads_to_known(path, private))
             {
                 continue;
             }
             if let Some(name) = self.search_above(path, &used) {
                 return Err(UncoveredInput::Search(name));
+            }
+            if *aspect == Aspect::Contents && is_native_code(path) {
+                programs.insert(path.clone());
             }
             let uncovered = || UncoveredInput::File(path.clone());
             for input in self
@@ -196,7 +287,14 @@ impl Surroundings {
                 return Err(UncoveredInput::Excessive);
             }
         }
-        Ok(inputs.into_values().collect())
+        // A search for a program tries paths that do not exist.
+        programs.retain(|path| path.is_file() && !private.contains(&Location::of(path).path));
+        Ok((inputs.into_values().collect(), programs))
+    }
+
+    fn is_in_build(&self, path: &Path) -> bool {
+        path.starts_with(&self.build)
+            || (Location::of(path).path).starts_with(Location::of(&self.build).path)
     }
 
     /// Whether the identity of the package determines what is at a path.
@@ -208,10 +306,10 @@ impl Surroundings {
     }
 
     /// Whether a program resolves this path on the way to a known directory.
-    fn leads_to_known(&self, path: &Path, private: &[PathBuf]) -> bool {
+    fn leads_to_known(&self, path: &Path, private: &Private) -> bool {
         self.locations()
-            .chain([self.package.as_path(), &self.out])
-            .chain(private.iter().map(PathBuf::as_path))
+            .chain([self.package.as_path()])
+            .chain(private.0.iter().map(PathBuf::as_path))
             .chain(self.cache.immutable.roots())
             .any(|known| known.starts_with(path))
     }
@@ -262,10 +360,8 @@ impl Surroundings {
         {
             return None;
         }
-        if aspect == Aspect::Existence
-            && let Ok(target) = std::fs::read_link(path)
-        {
-            states.push(InputDigest::Link(paths::path2bytes(&target).ok()?.to_vec()));
+        if aspect == Aspect::Existence {
+            states.extend(link(path));
         }
         let path = self.rooted(path)?;
         let input = |digest| CandidateFile {
@@ -323,84 +419,108 @@ impl Slot {
     }
 }
 
-impl Watch {
-    /// Return the inputs of the finished run, or the reason why its result is
-    /// only valid in this worktree.
-    pub(crate) fn finish(
-        self,
-        stdout: &[u8],
-        stderr: &[u8],
-        started: FileTime,
-    ) -> Result<Vec<CandidateFile>, Withheld> {
-        let withheld = |input| Withheld {
-            program: Program::BuildScript {},
-            input,
+impl Watch<'_> {
+    /// Return what another worktree needs to know about the finished run, or
+    /// the reason why it has to run the script again.
+    pub(super) fn finish(self, started: FileTime) -> Result<Evidence, Unshared> {
+        let unshared = |input, placement| Unshared {
+            reason: Withheld {
+                program: Program::BuildScript {},
+                input,
+            },
+            placement,
         };
         let accesses = match self.recorder.finish() {
             Observation::Complete(accesses) => accesses,
             Observation::Unavailable(reason) => {
                 tracing::debug!(?reason, "script inputs unknown");
-                return Err(withheld(UncoveredInput::Unobserved));
+                return Err(unshared(UncoveredInput::Unobserved, None));
             }
         };
-        let surroundings = &self.surroundings;
-        let private = [surroundings.out.as_path(), self.temporary.path()];
-        let inputs = surroundings
-            .inputs(accesses, &private, started)
-            .map_err(withheld)?;
-        match self.embedded_location(stdout, stderr) {
-            Ok(None) => Ok(inputs),
-            Ok(Some(location)) => Err(withheld(UncoveredInput::Location(location))),
-            Err(error) => {
-                tracing::debug!(%error, "script output unreadable");
-                Err(withheld(UncoveredInput::Unobserved))
-            }
+        let own = [self.out.as_path(), self.temporary.path()];
+        let real = own.map(|directory| Location::of(directory).path);
+        let private = Private(own.map(Path::to_owned).into_iter().chain(real).collect());
+        let inputs = self.surroundings.inputs(accesses, &private, started);
+        // Another file of the build can contain the path of `OUT_DIR`.
+        if let Err(UncoveredInput::Change(path)) = &inputs
+            && self.surroundings.is_in_build(path)
+        {
+            return Err(unshared(UncoveredInput::Change(path.clone()), None));
+        }
+        let placement = self.placement().unwrap_or_else(|error| {
+            tracing::debug!(%error, "script output unreadable");
+            Err(UncoveredInput::Unobserved)
+        });
+        match (inputs, placement) {
+            (Ok((inputs, programs)), Ok(placement)) => Ok(Evidence {
+                inputs,
+                programs,
+                placement,
+            }),
+            (Err(input), placement) => Err(unshared(input, placement.ok())),
+            (Ok(_), Err(input)) => Err(unshared(input, None)),
         }
     }
 
-    /// Find a location in the output that another worktree does not have.
-    fn embedded_location(&self, stdout: &[u8], stderr: &[u8]) -> CargoResult<Option<PathBuf>> {
-        let surroundings = &self.surroundings;
-        let mut patterns = Vec::new();
-        // The first match is the most specific one.
-        for location in [surroundings.out.as_path(), self.temporary.path()]
-            .into_iter()
-            .chain(surroundings.locations())
-        {
-            let real = Location::of(location).path;
-            let spellings = [location.to_owned(), real];
-            for spelling in &spellings[..if spellings[0] == spellings[1] { 1 } else { 2 }] {
-                let bytes = spelling.as_os_str().as_encoded_bytes();
-                patterns.push((Finder::new(bytes).into_owned(), location));
+    /// Find out where the files are valid. The error names a location that
+    /// another worktree does not have.
+    fn placement(&self) -> CargoResult<Result<Placement, UncoveredInput>> {
+        let relocation = self.surroundings.relocation(Some(&self.out));
+        let temporary = [
+            self.temporary.path().to_owned(),
+            Location::of(self.temporary.path()).path,
+        ];
+        let out: Vec<_> = (relocation.spellings())
+            .filter(|(role, _)| *role == Role::Out)
+            .map(|(_, path)| path.as_os_str().as_encoded_bytes())
+            .collect();
+        let patterns: Vec<_> = (relocation.spellings().map(|(_, path)| path))
+            .chain(temporary.iter().map(PathBuf::as_path))
+            .map(|path| (Finder::new(path.as_os_str().as_encoded_bytes()), path))
+            .collect();
+        let mut placement = Placement::Anywhere;
+        let mut check = |bytes: &[u8]| {
+            for (pattern, path) in &patterns {
+                for position in pattern.find_iter(bytes) {
+                    // `OUT_DIR` is inside of other locations.
+                    if !out.iter().any(|out| bytes[position..].starts_with(out)) {
+                        return Err(UncoveredInput::Location(path.to_path_buf()));
+                    }
+                    placement = Placement::Fixed;
+                }
             }
-        }
-        let find = |bytes: &[u8]| {
-            (patterns.iter())
-                .find(|(pattern, _)| pattern.find(bytes).is_some())
-                .map(|(_, location)| location.to_path_buf())
+            Ok(())
         };
-        if let Some(location) = find(stdout).or_else(|| find(stderr)) {
-            return Ok(Some(location));
-        }
         let mut bytes = Vec::new();
-        for entry in walkdir::WalkDir::new(&surroundings.out) {
+        for entry in walkdir::WalkDir::new(&self.out).min_depth(1) {
             let entry = entry?;
-            let found = if entry.path_is_symlink() {
+            let checked = if entry.path_is_symlink() {
                 let target = std::fs::read_link(entry.path())?;
-                find(target.as_os_str().as_encoded_bytes())
+                let real = Location::of(entry.path()).path;
+                let is_inside = real.starts_with(Location::of(&self.out).path);
+                if is_inside || self.surroundings.cache.immutable.resolve(&real).is_some() {
+                    check(target.as_os_str().as_encoded_bytes())
+                } else {
+                    Err(UncoveredInput::Location(target))
+                }
             } else if entry.file_type().is_file() {
                 bytes.clear();
                 std::fs::File::open(entry.path())?.read_to_end(&mut bytes)?;
-                find(&bytes)
+                check(&bytes)
             } else {
-                None
+                Ok(())
             };
-            if found.is_some() {
-                return Ok(found);
+            if let Err(input) = checked {
+                return Ok(Err(input));
             }
         }
-        Ok(None)
+        Ok(Ok(placement))
     }
+}
+
+fn link(path: &Path) -> Option<InputDigest> {
+    let target = std::fs::read_link(path).ok()?;
+    Some(InputDigest::Link(paths::path2bytes(&target).ok()?.to_vec()))
 }
 
 /// Hash the names and types in a directory.

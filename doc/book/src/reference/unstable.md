@@ -2365,7 +2365,8 @@ A library or metadata check can depend on a package whose build script adds a
 native library directory with `cargo::rustc-link-search=native=PATH`. rustc
 does not read this directory to emit metadata. To compile an rlib, it can copy
 a native library from there, so Cargo also compares the contents of the
-directory and requires it to be inside the build directory. Search paths of
+directory and requires it to be inside the build directory or a
+[permanent folder](#reusing-build-scripts). Search paths of
 any other kind, including those without a `KIND=` prefix, can contain Rust
 libraries and prevent reuse. The same applies to the library of the package that
 adds the directory.
@@ -2404,30 +2405,9 @@ finishes before a producer, its candidate remains private until the producers
 succeed and Cargo verifies the inputs again. A failed producer or a retry
 discards the affected pending candidates. Cache history records the final
 publication outcome with the original job timings. Generated reads in
-compiler dep-info must belong
-to a verified script output tree. By default such a read binds the result to
-the physical build directory.
-
-To reuse code generated in a different worktree, set
-`storage.build-cache-generated` to a comma-separated string of audited
-package names. A name applies to a workspace package or a path dependency.
-Supply it on the command line, in Cargo home,
-or via `CARGO_STORAGE_BUILD_CACHE_GENERATED`. It applies to the library of a
-package and to checks of all its targets, including tests and examples. This
-asserts that the package uses `OUT_DIR` only to locate its own generated files. It must never
-compute a value from the absolute directory name or use literal paths
-to read generated inputs. Breaking this promise can silently reuse stale
-code. Full path trimming is required. Cargo checks the current script
-output and reconstructs local dep-info. This permission is independent of
-build script replay.
-
-For a registry library or procedural macro, use `NAME@DIGEST` in the same
-setting. Review the source and generated files before granting permission.
-With `CARGO_LOG=cargo::shared_storage::build_cache=trace`, look for
-`generated source pin` in a first build. The 64 lowercase hex characters
-bind the release checksum and every unpacked source file. An edit or new
-release requires another review. A bare member name cannot authorize a
-registry package. Host link and macro restrictions still apply.
+compiler dep-info must belong to a verified script output tree. Files in a
+[permanent folder](#reusing-build-scripts) are the same for every worktree. A
+read from the build directory itself binds the result to this directory.
 
 Cargo checks the compiler, command, package contents and environment variables
 reported by rustc. It preserves parent-relative includes in local dep-info and
@@ -2484,8 +2464,8 @@ A program that contains the location of the worktree is not shared. A test can
 contain it through `env!("CARGO_MANIFEST_DIR")` or
 `env!("CARGO_BIN_EXE_<name>")`. Read these variables with `std::env::var`
 instead, because Cargo also sets them when it runs a test.
-Scripts still run under the usual freshness rules. Only share linked outputs between
-hosts with the same system libraries and default linker installation.
+Only share linked outputs between hosts with the same system libraries and
+default linker installation.
 An explicit selection of `cc` or its absolute path is supported when
 it matches the default driver. A `-C link-arg=-fuse-ld=` selection of
 `mold`, `lld` or `bfd` also requires an executable `ld.mold`, `ld.lld` or
@@ -2514,9 +2494,9 @@ consumers normally on other hosts.
 
 The request contains the bytes of each macro library. It also contains the
 value of every environment variable with a name that occurs in one of these
-libraries. Variables that describe the terminal or the shell, `PATH`, `TMPDIR` and
-the settings of the standard library such as `RUST_BACKTRACE` are not compared.
-Pass `-v` to learn why a package is not shared. With history
+libraries. Variables that describe the terminal or the shell, `PATH`, `TMPDIR`
+and the settings of the standard library such as `RUST_BACKTRACE` are not
+compared. Pass `-v` to learn why a package is not shared. With history
 enabled, `cargo report cache` lists these packages, their macros and the
 first input that was not covered.
 
@@ -2526,15 +2506,6 @@ the whole environment, or depends on the clock, a random number or the
 location of the package. [Compare the expansions](#verifying-macro-expansions)
 to find such a macro, and disable
 [sharing](#keeping-the-results-of-a-package-local) for it.
-
-On `x86_64-unknown-linux-gnu` Cargo also observes each build script. The
-result of a script could be shared if the script only changes files in
-`OUT_DIR` and in the directory for temporary files, opens no socket, and prints
-or writes no location that is specific to the worktree. Cargo sets `TMPDIR` to
-a new directory for this purpose. Pass `-v` or run `cargo report cache` to
-learn which scripts have other effects. A script that needs a program with
-`setuid` permissions cannot be observed. Disable
-[sharing](#keeping-the-results-of-a-package-local) for its package.
 
 The registry source path normally affects the result. To make results portable
 across registry directories, consider setting
@@ -2838,6 +2809,74 @@ a macro with inputs that Cargo cannot detect, or for a package that costs
 less to compile than to verify and transfer. Cargo still checks local
 freshness and can reuse other packages. Removing the setting makes existing
 entries eligible again.
+
+### Reusing build scripts
+
+On `x86_64-unknown-linux-gnu` Cargo observes each build script and reuses its
+result in other worktrees where everything that the script used is the same. A
+script needs no changes for this. The result is shared if the script:
+
+- only changes files in `OUT_DIR` and in the directory for temporary files,
+- opens no socket, and
+- writes no file that contains the location of the worktree.
+
+Cargo sets `TMPDIR` to a new directory for each run. The output of the script
+can contain locations of the worktree, for example in
+`cargo::rerun-if-changed`. Cargo replaces them for each worktree. A script that
+needs a program with `setuid` permissions cannot be observed.
+
+A result is reused only where all of the following are the same:
+
+- The executable of the script and the variables that Cargo sets for it.
+- The contents of each file that the script or one of its programs read, the
+  names in each directory that they listed, and the absence of each file that
+  they looked for. Files in the package or the workspace can be at another
+  location.
+- The variables that the script declares with `cargo::rerun-if-env-changed`, and
+  each inherited variable with a name that occurs in the executable of the
+  script or of a program that it started.
+
+Variables that describe the terminal or the shell, `PATH` and the settings of the
+standard library such as `RUST_BACKTRACE` are only compared if the script
+declares them. Cargo cannot detect that a script reads a variable with a name it
+computes, lists the whole environment, or depends on the clock or a random
+number. Declare such a variable, or disable
+[sharing](#keeping-the-results-of-a-package-local) for the package.
+
+Pass `-v` or run `cargo report cache` to learn why a script is not shared.
+
+#### Permanent folders
+
+Generated code, native libraries and debug information can contain the path of
+`OUT_DIR`. To make them the same in every worktree, Cargo gives the files of a
+shared result a permanent folder in `$CARGO_HOME/storage`. `OUT_DIR` contains its
+path when Cargo compiles the package, and when it runs its programs and tests.
+With `trim-paths`, messages and debug information show the folder as
+`/cargo/out/<name>`.
+
+Usually Cargo moves the files there after the first run. The name of the folder
+then depends on their contents, so a script that generates the same files again
+does not cause a compilation. If the files contain the path of `OUT_DIR` itself,
+the first run stays in the worktree. The next worktree runs the script in the
+permanent folder and shares that result.
+
+A script that has to run in every worktree can get a folder as well, unless it
+also changes other files in the build directory. If it generates the same files
+in another worktree, Cargo reuses what was compiled from them.
+
+A script always starts with an empty `OUT_DIR` if its files have a folder. A
+native build system therefore cannot continue an earlier build there. Disable
+sharing for a package while you develop its native code.
+
+The folder is **read-only**, because several worktrees use it. A procedural macro,
+a test or another build script cannot write to it. If a package depends on this,
+disable [sharing](#keeping-the-results-of-a-package-local) for it, or use
+[`CARGO_TARGET_TMPDIR`](environment-variables.md#environment-variables-cargo-sets-for-crates)
+in tests.
+
+A folder exists as long as the storage has its result or a build directory uses
+it. `cargo clean gc -Zgc` removes the others. If a folder is missing, Cargo
+restores it or runs the script again.
 
 ### Trusting a deterministic build script
 

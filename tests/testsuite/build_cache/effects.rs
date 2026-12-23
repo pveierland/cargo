@@ -46,11 +46,12 @@ fn cargo(p: &Project) -> Execs {
     cmd
 }
 
-const NOTE: &str = "[NOTE] `member v0.1.0 ([ROOT]/[..])` is not shared because its build script";
+const NOTE: &str =
+    "[NOTE] the build script of `member v0.1.0 ([ROOT]/[..])` runs in every worktree because it";
 
 fn accepts(name: &str, body: &str) {
     cargo(&package(name, body))
-        .with_stderr_does_not_contain("[..]is not shared because[..]")
+        .with_stderr_does_not_contain("[..]runs in every worktree because[..]")
         .run();
 }
 
@@ -139,10 +140,10 @@ fn effects_on_other_programs() {
 
 #[cargo_test]
 fn dependence_on_the_worktree() {
-    withholds(
+    // Cargo adapts the output to the next worktree.
+    accepts(
         "stdout",
         r#"println!("cargo::rustc-env=DIR={}", std::env::var("CARGO_MANIFEST_DIR").unwrap());"#,
-        "wrote the location `[ROOT]/stdout`",
     );
     withholds(
         "file",
@@ -200,7 +201,7 @@ fn registry_package() {
         &format!("{manifest}\n[dependencies]\nregdep = \"0.1\"\n"),
     );
     cargo(&p)
-        .with_stderr_does_not_contain("[..]is not shared because[..]")
+        .with_stderr_does_not_contain("[..]runs in every worktree because[..]")
         .run();
 }
 
@@ -213,6 +214,6 @@ fn policy_of_the_workspace() {
         &format!("{manifest}\n[workspace.build-cache.package.member]\nshare = false\n"),
     );
     cargo(&p)
-        .with_stderr_does_not_contain("[..]is not shared because[..]")
+        .with_stderr_does_not_contain("[..]runs in every worktree because[..]")
         .run();
 }

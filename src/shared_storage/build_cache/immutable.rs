@@ -9,28 +9,25 @@
 //! an entry is added or removed. A link from another place can lead to a new
 //! entry, so an input is always identified by the location without links.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use cargo_util::paths;
+
+use crate::shared_storage::folders::Folders;
 use crate::{CargoResult, GlobalContext};
 
 #[derive(Default)]
 pub(super) struct ImmutableRoots {
     /// Existing directories, without links.
     roots: Vec<PathBuf>,
-    /// The protection of entries, which many compilations use.
-    entries: Mutex<BTreeMap<PathBuf, Protection>>,
+    /// Entries that are read-only, which many compilations use. Any other
+    /// entry can still change, for example while it is being installed.
+    entries: Mutex<BTreeSet<PathBuf>>,
     /// The location of directories that contain nothing mutable.
     libraries: Mutex<BTreeMap<PathBuf, Option<PathBuf>>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Protection {
-    ReadOnly,
-    /// The entry can still change, for example while it is being installed.
-    Writable,
 }
 
 /// A location that cannot change, and how to verify it.
@@ -44,9 +41,14 @@ pub(super) struct ImmutableLocation {
 }
 
 impl ImmutableRoots {
-    pub(super) fn configured(gctx: &GlobalContext) -> CargoResult<Self> {
+    /// The output of shared build scripts is immutable in addition to the
+    /// directories that the user names.
+    pub(super) fn configured(gctx: &GlobalContext, folders: &Folders) -> CargoResult<Self> {
+        paths::create_dir_all(folders.root())?;
         let roots = crate::shared_storage::tier::immutable_roots(gctx)?;
-        Ok(Self::new(roots))
+        Ok(Self::new(
+            roots.into_iter().chain([folders.root().to_owned()]),
+        ))
     }
 
     fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
@@ -139,15 +141,15 @@ impl ImmutableRoots {
                 return false;
             };
             let entry = root.join(name);
-            let mut entries = self.entries.lock().unwrap();
-            let protection =
-                *entries
-                    .entry(entry)
-                    .or_insert_with_key(|entry| match entry.symlink_metadata() {
-                        Ok(meta) if meta.permissions().readonly() => Protection::ReadOnly,
-                        _ => Protection::Writable,
-                    });
-            protection == Protection::ReadOnly
+            if self.entries.lock().unwrap().contains(&entry) {
+                return true;
+            }
+            let is_read_only =
+                (entry.symlink_metadata()).is_ok_and(|meta| meta.permissions().readonly());
+            if is_read_only {
+                self.entries.lock().unwrap().insert(entry);
+            }
+            is_read_only
         })
     }
 }

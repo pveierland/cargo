@@ -485,9 +485,13 @@ fn prepare_fingerprint_update(
 
         // The worker has no package source map. See
         // `build_script_local_fingerprints` for the whole-package case.
-        if let Some(new_local) = (gen_local)(&deps, None)? {
-            *fingerprint.local.lock().unwrap() = new_local;
+        let new_local = (gen_local)(&deps, None)?;
+        let mut local = fingerprint.local.lock().unwrap();
+        match new_local {
+            Some(new_local) => *local = new_local,
+            None => local.retain(|item| !matches!(item, LocalFingerprint::SharedOutDir { .. })),
         }
+        local.extend(LocalFingerprint::from_shared_out_dir(&deps));
         Ok(())
     }))
 }
@@ -896,6 +900,10 @@ enum LocalFingerprint {
     /// filesystem dependence here, and if the values are changed the hash will
     /// change forcing a recompile.
     RerunIfEnvChanged { var: String, val: Option<String> },
+
+    /// The permanent folder with the output of a build script. It is outside
+    /// of the build directory, so it can disappear independently.
+    SharedOutDir { path: PathBuf },
 }
 
 /// See [`FsStatus::StaleItem`].
@@ -960,6 +968,11 @@ impl LocalFingerprint {
             env::var(key).ok()
         };
         LocalFingerprint::RerunIfEnvChanged { var, val }
+    }
+
+    fn from_shared_out_dir(deps: &BuildDeps) -> Option<LocalFingerprint> {
+        let path = deps.shared_out_dir.clone()?;
+        Some(LocalFingerprint::SharedOutDir { path })
     }
 
     /// Checks dynamically at runtime if this `LocalFingerprint` has a stale
@@ -1062,6 +1075,10 @@ impl LocalFingerprint {
             // tocheck for here.
             LocalFingerprint::RerunIfEnvChanged { .. } => Ok(None),
             LocalFingerprint::Precalculated(..) => Ok(None),
+
+            LocalFingerprint::SharedOutDir { path } => {
+                Ok((!path.is_dir()).then(|| StaleItem::MissingFile { path: path.clone() }))
+            }
         }
     }
 
@@ -1071,6 +1088,7 @@ impl LocalFingerprint {
             LocalFingerprint::CheckDepInfo { .. } => "dep-info",
             LocalFingerprint::RerunIfChanged { .. } => "rerun-if-changed",
             LocalFingerprint::RerunIfEnvChanged { .. } => "rerun-if-env-changed",
+            LocalFingerprint::SharedOutDir { .. } => "shared-out-dir",
         }
     }
 }
@@ -1808,7 +1826,7 @@ fn script_inputs(
     deps: &BuildDeps,
 ) -> CargoResult<Vec<LocalFingerprint>> {
     let gen_local = build_script_local_fingerprints(build_runner, unit)?;
-    let local = (gen_local)(
+    let mut local = (gen_local)(
         deps,
         Some(&|| {
             const IO_ERR_MESSAGE: &str = "\
@@ -1828,6 +1846,7 @@ See https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-change
         }),
     )?
     .unwrap();
+    local.extend(LocalFingerprint::from_shared_out_dir(deps));
     Ok(local)
 }
 
