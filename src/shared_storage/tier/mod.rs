@@ -3,11 +3,16 @@
 //! A backend sees opaque bytes. Only Cargo can merge candidates, determine
 //! which blobs they reference, or decide whether a candidate applies.
 
+mod config;
 mod directory;
 #[cfg(unix)]
 mod ipc;
+mod persistence;
+pub(super) use persistence::{collect_obsolete_intents, pending_uploads};
 #[cfg(unix)]
 mod protocol;
+pub(crate) use config::publication_wait;
+pub(crate) use persistence::Persistence;
 #[cfg(test)]
 mod tests;
 
@@ -86,6 +91,22 @@ enum ServiceError {
     Exhausted,
     #[error("storage request rejected")]
     Rejected,
+}
+
+fn retryable(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            ConnectionAborted
+                | ConnectionRefused
+                | ConnectionReset
+                | BrokenPipe
+                | UnexpectedEof
+                | TimedOut
+                | WouldBlock
+        )
+    })
 }
 
 /// A single worker owns the connection. Fetches write only to private files.

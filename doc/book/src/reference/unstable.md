@@ -2182,7 +2182,9 @@ Use `--max-shared-storage-age=30days` to expire old entries, or
 `--max-shared-storage-size=2GiB` to retain at most 2 GiB of content.
 Cargo considers the most recently used roots first and charges each
 shared file once. A root that will not fit can be evicted in its entirety.
-Collection can evict entries used by other workspaces. It skips a busy store.
+Collection can evict entries used by other workspaces and discard pending
+uploads for evicted indexes. It leaves the configured provider alone.
+A later build can fetch those entries again. Collection skips a busy store.
 
 To inspect usage without collecting anything, run the following command
 when no builds are using this store.
@@ -2192,11 +2194,15 @@ $ cargo +nightly clean gc -Zgc -Zshared-object-storage --storage-report
 ```
 
 The JSON object counts `build_roots`, `named_roots`, `objects` and `manifests`.
+`pending_uploads` counts valid pending records across all destinations,
+including obsolete requests awaiting cleanup. The report never contacts
+a destination. Use [publication and recovery](#waiting-for-build-cache-publication)
+to drain the queue for one destination before collecting local entries.
 `content_bytes` is the sum of logical object and manifest lengths, including
-unreferenced files awaiting collection. Indexes, locks and staging space are
-excluded. Disk usage can differ due to compression, hard links and
-copy-on-write. The report does not verify file contents and cannot be combined
-with collection limits.
+unreferenced files awaiting collection. Indexes, locks, pending uploads,
+staging space and provider data are excluded. Disk usage can differ due to
+compression, hard links and copy-on-write. The report does not verify file
+contents and cannot be combined with collection limits.
 
 After an interrupted build, retry with the same Cargo home. Cargo verifies
 restored files and can replace damaged objects and manifests on republication.
@@ -2205,7 +2211,152 @@ and try a new Cargo home. Keep the same toolchain and dependency sources.
 Changing Cargo homes can also change configuration and credentials.
 Do not copy indexes between storage versions. Each version repopulates
 independently. To roll back, keep the previous version directory until
-all users have switched.
+all users have switched. Local storage and the shared directory provider
+have independent version numbers. A client that cannot decode a provider
+index leaves it alone and can still compile locally. If an upgrade requires
+a different provider format, use a separate destination and let each client
+finish publishing to its original destination before retiring it.
+
+### Choosing a trust boundary
+
+A shared cache allows its writers to supply code to every reader.
+For example, a pull request that runs arbitrary build scripts can also
+modify files writable by that job. Give untrusted jobs separate Cargo
+homes and separate destinations from release builds. Protect the socket,
+provider executable and any configuration it reads. A read-only service
+limits what a client can publish, but readers still trust every writer.
+
+Use the [storage settings](config.md#storage) to choose a destination.
+Avoid setting a destination globally if some projects contain private
+source or generated data. Offline mode still permits directory sharing.
+To stop sharing entirely, remove the destination from user configuration
+and the environment. Before reusing a Cargo home, remember that selecting
+the original destination again can replay pending uploads.
+
+### Sharing compiled libraries through a directory
+
+Set `storage.dir` in your Cargo home configuration, with `--config`, or
+through `CARGO_STORAGE_DIR`. Use an absolute path to a trusted directory.
+Project configuration cannot select a destination. Cargo uses a private
+store in each Cargo home and copies verified files to and from a separate
+`cargo/v1` directory under this path. This local option works offline.
+
+Cargo tries to restore artifacts before admitting compiler work. It bounds
+the wait and falls back to compilation on a miss or a storage failure.
+After local publication, a background worker uploads complete entries.
+Interrupted uploads can resume on the next build with the same directory
+and repository identity. Replacing the directory disables replay of old
+uploads. Deleting the local cache also removes its pending uploads.
+
+To clear the shared cache, rename the `cargo` directory under this path and
+then delete it. You can do this while builds are running. A build that has
+uploaded files to the old directory does not add them to an index in the new
+one. Its remaining uploads fail, which only matters if you have set
+`storage.build-cache-wait`. If you delete files in place instead, an index can
+refer to files that are gone. Cargo treats this as a miss until a build uploads
+the same result again.
+
+Only share a directory with users you trust to provide executable code.
+Artifacts can contain source paths, diagnostics and other private data.
+Content digests detect damage but do not authenticate publishers.
+
+### Sharing compiled libraries through a local service
+
+On Unix, set `storage.endpoint` to the absolute path of a listening Unix
+domain socket. The service must implement Cargo's experimental
+[local storage protocol](storage-protocol.md). Configure the endpoint in
+your Cargo home, via `CARGO_STORAGE_ENDPOINT` or with `--config`.
+Set at most one of `storage.dir`, `storage.endpoint` and `storage.provider`.
+Offline and frozen builds skip socket access and startup. An unavailable
+service leaves the local store usable. A read-only service can supply
+existing entries and receives no uploads. The identity returned by the
+service and the endpoint path scope pending uploads. Selecting a different
+destination leaves the old queue untouched.
+
+### Storage timeouts
+
+On a slower service you can extend the budget for one operation and the
+time Cargo waits for initial lookups independently. For example, set these
+values in `$CARGO_HOME/config.toml` if the service accepts two-second
+requests.
+
+```toml
+[storage]
+request-timeout-ms = 2000
+prefetch-timeout-ms = 5000
+```
+
+`request-timeout-ms` accepts 1 to 5,000 milliseconds and defaults to 200.
+It covers connection establishment, startup if needed, and request and
+response I/O. `prefetch-timeout-ms` accepts 1 to 10,000 milliseconds and
+defaults to 250. The latter bounds the caller's initial wait across requests.
+An artifact can require several requests. Longer waits can delay a local
+build when a service is unavailable. Neither setting changes the publication
+wait. Cargo accepts these settings only from the user, environment or
+command line.
+
+### Waiting for build cache publication
+
+To retry queued uploads without building or collecting anything, select the
+same destination and use the same Cargo home. This also works outside a
+workspace.
+
+```console
+$ cargo +nightly clean gc -Zgc -Zshared-object-storage --storage-flush
+```
+
+This command waits up to 30 seconds by default. Set
+`storage.build-cache-wait` to change the deadline. A service must be
+writable and online. Offline and frozen commands never contact a service.
+The command cannot be combined with `--dry-run`, collection limits or `--storage-report`.
+
+### Named storage providers
+
+You can name a provider in `$CARGO_HOME/config.toml`. Select it with
+`storage.provider`, `CARGO_STORAGE_PROVIDER` or `--config`. Names use
+lowercase ASCII letters, digits and hyphens. Merely defining a provider
+does not enable it. Each provider needs either `dir` or `endpoint`.
+
+```toml
+[storage]
+provider = "local"
+
+[storage.providers.local]
+endpoint = "/home/me/.cache/build-store/service.sock"
+command = ["/home/me/bin/build-store", "serve"]
+
+[storage.providers.files]
+dir = "/home/me/.cache/shared-objects"
+```
+
+The optional `command` is an argument array. Its first element must be
+an absolute executable path. Supply it only in Cargo home configuration
+or with `--config`. Cargo checks where each argument came from. Project
+configuration cannot choose a provider, authorize export or add arguments.
+Cargo rejects storage settings from a command alias that supplies
+`--config`. Use only a trusted executable and private paths outside the
+source tree.
+Cargo runs no shell and performs no executable discovery.
+
+On Linux, Cargo can start the configured command when the socket is absent.
+It creates the last directory component if needed. The directory must be
+owned by the current user, accessible only to that user and free of symlink
+components. Cargo serializes starts there. It leaves an existing endpoint
+alone even if the service is unavailable or incompatible. Remove a stale
+socket yourself after checking that the old service has stopped.
+
+The program runs in the socket directory in a new session. Its environment
+contains only `CARGO_STORAGE_ENDPOINT`. Standard streams point to the null
+device. Cargo keeps no daemon logs. The kernel must support marking all
+other descriptors close-on-exec with `close_range`. Otherwise startup
+fails and the build continues locally. Other Unix platforms can connect to
+a running service. They ignore the startup command.
+
+The program should stay in the foreground and become ready for Connect
+requests within the operation budget (200 ms by default). Cargo attempts to stop
+a new process that fails readiness. A ready service can outlive Cargo and
+manages its own lifetime. Use `CARGO_LOG=cargo::shared_storage=debug`
+to inspect client failures, cancellation and shutdown counters.
 
 ## builtin-dependencies
 * Tracking Issue: [rust-lang/cargo#16960](https://github.com/rust-lang/cargo/issues/16960)

@@ -790,6 +790,29 @@ Controls how often we display a notification to the terminal when a future incom
 * `always` (default): Always display a notification when a command (e.g. `cargo build`) produces a future incompat report
 * `never`: Never display a notification
 
+### `[storage]`
+
+The experimental [shared object storage](unstable.md#shared-object-storage)
+can use a shared destination.
+Use trusted user configuration for the destination. A project cannot
+select where Cargo sends build products or source snapshots.
+
+| Setting | Environment variable | Purpose |
+|---------|----------------------|---------|
+| [`storage.dir`](unstable.md#sharing-compiled-libraries-through-a-directory) | `CARGO_STORAGE_DIR` | Absolute path to a shared directory |
+| [`storage.endpoint`](unstable.md#sharing-compiled-libraries-through-a-local-service) | `CARGO_STORAGE_ENDPOINT` | Absolute path to a Unix domain socket |
+| [`storage.provider`](unstable.md#named-storage-providers) | `CARGO_STORAGE_PROVIDER` | Select one named provider |
+| [`storage.request-timeout-ms`](unstable.md#storage-timeouts) | `CARGO_STORAGE_REQUEST_TIMEOUT_MS` | Allow 1 to 5,000 ms per service operation |
+| [`storage.prefetch-timeout-ms`](unstable.md#storage-timeouts) | `CARGO_STORAGE_PREFETCH_TIMEOUT_MS` | Allow 1 to 10,000 ms for initial lookups |
+| [`storage.build-cache-wait`](unstable.md#waiting-for-build-cache-publication) | `CARGO_STORAGE_BUILD_CACHE_WAIT` | Wait 1 to 300 seconds for build and source publication |
+
+Set only one of the first three options across all configuration sources.
+For example, to switch between a local directory and a service using an
+environment variable, define both as [named providers](unstable.md#named-storage-providers)
+and set `CARGO_STORAGE_PROVIDER`. Unset `CARGO_STORAGE_DIR` and
+`CARGO_STORAGE_ENDPOINT` first. Selecting a provider does not enable
+shared storage by itself.
+
 ### `[cache]`
 
 The `[cache]` table defines settings for cargo's caches.
