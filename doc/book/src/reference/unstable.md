@@ -2354,6 +2354,13 @@ the same order. It keeps full dependency archives for links. It checks the
 consumer's own script directives and generated files. An upstream library's
 private generated files do not affect a metadata-only consumer.
 
+A dependency can have the crate types `cdylib` and `staticlib` in addition to
+`lib` or `rlib`. Its dependents only read the Rust library, so they are shared
+if its contents are the same. The package itself is linked and is always
+compiled in the worktree. A dependency with the crate type `dylib` prevents
+reuse of its dependents, because rustc can select the shared library. A check
+emits metadata alone for every crate type, so none of these limits apply to it.
+
 A library or metadata check can depend on a package whose build script adds a
 native library directory with `cargo::rustc-link-search=native=PATH`. rustc
 does not read this directory to emit metadata. To compile an rlib, it can copy

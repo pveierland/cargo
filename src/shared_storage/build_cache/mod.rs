@@ -541,16 +541,10 @@ impl Product {
     }
 
     fn classify(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Self, Bypass> {
-        // Check emits only metadata and dep-info, even for a test harness
-        // or executable. The full request distinguishes --test and crate
-        // type. Never admit a linked executable through this branch.
-        if unit.mode.is_check()
-            && !unit.target.is_custom_build()
-            && matches!(
-                unit.target.rustc_crate_types().as_slice(),
-                [CrateType::Lib | CrateType::Rlib | CrateType::Bin]
-            )
-        {
+        // Check emits only metadata and dep-info for every crate type, even
+        // for a test harness or executable. The full request distinguishes
+        // --test and crate types.
+        if unit.mode.is_check() {
             return Ok(Self::Metadata);
         }
         if unit.mode == CompileMode::Build
@@ -935,8 +929,8 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             hash.field("out-dir", b"");
         } else if value == "--extern" {
             let value = args.next()?.to_str()?;
-            // Cargo injects this sysroot crate when compiling a macro.
-            if recipe.product == Product::ProcMacro && value == "proc_macro" {
+            // Cargo injects this sysroot crate for a macro package.
+            if value == "proc_macro" {
                 hash.str_field("sysroot-extern", value);
                 continue;
             }

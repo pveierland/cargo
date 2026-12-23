@@ -53,10 +53,7 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
                 producers.push(dep);
                 continue;
             }
-            if !matches!(
-                dep.target.rustc_crate_types().as_slice(),
-                [CrateType::Lib | CrateType::Rlib]
-            ) {
+            if !provides_static_library(dep) {
                 return None;
             }
             pending.push(dep);
@@ -66,8 +63,25 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
     Some(producers)
 }
 
+/// Whether consumers only read the metadata or the rlib of a dependency.
+///
+/// rustc cannot load the other outputs of the same compilation, except for a
+/// `dylib`, which it can select instead of the rlib.
+fn provides_static_library(dep: &Unit) -> bool {
+    if dep.mode.is_check() {
+        return true;
+    }
+    let types = dep.target.rustc_crate_types();
+    let is_rlib = |ty: &CrateType| matches!(ty, CrateType::Lib | CrateType::Rlib);
+    types.iter().any(is_rlib)
+        && (types.iter())
+            .all(|ty| is_rlib(ty) || matches!(ty, CrateType::Cdylib | CrateType::Staticlib))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Consumption {
+    /// The compilation is not linked. rustc reads the metadata of each
+    /// dependency, which can be inside an rlib.
     Metadata,
     Objects,
 }
@@ -174,13 +188,7 @@ impl Inputs {
         product: Product,
     ) -> Option<Self> {
         let deps = producers(runner, unit)?;
-        let consumption = if cfg!(unix)
-            && !product.links_host_tool()
-            && deps.iter().all(|dep| {
-                dep.mode.is_run_custom_build()
-                    || dep.target.proc_macro()
-                    || runner.uses_metadata(unit, dep)
-            }) {
+        let consumption = if cfg!(unix) && !product.links_host_tool() {
             Consumption::Metadata
         } else {
             Consumption::Objects
@@ -253,21 +261,25 @@ impl Inputs {
                 inputs.macros.insert(dep.pkg.package_id(), path.clone());
                 inputs.artifacts.insert(path.clone(), relative.to_owned());
             } else {
+                use crate::compiler::FileFlavor;
+
                 let outputs = runner.outputs(dep).ok()?;
-                if consumption == Consumption::Metadata
-                    && !outputs
-                        .iter()
-                        .any(|file| file.flavor == crate::compiler::FileFlavor::Rmeta)
-                {
-                    return None;
+                // Cargo passes the rlib if the dependency has other crate
+                // types, because rustc then writes no separate metadata.
+                let only_metadata =
+                    consumption == Consumption::Metadata && runner.uses_metadata(unit, dep);
+                if !only_metadata {
+                    inputs.required.insert(index);
                 }
-                for output in &*outputs {
-                    if output.flavor == crate::compiler::FileFlavor::Unremap
-                        || (consumption == Consumption::Metadata
-                            && output.flavor != crate::compiler::FileFlavor::Rmeta)
-                    {
-                        continue;
-                    }
+                let mut libraries = (outputs.iter())
+                    .filter(|output| match output.flavor {
+                        FileFlavor::Rmeta => true,
+                        FileFlavor::Linkable => !only_metadata,
+                        _ => false,
+                    })
+                    .peekable();
+                libraries.peek()?;
+                for output in libraries {
                     let path = &output.path;
                     if !matches!(path.extension()?.to_str()?, "rmeta" | "rlib") {
                         return None;

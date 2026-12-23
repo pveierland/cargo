@@ -1,6 +1,7 @@
 //! Reuse across private build directories.
 
 mod coverage;
+mod crate_types;
 mod directory;
 mod external;
 #[cfg(unix)]
