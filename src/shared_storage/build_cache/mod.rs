@@ -45,7 +45,7 @@ use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store
 use super::tier::Persistence;
 use crate::compiler::{BuildRunner, CompileMode, Unit, UnitIndex, fingerprint};
 use crate::config::Env;
-use crate::workspace::{BuildCacheSharing, PackageId};
+use crate::workspace::BuildCacheSharing;
 use crate::{CargoResult, GlobalContext};
 
 /// Count decisions only when the worker installs a result or commits to
@@ -775,17 +775,12 @@ impl Recipe {
     /// Cover the search paths that build scripts add to the command.
     pub(crate) fn add_search_paths(
         &mut self,
-        package: PackageId,
         build_scripts: &BuildScripts,
         outputs: &BuildScriptOutputs,
     ) -> Result<(), Bypass> {
-        for (producer, metadata) in &build_scripts.to_link {
+        for (_, metadata) in &build_scripts.to_link {
             let output = outputs.get(*metadata).ok_or(Bypass::NativeLinks)?;
             for path in &output.library_paths {
-                // The package itself also selects the libraries to link.
-                if *producer == package {
-                    return Err(Bypass::NativeLinks);
-                }
                 (self.dependencies.native).insert(
                     path,
                     self.product,
@@ -1019,11 +1014,15 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                 return None;
             }
             hash.str_field("host-linker", driver);
-        } else if value.starts_with('@')
-            || selects_linker(arg)
-            || value == "-l"
-            || value.ends_with(".json")
-        {
+        } else if value == "-l" {
+            // The search directories cover its file, which an rlib can contain.
+            // A link also finds libraries that the link identity covers.
+            let library = args.next()?.to_str()?;
+            if library.contains(std::path::is_separator) {
+                return None;
+            }
+            hash.str_field("library", library);
+        } else if value.starts_with('@') || selects_linker(arg) || value.ends_with(".json") {
             return None;
         } else {
             hash.str_field("arg", value);

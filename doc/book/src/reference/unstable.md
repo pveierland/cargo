@@ -2367,8 +2367,8 @@ does not read this directory to emit metadata. To compile an rlib, it can copy
 a native library from there, so Cargo also compares the contents of the
 directory and requires it to be inside the build directory. Search paths of
 any other kind, including those without a `KIND=` prefix, can contain Rust
-libraries and prevent reuse. The package that adds the directory is always
-compiled in the worktree.
+libraries and prevent reuse. The same applies to the library of the package that
+adds the directory.
 
 Package managers such as Nix and Guix give each version of a package its own
 directory and never change it. Cargo relies on this for `/nix/store`. To name
