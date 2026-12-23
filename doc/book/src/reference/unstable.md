@@ -2431,10 +2431,12 @@ registry package. Host link and macro restrictions still apply.
 
 Cargo checks the compiler, command, package contents and environment variables
 reported by rustc. It preserves parent-relative includes in local dep-info and
-checks the cancelled directories on publication and restore. Cargo ignores
-its own terminal width only for replayable compilations. Silence and
-structured unused-extern reports are supported. Rendered warnings prevent
-publication.
+checks the cancelled directories on publication and restore. Cargo
+stores the messages of the compiler and shows them again when it reuses a
+result. Paths in the package, workspace and build directory refer to the
+receiving worktree. A message that names another changeable location prevents
+publication. The terminal width does not select a different result, so a
+message can be wrapped for the terminal that first showed it.
 
 A package can include files from other directories, such as a README in the
 workspace root. Cargo records the contents of each file that rustc reports and

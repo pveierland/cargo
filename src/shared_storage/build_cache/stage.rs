@@ -15,7 +15,7 @@ pub(crate) struct Staged {
     pub(super) external: Vec<RootedPath>,
     pub(super) dir: TempDir,
     raw: PathBuf,
-    message: Option<String>,
+    messages: Vec<String>,
 }
 
 impl Staged {
@@ -25,7 +25,7 @@ impl Staged {
         dep_info: &Path,
         translate: impl FnOnce(&Path, &Path) -> CargoResult<()>,
         write_companions: impl FnOnce(&Path) -> CargoResult<()>,
-    ) -> CargoResult<Option<String>> {
+    ) -> CargoResult<Vec<String>> {
         match dep_info.symlink_metadata() {
             Ok(meta) => anyhow::ensure!(
                 meta.is_file(),
@@ -44,7 +44,7 @@ impl Staged {
         fs::remove_dir(output)?;
         fs::rename(self.dir.path(), output)?;
         translated.persist(dep_info)?;
-        Ok(self.message)
+        Ok(self.messages)
     }
 }
 
@@ -88,6 +88,9 @@ impl Request {
         if !self.unchanged() {
             return Ok(Restore::Miss(Miss::ChangedInputs));
         }
+        let locations = (recipe.message_locations())
+            .ok_or_else(|| anyhow::anyhow!("invalid message location"))?;
+        let messages = manifest.diagnostics.lines(&locations)?;
         recipe.cache.store.touch_index(recipe.key);
         Ok(Restore::Staged(Staged {
             entry,
@@ -100,7 +103,7 @@ impl Request {
                 .collect(),
             dir,
             raw,
-            message: manifest.diagnostics.message()?,
+            messages,
         }))
     }
 

@@ -4,6 +4,7 @@
 
 mod components;
 mod dependencies;
+mod diagnostics;
 mod environment;
 mod external;
 #[cfg(target_os = "linux")]
@@ -39,6 +40,7 @@ use cargo_util_schemas::core::CrateType;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use serde::{Deserialize, Serialize};
 
+use self::diagnostics::Diagnostics;
 use self::report::{Miss, PublicationStatus};
 use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
@@ -886,8 +888,8 @@ impl Recipe {
 // Normalize only complete arguments in positions controlled by Cargo. Literal
 // user strings cannot collide with a path by spelling a replacement token.
 fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> Option<()> {
-    // Only silent compilations and structured unused-extern reports
-    // are replayable. No rendered warning can depend on this width.
+    // The width only affects how the compiler wraps its messages. A replay
+    // within a worktree does not depend on it either.
     let mut args = (cmd.get_args().enumerate())
         .filter_map(|(position, arg)| {
             (!recipe
@@ -1369,59 +1371,6 @@ pub(crate) struct Request {
     sources: PackageSources,
 }
 
-/// Only a known path-free report may be replayed across worktrees.
-#[derive(Serialize, Deserialize)]
-enum Diagnostics {
-    Silent,
-    EmptyUnusedExterns,
-    UnusedExterns(Vec<String>),
-}
-
-impl Diagnostics {
-    const PREFIX: &str =
-        r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":"#;
-    const LIMIT: u64 = 16 * 1024;
-
-    fn read(path: &Path) -> Option<Self> {
-        let text = match fs::metadata(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Self::Silent),
-            Ok(meta) if meta.len() <= Self::LIMIT => fs::read_to_string(path).ok()?,
-            _ => return None,
-        };
-        // Refuse additional diagnostics, fields and unexpected lint levels.
-        let array = text
-            .trim_end()
-            .strip_prefix(Self::PREFIX)?
-            .strip_suffix('}')?;
-        let names: Vec<String> = serde_json::from_str(array).ok()?;
-        if names.is_empty() {
-            Some(Self::EmptyUnusedExterns)
-        } else if names.iter().all(|name| valid_env_name(name)) {
-            Some(Self::UnusedExterns(names))
-        } else {
-            None
-        }
-    }
-
-    fn message(&self) -> CargoResult<Option<String>> {
-        let names = match self {
-            Self::Silent => return Ok(None),
-            Self::EmptyUnusedExterns => &[][..],
-            Self::UnusedExterns(names) => names.as_slice(),
-        };
-        anyhow::ensure!(
-            names.iter().all(|name| valid_env_name(name)),
-            "invalid extern name"
-        );
-        let message = format!("{}{}}}", Self::PREFIX, serde_json::to_string(names)?);
-        anyhow::ensure!(
-            message.len() as u64 <= Self::LIMIT,
-            "oversized extern report"
-        );
-        Ok(Some(message))
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     diagnostics: Diagnostics,
@@ -1635,7 +1584,9 @@ impl Request {
         projection: Option<&dependencies::Projection>,
     ) -> CargoResult<Capture> {
         let recipe = &self.recipe;
-        let Some(diagnostics) = Diagnostics::read(&recipe.messages) else {
+        let Some(diagnostics) = (recipe.message_locations())
+            .and_then(|locations| Diagnostics::read(&recipe.messages, &locations))
+        else {
             return Ok(Capture::Rejected(PublicationStatus::Diagnostics));
         };
         let dep = fingerprint::parse_rustc_dep_info(dep_info)?;
@@ -1977,27 +1928,6 @@ mod tests {
         let mut output = KeyHasher::new("test");
         output.field("out-dir", b"");
         assert_ne!(output.finish_hash(), digest(&["out-dir"]));
-    }
-
-    #[test]
-    fn only_replay_path_free_extern_reports() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("messages");
-        let read = |array: &str| {
-            let report = format!("{}{array}}}", Diagnostics::PREFIX);
-            fs::write(&path, &report).unwrap();
-            Diagnostics::read(&path)
-        };
-        for names in ["[]", r#"["first","second_2"]"#] {
-            let report = read(names).unwrap();
-            assert_eq!(
-                report.message().unwrap().unwrap(),
-                fs::read_to_string(&path).unwrap()
-            );
-        }
-        assert!(read(r#"["/path"]"#).is_none());
-        assert!(read("[]}\n{").is_none());
-        assert!(read(r#"[],"rendered":"a warning""#).is_none());
     }
 
     #[test]

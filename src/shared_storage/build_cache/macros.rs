@@ -344,8 +344,7 @@ impl<'a> Known<'a> {
     }
 
     fn covers(&self, path: &Path) -> bool {
-        // A program without input or output often gets the null device.
-        if is_virtual(path) || path == Path::new("/dev/null") {
+        if is_virtual(path) || is_neutral_device(path) {
             return true;
         }
         let Location { path: real, kind } = Location::of(path);
@@ -468,6 +467,14 @@ fn is_virtual(path: &Path) -> bool {
     .into_iter()
     .map(Path::new)
     .any(|root| !root.exists() && paths::normalize_path(path).starts_with(root))
+}
+
+/// A program without input or output often gets the null device. The compiler
+/// opens the terminal to choose the width of its messages.
+fn is_neutral_device(path: &Path) -> bool {
+    ["/dev/null", "/dev/tty"]
+        .iter()
+        .any(|device| path == Path::new(device))
 }
 
 /// Observation is only available on platforms with this format.
