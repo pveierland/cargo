@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use super::{
 };
 use crate::compiler::{BuildRunner, Unit};
 use crate::shared_storage::{check_directory, locking, open_regular};
+use crate::util::flock;
 
 pub(crate) enum Probe {
     Proceed,
@@ -171,8 +172,7 @@ pub(crate) fn probe(runner: &BuildRunner<'_, '_>, unit: &Unit, hint: Option<Hint
         return Probe::Proceed;
     };
     let leases = &cache.store.layout.leases;
-    if cfg!(target_os = "solaris") || crate::util::flock::is_on_nfs_mount(leases.parent().unwrap())
-    {
+    if !is_supported(leases) {
         return Probe::Proceed;
     }
     probe_key(leases, hint, Instant::now(), || {
@@ -212,7 +212,16 @@ fn probe_key(
     }
 }
 
+fn is_supported(leases: &Path) -> bool {
+    !cfg!(target_os = "solaris") && !flock::is_on_nfs_mount(leases.parent().unwrap())
+}
+
 fn try_acquire(leases: &Path, key: ContentHash) -> io::Result<Option<locking::StorageLock>> {
+    locking::try_lock_exclusive(&prepare(leases, key)?)
+}
+
+/// Return the path of a lease after creating its directory.
+fn prepare(leases: &Path, key: ContentHash) -> io::Result<PathBuf> {
     check_directory(leases.parent().unwrap())?;
     let path = key.partitioned_path_with_ext(leases, ".lock");
     for dir in [leases, path.parent().unwrap()] {
@@ -222,7 +231,44 @@ fn try_acquire(leases: &Path, key: ContentHash) -> io::Result<Option<locking::St
             Err(e) => return Err(e),
         }
     }
-    locking::try_lock_exclusive(&path)
+    Ok(path)
+}
+
+/// The right to run a build script while other builds wait for its result.
+///
+/// The worker waits, unlike for a compilation. Only the worker knows all inputs,
+/// and the script would occupy it for as long. A script can take many minutes,
+/// so there is no limit. The lease ends with the process of its owner.
+pub(crate) struct Turn(locking::StorageLock);
+
+impl Turn {
+    /// Wait until no other build runs the script. This calls `notify` if there is
+    /// one. Return `None` if the builds should not wait for each other.
+    pub(super) fn wait(
+        leases: &Path,
+        key: ContentHash,
+        notify: impl FnOnce(),
+    ) -> io::Result<Option<Self>> {
+        if !is_supported(leases) {
+            return Ok(None);
+        }
+        let path = prepare(leases, key)?;
+        let lock = match locking::try_lock_exclusive(&path)? {
+            Some(lock) => lock,
+            None => {
+                notify();
+                locking::lock(&path, flock::lock_exclusive)?
+            }
+        };
+        let was_futile = lock.file().metadata()?.len() != 0;
+        Ok((!was_futile).then_some(Self(lock)))
+    }
+
+    /// Record that the result is of no use to other builds, so that they neither
+    /// wait now nor for a later run with the same inputs.
+    pub(crate) fn forgo(self) -> io::Result<()> {
+        self.0.file().write_all(b"The result was not shared.\n")
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +322,41 @@ mod tests {
             probe_key(leases, Some(hint), now, || Some(first)),
             Probe::Owner(_)
         ));
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn builds_take_turns_until_one_forgoes_its_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let leases = &dir.path().join("leases");
+        let key = ContentHash::of_bytes(b"script");
+        let waiting = &AtomicUsize::new(0);
+        let take = || {
+            let notify = || {
+                waiting.fetch_add(1, Ordering::SeqCst);
+            };
+            Turn::wait(leases, key, notify).unwrap()
+        };
+        let first = take().unwrap();
+        std::thread::scope(|scope| {
+            let others = [0, 1].map(|_| scope.spawn(take));
+            while waiting.load(Ordering::SeqCst) != 2 {
+                std::thread::yield_now();
+            }
+            assert!(others.iter().all(|other| !other.is_finished()));
+            first.forgo().unwrap();
+            for other in others {
+                assert!(other.join().unwrap().is_none());
+            }
+        });
+        assert!(take().is_none());
+        assert_eq!(waiting.load(Ordering::SeqCst), 2);
+        let other = ContentHash::of_bytes(b"other");
+        let turn = || Turn::wait(leases, other, || panic!("unexpected wait")).unwrap();
+        // A shared result ends the turn without a trace.
+        drop(turn().unwrap());
+        assert!(turn().is_some());
     }
 
     #[cfg(all(unix, not(target_os = "solaris")))]

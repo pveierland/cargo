@@ -2843,6 +2843,12 @@ computes, lists the whole environment, or depends on the clock or a random
 number. Declare such a variable, or disable
 [sharing](#keeping-the-results-of-a-package-local) for the package.
 
+If another build is running the script with the same inputs, Cargo waits for its
+result. The builds have to agree on everything that Cargo knows before the
+script runs, including
+[`storage.build-cache-host-link-id`](#reusing-host-programs) if it is set. Cargo
+does not wait again for a script whose result was not shared.
+
 Pass `-v` or run `cargo report cache` to learn why a script is not shared.
 
 #### Permanent folders

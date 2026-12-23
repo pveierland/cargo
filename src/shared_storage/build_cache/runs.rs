@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context as _, ensure};
 use cargo_util::{ProcessBuilder, paths};
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::effects::{Evidence, Placement, Surroundings, Unshared, Watch};
 use super::environment::is_irrelevant;
+use super::lease::Turn;
 use super::macros::Withheld;
 use super::relocation::Relocation;
 use super::report::{Measurement, PublicationStatus};
@@ -154,8 +156,9 @@ pub(crate) enum Plan<'a> {
     Restore(Finished),
     /// Run the script in its permanent folder.
     RunInFolder(Rerun<'a>),
-    /// Run the script in the ordinary `OUT_DIR`.
-    RunLocally,
+    /// Run the script in the ordinary `OUT_DIR`. Other builds can wait for the
+    /// result.
+    RunLocally(Option<Turn>),
 }
 
 /// Exclusive access to a permanent folder until it is complete.
@@ -304,10 +307,36 @@ impl Request {
         }
     }
 
-    pub(crate) fn plan(&self, cmd: &ProcessBuilder) -> Plan<'_> {
+    /// Find out how to get the result. This calls `notify` before it waits for
+    /// another build that runs the script.
+    pub(crate) fn plan(
+        &self,
+        cmd: &ProcessBuilder,
+        measurement: Option<&Measurement>,
+        notify: impl FnOnce(),
+    ) -> Plan<'_> {
+        if let Some(found) = self.find(cmd) {
+            return self.follow(found, cmd);
+        }
+        let started = Instant::now();
+        let turn = self.wait_for_turn(cmd, notify);
+        if let Some(measurement) = measurement {
+            measurement.waited(started.elapsed());
+        }
+        // Another build can have shared its result in the meantime.
         match self.find(cmd) {
-            Some(Match::Finished(run)) => Plan::Restore(run),
-            Some(Match::RequiresFolder(conditions)) => {
+            Some(found) => {
+                drop(turn);
+                self.follow(found, cmd)
+            }
+            None => Plan::RunLocally(turn),
+        }
+    }
+
+    fn follow(&self, found: Match, cmd: &ProcessBuilder) -> Plan<'_> {
+        match found {
+            Match::Finished(run) => Plan::Restore(run),
+            Match::RequiresFolder(conditions) => {
                 let claim = (self.fixed_folder(&conditions))
                     .and_then(|name| self.claim(name))
                     .unwrap_or_else(|error| {
@@ -320,11 +349,62 @@ impl Request {
                     (Some(Match::RequiresFolder(_)), Some(claim)) => {
                         Plan::RunInFolder(Rerun { claim, conditions })
                     }
-                    _ => Plan::RunLocally,
+                    _ => Plan::RunLocally(None),
                 }
             }
-            Some(Match::Local) | None => Plan::RunLocally,
+            Match::Local => Plan::RunLocally(None),
         }
+    }
+
+    fn wait_for_turn(&self, cmd: &ProcessBuilder, notify: impl FnOnce()) -> Option<Turn> {
+        let leases = &self.recipe.surroundings.cache.store.layout.leases;
+        let turn = Turn::wait(leases, self.turn_key(cmd)?, notify).unwrap_or_else(|error| {
+            tracing::debug!(%error, "running a build script without coordination");
+            None
+        });
+        match self.previous {
+            PreviousFiles::Absent => turn,
+            // Cargo does not share the result of this run.
+            PreviousFiles::Present => None,
+        }
+    }
+
+    /// Identify the runs that are likely to have the same result. Files that only
+    /// matter to this script are not known before it runs.
+    fn turn_key(&self, cmd: &ProcessBuilder) -> Option<ContentHash> {
+        let mut key = KeyHasher::new("script-turn-v1");
+        key.hash_field("request", b"", self.digest);
+        // The script can start the compiler and the linker of the user.
+        if let Some(id) = &self.recipe.surroundings.cache.host_link_id {
+            key.str_field("native environment", id);
+        }
+        let programs = self.known_programs();
+        let programs = programs.iter().map(PathBuf::as_path);
+        for name in self.mentioned(&self.inherited_names(cmd), programs)? {
+            let name = name.to_str()?;
+            match self.value_digest(cmd, name) {
+                Some(value) => key.hash_field("env", name.as_bytes(), value),
+                None => key.str_field("absent", name),
+            }
+        }
+        Some(key.finish_hash())
+    }
+
+    /// Return the programs that earlier runs of the script started.
+    fn known_programs(&self) -> BTreeSet<PathBuf> {
+        let surroundings = &self.recipe.surroundings;
+        let store = &surroundings.cache.store;
+        (store.read_index(self.recipe.key).candidates.iter())
+            .filter_map(
+                |candidate| match store.load_manifest::<Manifest>(candidate.entry) {
+                    LoadedManifest::Found(_pin, manifest) => Some(manifest.evidence.programs),
+                    _ => None,
+                },
+            )
+            .flatten()
+            .filter_map(|program| surroundings.locate(&program))
+            .filter(|program| self.recipe.digest(program).is_some())
+            .collect()
     }
 
     fn find(&self, cmd: &ProcessBuilder) -> Option<Match> {

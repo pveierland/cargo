@@ -140,6 +140,8 @@ pub(crate) struct Measurement {
     pub(crate) restored_bytes: Cell<u64>,
     pub(crate) metadata: Cell<Option<Duration>>,
     lease_wait: Duration,
+    /// How long the worker waited for another build while it looked for a result.
+    worker_wait: Cell<Duration>,
     unit: u64,
     package: crate::workspace::PackageId,
     mode: crate::compiler::CompileMode,
@@ -187,6 +189,7 @@ impl Measurement {
             restored_bytes: Cell::default(),
             metadata: Cell::default(),
             lease_wait: lease_start.map_or(Duration::ZERO, |s| s.elapsed()),
+            worker_wait: Cell::default(),
             identity: report.as_ref().map(|_| {
                 serde_json::json!({
                     "unit": runner.bcx.unit_to_index[unit].0,
@@ -210,6 +213,10 @@ impl Measurement {
     pub(crate) fn withhold(&self, withheld: Withheld) {
         self.publication.set(Some(PublicationStatus::MacroInputs));
         self.withheld.set(Some(withheld));
+    }
+
+    pub(super) fn waited(&self, duration: Duration) {
+        self.worker_wait.set(self.worker_wait.get() + duration);
     }
 
     pub(crate) fn metadata_ready(&self) {
@@ -242,9 +249,10 @@ impl Measurement {
                 job_us: elapsed as u64,
                 metadata_us: self.metadata.get().map(micros),
                 decision_us: micros(duration),
-                lease_wait_us: micros(self.lease_wait),
+                lease_wait_us: micros(self.lease_wait + self.worker_wait.get()),
                 request_us: self.timings.request_us.get() as u64,
-                restore_us: self.timings.restore_us.get() as u64,
+                restore_us: (self.timings.restore_us.get() as u64)
+                    .saturating_sub(micros(self.worker_wait.get())),
                 command_us: self.timings.command_us.get() as u64,
                 record_us: self.timings.record_us.get() as u64,
                 peak_rss: stats.peak_rss,
