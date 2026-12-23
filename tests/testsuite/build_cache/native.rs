@@ -23,6 +23,7 @@ const SCRIPT: &str = r#"
         std::fs::write(dir.join("nested/version"), version).unwrap();
         let kind = std::env::var("NATIVE_KIND").unwrap();
         println!("cargo::rustc-link-search={kind}{}", dir.display());
+        println!("cargo::rustc-link-lib=static=native");
     }
 "#;
 
@@ -62,20 +63,20 @@ fn cargo(dir: &str, command: &str) -> Execs {
     cmd.args(&["-v", "-Zbuild-cache"])
         .masquerade_as_nightly_cargo(&["build-cache"])
         .env("CARGO_LOG", "cargo::build_cache_report=debug")
-        .env("NATIVE_KIND", "native=")
-        // The package with the library itself is not shared.
-        .with_stderr_contains(NATIVE);
+        .env("NATIVE_KIND", "native=");
     cmd
 }
 
 #[cargo_test]
-fn dependent_of_a_native_library() {
+fn package_with_a_native_library_and_its_dependent() {
     publish(DEPENDENT);
     for command in ["check", "build"] {
         cargo(&format!("{command}-seed"), command)
+            .with_stderr_contains(NATIVE)
             .with_stderr_contains(REGDEP)
             .run();
         cargo(&format!("{command}-other"), command)
+            .with_stderr_does_not_contain(NATIVE)
             .with_stderr_does_not_contain(REGDEP)
             .run();
     }
@@ -93,6 +94,7 @@ fn contents_of_the_native_directory() {
         cmd
     };
     run("check-seed", "check", "1")
+        .with_stderr_contains(NATIVE)
         .with_stderr_contains(REGDEP)
         .run();
     run("check-edited", "check", "2")
@@ -102,9 +104,11 @@ fn contents_of_the_native_directory() {
         .with_stderr_contains(REGDEP)
         .run();
     run("build-edited", "build", "2")
+        .with_stderr_contains(NATIVE)
         .with_stderr_contains(REGDEP)
         .run();
     run("build-same", "build", "1")
+        .with_stderr_does_not_contain(NATIVE)
         .with_stderr_does_not_contain(REGDEP)
         .run();
 }
@@ -124,6 +128,7 @@ fn native_directory_outside_the_build_directory() {
         .run();
     run("build-seed", "build").run();
     run("build-other", "build")
+        .with_stderr_contains(NATIVE)
         .with_stderr_contains(REGDEP)
         .with_stderr_contains("[..]native-links[..]")
         .run();

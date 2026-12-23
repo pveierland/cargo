@@ -677,8 +677,7 @@ fn rustc(
         if let Some(build_scripts) = build_scripts {
             let script_outputs = build_script_outputs.lock().unwrap();
             if let Ok(recipe) = &mut cache_recipe
-                && let Err(reason) =
-                    recipe.add_search_paths(current_id, &build_scripts, &script_outputs)
+                && let Err(reason) = recipe.add_search_paths(&build_scripts, &script_outputs)
             {
                 cache_recipe = Err(reason);
             }

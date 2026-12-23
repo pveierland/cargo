@@ -1716,7 +1716,7 @@ fn worktree_parent_include() {
 }
 
 #[cargo_test]
-fn metadata_namespace_without_native_link_effects() {
+fn metadata_namespace_and_native_link_effects() {
     for root in ["seed", "copy", "native", "native2"] {
         let p = fixture(root, SOURCE);
         p.change_file(
@@ -1741,7 +1741,7 @@ fn metadata_namespace_without_native_link_effects() {
         } else {
             cmd.env_remove("NATIVE");
         }
-        if root == "copy" {
+        if matches!(root, "copy" | "native2") {
             cmd.with_stderr_does_not_contain(LEAF);
         } else {
             cmd.with_stderr_contains(LEAF);
