@@ -51,6 +51,15 @@ pub(crate) enum UncoveredInput {
     File(PathBuf),
     Program(PathBuf),
     Socket,
+    /// A change that another worktree would not see.
+    Change(PathBuf),
+    /// A search from the worktree up to the root directory, which can find
+    /// something else for another location.
+    Search(PathBuf),
+    /// The output contains this directory, which is only valid locally.
+    Location(PathBuf),
+    /// Too many inputs to compare.
+    Excessive,
     /// Nothing is known about the inputs.
     Unobserved,
 }
@@ -61,27 +70,51 @@ impl fmt::Display for UncoveredInput {
             Self::File(path) => write!(f, "used `{}`", path.display()),
             Self::Program(path) => write!(f, "ran `{}`", path.display()),
             Self::Socket => write!(f, "opened a socket"),
+            Self::Change(path) => write!(f, "changed `{}`", path.display()),
+            Self::Search(path) => {
+                write!(f, "searched above the worktree for `{}`", path.display())
+            }
+            Self::Location(path) => write!(f, "wrote the location `{}`", path.display()),
+            Self::Excessive => write!(f, "used too many files"),
             Self::Unobserved => write!(f, "could not be observed"),
         }
     }
 }
 
-/// Explains why the result of a compilation stays local.
+/// The program that used an input.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct Withheld {
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Program {
     /// The macros the compilation could have expanded. The operating system
     /// cannot tell which of them used the input.
-    pub(crate) macros: Vec<String>,
+    Macros(Vec<String>),
+    BuildScript {},
+}
+
+impl fmt::Display for Program {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::Macros(macros) = self else {
+            return write!(f, "its build script");
+        };
+        let subject = match macros.as_slice() {
+            [_] => "its macro",
+            _ => "one of its macros",
+        };
+        write!(f, "{subject} ({})", macros.join(", "))
+    }
+}
+
+/// Explains why the result of a compilation or a build script stays local.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct Withheld {
+    #[serde(flatten)]
+    pub(crate) program: Program,
     pub(crate) input: UncoveredInput,
 }
 
 impl fmt::Display for Withheld {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let subject = match self.macros.as_slice() {
-            [_] => "its macro",
-            _ => "one of its macros",
-        };
-        write!(f, "{subject} ({}) {}", self.macros.join(", "), self.input)
+        write!(f, "{} {}", self.program, self.input)
     }
 }
 
@@ -119,7 +152,7 @@ impl Request {
             return Ok(reviewed);
         }
         let withheld = |input| Withheld {
-            macros: macros.names(),
+            program: Program::Macros(macros.names()),
             input,
         };
         let accesses = match observation {
@@ -199,13 +232,13 @@ pub(super) struct Immutable {
 }
 
 /// Where a path leads once symbolic links are followed.
-struct Location {
-    path: PathBuf,
-    kind: Kind,
+pub(super) struct Location {
+    pub(super) path: PathBuf,
+    pub(super) kind: Kind,
 }
 
 #[derive(PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Directory,
     File,
     Missing,
@@ -214,7 +247,7 @@ enum Kind {
 }
 
 impl Location {
-    fn of(path: &Path) -> Self {
+    pub(super) fn of(path: &Path) -> Self {
         // Resolve the deepest part that exists. Without links or parent
         // components, the remaining names are then literal.
         let mut existing = path;

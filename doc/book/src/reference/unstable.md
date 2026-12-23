@@ -2527,6 +2527,15 @@ location of the package. [Compare the expansions](#verifying-macro-expansions)
 to find such a macro, and disable
 [sharing](#keeping-the-results-of-a-package-local) for it.
 
+On `x86_64-unknown-linux-gnu` Cargo also observes each build script. The
+result of a script could be shared if the script only changes files in
+`OUT_DIR` and in the directory for temporary files, opens no socket, and prints
+or writes no location that is specific to the worktree. Cargo sets `TMPDIR` to
+a new directory for this purpose. Pass `-v` or run `cargo report cache` to
+learn which scripts have other effects. A script that needs a program with
+`setuid` permissions cannot be observed. Disable
+[sharing](#keeping-the-results-of-a-package-local) for its package.
+
 The registry source path normally affects the result. To make results portable
 across registry directories, consider setting
 [`trim-paths`](profiles.md#trim-paths) to `"all"` in the selected profile.

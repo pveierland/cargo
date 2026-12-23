@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use self::totals::Totals;
 use crate::shared_storage::analysis::{self, Dependency, Event, UnitRecord};
-use crate::shared_storage::build_cache::macros::{UncoveredInput, Withheld};
+use crate::shared_storage::build_cache::macros::{Program, UncoveredInput, Withheld};
 use crate::shared_storage::build_cache::report::{Decision, PublicationStatus};
 use crate::shared_storage::keys::ContentHash;
 use crate::shared_storage::{StorageInventory, health::Health};
@@ -260,13 +260,22 @@ impl Aggregate {
         let input = match &withheld.input {
             UncoveredInput::File(file) => UncoveredInput::File(path(file)),
             UncoveredInput::Program(program) => UncoveredInput::Program(path(program)),
+            UncoveredInput::Change(file) => UncoveredInput::Change(path(file)),
+            UncoveredInput::Search(file) => UncoveredInput::Search(path(file)),
+            UncoveredInput::Location(directory) => UncoveredInput::Location(path(directory)),
             UncoveredInput::Socket => UncoveredInput::Socket,
+            UncoveredInput::Excessive => UncoveredInput::Excessive,
             UncoveredInput::Unobserved => UncoveredInput::Unobserved,
         };
         Withheld {
-            macros: (withheld.macros.iter())
-                .map(|package| self.label(labels, "package", package))
-                .collect(),
+            program: match &withheld.program {
+                Program::Macros(macros) => Program::Macros(
+                    (macros.iter())
+                        .map(|package| self.label(labels, "package", package))
+                        .collect(),
+                ),
+                Program::BuildScript {} => Program::BuildScript {},
+            },
             input,
         }
     }

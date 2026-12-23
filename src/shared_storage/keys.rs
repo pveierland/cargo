@@ -232,6 +232,19 @@ pub(crate) enum InputDigest {
     DirTree(ContentHash),
     /// The path leads to this location, whose contents never change.
     Immutable(Vec<u8>),
+    /// Only the type of the path is relevant.
+    Kind(EntryKind),
+    /// A symbolic link with this target.
+    Link(Vec<u8>),
+    /// A directory whose entries have the given names and types.
+    Listing(ContentHash),
+}
+
+/// The type of an existing path after following symbolic links.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub(crate) enum EntryKind {
+    File,
+    Directory,
 }
 
 #[cfg(test)]

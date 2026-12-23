@@ -121,9 +121,11 @@ impl Request {
                 InputDigest::Blake3(digest) => digest,
                 // Only a macro used it, which the compiler does not report.
                 InputDigest::Immutable(_) => continue,
-                InputDigest::Absent | InputDigest::DirTree(_) => {
-                    anyhow::bail!("invalid source digest")
-                }
+                InputDigest::Absent
+                | InputDigest::DirTree(_)
+                | InputDigest::Kind(_)
+                | InputDigest::Link(_)
+                | InputDigest::Listing(_) => anyhow::bail!("invalid source digest"),
             };
             let input = match &file.path {
                 RootedPath::Pkg(bytes) => {
