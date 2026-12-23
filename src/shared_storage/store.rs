@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure};
 use cargo_util::paths;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::layout::SharedStorageLayout;
@@ -24,6 +24,8 @@ pub(crate) type EntryPin = Arc<locking::StorageLock>;
 pub(super) const MAX_MANIFEST: u64 = 16 << 20;
 pub(super) const MAX_INDEX: u64 = 4 << 20;
 pub(crate) const MAX_CANDIDATES: usize = 64;
+/// The number of withdrawn outputs that an index remembers.
+const MAX_WITHDRAWN: usize = 16;
 
 /// One regular file of a stored tree.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -40,6 +42,69 @@ pub(crate) struct StoredFile {
 #[derive(Deserialize)]
 pub(crate) struct ManifestFiles {
     pub(crate) files: BTreeMap<PathBuf, StoredFile>,
+}
+
+/// Identifies what a manifest provides, without the messages of its build.
+///
+/// Two builds can have the same effect and still print different messages, for
+/// example how long they took. It does not matter which of their manifests a
+/// reader uses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct OutputDigest(ContentHash);
+
+impl OutputDigest {
+    pub(super) fn of_manifest(bytes: &[u8]) -> CargoResult<Self> {
+        decode_manifest::<ManifestOutput>(bytes)?.digest()
+    }
+}
+
+/// The part of every manifest that has an effect on a build. Fields that this
+/// client does not know count as one.
+#[derive(Deserialize, Serialize)]
+struct ManifestOutput {
+    #[serde(default, rename = "diagnostics", skip_serializing)]
+    _diagnostics: IgnoredAny,
+    #[serde(default, rename = "stderr", skip_serializing)]
+    _stderr: IgnoredAny,
+    #[serde(default, deserialize_with = "instructions")]
+    stdout: Vec<String>,
+    #[serde(default, serialize_with = "contents")]
+    files: BTreeMap<PathBuf, StoredFile>,
+    /// The run of a build script stores its streams below its kind.
+    #[serde(default)]
+    result: BTreeMap<String, ManifestOutput>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, serde_json::Value>,
+}
+
+impl ManifestOutput {
+    fn digest(&self) -> CargoResult<OutputDigest> {
+        let bytes = serde_json::to_vec(self)?;
+        Ok(OutputDigest(ContentHash::of_bytes(&bytes)))
+    }
+}
+
+/// Of the permissions, only the right to execute a file has an effect. The
+/// others depend on the umask of the build.
+fn contents<S: Serializer>(
+    files: &BTreeMap<PathBuf, StoredFile>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(files.iter().map(|(path, file)| {
+        let is_executable = file.mode.is_some_and(|mode| mode & 0o100 != 0);
+        (path, (file.hash, is_executable))
+    }))
+}
+
+/// Keep the lines of a build script that Cargo acts on. A warning is a message.
+fn instructions<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let stdout = String::deserialize(deserializer)?;
+    let is_warning =
+        |line: &str| line.starts_with("cargo::warning=") || line.starts_with("cargo:warning=");
+    Ok((stdout.lines().map(str::trim))
+        .filter(|line| line.starts_with("cargo:") && !is_warning(line))
+        .map(ToOwned::to_owned)
+        .collect())
 }
 
 /// An object stored by [`Store::store_object`].
@@ -104,53 +169,232 @@ impl Candidate {
     fn has_same_conditions(&self, other: &Self) -> bool {
         self.request == other.request && self.files == other.files && self.env == other.env
     }
+
+    fn conditions(&self) -> ContentHash {
+        let conditions = Self {
+            entry: Withdrawn::entry(),
+            ..self.clone()
+        };
+        let bytes = serde_json::to_vec(&conditions).expect("candidates have a JSON form");
+        ContentHash::of_bytes(&bytes)
+    }
 }
+
+/// An output that was removed because another build had the same conditions
+/// and a different output.
+///
+/// A writer repeats a publication if it cannot tell whether the first attempt
+/// succeeded. Without this record the repetition would find neither output and
+/// add its own again. Only the known outputs are excluded. If the difference
+/// comes from an input that the conditions omit, a rebuild produces one of them
+/// again. If it is harmless, such as the order in which a macro generates
+/// items, a rebuild produces another output that can be shared.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Withdrawn {
+    conditions: ContentHash,
+    output: OutputDigest,
+}
+
+impl Withdrawn {
+    /// Stands in for the manifest of the withdrawn outputs. These bytes are not
+    /// a manifest, so no reader can obtain one with this hash.
+    fn entry() -> ContentHash {
+        ContentHash::of_bytes(b"cargo.index.withdrawn.v1")
+    }
+
+    /// Clients that do not know these records see one candidate that never
+    /// matches a request. They keep it when they add their own.
+    fn encode(records: &[Self]) -> Candidate {
+        // No environment contains a variable with such a name. The number
+        // preserves the order, because the names have to be sorted.
+        let env = (records.iter().enumerate())
+            .map(|(n, record)| CandidateEnv {
+                name: format!("withdrawn output {n:02} {}", record.conditions),
+                value_hash: Some(record.output.0),
+            })
+            .collect();
+        Candidate {
+            request: Some(Self::entry()),
+            env,
+            ..Candidate::unconditional(Self::entry())
+        }
+    }
+
+    fn decode(candidate: &Candidate) -> Option<Vec<Self>> {
+        let records = (candidate.env.iter())
+            .map(|env| {
+                let (_, conditions) = env.name.rsplit_once(' ')?;
+                Some(Self {
+                    conditions: conditions.parse().ok()?,
+                    output: OutputDigest(env.value_hash?),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (Self::encode(&records) == *candidate).then_some(records)
+    }
+}
+
+/// Finds what a manifest provides. Returns `None` if a reader could not use the
+/// manifest because it is missing or damaged.
+pub(super) type FindOutput<'a> = dyn FnMut(ContentHash) -> CargoResult<Option<OutputDigest>> + 'a;
 
 /// A named root: candidate manifests, newest first.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(tag = "schema", rename = "cargo.index.v1")]
+#[serde(into = "WireIndex")]
 pub(crate) struct Index {
     pub(crate) candidates: Vec<Candidate>,
+    /// Newest first.
+    withdrawn: Vec<Withdrawn>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "schema", deny_unknown_fields)]
+enum WireIndex {
+    #[serde(rename = "cargo.index.v1")]
+    Current { candidates: Vec<Candidate> },
+}
+
+impl From<Index> for WireIndex {
+    fn from(index: Index) -> Self {
+        // Earlier clients drop the last candidates of a full index.
+        let records = (index.has_records()).then(|| Withdrawn::encode(&index.withdrawn));
+        Self::Current {
+            candidates: records.into_iter().chain(index.candidates).collect(),
+        }
+    }
 }
 
 impl Index {
-    pub(crate) fn merge_newer_with_limit(self, newer: Index, limit: usize) -> Index {
-        let mut candidates: Vec<Candidate> = Vec::new();
-        let mut conflicts = Vec::new();
-        for candidate in newer.candidates.into_iter().chain(self.candidates) {
-            if let Some(prior) = candidates
-                .iter()
-                .find(|c| c.has_same_conditions(&candidate))
-            {
-                if prior.entry != candidate.entry {
-                    tracing::warn!("inconsistent outputs for identical shared storage inputs");
-                    conflicts.push(candidate);
-                }
-            } else {
-                candidates.push(candidate);
+    pub(crate) fn new(candidates: Vec<Candidate>) -> Self {
+        Self {
+            candidates,
+            withdrawn: Vec::new(),
+        }
+    }
+
+    /// The listed candidate that applies whenever `candidate` does.
+    pub(super) fn equivalent(&self, candidate: &Candidate) -> Option<&Candidate> {
+        (self.candidates.iter()).find(|listed| listed.has_same_conditions(candidate))
+    }
+
+    /// Whether the output of `candidate` was withdrawn. A candidate without a
+    /// usable manifest counts as well if its conditions had a conflict.
+    pub(super) fn has_withdrawn(
+        &self,
+        candidate: &Candidate,
+        output: &mut FindOutput<'_>,
+    ) -> CargoResult<bool> {
+        if self.withdrawn.is_empty() {
+            return Ok(false);
+        }
+        let conditions = candidate.conditions();
+        let mut records = (self.withdrawn.iter())
+            .filter(|record| record.conditions == conditions)
+            .peekable();
+        if records.peek().is_none() {
+            return Ok(false);
+        }
+        let output = output(candidate.entry)?;
+        Ok(output.is_none_or(|output| records.any(|record| record.output == output)))
+    }
+
+    /// Remove withdrawn outputs that a client without these records added.
+    pub(super) fn discard_withdrawn(&mut self, output: &mut FindOutput<'_>) -> CargoResult<()> {
+        let mut usable = Vec::with_capacity(self.candidates.len());
+        for candidate in std::mem::take(&mut self.candidates) {
+            if !self.has_withdrawn(&candidate, output)? {
+                usable.push(candidate);
             }
         }
-        candidates.retain(|c| !conflicts.iter().any(|bad| c.has_same_conditions(bad)));
-        candidates.truncate(limit.min(MAX_CANDIDATES));
-        Index { candidates }
+        self.candidates = usable;
+        Ok(())
+    }
+
+    /// Whether a reader gains nothing from the addition of `candidate`, since
+    /// its output is already listed or was withdrawn.
+    pub(super) fn accounts_for(
+        &self,
+        candidate: &Candidate,
+        output: &mut FindOutput<'_>,
+    ) -> CargoResult<bool> {
+        Ok(match self.equivalent(candidate) {
+            Some(listed) if listed.entry == candidate.entry => true,
+            Some(listed) => {
+                let listed = output(listed.entry)?;
+                listed.is_some() && listed == output(candidate.entry)?
+            }
+            None => false,
+        } || self.has_withdrawn(candidate, output)?)
+    }
+
+    /// Withdraw the outputs that `other` has withdrawn as well. Those that were
+    /// not known here count as the newest.
+    pub(super) fn add_records(&mut self, other: &Index) {
+        let unknown: Vec<_> = (other.withdrawn.iter())
+            .filter(|record| !self.withdrawn.contains(record))
+            .copied()
+            .collect();
+        self.withdrawn.splice(0..0, unknown);
+        self.withdrawn.truncate(MAX_WITHDRAWN);
+    }
+
+    /// Keep only the records of withdrawn outputs that `known` does not have.
+    pub(super) fn retain_new_records(&mut self, known: &Index) {
+        (self.withdrawn).retain(|record| !known.withdrawn.contains(record));
+    }
+
+    pub(super) fn has_records(&self) -> bool {
+        !self.withdrawn.is_empty()
+    }
+
+    /// Of two manifests with the same output, keep the newer one, because the
+    /// caller can still have to upload it.
+    pub(super) fn merge_newer_with_limit(
+        mut self,
+        newer: Index,
+        limit: usize,
+        output: &mut FindOutput<'_>,
+    ) -> CargoResult<Index> {
+        let mut merged = newer;
+        self.add_records(&merged);
+        merged.withdrawn = self.withdrawn;
+        merged.candidates.append(&mut self.candidates);
+        merged.discard_withdrawn(output)?;
+        for candidate in std::mem::take(&mut merged.candidates) {
+            let equivalent = (merged.candidates.iter())
+                .position(|listed| listed.has_same_conditions(&candidate));
+            let Some(position) = equivalent else {
+                merged.candidates.push(candidate);
+                continue;
+            };
+            let listed = merged.candidates[position].entry;
+            if listed == candidate.entry {
+                continue;
+            }
+            match (output(listed)?, output(candidate.entry)?) {
+                (None, _) => merged.candidates[position] = candidate,
+                (Some(listed), Some(other)) if listed != other => {
+                    tracing::warn!("inconsistent outputs for identical shared storage inputs");
+                    let conditions = candidate.conditions();
+                    let records = [listed, other].map(|output| Withdrawn { conditions, output });
+                    merged.withdrawn.splice(0..0, records);
+                    merged.candidates.remove(position);
+                }
+                _ => {}
+            }
+        }
+        merged.withdrawn.truncate(MAX_WITHDRAWN);
+        let limit = limit.min(MAX_CANDIDATES - usize::from(merged.has_records()));
+        merged.candidates.truncate(limit);
+        Ok(merged)
     }
 }
 
 pub(crate) fn decode_index(bytes: &[u8]) -> CargoResult<Index> {
     ensure!(bytes.len() as u64 <= MAX_INDEX, "oversized index");
-    #[derive(Deserialize)]
-    #[serde(tag = "schema", deny_unknown_fields)]
-    enum WireIndex {
-        #[serde(rename = "cargo.index.v1")]
-        Current { candidates: Vec<Candidate> },
-    }
     let WireIndex::Current { candidates } = serde_json::from_slice(bytes)?;
-    let index = Index { candidates };
-    ensure!(
-        index.candidates.len() <= MAX_CANDIDATES,
-        "too many candidates"
-    );
-    for (i, candidate) in index.candidates.iter().enumerate() {
+    ensure!(candidates.len() <= MAX_CANDIDATES, "too many candidates");
+    for (i, candidate) in candidates.iter().enumerate() {
         ensure!(
             candidate
                 .files
@@ -163,11 +407,18 @@ pub(crate) fn decode_index(bytes: &[u8]) -> CargoResult<Index> {
             "unordered or duplicate conditions"
         );
         ensure!(
-            !index.candidates[..i]
+            !candidates[..i]
                 .iter()
                 .any(|prior| prior.has_same_conditions(candidate)),
             "ambiguous candidate conditions"
         );
+    }
+    let mut index = Index::default();
+    for candidate in candidates {
+        match Withdrawn::decode(&candidate) {
+            Some(records) => index.withdrawn.extend(records),
+            None => index.candidates.push(candidate),
+        }
     }
     Ok(index)
 }
@@ -381,9 +632,22 @@ impl Store {
         }
     }
 
+    /// What a manifest provides, or `None` if it is missing or damaged.
+    pub(super) fn output(&self, entry: ContentHash) -> CargoResult<Option<OutputDigest>> {
+        match self.load_manifest::<ManifestOutput>(entry) {
+            LoadedManifest::Found(_, manifest) => manifest.digest().map(Some),
+            LoadedManifest::Missing | LoadedManifest::Corrupted => Ok(None),
+            LoadedManifest::Unavailable(error) => Err(error.into()),
+        }
+    }
+
     pub(super) fn current_index(&self, key: LookupKey) -> CargoResult<Index> {
         match read_limited(&self.layout.index_entry(key), MAX_INDEX) {
-            Ok(bytes) => decode_index(&bytes),
+            Ok(bytes) => {
+                let mut index = decode_index(&bytes)?;
+                index.discard_withdrawn(&mut |entry| self.output(entry))?;
+                Ok(index)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Index::default()),
             Err(e) => Err(e.into()),
         }
@@ -403,10 +667,10 @@ impl Store {
     pub(super) fn edit_index(
         &self,
         key: LookupKey,
-        edit: impl FnOnce(Index) -> Index,
+        edit: impl FnOnce(Index) -> CargoResult<Index>,
     ) -> CargoResult<()> {
         let _lock = self.lock_index(key)?;
-        let index = edit(self.current_index(key)?);
+        let index = edit(self.current_index(key)?)?;
         let bytes = serde_json::to_vec(&index)?;
         decode_index(&bytes)?;
         let path = self.layout.index_entry(key);
@@ -436,10 +700,9 @@ impl Store {
         }
         self.edit_index(key, |current| {
             current.merge_newer_with_limit(
-                Index {
-                    candidates: vec![candidate],
-                },
+                Index::new(vec![candidate]),
                 max_candidates,
+                &mut |entry| self.output(entry),
             )
         })
     }
@@ -452,7 +715,7 @@ impl Store {
         if !dead.is_empty() {
             let _ = self.edit_index(key, |mut current| {
                 current.candidates.retain(|c| !dead.contains(c));
-                current
+                Ok(current)
             });
         }
     }
@@ -722,14 +985,201 @@ mod tests {
         let bytes = serde_json::to_vec(&Index::default()).unwrap();
         assert_eq!(bytes, br#"{"schema":"cargo.index.v1","candidates":[]}"#);
         assert!(decode_index(br#"{"schema":"unknown","candidates":[]}"#).is_err());
-        let older = Index {
-            candidates: vec![candidate(1, 1), candidate(2, 2), candidate(3, 3)],
-        };
-        let newer = Index {
-            candidates: vec![candidate(1, 1), candidate(4, 1), candidate(2, 0)],
-        };
-        let merged = older.merge_newer_with_limit(newer, 2);
+        let older = Index::new(vec![candidate(1, 1), candidate(2, 2), candidate(3, 3)]);
+        let newer = Index::new(vec![candidate(1, 1), candidate(4, 1), candidate(2, 0)]);
+        let merged = older
+            .merge_newer_with_limit(newer, 2, &mut provides_entry)
+            .unwrap();
         assert_eq!(merged.candidates, [candidate(1, 1), candidate(4, 1)]);
+    }
+
+    /// The hash of a manifest stands for its output.
+    fn provides_entry(entry: ContentHash) -> CargoResult<Option<OutputDigest>> {
+        Ok(Some(OutputDigest(entry)))
+    }
+
+    fn add_with(index: Index, candidate: Candidate, output: &mut FindOutput<'_>) -> Index {
+        let added = Index::new(vec![candidate]);
+        let merged = index
+            .merge_newer_with_limit(added, MAX_CANDIDATES, output)
+            .unwrap();
+        decode_index(&serde_json::to_vec(&merged).unwrap()).unwrap()
+    }
+
+    fn add(index: Index, candidate: Candidate) -> Index {
+        add_with(index, candidate, &mut provides_entry)
+    }
+
+    #[test]
+    fn withdrawn_outputs_stay_out_in_any_order_of_repetition() {
+        let known = [candidate(1, 1), candidate(1, 2)];
+        let conflicted = add(add(Index::default(), known[0].clone()), known[1].clone());
+        assert!(conflicted.candidates.is_empty());
+        for repeated in [[0, 0], [0, 1], [1, 0], [1, 1]] {
+            let index = (repeated.into_iter())
+                .fold(conflicted.clone(), |index, n| add(index, known[n].clone()));
+            assert_eq!(index, conflicted);
+        }
+        // Other conditions and another output of the same conditions are usable.
+        let shared = add(add(conflicted, candidate(2, 1)), candidate(1, 3));
+        assert_eq!(shared.candidates, [candidate(1, 3), candidate(2, 1)]);
+        let repeated = add(add(shared.clone(), known[0].clone()), known[1].clone());
+        assert_eq!(repeated, shared);
+    }
+
+    #[test]
+    fn withdrawn_outputs_leave_room_for_candidates() {
+        let mut index = Index::default();
+        for n in 0..100 {
+            index = add(add(index, candidate(n, 1)), candidate(n, 2));
+        }
+        assert_eq!(index.withdrawn.len(), MAX_WITHDRAWN);
+        assert!(
+            index
+                .has_withdrawn(&candidate(99, 1), &mut provides_entry)
+                .unwrap()
+        );
+        for n in 100..200 {
+            index = add(index, candidate(n, 1));
+        }
+        assert_eq!(index.withdrawn.len(), MAX_WITHDRAWN);
+        assert_eq!(index.candidates.len(), MAX_CANDIDATES - 1);
+    }
+
+    #[test]
+    fn manifests_with_one_output_do_not_conflict() {
+        // Two manifests form a pair with the same output.
+        let mut pairs = |entry| {
+            let number = (0..=9u8).find(|n| ContentHash::of_bytes(&[*n]) == entry);
+            Ok(number.map(|n| OutputDigest(ContentHash::of_bytes(&[n / 2]))))
+        };
+        let index = add_with(Index::default(), candidate(1, 2), &mut pairs);
+        assert!(index.accounts_for(&candidate(1, 3), &mut pairs).unwrap());
+        assert!(!index.accounts_for(&candidate(1, 4), &mut pairs).unwrap());
+        assert!(!index.accounts_for(&candidate(2, 3), &mut pairs).unwrap());
+        let index = add_with(index, candidate(1, 3), &mut pairs);
+        assert_eq!(index, Index::new(vec![candidate(1, 3)]));
+
+        // A withdrawn output stays out under each of its manifests.
+        let index = add_with(index, candidate(1, 4), &mut pairs);
+        assert!(index.candidates.is_empty());
+        for output in [2, 3, 4, 5] {
+            let candidate = candidate(1, output);
+            assert!(index.accounts_for(&candidate, &mut pairs).unwrap());
+            assert_eq!(add_with(index.clone(), candidate, &mut pairs), index);
+        }
+        let index = add_with(index, candidate(1, 6), &mut pairs);
+        assert_eq!(index.candidates, [candidate(1, 6)]);
+    }
+
+    #[test]
+    fn a_candidate_without_a_manifest_does_not_conflict() {
+        let missing = candidate(1, 1);
+        let present = candidate(1, 2);
+        let mut output =
+            |entry| Ok((entry == present.entry).then_some(OutputDigest(present.entry)));
+        for (first, second) in [(&missing, &present), (&present, &missing)] {
+            let index = add_with(Index::default(), first.clone(), &mut output);
+            let index = add_with(index, second.clone(), &mut output);
+            assert_eq!(index, Index::new(vec![present.clone()]));
+        }
+    }
+
+    /// Reads and writes an index like a client without these records.
+    #[test]
+    fn older_clients_keep_withdrawn_outputs() {
+        let known = [candidate(1, 1), candidate(1, 2)];
+        let index = add(add(Index::default(), known[0].clone()), known[1].clone());
+        let WireIndex::Current { mut candidates } = index.clone().into();
+        assert_eq!(candidates.len(), 1);
+        // It neither matches a request nor causes a transfer.
+        assert!(candidates.iter().all(|c| c.request != known[0].request));
+        assert!((candidates.iter().flat_map(|c| &c.env)).all(|env| env.name.contains(' ')));
+        candidates.insert(0, known[0].clone());
+        let bytes = serde_json::to_vec(&WireIndex::Current { candidates }).unwrap();
+        let mut read = decode_index(&bytes).unwrap();
+        assert_eq!(read.candidates, [known[0].clone()]);
+        read.discard_withdrawn(&mut provides_entry).unwrap();
+        assert_eq!(read, index);
+
+        // They put their own candidate first and then shorten a full index.
+        let full = (100..200).fold(index.clone(), |index, n| add(index, candidate(n, 1)));
+        let WireIndex::Current { mut candidates } = full.into();
+        assert_eq!(candidates.len(), MAX_CANDIDATES);
+        candidates.insert(0, candidate(200, 1));
+        candidates.truncate(MAX_CANDIDATES);
+        let bytes = serde_json::to_vec(&WireIndex::Current { candidates }).unwrap();
+        assert_eq!(decode_index(&bytes).unwrap().withdrawn, index.withdrawn);
+    }
+
+    #[test]
+    fn a_full_list_of_withdrawn_outputs_admits_new_ones() {
+        let conflicts = |range: std::ops::Range<u8>| {
+            range.fold(Index::default(), |index, n| {
+                add(add(index, candidate(n, 1)), candidate(n, 2))
+            })
+        };
+        let (mut known, other) = (conflicts(0..20), conflicts(20..21));
+        assert_eq!(known.withdrawn.len(), MAX_WITHDRAWN);
+        known.add_records(&other);
+        assert_eq!(known.withdrawn.len(), MAX_WITHDRAWN);
+        assert_eq!(known.withdrawn[..2], other.withdrawn);
+        let mut news = other.clone();
+        news.retain_new_records(&known);
+        assert!(!news.has_records());
+        // The order survives a round trip.
+        let bytes = serde_json::to_vec(&known).unwrap();
+        assert_eq!(decode_index(&bytes).unwrap(), known);
+    }
+
+    #[test]
+    fn the_umask_does_not_change_the_output() -> CargoResult<()> {
+        let output = |mode: Option<u32>| {
+            let hash = ContentHash::of_bytes(b"contents");
+            let files = BTreeMap::from([("lib.rlib", StoredFile { hash, mode })]);
+            OutputDigest::of_manifest(&encode_manifest(&serde_json::json!({"files": files}))?)
+        };
+        assert_eq!(output(Some(0o644))?, output(Some(0o664))?);
+        assert_eq!(output(Some(0o755))?, output(Some(0o700))?);
+        assert_ne!(output(Some(0o755))?, output(Some(0o644))?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_does_not_return_a_withdrawn_output() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+        let build = |output: &str, message: &str| -> CargoResult<Candidate> {
+            let payload = serde_json::json!({"files": {}, "output": output, "stderr": message});
+            let (entry, _pin) = store.write_manifest(&payload)?;
+            Ok(Candidate {
+                entry,
+                ..candidate(1, 0)
+            })
+        };
+        store.update_index(key, build("a", "one second")?)?;
+        store.update_index(key, build("a", "two seconds")?)?;
+        assert_eq!(
+            store.read_index(key).candidates,
+            [build("a", "two seconds")?]
+        );
+        store.update_index(key, build("b", "")?)?;
+        store.update_index(key, build("a", "three seconds")?)?;
+        assert!(store.read_index(key).candidates.is_empty());
+
+        // An older client that shares the store ignores the records.
+        let path = store.layout.index_entry(key);
+        let WireIndex::Current { mut candidates } = serde_json::from_slice(&fs::read(&path)?)?;
+        candidates.push(build("a", "one second")?);
+        fs::write(
+            &path,
+            serde_json::to_vec(&WireIndex::Current { candidates })?,
+        )?;
+        assert!(store.read_index(key).candidates.is_empty());
+        store.update_index(key, build("c", "")?)?;
+        assert_eq!(store.read_index(key).candidates, [build("c", "")?]);
+        Ok(())
     }
 
     #[test]

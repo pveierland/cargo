@@ -146,8 +146,8 @@ impl Store {
             ensure!(self.object_present(file.hash), "tree member unavailable");
         }
         let (hash, _pin) = self.write_manifest(&stored.tree)?;
-        self.edit_index(key, |_| Index {
-            candidates: vec![Candidate::unconditional(hash)],
+        self.edit_index(key, |_| {
+            Ok(Index::new(vec![Candidate::unconditional(hash)]))
         })
     }
 
