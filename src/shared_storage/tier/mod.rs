@@ -4,6 +4,10 @@
 //! which blobs they reference, or decide whether a candidate applies.
 
 mod directory;
+#[cfg(unix)]
+mod ipc;
+#[cfg(unix)]
+mod protocol;
 #[cfg(test)]
 mod tests;
 
@@ -72,6 +76,16 @@ enum Publication {
 enum Fetch {
     Present,
     Missing,
+}
+
+/// A worker which has stopped attempting connections is different from a
+/// provider that returned a malformed frame or denied one request.
+#[derive(Debug, thiserror::Error)]
+enum ServiceError {
+    #[error("storage connection retry budget exhausted")]
+    Exhausted,
+    #[error("storage request rejected")]
+    Rejected,
 }
 
 /// A single worker owns the connection. Fetches write only to private files.
