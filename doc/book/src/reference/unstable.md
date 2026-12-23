@@ -2359,6 +2359,13 @@ If you enabled it in Cargo configuration, set `unstable.build-cache = false`.
 
 ### Concurrent builds
 
+Two builds with a shared Cargo home and separate build directories can
+coordinate a cache miss. An eligible compilation or trusted script can
+wait up to ten seconds while another build produces a result. Cargo
+rechecks the result before use. Builds can still do duplicate work if
+inputs differ, the wait expires or coordination is unavailable. A common
+provider alone does not coordinate builds with separate Cargo homes.
+
 Builds with the same inputs can produce different files, for example if a
 procedural macro iterates over a hash table. If two such results meet, Cargo
 shares neither of them and records both in the index, so that a repeated
@@ -2382,7 +2389,8 @@ Use `-v` to see which commands actually run. With
 lookups, hashing and storage transfers. The `build cache bypass` event
 identifies the package, target, mode, kind and first exclusion. An eligible
 unit can still report `build cache request rejected` under its lookup key
-when Cargo cannot verify the final command or its inputs. At shutdown the storage worker
+when Cargo cannot verify the final command or its inputs. Lease probes do
+not emit a second eligibility decision. At shutdown the storage worker
 reports bytes read and written, uploads, misses, conflicts, cancellations
 and pending work. Read and write counts include completed index and blob
 operations, including absent keys and conflicting writes. I/O time sums the
@@ -2395,7 +2403,8 @@ prefetching in groups of 128 while compilation runs. Cargo ranks up to
 4,096 pending keys at a time and admits another key as each read starts.
 The first reads favor ready units with more transitive consumers,
 then code generation and linking. Newly runnable units can move ahead
-of speculative work. Each request is independent.
+of speculative work. A waiting lookup yields its compiler
+slot so that unrelated work can run. Each request is independent.
 A prefetch only makes a candidate available for checking.
 The `build cache summary` reports compiler and script hits after installation
 and misses when an eligible request falls back to execution. Locally fresh

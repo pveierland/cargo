@@ -1,5 +1,5 @@
-//! One decision per dispatched job. Speculative reads are deliberately
-//! outside this measurement.
+//! One decision per dispatched job. Speculative reads and lease probes are
+//! deliberately outside this measurement.
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
