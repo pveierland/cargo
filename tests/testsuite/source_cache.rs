@@ -48,6 +48,10 @@ fn disabled_without_unstable_flag() {
     let p = registry_project();
     p.cargo("fetch").run();
     assert!(!paths::cargo_home().join("storage").exists());
+    p.cargo("fetch -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .run();
+    assert_eq!(stored_roots(), 0);
 }
 
 #[cargo_test]
@@ -573,6 +577,12 @@ fn git_credentials_bypass_snapshot() {
         .masquerade_as_nightly_cargo(&["source-cache"])
         .run();
     assert_eq!(stored_roots(), 0);
+    app.cargo("build -Zbuild-cache")
+        .arg(r#"--config=profile.dev.trim-paths="all""#)
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
+        .with_stderr_contains("[..]reason=SourceUrl[..]")
+        .run();
 }
 
 #[cfg(unix)]

@@ -85,3 +85,43 @@ acknowledging it. Cargo verifies downloads before local publication.
 It publishes immutable members and the manifest before referencing them
 in an index. Eviction can still leave an incomplete result, in which case
 Cargo uses the ordinary build path.
+
+## Checking interoperability
+
+Start a service with an empty test repository and point Cargo at its socket
+using `CARGO_STORAGE_ENDPOINT`. Use a trusted, disposable directory and a
+nightly Cargo with `-Zbuild-cache`. To exercise the directory backend with
+the same inputs, unset the endpoint and set `CARGO_STORAGE_DIR` instead.
+This example uses a registry library with no dependencies or build script.
+It requires access to the registry for the initial source downloads. Keep
+the toolchain and path trimming identical in both builds.
+
+```sh
+root=$(mktemp -d)
+cd "$root"
+cargo new --bin --vcs none producer
+printf 'itoa = "=1.0.18"\n' >> producer/Cargo.toml
+cat > producer/src/main.rs <<'RS'
+fn main() {
+    println!("{} {}", itoa::Buffer::new().format(42), env!("CARGO_MANIFEST_DIR"));
+}
+RS
+cp -R producer consumer
+for name in producer consumer; do
+    export CARGO_HOME="$root/home-$name"
+    export CARGO_TARGET_DIR="$root/target-$name"
+    cargo build -v -Zbuild-cache --config 'profile.dev.trim-paths="all"' \
+        --manifest-path "$name/Cargo.toml"
+    "$CARGO_TARGET_DIR/debug/producer"
+done
+cargo build -v -Zbuild-cache --config 'profile.dev.trim-paths="all"' \
+    --manifest-path consumer/Cargo.toml
+```
+
+The first build should run rustc for both crates. Confirm that the service
+received immutable members and a manifest before the conditional index
+update. The consumer should fetch the index, manifest and missing objects,
+run rustc only for the binary and print `42` followed by its own directory.
+The last build should be fresh. Repeat with a new empty repository and a
+fresh consumer home and target directory to confirm that rustc runs again
+for the library. A successful build alone does not establish a cache hit.

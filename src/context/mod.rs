@@ -198,7 +198,7 @@ pub struct GlobalContext {
     /// Target Directory via resolved Cli parameter
     target_dir: Option<Filesystem>,
     /// Environment variable snapshot.
-    env: Env,
+    env: Arc<Env>,
     /// Tracks which sources have been updated to avoid multiple updates.
     updated_sources: Mutex<HashSet<SourceId>>,
     /// Cache of credentials from configuration or credential providers.
@@ -336,7 +336,7 @@ impl GlobalContext {
             invocation_instant: Instant::now(),
             invocation_time,
             target_dir: None,
-            env,
+            env: Arc::new(env),
             updated_sources: Default::default(),
             credential_cache: Default::default(),
             registry_config: Default::default(),
@@ -871,11 +871,17 @@ impl GlobalContext {
         Ok(())
     }
 
+    pub(crate) fn active_source_cache(
+        &self,
+    ) -> Option<&crate::shared_storage::source::SourceCache> {
+        self.source_cache.get().and_then(Option::as_ref)
+    }
+
     /// Open the store at most once across build attempts.
     pub(crate) fn shared_store(&self) -> Option<&Arc<crate::shared_storage::store::Store>> {
         self.shared_store
             .get_or_init(|| {
-                if !self.cli_unstable().source_cache {
+                if !self.cli_unstable().build_cache && !self.cli_unstable().source_cache {
                     return None;
                 }
                 let root = crate::shared_storage::user_root(self);
@@ -908,7 +914,12 @@ impl GlobalContext {
 
     /// Helper primarily for testing.
     pub fn set_env(&mut self, env: HashMap<String, String>) {
-        self.env = Env::from_map(env);
+        self.env = Arc::new(Env::from_map(env));
+    }
+
+    /// Share the immutable snapshot with a background worker.
+    pub(crate) fn env_snapshot(&self) -> Arc<Env> {
+        Arc::clone(&self.env)
     }
 
     /// Returns all environment variables as an iterator,
