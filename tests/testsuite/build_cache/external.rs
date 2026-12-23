@@ -317,7 +317,7 @@ mod macros {
             .args(&["--config", "build-cache.verify='macros'"])
             .with_stderr_does_not_contain(MEMBER)
             .with_stderr_contains(
-                "[..]Verified restored macro expansions: 1 equal, 0 different, 0 not comparable",
+                "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
             )
             .run();
     }

@@ -283,7 +283,7 @@ fn macro_in_the_package() {
         .0
         .args(&["--config", "build-cache.verify='macros'"])
         .with_stderr_contains(
-            "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+            "[..]Verified restored macro expansions: 3 equal, 0 different, 0 not comparable",
         )
         .run();
 }

@@ -70,10 +70,10 @@ impl Request {
         let dir = tempfile::tempdir_in(recipe.output.parent().unwrap())?;
         let mut bytes = 0;
         for (name, file) in &manifest.files {
-            if recipe.product == Product::BuildScript {
+            if matches!(recipe.product, Product::BuildScript | Product::Executable) {
                 anyhow::ensure!(
                     file.mode.is_some_and(|mode| mode & 0o100 != 0),
-                    "non-executable build script"
+                    "non-executable program"
                 );
             }
             bytes += recipe

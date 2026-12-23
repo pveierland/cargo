@@ -219,7 +219,7 @@ impl Request {
         restored: &Staged,
     ) -> CargoResult<()> {
         cmd.env("CARGO_BUILD_CACHE_VERIFICATION", &copy.cwd);
-        if self.recipe.product.links_host_tool() {
+        if self.recipe.product.is_linked() {
             // The host link identity covers the variables of the linker.
             return Ok(());
         }

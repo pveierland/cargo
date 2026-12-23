@@ -1,8 +1,9 @@
 //! Directories with native libraries that build scripts pass to rustc.
 //!
 //! rustc does not read these directories to emit metadata. An rlib can contain
-//! a copy of a native library that its source names, so its request covers the
-//! contents of each directory, or its location if nothing in it can change.
+//! a copy of a native library that its source names, and a linked program can
+//! contain any of them. The request then covers the contents of each directory,
+//! or its location if nothing in it can change.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -54,16 +55,15 @@ impl Directories {
                 identity,
                 coverage: Coverage::Location,
             },
-            Product::Library if relative.is_some() => Directory {
+            _ if relative.is_some() => Directory {
                 identity,
                 coverage: Coverage::Contents,
             },
             // Any other directory of the system can have any size.
-            Product::Library => Directory {
+            _ => Directory {
                 identity: (immutable.library_directory(path)).ok_or(Bypass::NativeLinks)?,
                 coverage: Coverage::Immutable,
             },
-            Product::ProcMacro | Product::BuildScript => return Err(Bypass::NativeLinks),
         };
         self.directories.insert(path.to_owned(), directory);
         Ok(())
@@ -72,6 +72,12 @@ impl Directories {
     /// Return the same path in each worktree for a directory of the build.
     pub(super) fn identity(&self, path: &Path) -> Option<&Path> {
         (self.directories.get(path)).map(|directory| directory.identity.as_path())
+    }
+
+    pub(super) fn contains(&self, path: &LibraryPath) -> bool {
+        (path.as_ref().to_str())
+            .and_then(|path| path.strip_prefix("native="))
+            .is_some_and(|path| self.directories.contains_key(Path::new(path)))
     }
 
     pub(super) fn hash_contents(&self, hash: &mut KeyHasher) -> Option<()> {
