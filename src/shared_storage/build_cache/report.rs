@@ -26,6 +26,7 @@ pub(crate) enum Decision {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Miss {
     Pipelined,
+    NoMatch,
     EmptyIndex,
     RequestMismatch,
     EnvironmentMismatch,
@@ -44,6 +45,7 @@ pub(crate) enum PublicationStatus {
     EnvironmentMismatch,
     OutputLayout,
     EmbeddedPath,
+    UnsupportedScript,
     PipelineInputs,
     RecordError,
     IndexError,

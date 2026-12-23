@@ -10,6 +10,7 @@ mod memo;
 mod options;
 mod prefetch;
 pub(crate) mod report;
+pub(crate) mod script;
 mod stage;
 mod toolchain;
 
@@ -78,6 +79,7 @@ pub(crate) struct UnitCache {
     host_link_id: Option<String>,
     excluded: BTreeSet<String>,
     compilations: Outcomes,
+    scripts: Outcomes,
     persistence: Option<Persistence>,
     publication_wait: Option<std::time::Duration>,
     lookups: OnceLock<BTreeMap<UnitIndex, LookupKey>>,
@@ -93,6 +95,8 @@ impl Drop for UnitCache {
         tracing::debug!(
             compiler_hits = self.compilations.hits.load(Ordering::Relaxed),
             compiler_misses = self.compilations.misses.load(Ordering::Relaxed),
+            script_hits = self.scripts.hits.load(Ordering::Relaxed),
+            script_misses = self.scripts.misses.load(Ordering::Relaxed),
             "build cache summary"
         );
     }
@@ -117,6 +121,7 @@ impl UnitCache {
                 .into_iter()
                 .collect(),
             compilations: Outcomes::default(),
+            scripts: Outcomes::default(),
             lookups: OnceLock::new(),
             publication_wait,
             persistence: Persistence::start(gctx, store.clone())?,
@@ -222,6 +227,8 @@ impl UnitCache {
                         hints.insert(lookup.key, hint);
                     }
                     lookup.key
+                } else if let Some(recipe) = script::Recipe::prepare(runner, unit) {
+                    recipe.lookup_key()
                 } else {
                     continue;
                 };
@@ -271,6 +278,7 @@ impl UnitCache {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Bypass {
     AuxiliaryOutput,
+    ScriptPolicy,
     RequestRejected,
     UnsupportedCommand,
     ExcludedPackage,
