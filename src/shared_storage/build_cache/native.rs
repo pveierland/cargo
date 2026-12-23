@@ -2,13 +2,14 @@
 //!
 //! rustc does not read these directories to emit metadata. An rlib can contain
 //! a copy of a native library that its source names, so its request covers the
-//! contents of each directory.
+//! contents of each directory, or its location if nothing in it can change.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::compiler::LibraryPath;
 
+use super::immutable::ImmutableRoots;
 use super::{Bypass, KeyHasher, Product, snapshot};
 
 #[derive(Default)]
@@ -17,7 +18,8 @@ pub(super) struct Directories {
 }
 
 struct Directory {
-    /// The location, relative to the build directory if it is inside.
+    /// The location, relative to the build directory if it is inside, and
+    /// without links if it is immutable.
     identity: PathBuf,
     coverage: Coverage,
 }
@@ -26,6 +28,8 @@ struct Directory {
 enum Coverage {
     Location,
     Contents,
+    /// The location without links, of a directory that never changes.
+    Immutable,
 }
 
 impl Directories {
@@ -34,6 +38,7 @@ impl Directories {
         path: &LibraryPath,
         product: Product,
         build: &Path,
+        immutable: &ImmutableRoots,
     ) -> Result<(), Bypass> {
         // Any other kind of directory can also contain Rust libraries.
         let path = path
@@ -43,17 +48,22 @@ impl Directories {
             .map(Path::new)
             .ok_or(Bypass::NativeLinks)?;
         let relative = path.strip_prefix(build).ok();
-        let coverage = match product {
-            Product::Metadata => Coverage::Location,
-            // A directory of the system can have any size.
-            Product::Library if relative.is_some() => Coverage::Contents,
-            Product::Library | Product::ProcMacro | Product::BuildScript => {
-                return Err(Bypass::NativeLinks);
-            }
-        };
-        let directory = Directory {
-            identity: relative.unwrap_or(path).to_owned(),
-            coverage,
+        let identity = relative.unwrap_or(path).to_owned();
+        let directory = match product {
+            Product::Metadata => Directory {
+                identity,
+                coverage: Coverage::Location,
+            },
+            Product::Library if relative.is_some() => Directory {
+                identity,
+                coverage: Coverage::Contents,
+            },
+            // Any other directory of the system can have any size.
+            Product::Library => Directory {
+                identity: (immutable.library_directory(path)).ok_or(Bypass::NativeLinks)?,
+                coverage: Coverage::Immutable,
+            },
+            Product::ProcMacro | Product::BuildScript => return Err(Bypass::NativeLinks),
         };
         self.directories.insert(path.to_owned(), directory);
         Ok(())
@@ -68,6 +78,14 @@ impl Directories {
         for (path, directory) in &self.directories {
             match directory.coverage {
                 Coverage::Location => {}
+                Coverage::Immutable => {
+                    // A link on the way to the directory can change.
+                    if path.canonicalize().ok()? != directory.identity {
+                        return None;
+                    }
+                    let identity = directory.identity.as_os_str().as_encoded_bytes();
+                    hash.field("immutable-native-directory", identity);
+                }
                 Coverage::Contents => {
                     let identity = directory.identity.as_os_str().as_encoded_bytes();
                     hash.field("native-directory", identity);

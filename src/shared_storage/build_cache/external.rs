@@ -76,6 +76,9 @@ impl Recipe {
             (path, InputDigest::Blake3(expected)) => (self.recorded_path(path))
                 .and_then(|path| self.cache.artifacts.digest(&path, self.storage()))
                 .is_some_and(|digest| digest == *expected),
+            (path, InputDigest::Immutable(expected)) => (self.recorded_path(path))
+                .and_then(|path| self.cache.immutable.resolve(&path))
+                .is_some_and(|target| paths::path2bytes(&target).is_ok_and(|t| t == expected)),
             _ => false,
         }
     }
@@ -101,10 +104,14 @@ impl Recipe {
         // Without macros, an absolute path is a literal or the value of an
         // environment variable, which dep-info contains.
         let can_compute_paths = !self.dependencies.macros().is_empty();
+        // The user names an immutable root by its fixed location.
+        let computed: Vec<_> = absolute
+            .iter()
+            .filter(|path| can_compute_paths && self.cache.immutable.resolve(path).is_none())
+            .collect();
         let depends_on = |location: &Path| {
-            absolute.iter().any(|path| {
-                path.starts_with(location) || (can_compute_paths && have_ancestor(path, location))
-            })
+            absolute.iter().any(|path| path.starts_with(location))
+                || computed.iter().any(|path| have_ancestor(path, location))
         };
         let mut locations = [
             ("package", &self.package),

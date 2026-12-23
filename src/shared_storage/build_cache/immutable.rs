@@ -1,0 +1,267 @@
+//! Directories in which nothing changes once it exists.
+//!
+//! Package managers such as Nix and Guix, and some installations of toolchains,
+//! give each version of a package its own directory. The user can name the
+//! directory that contains them. An input below such an entry is then
+//! identified by its location, without reading it.
+//!
+//! This only applies below an entry. The directory itself still changes when
+//! an entry is added or removed. A link from another place can lead to a new
+//! entry, so an input is always identified by the location without links.
+
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::{CargoResult, GlobalContext};
+
+#[derive(Default)]
+pub(super) struct ImmutableRoots {
+    /// Existing directories, without links.
+    roots: Vec<PathBuf>,
+    /// The protection of entries, which many compilations use.
+    entries: Mutex<BTreeMap<PathBuf, Protection>>,
+    /// The location of directories that contain nothing mutable.
+    libraries: Mutex<BTreeMap<PathBuf, Option<PathBuf>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protection {
+    ReadOnly,
+    /// The entry can still change, for example while it is being installed.
+    Writable,
+}
+
+/// A location that cannot change, and how to verify it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ImmutableLocation {
+    /// The shortest path that determines the location. It is outside of the
+    /// entry if it is a link.
+    pub(super) path: PathBuf,
+    /// What the path leads to.
+    pub(super) target: PathBuf,
+}
+
+impl ImmutableRoots {
+    pub(super) fn configured(gctx: &GlobalContext) -> CargoResult<Self> {
+        let roots = crate::shared_storage::tier::immutable_roots(gctx)?;
+        Ok(Self::new(roots))
+    }
+
+    fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            // A shared configuration can name directories of other hosts.
+            roots: (roots.into_iter())
+                .filter_map(|root| root.canonicalize().ok())
+                .filter(|root| root.is_dir())
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn roots(&self) -> impl Iterator<Item = &Path> {
+        self.roots.iter().map(PathBuf::as_path)
+    }
+
+    /// Follow all links of a path. Return the location if neither it nor its
+    /// absence can change.
+    pub(super) fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        if self.roots.is_empty() {
+            return None;
+        }
+        let location = match path.canonicalize() {
+            Ok(location) => location,
+            Err(error) if error.kind() == ErrorKind::NotFound => missing(path)?,
+            Err(_) => return None,
+        };
+        self.is_protected(&location).then_some(location)
+    }
+
+    /// Reduce a path to the part that determines its location, so that many
+    /// files of an entry have the same evidence.
+    pub(super) fn locate(&self, path: &Path) -> Option<ImmutableLocation> {
+        let location = self.resolve(path)?;
+        let mut ancestors: Vec<_> = path.ancestors().collect();
+        ancestors.reverse();
+        for ancestor in ancestors {
+            let Ok(target) = ancestor.canonicalize() else {
+                break;
+            };
+            if self.is_protected(&target) {
+                let rest = path.strip_prefix(ancestor).unwrap();
+                if join(&target, rest) == location {
+                    return Some(ImmutableLocation {
+                        path: ancestor.to_owned(),
+                        target,
+                    });
+                }
+                // Another link follows. The complete path covers all of them.
+                break;
+            }
+        }
+        Some(ImmutableLocation {
+            path: path.to_owned(),
+            target: location,
+        })
+    }
+
+    /// Return the location of a directory if neither the directory nor any
+    /// file that it links to can change.
+    pub(super) fn library_directory(&self, path: &Path) -> Option<PathBuf> {
+        let location = self.resolve(path)?;
+        if let Some(known) = self.libraries.lock().unwrap().get(&location) {
+            return known.clone();
+        }
+        let is_closed = || {
+            let mut entries = std::fs::read_dir(&location).ok()?;
+            entries
+                .all(|entry| {
+                    entry.is_ok_and(|entry| {
+                        entry.file_type().is_ok_and(|ty| !ty.is_symlink())
+                            || self.resolve(&entry.path()).is_some()
+                    })
+                })
+                .then(|| location.clone())
+        };
+        let result = is_closed();
+        let mut libraries = self.libraries.lock().unwrap();
+        libraries.insert(location, result.clone());
+        result
+    }
+
+    /// Whether a location without links is inside a complete entry.
+    fn is_protected(&self, location: &Path) -> bool {
+        self.roots.iter().any(|root| {
+            let Some(Component::Normal(name)) = (location.strip_prefix(root).ok())
+                .and_then(|relative| relative.components().next())
+            else {
+                return false;
+            };
+            let entry = root.join(name);
+            let mut entries = self.entries.lock().unwrap();
+            let protection =
+                *entries
+                    .entry(entry)
+                    .or_insert_with_key(|entry| match entry.symlink_metadata() {
+                        Ok(meta) if meta.permissions().readonly() => Protection::ReadOnly,
+                        _ => Protection::Writable,
+                    });
+            protection == Protection::ReadOnly
+        })
+    }
+}
+
+/// Resolve a path that does not exist, up to the first missing name.
+fn missing(path: &Path) -> Option<PathBuf> {
+    let existing = path.ancestors().skip(1).find(|path| path.exists())?;
+    let rest = path.strip_prefix(existing).unwrap();
+    let mut names = rest.components();
+    let first = existing.canonicalize().ok()?.join(names.next()?);
+    // The target of a dangling link can appear later.
+    let is_absent =
+        (first.symlink_metadata()).is_err_and(|error| error.kind() == ErrorKind::NotFound);
+    // Without parents, the remaining names are literal.
+    let is_literal = rest
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    (is_absent && is_literal).then(|| first.join(names.as_path()))
+}
+
+/// Unlike `Path::join`, don't add a separator for an empty path.
+fn join(base: &Path, rest: &Path) -> PathBuf {
+    if rest.as_os_str().is_empty() {
+        base.to_owned()
+    } else {
+        base.join(rest)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    fn protect(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Allow the removal of the temporary directory.
+    struct Writable<'a>(&'a Path);
+
+    impl Drop for Writable<'_> {
+        fn drop(&mut self) {
+            protect(self.0, 0o755);
+        }
+    }
+
+    #[test]
+    fn locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let root = dir.join("root");
+        let entry = root.join("entry");
+        fs::create_dir_all(entry.join("lib")).unwrap();
+        fs::create_dir_all(root.join("incomplete")).unwrap();
+        fs::write(dir.join("mutable"), "").unwrap();
+        for file in ["entry/lib/a", "incomplete/a"] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        symlink("lib", entry.join("inside")).unwrap();
+        symlink(dir.join("mutable"), entry.join("outside")).unwrap();
+        symlink(dir.join("later"), entry.join("dangling")).unwrap();
+        symlink(&entry, dir.join("current")).unwrap();
+        protect(&entry, 0o555);
+        let _writable = Writable(&entry);
+
+        let roots = ImmutableRoots::new([root.clone(), dir.join("other-host")]);
+        let locate =
+            |path: PathBuf| (roots.locate(&path)).map(|location| (location.path, location.target));
+        let of_entry = Some((entry.clone(), entry.clone()));
+        for path in ["", "lib", "lib/a", "missing", "lib/missing/a"] {
+            assert_eq!(locate(join(&entry, Path::new(path))), of_entry, "{path}");
+        }
+        // Links in an entry are fixed, but the remaining path has another
+        // meaning.
+        assert_eq!(
+            locate(entry.join("inside/a")),
+            Some((entry.join("inside/a"), entry.join("lib/a")))
+        );
+        assert_eq!(
+            locate(dir.join("current/lib/a")),
+            Some((dir.join("current"), entry.clone()))
+        );
+        for path in ["outside", "dangling", "missing/../lib/a"] {
+            assert_eq!(locate(entry.join(path)), None, "{path}");
+        }
+        for path in ["", "missing", "missing/a", "incomplete/a", "../mutable"] {
+            assert_eq!(locate(join(&root, Path::new(path))), None, "{path}");
+        }
+        assert!(ImmutableRoots::default().locate(&entry).is_none());
+    }
+
+    #[test]
+    fn library_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let root = dir.join("root");
+        let entry = root.join("entry");
+        for lib in ["closed", "open"] {
+            fs::create_dir_all(entry.join(lib)).unwrap();
+            fs::write(entry.join(lib).join("liba.a"), "").unwrap();
+        }
+        symlink("liba.a", entry.join("closed/libb.a")).unwrap();
+        symlink(dir.join("libc.a"), entry.join("open/libc.a")).unwrap();
+        protect(&entry, 0o555);
+        let _writable = Writable(&entry);
+
+        let roots = ImmutableRoots::new([root]);
+        let closed = entry.join("closed");
+        for _ in 0..2 {
+            assert_eq!(roots.library_directory(&closed), Some(closed.clone()));
+            assert_eq!(roots.library_directory(&entry.join("open")), None);
+        }
+    }
+}

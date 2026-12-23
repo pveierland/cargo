@@ -116,9 +116,8 @@ impl Request {
         })
     }
 
-    /// Return the files of dependencies that the compilation used. The result
-    /// is only valid for their contents, like it is for the `external` files
-    /// in dep-info.
+    /// Return the inputs that neither the request nor the `external` files in
+    /// dep-info cover. The result is only valid for the same inputs.
     ///
     /// The error names the first input that nothing covers.
     pub(super) fn review(
@@ -126,11 +125,11 @@ impl Request {
         observation: Observation,
         projection: Option<&Path>,
         external: &BTreeSet<RootedPath>,
-    ) -> Result<BTreeSet<RootedPath>, Withheld> {
-        let mut dependency_files = BTreeSet::new();
+    ) -> Result<Reviewed, Withheld> {
+        let mut reviewed = Reviewed::default();
         let macros = self.recipe.dependencies.macros();
         if macros.is_empty() {
-            return Ok(dependency_files);
+            return Ok(reviewed);
         }
         let withheld = |input| Withheld {
             macros: macros.names(),
@@ -156,26 +155,30 @@ impl Request {
         let mut accesses = accesses.into_iter();
         for access in accesses.by_ref().take(loaded) {
             if let Some(UncoveredInput::File(path)) = known.uncovered(access) {
-                dependency_files.extend(known.dependency_file(&path));
+                reviewed.files.extend(known.dependency_file(&path));
             }
         }
         let mut seen = HashSet::default();
         let mut uncovered = accesses
             .filter(|access| seen.insert(access.clone()))
-            .filter_map(|access| match known.uncovered(access)? {
-                UncoveredInput::File(path) => match known.dependency_file(&path) {
-                    Some(file) => {
-                        dependency_files.insert(file);
-                        None
+            .filter_map(|access| {
+                let input = known.uncovered(access.clone())?;
+                if let UncoveredInput::File(path) = &input {
+                    if let Some(file) = known.dependency_file(path) {
+                        reviewed.files.insert(file);
+                        return None;
                     }
-                    None => Some(UncoveredInput::File(path)),
-                },
-                input => Some(input),
+                    if let Some(location) = known.immutable(&access) {
+                        reviewed.immutable.insert(location);
+                        return None;
+                    }
+                }
+                Some(input)
             });
         match uncovered.next() {
             None => {
                 drop(uncovered);
-                Ok(dependency_files)
+                Ok(reviewed)
             }
             Some(UncoveredInput::Program(first)) => {
                 // A search through `PATH` can try several directories.
@@ -191,6 +194,21 @@ impl Request {
             Some(input) => Err(withheld(input)),
         }
     }
+}
+
+/// Inputs of a compilation with macros that must be the same for its reuse.
+#[derive(Default)]
+pub(super) struct Reviewed {
+    /// Files of dependencies, which can change.
+    pub(super) files: BTreeSet<RootedPath>,
+    pub(super) immutable: BTreeSet<Immutable>,
+}
+
+/// A path to a location that never changes.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Immutable {
+    pub(super) path: RootedPath,
+    pub(super) target: Vec<u8>,
 }
 
 /// Where a path leads once symbolic links are followed.
@@ -398,6 +416,29 @@ impl<'a> Known<'a> {
         Some(RootedPath::Ws(paths::path2bytes(relative).ok()?.to_vec()))
     }
 
+    /// Identify a location below an immutable root.
+    fn immutable(&self, access: &Access) -> Option<Immutable> {
+        let path = match access {
+            Access::Open(path) => {
+                // Native code can use environment variables that no other
+                // part of the request mentions.
+                if is_native_code(path) {
+                    return None;
+                }
+                path
+            }
+            Access::Inspect(path) | Access::List(path) => path,
+            Access::Modify(_) | Access::Replace(_) | Access::Execute(_) | Access::Socket => {
+                return None;
+            }
+        };
+        let location = self.request.recipe.cache.immutable.locate(path)?;
+        Some(Immutable {
+            path: RootedPath::Absolute(paths::path2bytes(&location.path).ok()?.to_vec()),
+            target: paths::path2bytes(&location.target).ok()?.to_vec(),
+        })
+    }
+
     /// Resolving a covered path inspects each directory and link that leads
     /// to it.
     fn is_ancestor(&self, path: &Path) -> bool {
@@ -409,6 +450,8 @@ impl<'a> Known<'a> {
                 .chain(&self.search)
                 .chain(&self.external)
                 .chain([&self.package])
+                .map(PathBuf::as_path)
+                .chain(self.request.recipe.cache.immutable.roots())
                 .any(|known| known.starts_with(&real))
     }
 }
@@ -438,6 +481,17 @@ fn is_virtual(path: &Path) -> bool {
     .into_iter()
     .map(Path::new)
     .any(|root| !root.exists() && paths::normalize_path(path).starts_with(root))
+}
+
+/// Observation is only available on platforms with this format.
+fn is_native_code(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    let mut magic = [0; 4];
+    path.is_file()
+        && std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .is_ok_and(|()| &magic == b"\x7fELF")
 }
 
 /// Directories that hold the actual files of a linked library directory.

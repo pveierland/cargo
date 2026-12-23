@@ -2370,6 +2370,32 @@ any other kind, including those without a `KIND=` prefix, can contain Rust
 libraries and prevent reuse. The package that adds the directory is always
 compiled in the worktree.
 
+Package managers such as Nix and Guix give each version of a package its own
+directory and never change it. List the directories that contain such entries
+in `storage.immutable-roots`, in Cargo home configuration, on the command line
+or in `CARGO_STORAGE_IMMUTABLE_ROOTS`, separated by spaces. A project cannot
+change this setting.
+
+```toml
+[storage]
+immutable-roots = ["/nix/store"]
+```
+
+This declares that nothing inside an existing entry of these directories
+changes. Cargo then identifies inputs in an entry by their location:
+
+- A native library directory outside the build directory does not prevent reuse
+  of an rlib, if all files that it links to are in an entry as well.
+- A procedural macro can read files in an entry, list its directories and look
+  for missing files.
+
+Cargo follows links and compares the entry that they lead to. It ignores an
+entry with write permission, which can still be incomplete. The declaration
+does not apply to the listed directories themselves, where entries can be added
+and removed. A program that a macro starts, or native code that it loads, still
+prevents reuse, because it can use environment variables that Cargo does not
+compare.
+
 A consumer can restore or compile as soon as its metadata is ready. If it
 finishes before a producer, its candidate remains private until the producers
 succeed and Cargo verifies the inputs again. A failed producer or a retry
@@ -2463,8 +2489,9 @@ A procedural macro runs inside the compiler and can use inputs that dep-info
 does not list. On `x86_64-unknown-linux-gnu` Cargo observes each compilation
 that can expand macros. It shares the result only if every file used after
 loading the first macro belongs to the package, its dependencies, generated
-files or the toolchain. If a macro uses another file, looks for a missing
-one, starts a program or opens a socket, the result stays in the worktree.
+files, the toolchain, an entry of `storage.immutable-roots` or the files that
+rustc reports. If a macro uses another file, looks for a missing one, starts a
+program or opens a socket, the result stays in the worktree.
 The compiler itself reads the source of some `macro_rules!` macros, so Cargo
 accepts files of path dependencies in the workspace and files that their
 build scripts generate. It records their contents and reuses the result only

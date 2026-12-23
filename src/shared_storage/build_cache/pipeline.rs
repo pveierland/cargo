@@ -171,6 +171,7 @@ mod tests {
         let cache = Arc::new(UnitCache {
             report: None,
             host_link_id: None,
+            immutable: Default::default(),
             generated_packages: Default::default(),
             compilations: Default::default(),
             scripts: Default::default(),

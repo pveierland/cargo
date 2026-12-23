@@ -230,6 +230,8 @@ pub(crate) enum InputDigest {
     /// Directory tree whose sorted relative paths and file hashes match the
     /// given BLAKE3 digest.
     DirTree(ContentHash),
+    /// The path leads to this location, whose contents never change.
+    Immutable(Vec<u8>),
 }
 
 #[cfg(test)]
