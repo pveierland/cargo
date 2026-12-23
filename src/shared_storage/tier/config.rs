@@ -84,11 +84,21 @@ pub(crate) fn generated_packages(gctx: &GlobalContext) -> CargoResult<GeneratedP
     Ok(packages)
 }
 
+/// The store of Nix, which never changes an entry after creating it.
+const NIX_STORE: &str = "/nix/store";
+
 /// Directories whose entries never change. A wrong claim makes Cargo reuse
 /// stale results, so a project cannot make it for the user.
 pub(crate) fn immutable_roots(gctx: &GlobalContext) -> CargoResult<Vec<PathBuf>> {
     let roots = gctx.get::<Option<Vec<Value<String>>>>(["storage", "immutable-roots"])?;
-    (roots.unwrap_or_default().into_iter())
+    let Some(roots) = roots else {
+        return Ok(if cfg!(unix) {
+            vec![PathBuf::from(NIX_STORE)]
+        } else {
+            Vec::new()
+        });
+    };
+    (roots.into_iter())
         .map(|root| {
             ensure!(
                 trusted(gctx, &root.definition),
@@ -273,4 +283,34 @@ pub(crate) fn history_project(gctx: &GlobalContext) -> CargoResult<Option<String
         );
     }
     Ok(project)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use cargo_util_terminal::Shell;
+
+    #[test]
+    fn immutable_roots_default() {
+        let roots = |file: Option<&str>, variable: Option<&str>| {
+            let home = tempfile::tempdir().unwrap();
+            if let Some(contents) = file {
+                std::fs::write(home.path().join("config.toml"), contents).unwrap();
+            }
+            let mut gctx = GlobalContext::new(Shell::new(), home.path().into(), home.path().into());
+            gctx.set_search_stop_path(home.path());
+            let env = variable.map(|value| ("CARGO_STORAGE_IMMUTABLE_ROOTS".into(), value.into()));
+            gctx.set_env(env.into_iter().collect());
+            immutable_roots(&gctx).unwrap()
+        };
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(roots(None, None), paths(&[NIX_STORE]));
+        // Another value replaces the default.
+        let disabled = "[storage]\nimmutable-roots = []";
+        assert_eq!(roots(Some(disabled), None), paths(&[]));
+        assert_eq!(roots(None, Some("")), paths(&[]));
+        let other = "[storage]\nimmutable-roots = ['/gnu/store']";
+        assert_eq!(roots(Some(other), None), paths(&["/gnu/store"]));
+        assert_eq!(roots(None, Some("/a /b")), paths(&["/a", "/b"]));
+    }
 }

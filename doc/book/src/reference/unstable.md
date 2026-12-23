@@ -2371,17 +2371,20 @@ libraries and prevent reuse. The package that adds the directory is always
 compiled in the worktree.
 
 Package managers such as Nix and Guix give each version of a package its own
-directory and never change it. List the directories that contain such entries
-in `storage.immutable-roots`, in Cargo home configuration, on the command line
-or in `CARGO_STORAGE_IMMUTABLE_ROOTS`, separated by spaces. A project cannot
-change this setting.
+directory and never change it. Cargo relies on this for `/nix/store`. To name
+other directories that contain such entries, set `storage.immutable-roots` in
+Cargo home configuration, on the command line or in
+`CARGO_STORAGE_IMMUTABLE_ROOTS`, separated by spaces. A project cannot name a
+directory.
 
 ```toml
 [storage]
-immutable-roots = ["/nix/store"]
+immutable-roots = ["/nix/store", "/gnu/store"]
 ```
 
-This declares that nothing inside an existing entry of these directories
+The value replaces the default. An empty list disables this feature.
+
+The setting declares that nothing inside an existing entry of these directories
 changes. Cargo then identifies inputs in an entry by their location:
 
 - A native library directory outside the build directory does not prevent reuse
