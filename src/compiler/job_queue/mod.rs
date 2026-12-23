@@ -81,16 +81,14 @@
 //! sender shouldn't block. We want to handle those so real work can proceed
 //! ASAP.
 //!
-//! `push_bounded` is only for messages being printed to stdout/stderr. Being
-//! bounded prevents a flood of messages causing a large amount of memory
-//! being used.
+//! Workers use `push_bounded` for stdout and stderr to limit memory use.
+//! Once the message queue reaches its bound, workers wait for the scheduler
+//! to make room. If the scheduler unwinds, it closes bounded delivery before
+//! joining the workers so they can discard undeliverable output and finish.
 //!
-//! `push` also avoids blocking which helps avoid deadlocks. For example, when
-//! the diagnostic server thread is dropped, it waits for the thread to exit.
-//! But if the thread is blocked on a full queue, and there is a critical
-//! error, the drop will deadlock. This should be fixed at some point in the
-//! future. The jobserver thread has a similar problem, though it will time
-//! out after 1 second.
+//! The rustfix diagnostic server and jobserver helper use `push` because
+//! dropping their handles can wait for the threads to exit. They must be
+//! able to send messages even when the queue is full.
 //!
 //! To access the message queue, each running `Job` is given its own [`JobState`],
 //! containing everything it needs to communicate with the main thread.
@@ -116,6 +114,7 @@ mod job_state;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, Scope};
@@ -559,6 +558,10 @@ impl<'gctx> JobQueue<'gctx> {
             .map(move |srv| srv.start(move |msg| messages.push(Message::FixDiagnostic(msg))));
 
         thread::scope(move |scope| {
+            // Keep this guard inside the callback so it drops before the scope joins workers.
+            let _close = DropGuard::new(state.messages.clone(), |messages| {
+                messages.close_bounded();
+            });
             let (result,) = state.drain_the_queue(build_runner, scope, &helper);
             result
         })

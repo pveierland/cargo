@@ -40,6 +40,36 @@ fn build_dep_info() {
     }
 }
 
+// This test needs a filesystem that accepts non-UTF-8 filenames.
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn skips_rendering_unused_dep_info() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // rustc sees the UTF-8 symlink, but Cargo canonicalizes the path for the
+    // fingerprint. Only an output `.d` file would need to render that path.
+    let input = OsStr::from_bytes(b"input-\xff");
+    let p = project()
+        .file(
+            "src/lib.rs",
+            r#"const _: &[u8] = include_bytes!("../input");"#,
+        )
+        .file(input, "data")
+        .symlink(input, "input")
+        .build();
+
+    p.cargo("check").run();
+    p.cargo("check -v")
+        .with_stderr_data(str![[r#"
+[FRESH] foo [..]
+[FINISHED] [..]
+
+"#]])
+        .run();
+    p.cargo("build").run();
+}
+
 #[cargo_test]
 fn build_dep_info_lib() {
     let p = project()
@@ -243,6 +273,106 @@ fn no_rewrite_if_no_change() {
     assert_eq!(
         FileTime::from_last_modification_time(&metadata1),
         FileTime::from_last_modification_time(&metadata2),
+    );
+}
+
+#[cargo_test]
+fn no_rewrite_if_escaped_paths_are_unchanged() {
+    let p = project()
+        .at("project with spaces")
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    p.cargo("build").run();
+    let dep_info = p.bin("foo").with_extension("d");
+    let original = std::fs::read(&dep_info).unwrap();
+    filetime::set_file_mtime(&dep_info, FileTime::from_unix_time(1_000_000, 0)).unwrap();
+    let before = FileTime::from_last_modification_time(&dep_info.metadata().unwrap());
+
+    p.cargo("build").run();
+    assert_eq!(std::fs::read(&dep_info).unwrap(), original);
+    assert_eq!(
+        FileTime::from_last_modification_time(&dep_info.metadata().unwrap()),
+        before,
+    );
+}
+
+#[cargo_test]
+fn no_rewrite_with_multiple_crate_types() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [lib]
+                crate-type = ["staticlib", "cdylib"]
+            "#,
+        )
+        .file("src/lib.rs", "pub extern \"C\" fn f() {}")
+        .build();
+    p.cargo("build").run();
+
+    let static_out = p
+        .target_debug_dir()
+        .join(paths::get_lib_filename("foo", "staticlib"));
+    let cdylib_out = p.dylib("foo");
+    let dep_info = static_out.with_extension("d");
+    assert!(dep_info.is_file());
+
+    let original = std::fs::read_to_string(&dep_info).unwrap();
+    if static_out.with_extension("d") == cdylib_out.with_extension("d") {
+        // Keep single-target output for shared `.d` files so external build
+        // systems such as Ninja that declare a single output remain compatible.
+        assert_eq!(original.lines().count(), 1);
+        let escaped_static = static_out.to_str().unwrap().replace(' ', "\\ ");
+        assert!(original.starts_with(&format!("{escaped_static}:")));
+    }
+
+    filetime::set_file_mtime(&dep_info, FileTime::from_unix_time(1_000_000, 0)).unwrap();
+    let before = FileTime::from_last_modification_time(&dep_info.metadata().unwrap());
+
+    p.cargo("build").run();
+    assert_eq!(std::fs::read_to_string(&dep_info).unwrap(), original);
+    assert_eq!(
+        FileTime::from_last_modification_time(&dep_info.metadata().unwrap()),
+        before,
+    );
+}
+
+#[cargo_test]
+fn no_rewrite_if_readonly_and_unchanged() {
+    struct RestoreWritable(std::path::PathBuf);
+    impl Drop for RestoreWritable {
+        fn drop(&mut self) {
+            if let Ok(meta) = std::fs::metadata(&self.0) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.0, perms);
+            }
+        }
+    }
+
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    p.cargo("build").run();
+
+    let dep_info = p.bin("foo").with_extension("d");
+    let original = std::fs::read(&dep_info).unwrap();
+    filetime::set_file_mtime(&dep_info, FileTime::from_unix_time(1_000_000, 0)).unwrap();
+    let before = FileTime::from_last_modification_time(&dep_info.metadata().unwrap());
+
+    let mut perms = dep_info.metadata().unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&dep_info, perms).unwrap();
+    let _restore = RestoreWritable(dep_info.clone());
+
+    p.cargo("build").run();
+    assert_eq!(std::fs::read(&dep_info).unwrap(), original);
+    assert_eq!(
+        FileTime::from_last_modification_time(&dep_info.metadata().unwrap()),
+        before,
     );
 }
 
