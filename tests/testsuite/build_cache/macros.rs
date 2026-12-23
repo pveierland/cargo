@@ -718,14 +718,14 @@ fn verification_accepts_covered_inputs() {
                 .with_stderr_does_not_contain(CONSUMER)
                 .with_stderr_does_not_contain(SCRIPT)
                 .with_stderr_contains(
-                    "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+                    "[..]Verified restored macro expansions: 3 equal, 0 different, 0 not comparable",
                 ),
-            // The partitioning of the build script can differ.
+            // The partitioning of the programs can differ.
             "incremental other" => cmd
                 .with_stderr_does_not_contain(CONSUMER)
                 .with_stderr_does_not_contain(SCRIPT)
                 .with_stderr_contains(
-                    "[..]Verified restored macro expansions: 1 equal, 0 different, 1 not comparable",
+                    "[..]Verified restored macro expansions: 1 equal, 0 different, 2 not comparable",
                 ),
             _ => cmd.with_stderr_contains(
                 "[WARNING] `build-cache.verify` had no restored macro expansions to compare",

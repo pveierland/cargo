@@ -1552,7 +1552,7 @@ fn embedded_host_debug_info_is_profile_specific() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 #[cargo_test]
-fn macro_rechecks_indirect_outputs_and_rejects_native_directives() {
+fn macro_rechecks_indirect_outputs_and_native_directives() {
     // Rust library sources and their return value stay constant. Only
     // the script's generated tree and native link instructions vary.
     for (root, data) in [
@@ -1565,6 +1565,7 @@ fn macro_rechecks_indirect_outputs_and_rejects_native_directives() {
     ] {
         let p = macro_project(root, 42);
         p.change_file("mid/src/lib.rs", "pub fn value()->u32 { leaf::value!() }");
+        // The link identity covers the library of the system.
         p.change_file(
             "base/build.rs",
             r#"
@@ -1586,7 +1587,7 @@ fn macro_rechecks_indirect_outputs_and_rejects_native_directives() {
         } else {
             cmd.env_remove("USE_NATIVE");
         }
-        if matches!(root, "consumer" | "original") {
+        if matches!(root, "consumer" | "native_again" | "original") {
             cmd.with_stderr_does_not_contain(LEAF);
         } else {
             cmd.with_stderr_contains(LEAF);

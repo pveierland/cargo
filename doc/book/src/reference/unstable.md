@@ -2356,8 +2356,8 @@ private generated files do not affect a metadata-only consumer.
 
 A dependency can have the crate types `cdylib` and `staticlib` in addition to
 `lib` or `rlib`. Its dependents only read the Rust library, so they are shared
-if its contents are the same. The package itself is linked and is always
-compiled in the worktree. A dependency with the crate type `dylib` prevents
+if its contents are the same. The package itself is always compiled in the
+worktree. A dependency with the crate type `dylib` prevents
 reuse of its dependents, because rustc can select the shared library. A check
 emits metadata alone for every crate type, so none of these limits apply to it.
 
@@ -2455,10 +2455,11 @@ Cargo keeps up to 4096 diagnostic records of prefix digests locally. Missing
 records produce a generic request mismatch. Diagnostic records never
 authorize a restore or supply paths or environment values to the report.
 
-By default, Cargo links host executables and procedural macros normally.
+By default, Cargo links every program and procedural macro in the worktree.
 On `x86_64-unknown-linux-gnu`, users with a reproducible native toolchain
-can opt into reusing build script executables and procedural macros
-compiled with `trim-paths = "all"`. Embedded debug information is supported.
+can opt into reusing applications, examples, tests, benchmarks, build script
+executables and procedural macros compiled for the host with
+`trim-paths = "all"`. Embedded debug information is supported.
 Split debug information and runtime library paths prevent reuse. Set
 `storage.build-cache-host-link-id` in Cargo home configuration, via
 `CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID` or on the command line. A project
@@ -2472,10 +2473,17 @@ inputs can change independently. Reusing an identifier for different
 native inputs can cause a stale executable to be restored.
 The compilation can depend on completed Rust libraries, including transitive
 dependencies with build scripts. A `links` namespace used only for metadata
-is supported. Native library directives, search paths, link arguments and
-unverified overrides prevent reuse. An incremental host tool can reuse
-its finished executable or macro library under the same link contract.
-Its incremental session stays local.
+is supported. A build script can add native libraries with
+`cargo::rustc-link-lib` and `cargo::rustc-link-search=native=PATH`. Cargo
+compares the contents of each such directory, which must be inside the build
+directory or an entry of `storage.immutable-roots`. Link arguments, search
+paths of any other kind and unverified overrides prevent reuse. An incremental
+compilation can reuse a finished program or macro library under the same link
+contract. Its incremental session stays local.
+A program that contains the location of the worktree is not shared. A test can
+contain it through `env!("CARGO_MANIFEST_DIR")` or
+`env!("CARGO_BIN_EXE_<name>")`. Read these variables with `std::env::var`
+instead, because Cargo also sets them when it runs a test.
 Scripts still run under the usual freshness rules. Only share linked outputs between
 hosts with the same system libraries and default linker installation.
 An explicit selection of `cc` or its absolute path is supported when
@@ -2487,8 +2495,7 @@ selections, relative `PATH` entries and custom library search paths prevent
 reuse. Include any wrappers and tools located through the driver's internal
 search paths in the native link identity.
 Cargo checks the compiler driver, linker binaries, and search paths, but
-does not track every native library or linker configuration file. Application
-binaries and test harnesses still require ordinary linking.
+does not track every native library or linker configuration file.
 
 A procedural macro runs inside the compiler and can use inputs that dep-info
 does not list. On `x86_64-unknown-linux-gnu` Cargo observes each compilation

@@ -94,7 +94,7 @@ impl Request {
         let recorder = AccessRecorder::new();
         // The request covers the linker, and the host link identity covers
         // everything it reads.
-        let linker = (self.recipe.product.links_host_tool())
+        let linker = (self.recipe.product.is_linked())
             .then(|| paths::resolve_executable(Path::new("cc")).ok())
             .flatten();
         Some(match linker {

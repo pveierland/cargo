@@ -20,6 +20,7 @@ use super::{
 
 pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Option<Vec<&'a Unit>> {
     let mut seen = BTreeSet::new();
+    let root = runner.bcx.unit_to_index[unit];
     let mut pending = Vec::from([unit]);
     let mut producers = Vec::new();
     while let Some(parent) = pending.pop() {
@@ -37,7 +38,14 @@ pub(super) fn producers<'a>(runner: &'a BuildRunner<'_, '_>, unit: &Unit) -> Opt
                 producers.push(dep);
                 continue;
             }
-            if dep.artifact.is_true() || dep.is_std || !dep.target.is_lib() {
+            if dep.artifact.is_true() || dep.is_std {
+                return None;
+            }
+            if dep.target.is_executable() && runner.bcx.unit_to_index[parent] == root {
+                // A test only runs the programs of its package.
+                continue;
+            }
+            if !dep.target.is_lib() {
                 return None;
             }
             if dep.target.proc_macro() {
@@ -115,47 +123,38 @@ pub(super) struct Snapshot {
 struct Generated {
     outputs: Arc<Mutex<BuildScriptOutputs>>,
     unit: UnitHash,
-    stdout: PathBuf,
     out_dir: PathBuf,
 }
 
 impl Generated {
-    // A script can inject native dependencies even without a manifest
-    // links declaration. Neither the archive nor the linker script would
-    // necessarily appear in the compiler's dep-info.
-    fn directives(&self) -> Option<ContentHash> {
+    /// Hash the effects of the script on the compiler. Metadata, warnings and
+    /// watched files matter to Cargo and to other scripts.
+    fn directives(&self, native: &native::Directories) -> Option<ContentHash> {
         // Consult Cargo's effective parsed effects, including overrides.
         // A links namespace by itself says nothing about native inputs.
+        let outputs = self.outputs.lock().unwrap();
+        let output = outputs.get(self.unit)?;
+        // An argument can name any file, which dep-info would not list.
+        if !output.linker_args.is_empty()
+            || !(output.library_paths.iter()).all(|path| native.contains(path))
         {
-            let outputs = self.outputs.lock().unwrap();
-            let output = outputs.get(self.unit)?;
-            if !output.library_paths.is_empty()
-                || !output.library_links.is_empty()
-                || !output.linker_args.is_empty()
-            {
-                return None;
-            }
+            return None;
         }
-        let stdout = std::fs::read_to_string(&self.stdout).ok()?;
-        let mut hash = blake3::Hasher::new();
-        for line in stdout.split_inclusive('\n') {
-            if let Some(key) = line.trim_start().strip_prefix("cargo:") {
-                let key = key.strip_prefix(':').unwrap_or(key);
-                // Watch paths often contain absolute package paths. They
-                // govern script freshness, not the inputs passed to rustc.
-                if key.starts_with("rerun-if-changed=") {
-                    continue;
-                }
-                if key.starts_with("rustc-link")
-                    || key.starts_with("rustc-flags")
-                    || key.starts_with("rustc-cdylib-link-arg")
-                {
-                    return None;
-                }
-            }
-            hash.update(line.as_bytes());
+        let mut hash = KeyHasher::new("script-directives-v1");
+        for cfg in &output.cfgs {
+            hash.str_field("cfg", cfg);
         }
-        Some(hash.finalize().into())
+        for check in &output.check_cfgs {
+            hash.str_field("check-cfg", check);
+        }
+        for (name, value) in &output.env {
+            hash.str_field("env", name);
+            hash.str_field("value", value);
+        }
+        for library in &output.library_links {
+            hash.str_field("library", library);
+        }
+        Some(hash.finish_hash())
     }
 }
 
@@ -188,7 +187,7 @@ impl Inputs {
         product: Product,
     ) -> Option<Self> {
         let deps = producers(runner, unit)?;
-        let consumption = if cfg!(unix) && !product.links_host_tool() {
+        let consumption = if cfg!(unix) && !product.is_linked() {
             Consumption::Metadata
         } else {
             Consumption::Objects
@@ -234,7 +233,6 @@ impl Inputs {
                 let generated = Generated {
                     outputs: runner.build_script_outputs.clone(),
                     unit: runner.get_run_build_script_metadata(dep),
-                    stdout: runner.files().build_script_run_dir(dep).join("stdout"),
                     out_dir,
                 };
                 if inputs.generated.insert(relative, generated).is_some() {
@@ -404,7 +402,7 @@ impl Inputs {
         for (relative, generated) in &self.generated {
             // Frame each output tree, including empty ones, by producer.
             hash.field("out-dir", relative.as_os_str().as_encoded_bytes());
-            hash.hash_field("directives", b"", generated.directives()?);
+            hash.hash_field("directives", b"", generated.directives(&self.native)?);
             for (path, digest) in snapshot(&generated.out_dir, |_| true)? {
                 hash.hash_field("generated", path.as_os_str().as_encoded_bytes(), digest);
                 files.insert(relative.join(path), digest);

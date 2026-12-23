@@ -198,8 +198,8 @@ impl UnitCache {
                 checksum: unit.pkg.summary().checksum()?.to_owned(),
             })
         } else if unit.pkg.package_id().source_id().is_path()
-            // Without a pin, only accept outputs that are not linked.
-            && !product.links_host_tool()
+            // A host tool can also use the path when it runs.
+            && !product.is_host_tool()
             && self.generated_packages.local.contains(&name)
         {
             Some(GeneratedRoot::Local(path))
@@ -388,13 +388,6 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     let bcx = runner.bcx;
     let compiler = bcx.rustc();
     let id = unit.pkg.package_id();
-    // Neither the rustc command nor dep-info describes the full link.
-    // A tool digest cannot identify startup objects, linker scripts or
-    // archives selected by native search paths, including those supplied
-    // by dependencies. Keep application and test links on the normal path.
-    if unit.mode == CompileMode::Test || (unit.mode == CompileMode::Build && unit.target.is_bin()) {
-        return Err(Bypass::ExecutableLinkInputs);
-    }
     let product = Product::classify(runner, unit)?;
     if unit.pkg.manifest().metabuild().is_some() || unit.artifact.is_true() || unit.is_std {
         return Err(Bypass::TargetKind);
@@ -409,8 +402,8 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     {
         return Err(Bypass::Primary);
     }
-    // Host links have already validated every producer in classify.
-    if !product.links_host_tool() && dependencies::producers(runner, unit).is_none() {
+    // A link has already validated every producer in classify.
+    if !product.is_linked() && dependencies::producers(runner, unit).is_none() {
         return Err(Bypass::Dependencies);
     }
     // Cargo runs the workspace wrapper for members only. Clippy uses it, and
@@ -476,7 +469,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         for path in [bcx.ws.build_dir(), bcx.ws.target_dir()] {
             let path = path.into_path_unlocked();
             if path.starts_with(root) {
-                if product.links_host_tool() || path.parent() != Some(root) {
+                if product.is_host_tool() || path.parent() != Some(root) {
                     return Err(Bypass::PackageLayout);
                 }
                 excluded.push(path);
@@ -487,7 +480,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         } else {
             // Another workspace can build the package in its own directory.
             for path in cache_directories(root).ok_or(Bypass::PackageLayout)? {
-                if product.links_host_tool() {
+                if product.is_host_tool() {
                     return Err(Bypass::PackageLayout);
                 }
                 if !excluded.contains(&path) {
@@ -509,7 +502,10 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     } else {
         return Err(Bypass::SourceKind);
     };
-    if product.links_host_tool() {
+    if product.is_linked() {
+        // Neither the rustc command nor dep-info describes the full link.
+        // A tool digest cannot identify startup objects, linker scripts or
+        // the libraries of the system.
         let id = runner
             .unit_cache
             .as_ref()
@@ -520,6 +516,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     match product {
         Product::Library | Product::Metadata => {}
         Product::BuildScript => key.str_field("product", "build-script"),
+        Product::Executable => key.str_field("product", "executable"),
         Product::ProcMacro => key.str_field("product", "proc-macro"),
     }
     key.str_field("version", &compiler.verbose_version);
@@ -538,11 +535,19 @@ enum Product {
     Metadata,
     BuildScript,
     ProcMacro,
+    /// An application, an example, a test or a benchmark.
+    Executable,
 }
 
 impl Product {
-    fn links_host_tool(self) -> bool {
+    /// Whether Cargo runs or loads the result while it builds other units.
+    fn is_host_tool(self) -> bool {
         matches!(self, Self::BuildScript | Self::ProcMacro)
+    }
+
+    /// Whether the compiler runs a linker.
+    fn is_linked(self) -> bool {
+        self.is_host_tool() || self == Self::Executable
     }
 
     fn classify(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Self, Bypass> {
@@ -570,13 +575,24 @@ impl Product {
             )
         {
             Self::ProcMacro
+        } else if unit.mode.is_rustc_test() || unit.target.is_executable() {
+            let identity =
+                (runner.unit_cache.as_ref()).and_then(|cache| cache.host_link_id.as_deref());
+            // Name the missing setting before any other requirement.
+            identity.ok_or(Bypass::ExecutableLinkInputs)?;
+            Self::Executable
         } else {
             return Err(Bypass::TargetKind);
         };
-        if unit.mode != CompileMode::Build
-            || !unit.kind.is_host()
-            || runner.bcx.rustc().host.as_str() != "x86_64-unknown-linux-gnu"
-        {
+        // The link identity describes the native libraries of the host.
+        const SUPPORTED: &str = "x86_64-unknown-linux-gnu";
+        let host = runner.bcx.rustc().host.as_str();
+        let is_native = if product.is_host_tool() {
+            unit.mode == CompileMode::Build && unit.kind.is_host()
+        } else {
+            runner.bcx.target_data.short_name(&unit.kind) == host
+        };
+        if !is_native || host != SUPPORTED {
             return Err(Bypass::HostPlatform);
         }
         // GNU DWARF is embedded by default. Split debug companions
@@ -621,6 +637,7 @@ impl Product {
             ),
             Self::ProcMacro => name.extension().is_some_and(|ext| ext == "so"),
             Self::BuildScript => name == Path::new(unit.target.crate_name().as_str()),
+            Self::Executable => name.extension().is_none(),
         }
     }
 }
@@ -708,7 +725,7 @@ impl Recipe {
             }
             // The target description lists a possible .dwp companion
             // even with split debuginfo disabled.
-            if product.links_host_tool() && file.flavor == crate::compiler::FileFlavor::DebugInfo {
+            if product.is_linked() && file.flavor == crate::compiler::FileFlavor::DebugInfo {
                 continue;
             }
             let name = file.path.strip_prefix(&output).ok()?;
@@ -838,7 +855,7 @@ impl Recipe {
         let dependency_key = hash.checkpoint();
         hash_arguments(&mut hash, cmd, &self)?;
         let arguments = hash.checkpoint();
-        if self.product.links_host_tool() {
+        if self.product.is_linked() {
             hash_linker(&mut hash, cmd, &self.sysroot, self.linker)?;
         }
         let linker = hash.checkpoint();
@@ -915,7 +932,7 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             hash.str_field("arg", value);
             hash.str_field("arg", cfg);
         } else if value == "-C"
-            && !recipe.product.links_host_tool()
+            && !recipe.product.is_linked()
             && args.next_if(|option| selects_linker(option)).is_some()
         {
             // rustc archives a library and writes metadata by itself. The
@@ -1006,7 +1023,7 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                 hash.str_field("arg", value);
             }
         } else if let Some(driver) = value.strip_prefix("linker=")
-            && recipe.product.links_host_tool()
+            && recipe.product.is_linked()
         {
             // Only accept an explicit selection of the same GNU driver
             // we fingerprint below. Preserve its spelling in the request.
