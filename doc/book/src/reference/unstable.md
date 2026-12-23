@@ -2333,9 +2333,10 @@ With `trim-paths = "object"`, Cargo can reuse workspace
 libraries across output directories at the same source location, including
 with an explicit target triple. Metadata can retain absolute paths, so
 moving the workspace still requires compilation in this profile.
-This also applies to builds with debug information. A configured target
-linker can be used with library checks that emit metadata alone. Changing
-its argument invalidates a match, including when checking another target.
+This also applies to builds with debug information. A configured linker does
+not affect metadata or an rlib, which rustc writes without it. These results
+are shared between configurations with different linkers, including when
+compiling for another target.
 
 Cargo accepts `--cfg` rustflags such as `--cfg foo`, `--cfg=foo`, and
 `--cfg key="value"`. For library compilations that emit only an rlib or

@@ -634,7 +634,6 @@ enum GeneratedRoot {
 
 pub(crate) struct Recipe {
     unit: UnitIndex,
-    mode: CompileMode,
     excluded: Vec<PathBuf>,
     product: Product,
     linker: options::LinkerSelection,
@@ -750,7 +749,6 @@ impl Recipe {
             product,
             linker,
             excluded,
-            mode: unit.mode,
             dependencies: dependencies::Inputs::prepare(runner, unit, product)?,
             cwd,
             cache,
@@ -911,13 +909,15 @@ impl Recipe {
 fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> Option<()> {
     // Only silent compilations and structured unused-extern reports
     // are replayable. No rendered warning can depend on this width.
-    let mut args = cmd.get_args().enumerate().filter_map(|(position, arg)| {
-        (!recipe
-            .diagnostic_width
-            .as_ref()
-            .is_some_and(|width| width.matches(position, arg)))
-        .then_some(arg)
-    });
+    let mut args = (cmd.get_args().enumerate())
+        .filter_map(|(position, arg)| {
+            (!recipe
+                .diagnostic_width
+                .as_ref()
+                .is_some_and(|width| width.matches(position, arg)))
+            .then_some(arg)
+        })
+        .peekable();
     // The names that replace the locations of the package in the outputs.
     let mut mapped = BTreeSet::new();
     let mut aliases = BTreeSet::new();
@@ -933,6 +933,12 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             }
             hash.str_field("arg", value);
             hash.str_field("arg", cfg);
+        } else if value == "-C"
+            && !recipe.product.links_host_tool()
+            && args.next_if(|option| selects_linker(option)).is_some()
+        {
+            // rustc archives a library and writes metadata by itself. The
+            // selection can name a program that only exists in one worktree.
         } else if let Some(dir) = value.strip_prefix("incremental=") {
             // Only the exact directory chosen by Cargo may vary. The
             // compiler will validate its own session on the next local edit.
@@ -1030,9 +1036,7 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             }
             hash.str_field("host-linker", driver);
         } else if value.starts_with('@')
-            // A configured cross linker is never invoked when emitting
-            // metadata alone. Still key its full argument below.
-            || (value.starts_with("linker=") && !recipe.mode.is_check())
+            || selects_linker(arg)
             || value == "-l"
             || value.ends_with(".json")
         {
@@ -1055,6 +1059,11 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
         }
     }
     Some(())
+}
+
+/// Whether a code generation option chooses the program that links.
+fn selects_linker(option: &std::ffi::OsStr) -> bool {
+    option.as_encoded_bytes().starts_with(b"linker=")
 }
 
 /// Keep rustc's spelling in dep-info, but look up the bytes by the name
