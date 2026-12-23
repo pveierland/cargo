@@ -5,12 +5,12 @@
 //! spells out. Add the values of these variables to the request.
 //!
 //! This misses names assembled at run time and macros that enumerate the whole
-//! environment. A name that also occurs in the standard library would match
-//! every macro and is ignored.
+//! environment. A name can also match a part of an unrelated text, which only
+//! adds a condition.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use aho_corasick::AhoCorasick;
@@ -31,6 +31,44 @@ pub(super) const COMPILER_ENVIRONMENT: [&str; 10] = [
     "DEVELOPER_DIR",
     "RUSTC_FORCE_UNSTABLE",
 ];
+
+/// Variables that describe the terminal or the shell of the user.
+const SESSION: [&str; 12] = [
+    "COLORTERM",
+    "COLUMNS",
+    "LINES",
+    "OLDPWD",
+    "PWD",
+    "SHLVL",
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "TERM",
+    "WINDOWID",
+    "_",
+];
+
+/// Variables that the standard library reads, so every program contains their
+/// names. `PATH` selects programs, which observation covers. The others only
+/// affect panics and the size of a stack.
+const STANDARD_LIBRARY: [&str; 4] = [
+    "PATH",
+    "RUST_BACKTRACE",
+    "RUST_LIB_BACKTRACE",
+    "RUST_MIN_STACK",
+];
+
+/// Variables that name the directory for temporary files. A shell can have a
+/// directory of its own. Observation covers the files in it.
+const TEMPORARY_DIRECTORY: [&str; 4] = ["TEMP", "TEMPDIR", "TMP", "TMPDIR"];
+
+/// Whether the value of a variable should not matter to a program, unless the
+/// program declares it.
+fn is_irrelevant(name: &str) -> bool {
+    [&SESSION[..], &STANDARD_LIBRARY, &TEMPORARY_DIRECTORY]
+        .iter()
+        .any(|names| names.contains(&name))
+}
 
 /// Names searched for in libraries during this build.
 #[derive(Default)]
@@ -115,8 +153,7 @@ impl Recipe {
         Some(())
     }
 
-    /// Return the names of variables that occur in macros but not in the
-    /// standard library.
+    /// Return the names of variables that occur in macros.
     pub(super) fn mentioned_environment(&self, cmd: &ProcessBuilder) -> Option<BTreeSet<OsString>> {
         let macros = self.dependencies.macros();
         if macros.is_empty() {
@@ -126,19 +163,14 @@ impl Recipe {
             let storage = &self.cache.store.layout.root;
             self.cache.artifacts.digest(path, storage)
         };
-        let mut names: BTreeSet<_> = (self.cache.inherited.keys_str())
+        let names: BTreeSet<_> = (self.cache.inherited.keys_str())
             .chain(cmd.get_envs().keys().map(String::as_str))
+            .filter(|name| !is_irrelevant(name))
             .map(OsString::from)
             // Cargo sets the library search path. Observation covers what the
             // compiler loads through it.
             .filter(|name| !name.is_empty() && name != paths::dylib_path_envvar())
             .collect();
-        if let Some(path) = standard_library(macros.host_libraries()) {
-            let mentions = &self.cache.mentions;
-            for name in mentions.find(&path, digest(&path)?, &names)? {
-                names.remove(&name);
-            }
-        }
         let mut mentioned = BTreeSet::new();
         for path in macros.libraries() {
             mentioned.append(&mut self.cache.mentions.find(path, digest(path)?, &names)?);
@@ -161,19 +193,6 @@ impl Recipe {
         }
         ("value", value)
     }
-}
-
-/// The shared standard library contains the same names as the copy that is
-/// linked into each macro.
-fn standard_library(directory: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(directory).ok()?;
-    entries
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .find(|path| {
-            path.file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| name.starts_with("libstd-") && name.ends_with(".so"))
-        })
 }
 
 #[cfg(test)]

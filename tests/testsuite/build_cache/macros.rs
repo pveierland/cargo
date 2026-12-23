@@ -230,21 +230,28 @@ fn process() {
 
 #[cargo_test]
 fn environment_variable() {
-    const BODY: &str = r#"std::env::var("PROBE_LIMIT").map_or(0, |v| v.parse().unwrap())"#;
-    for (root, variable, reuse, expected) in [
-        ("producer", Some("42"), Reuse::Local, 42),
-        ("same", Some("42"), Reuse::Shared, 42),
-        ("changed", Some("17"), Reuse::Local, 17),
-        ("unset", None, Reuse::Local, 0),
-    ] {
-        let p = worktree(root, BODY);
-        let mut cmd = cargo(&p, "build");
-        if let Some(value) = variable {
-            cmd.env("PROBE_LIMIT", value);
+    // The standard library contains the second name as a part of other text.
+    for name in ["PROBE_LIMIT", "DATA"] {
+        let body = format!("std::env::var({name:?}).map_or(0, |v| v.parse().unwrap())");
+        for (root, variable, reuse, expected) in [
+            ("producer", Some("42"), Reuse::Local, 42),
+            ("same", Some("42"), Reuse::Shared, 42),
+            ("changed", Some("17"), Reuse::Local, 17),
+            ("unset", None, Reuse::Local, 0),
+        ] {
+            let p = worktree(&format!("{name}-{root}"), &body);
+            let mut cmd = cargo(&p, "build");
+            // Each shell can have its own directory for temporary files.
+            p.change_file("temporary/file", "");
+            cmd.env("TMPDIR", p.root().join("temporary"));
+            match variable {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+            expect(&mut cmd, CONSUMER, reuse);
+            cmd.run();
+            assert_value(&p, expected);
         }
-        expect(&mut cmd, CONSUMER, reuse);
-        cmd.run();
-        assert_value(&p, expected);
     }
 }
 
