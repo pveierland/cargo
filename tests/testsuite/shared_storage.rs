@@ -732,3 +732,49 @@ fn storage_eligibility_follows_actual_outputs() {
         );
     }
 }
+
+#[cargo_test]
+fn storage_report_counts_only_managed_content() {
+    let p = project().file("src/lib.rs", "").build();
+    let root = shared_storage();
+    let object = root.join("objects/ab").join("c".repeat(62));
+    t!(fs::create_dir_all(object.parent().unwrap()));
+    t!(fs::write(&object, b"retained"));
+    t!(fs::write(root.join("objects/ab/other"), b"ignored"));
+    p.cargo("clean gc --storage-report")
+        .args(&["-Zgc", "-Zshared-object-storage"])
+        .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+        .with_stdout_data(
+            str![[r#"
+{"build_roots":0,"named_roots":0,"objects":1,"manifests":0,"content_bytes":8}
+"#]]
+            .is_json(),
+        )
+        .run();
+    assert_eq!(t!(fs::read(object)), b"retained");
+}
+
+#[cargo_test]
+fn collection_only_visits_the_current_storage_version() {
+    let p = project().file("src/lib.rs", "").build();
+    let storage = paths::cargo_home().join("storage");
+    let object = |version: &str| {
+        storage
+            .join(version)
+            .join("objects/ab")
+            .join("c".repeat(62))
+    };
+    for version in ["v1", "v2", "v3"] {
+        let path = object(version);
+        t!(fs::create_dir_all(path.parent().unwrap()));
+        t!(fs::write(path, version));
+    }
+    p.cargo("clean gc --max-shared-storage-size=0")
+        .args(&["-Zgc", "-Zshared-object-storage"])
+        .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+        .run();
+    assert!(!object("v2").exists());
+    for version in ["v1", "v3"] {
+        assert_eq!(t!(fs::read_to_string(object(version))), version);
+    }
+}

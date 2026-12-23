@@ -2161,6 +2161,44 @@ remain outside shared storage across builds.
 Note that some configuration options can improve or degrade the storage reduction rate.
 A notable example of this [`profile.trim-paths`](profiles.md#trim-paths) which helps by reducing the number of absolute paths in compiler outputs making more deduplication possible.
 
+The current local format lives in `$CARGO_HOME/storage/v2`. Older storage
+directories remain separate. Let any older Cargo processes finish before
+removing an unused directory. To collect unpinned data in the current
+store, preview the effects before removing `--dry-run` from this command.
+
+```console
+$ cargo +nightly clean gc -Zgc -Zshared-object-storage --max-shared-storage-size=0 --dry-run
+```
+
+Use `--max-shared-storage-age=30days` to expire old entries, or
+`--max-shared-storage-size=2GiB` to retain at most 2 GiB of content.
+Cargo considers the most recently used roots first and charges each
+shared file once. A root that will not fit can be evicted in its entirety.
+Collection can evict entries used by other workspaces. It skips a busy store.
+
+To inspect usage without collecting anything, run the following command
+when no builds are using this store.
+
+```console
+$ cargo +nightly clean gc -Zgc -Zshared-object-storage --storage-report
+```
+
+The JSON object counts `build_roots`, `named_roots`, `objects` and `manifests`.
+`content_bytes` is the sum of logical object and manifest lengths, including
+unreferenced files awaiting collection. Indexes, locks and staging space are
+excluded. Disk usage can differ due to compression, hard links and
+copy-on-write. The report does not verify file contents and cannot be combined
+with collection limits.
+
+After an interrupted build, retry with the same Cargo home. Cargo verifies
+restored files and can replace damaged objects and manifests on republication.
+If repeated failures point to this cache, compare a clean uncached build
+and try a new Cargo home. Keep the same toolchain and dependency sources.
+Changing Cargo homes can also change configuration and credentials.
+Do not copy indexes between storage versions. Each version repopulates
+independently. To roll back, keep the previous version directory until
+all users have switched.
+
 ## builtin-dependencies
 * Tracking Issue: [rust-lang/cargo#16960](https://github.com/rust-lang/cargo/issues/16960)
 - RFC: [rust-lang/rfcs#3875](https://rust-lang.github.io/rfcs/3875-build-std-explicit-dependencies.html)
