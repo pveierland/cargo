@@ -102,6 +102,7 @@ Each new feature described below should explain how to use it.
     * [json-target-spec](#json-target-spec) --- Allows the use of `.json` custom target specs.
     * [hint-msrv](#hint-msrv) --- Allows Cargo to set `-Zhint-msrv`
     * [shared-object-storage](#shared-object-storage) --- Deduplicates build artifacts between workspaces
+    * [source-cache](#source-cache) --- Shares registry archives and offline index data.
 * Configuration
     * [config-root](#config-root) --- Stops the search for config files at a chosen directory.
 * rustdoc
@@ -2217,6 +2218,28 @@ index leaves it alone and can still compile locally. If an upgrade requires
 a different provider format, use a separate destination and let each client
 finish publishing to its original destination before retiring it.
 
+## source-cache
+
+With `-Zsource-cache`, Cargo can recover missing registry archives from
+shared storage. Use the same trusted [directory](#sharing-compiled-libraries-through-a-directory)
+or [local service](#sharing-compiled-libraries-through-a-local-service)
+to share sources across Cargo homes. The store can contain private source
+code. Only share it with readers and publishers you trust.
+
+```console
+$ cargo +nightly fetch --locked -Zsource-cache
+$ cargo +nightly build --locked --offline -Zsource-cache
+```
+
+Keep the lockfile and the same source configuration. Cargo checks archives
+against the registry checksum. Offline, a trusted index entry can fill a
+gap in the local index. A seed cannot update an existing entry. Online
+index updates still use the registry. A missing or invalid snapshot leaves
+the usual fetch path and offline restrictions in effect. Offline builds
+can read local directories and never contact the storage service.
+
+Keep a normal source of dependencies available when resolving new revisions.
+
 ### Choosing a trust boundary
 
 A shared cache allows its writers to supply code to every reader.
@@ -2296,6 +2319,27 @@ wait. Cargo accepts these settings only from the user, environment or
 command line.
 
 ### Waiting for build cache publication
+
+By default Cargo makes a best effort to publish reusable results and leaves
+pending uploads in the local store for a later invocation. Before discarding
+a private Cargo home, use `--config storage.build-cache-wait=30` with
+`-Zbuild-cache`, `-Zsource-cache` or both and a writable storage destination.
+All builds in the command and the source worker share a 30-second
+completion budget. Compilation time does not consume that budget.
+A source-only command such as `cargo fetch -Zsource-cache` also honors
+the setting. Cargo checks source publication before executing `cargo run`
+programs. The setting accepts an integer from 1 to
+300 seconds in user configuration, the environment or on the command line.
+A project cannot request this wait.
+
+Cargo reports an error if the local cache cannot be opened, the destination
+is unavailable or read-only, uploads could not be queued, or delivery
+still has pending work at the deadline. Failed transfers can leave work for another invocation. This
+check covers queued build results and captured source snapshots for this
+destination. Only eligible results are captured. A publication does not
+guarantee retention or a future hit. When a source snapshot already exists,
+Cargo checks the current index and reads and verifies its manifest and object
+before skipping duplicate writes. Missing data can be uploaded again.
 
 To retry queued uploads without building or collecting anything, select the
 same destination and use the same Cargo home. This also works outside a

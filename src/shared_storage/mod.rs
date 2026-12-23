@@ -12,6 +12,7 @@ pub(crate) mod keys;
 #[allow(dead_code, reason = "index paths are used by cache clients")]
 pub(crate) mod layout;
 pub(crate) mod locking;
+pub(crate) mod source;
 #[allow(
     dead_code,
     reason = "private named-root APIs are used by optional cache clients"
