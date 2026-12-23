@@ -1697,6 +1697,8 @@ max-index-age = "3 months"
 max-git-co-age = "1 month"
 # Any git clone older than this duration will be deleted from the git cache.
 max-git-db-age = "3 months"
+# The least recently used content of the shared storage will be deleted above this size.
+max-shared-storage-size = "100GiB"
 ```
 
 Note that the [`cache.auto-clean-frequency`] option was stabilized in Rust 1.88.
@@ -2169,6 +2171,12 @@ store, preview the effects before removing `--dry-run` from this command.
 ```console
 $ cargo +nightly clean gc -Zgc -Zshared-object-storage --max-shared-storage-size=0 --dry-run
 ```
+
+Cargo also collects this store automatically, at most once in the time that
+[`cache.auto-clean-frequency`] sets. It keeps up to 100 GiB of content, which
+`cache.global-clean.max-shared-storage-size` changes with [`-Zgc`](#gc). If another
+build uses the store at that time, the next command tries again. Offline
+commands do not collect.
 
 Use `--max-shared-storage-age=30days` to expire old entries, or
 `--max-shared-storage-size=2GiB` to retain at most 2 GiB of content.

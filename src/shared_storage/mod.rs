@@ -1,7 +1,7 @@
 //! Local content-addressed storage.
 //!
 //! Every open store holds one shared lock, from before lookup or staging until
-//! after publication. Thus a tree of any size costs one descriptor. A manual
+//! after publication. Thus a tree of any size costs one descriptor. A
 //! collection skips an active store. Exclusive access spans both the liveness
 //! scan and deletion, so a successful publication cannot race a stale sweep.
 //! Older collectors ignore this version directory. Keep the old data separate
@@ -24,16 +24,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use filetime::FileTime;
 use serde::de::DeserializeOwned;
 use walkdir::WalkDir;
 
 use self::keys::ContentHash;
 use self::layout::SharedStorageLayout;
-use crate::CargoResult;
 use crate::ops::CleanContext;
 use crate::workspace::gc::GcOpts;
+use crate::{CargoResult, GlobalContext};
 
 /// Logical sizes and counts of the records managed by local storage GC.
 /// Staging, locks and provider data are excluded.
@@ -74,20 +75,61 @@ pub fn report(root: &Path) -> CargoResult<StorageReport> {
 
 /// Collect shared storage without holding the package cache lock.
 pub fn collect(root: &Path, opts: &GcOpts, clean: &mut CleanContext<'_>) -> CargoResult<()> {
-    if !root.try_exists()? {
+    try_collect(root, opts, clean).map(|_| ())
+}
+
+/// Collect shared storage if the last automatic collection was long enough ago.
+///
+/// The modification time of the lock file records when that was. An attempt that
+/// finds the storage in use does not count, so the next command tries again.
+pub(crate) fn collect_if_due(
+    root: &Path,
+    frequency: Duration,
+    opts: &GcOpts,
+    clean: &mut CleanContext<'_>,
+) -> CargoResult<()> {
+    let lock = SharedStorageLayout::new(root).gc_lock;
+    let last = match lock.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        metadata => metadata?.modified()?,
+    };
+    // A time in the future cannot be right.
+    if last.elapsed().is_ok_and(|elapsed| elapsed < frequency) {
         return Ok(());
+    }
+    match try_collect(root, opts, clean)? {
+        Collection::Finished => filetime::set_file_mtime(&lock, FileTime::now())?,
+        Collection::SkippedBusy => {}
+    }
+    Ok(())
+}
+
+enum Collection {
+    Finished,
+    /// A build uses the storage.
+    SkippedBusy,
+}
+
+fn try_collect(
+    root: &Path,
+    opts: &GcOpts,
+    clean: &mut CleanContext<'_>,
+) -> CargoResult<Collection> {
+    if !root.try_exists()? {
+        return Ok(Collection::Finished);
     }
     check_directory(root)?;
     let layout = SharedStorageLayout::new(root);
     let Some(_exclusive) = locking::try_lock_exclusive(&layout.gc_lock)? else {
         tracing::debug!("shared storage in use, skipping collection");
-        return Ok(());
+        return Ok(Collection::SkippedBusy);
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let cutoff = opts
         .max_shared_storage_age
         .map(|age| now.saturating_sub(age.as_millis()));
-    clean.remove_paths(&garbage(&layout, cutoff, opts.max_shared_storage_size)?)
+    clean.remove_paths(&garbage(&layout, cutoff, opts.max_shared_storage_size)?)?;
+    Ok(Collection::Finished)
 }
 
 struct Root {
@@ -207,6 +249,13 @@ struct BuildManifest {
 #[derive(serde::Deserialize)]
 struct UnitOutputEntry {
     objects: BTreeMap<String, ContentHash>,
+}
+
+/// The storage of the user.
+pub(crate) fn user_root(gctx: &GlobalContext) -> PathBuf {
+    let home = gctx.cargo_home().as_path_unlocked();
+    home.join("storage")
+        .join(crate::compiler::shared_storage::VERSION)
 }
 
 fn build_objects(layout: &SharedStorageLayout, hash: ContentHash) -> CargoResult<BTreeSet<Record>> {

@@ -28,7 +28,7 @@ use crate::ops::CleanContext;
 use crate::util::cache_lock::{CacheLock, CacheLockMode};
 use crate::util::time_span::maybe_parse_time_span;
 use crate::workspace::global_cache_tracker::{self, GlobalCacheTracker};
-use crate::{CargoResult, GlobalContext};
+use crate::{CargoResult, GlobalContext, shared_storage};
 
 /// Default max age to auto-clean extracted sources, which can be recovered
 /// without downloading anything.
@@ -36,6 +36,8 @@ const DEFAULT_MAX_AGE_EXTRACTED: &str = "1 month";
 /// Default max ago to auto-clean cache data, which must be downloaded to
 /// recover.
 const DEFAULT_MAX_AGE_DOWNLOADED: &str = "3 months";
+/// Default max size of the shared storage, whose content can be built again.
+const DEFAULT_MAX_SIZE_SHARED_STORAGE: &str = "100GiB";
 /// How often auto-gc will run by default unless overridden in the config.
 const DEFAULT_AUTO_FREQUENCY: &str = "1 day";
 
@@ -60,7 +62,21 @@ pub fn auto_gc(gctx: &GlobalContext) {
         return;
     }
 
-    if let Err(e) = auto_gc_inner(gctx) {
+    report_auto_gc_failure(gctx, auto_gc_inner(gctx));
+}
+
+/// Performs automatic garbage collection of the shared storage.
+///
+/// Nobody may use the storage in the meantime, so call this before the command
+/// opens it. Otherwise this is like [`auto_gc`].
+pub fn auto_gc_shared_storage(gctx: &GlobalContext) {
+    if gctx.network_allowed() {
+        report_auto_gc_failure(gctx, auto_gc_shared_storage_inner(gctx));
+    }
+}
+
+fn report_auto_gc_failure(gctx: &GlobalContext, result: CargoResult<()>) {
+    if let Err(e) = result {
         if global_cache_tracker::is_silent_error(&e) && !gctx.extra_verbose() {
             tracing::warn!(target: "gc", "failed to auto-clean cache data: {e:?}");
         } else {
@@ -89,6 +105,20 @@ fn auto_gc_inner(gctx: &GlobalContext) -> CargoResult<()> {
     let mut clean_ctx = CleanContext::new(gctx);
     gc.auto(&mut clean_ctx)?;
     Ok(())
+}
+
+fn auto_gc_shared_storage_inner(gctx: &GlobalContext) -> CargoResult<()> {
+    let config = gctx.get::<CargoCacheConfig>(["cache"])?;
+    let Some(frequency) = auto_clean_frequency(&config)? else {
+        return Ok(());
+    };
+    let mut gc_opts = GcOpts::default();
+    gc_opts.update_for_auto_gc_config(
+        &config.global_clean.unwrap_or_default(),
+        gctx.cli_unstable().gc,
+    )?;
+    let root = shared_storage::user_root(gctx);
+    shared_storage::collect_if_due(&root, frequency, &gc_opts, &mut CleanContext::new(gctx))
 }
 
 /// Options to use for garbage collection.
@@ -231,6 +261,16 @@ impl GcOpts {
                 unstable_allowed
             ),
         )?;
+        self.max_shared_storage_size = smaller_size_for_config(
+            self.max_shared_storage_size,
+            "cache.global-clean.max-shared-storage-size",
+            config_default!(
+                config,
+                max_shared_storage_size,
+                DEFAULT_MAX_SIZE_SHARED_STORAGE,
+                unstable_allowed
+            ),
+        )?;
         Ok(())
     }
 }
@@ -269,9 +309,7 @@ impl<'a, 'gctx> Gc<'a, 'gctx> {
     /// been performed recently (since `cache.auto-clean-frequency`).
     fn auto(&mut self, clean_ctx: &mut CleanContext<'gctx>) -> CargoResult<()> {
         let cache_config = self.gctx.get::<CargoCacheConfig>(["cache"])?;
-        let freq = cache_config.auto_clean_frequency;
-        let Some(freq) = parse_frequency(freq.as_deref().unwrap_or(DEFAULT_AUTO_FREQUENCY))? else {
-            tracing::trace!(target: "gc", "auto gc disabled");
+        let Some(freq) = auto_clean_frequency(&cache_config)? else {
             return Ok(());
         };
         if !self.global_cache_tracker.should_run_auto_gc(freq)? {
@@ -326,6 +364,30 @@ fn maybe_newer_span(a: Duration, b: Option<Duration>) -> Duration {
         }
         None => a,
     }
+}
+
+/// Returns the smaller size from `cur_size` versus `config_size`, like
+/// [`newer_time_span_for_config`].
+fn smaller_size_for_config(
+    cur_size: Option<u64>,
+    config_name: &str,
+    config_size: &str,
+) -> CargoResult<Option<u64>> {
+    let config_size = parse_human_size(config_size)
+        .with_context(|| format!("invalid config option `{config_name}`"))?;
+    Ok(Some(
+        cur_size.map_or(config_size, |size| size.min(config_size)),
+    ))
+}
+
+/// Returns how often to clean automatically, or `None` for never.
+fn auto_clean_frequency(config: &CargoCacheConfig) -> CargoResult<Option<Duration>> {
+    let frequency = config.auto_clean_frequency.as_deref();
+    let frequency = parse_frequency(frequency.unwrap_or(DEFAULT_AUTO_FREQUENCY))?;
+    if frequency.is_none() {
+        tracing::trace!(target: "gc", "auto gc disabled");
+    }
+    Ok(frequency)
 }
 
 /// Parses a frequency string.
@@ -394,6 +456,31 @@ pub fn parse_human_size(input: &str) -> CargoResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_storage_has_a_default_limit() {
+        let mut opts = GcOpts::default();
+        opts.update_for_auto_gc_config(&GlobalCleanConfig::default(), false)
+            .unwrap();
+        assert_eq!(opts.max_shared_storage_size, Some(100 << 30));
+    }
+
+    #[test]
+    fn the_smaller_size_limit_applies() {
+        let config = GlobalCleanConfig {
+            max_shared_storage_size: Some("2GiB".into()),
+            ..GlobalCleanConfig::default()
+        };
+        for (option, expected) in [(None, 2 << 30), (Some(1), 1), (Some(3 << 30), 2 << 30)] {
+            let mut opts = GcOpts {
+                max_shared_storage_size: option,
+                ..GcOpts::default()
+            };
+            opts.update_for_auto_gc_config(&config, true).unwrap();
+            assert_eq!(opts.max_shared_storage_size, Some(expected));
+        }
+    }
+
     #[test]
     fn time_spans() {
         let d = |x| Some(Duration::from_secs(x));

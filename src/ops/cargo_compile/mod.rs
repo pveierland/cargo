@@ -174,6 +174,7 @@ fn compile_ws<'a>(
     options: &CompileOptions,
     exec: Option<&Arc<dyn Executor>>,
 ) -> CargoResult<Compilation<'a>> {
+    crate::workspace::gc::auto_gc_shared_storage(ws.gctx());
     let interner = UnitInterner::new();
     let logger = BuildLogger::maybe_new(ws, &options.build_config)?;
 

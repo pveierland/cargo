@@ -27,6 +27,7 @@ pub fn fetch<'a>(
         ws,
         crate::diagnostics::rules::PARSE_PASS_RULES,
     )?;
+    crate::workspace::gc::auto_gc_shared_storage(ws.gctx());
     let dry_run = false;
     let (mut packages, resolve) = ops::resolve_ws(ws, dry_run)?;
 

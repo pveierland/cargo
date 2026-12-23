@@ -5,10 +5,11 @@ use std::time::SystemTime;
 use cargo_test_support::compare::assert_e2e;
 use cargo_test_support::paths::ReadOnly;
 use cargo_test_support::registry::Package;
-use cargo_test_support::{paths, prelude::*, project, str, t};
+use cargo_test_support::{Project, paths, prelude::*, project, str, t};
 use snapbox::Redactions;
 
 use crate::prelude::*;
+use crate::utils::cargo_process;
 
 #[cargo_test]
 fn disabled_without_unstable_flag() {
@@ -777,4 +778,70 @@ fn collection_only_visits_the_current_storage_version() {
     for version in ["v1", "v3"] {
         assert_eq!(t!(fs::read_to_string(object(version))), version);
     }
+}
+
+/// Build a package, so that the storage has content, and return a command that
+/// builds it again with a size limit.
+fn stored_package() -> (Project, impl Fn(&str)) {
+    let p = project().file("src/lib.rs", "").build();
+    p.cargo("build")
+        .arg("-Zshared-object-storage")
+        .masquerade_as_nightly_cargo(&["shared-object-storage"])
+        .run();
+    assert_ne!(stored_objects(), 0);
+    let manifest = p.root().join("Cargo.toml");
+    let build = move |limit: &str| {
+        cargo_process("build -Zgc --manifest-path")
+            .arg(&manifest)
+            .env("CARGO_CACHE_GLOBAL_CLEAN_MAX_SHARED_STORAGE_SIZE", limit)
+            .masquerade_as_nightly_cargo(&["gc"])
+            .run();
+    };
+    (p, build)
+}
+
+fn stored_objects() -> usize {
+    let objects = shared_storage().join("objects");
+    objects.ls_r().iter().filter(|path| path.is_file()).count()
+}
+
+/// Pretend that the last automatic collection was long ago.
+fn make_collection_due() {
+    let lock = shared_storage().join(".gc.lock");
+    t!(filetime::set_file_mtime(
+        lock,
+        filetime::FileTime::from_unix_time(1, 0)
+    ));
+}
+
+#[cargo_test]
+fn automatic_collection_keeps_the_storage_below_a_limit() {
+    let (_p, build) = stored_package();
+    make_collection_due();
+    build("1GiB");
+    assert_ne!(stored_objects(), 0);
+    make_collection_due();
+    build("0");
+    assert_eq!(stored_objects(), 0);
+}
+
+#[cargo_test]
+fn automatic_collection_waits_for_the_configured_time() {
+    let (_p, build) = stored_package();
+    build("0");
+    assert_ne!(stored_objects(), 0);
+}
+
+/// A build in another workspace must not postpone the collection by a day.
+#[cargo_test]
+fn automatic_collection_retries_after_a_busy_storage() {
+    let (_p, build) = stored_package();
+    make_collection_due();
+    let other = t!(fs::File::open(shared_storage().join(".gc.lock")));
+    t!(other.lock_shared());
+    build("0");
+    assert_ne!(stored_objects(), 0);
+    drop(other);
+    build("0");
+    assert_eq!(stored_objects(), 0);
 }

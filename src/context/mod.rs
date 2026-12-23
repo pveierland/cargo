@@ -85,7 +85,6 @@ use jiff::Timestamp;
 use url::Url;
 
 use self::ConfigValue as CV;
-use crate::compiler::shared_storage;
 use crate::config::ConfigLoader;
 use crate::config::ConfigReader;
 use crate::config::Env;
@@ -815,12 +814,7 @@ impl GlobalContext {
             return None;
         }
 
-        return Some(
-            self.cargo_home
-                .as_path_unlocked()
-                .join("storage")
-                .join(shared_storage::VERSION),
-        );
+        Some(crate::shared_storage::user_root(self))
     }
 
     pub(crate) fn get_cv_with_env(&self, key: &ConfigKey) -> CargoResult<Option<CV>> {
