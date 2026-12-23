@@ -3,7 +3,7 @@
 
 use super::*;
 
-use super::super::Diagnostics;
+use super::super::diagnostics::Diagnostics;
 use crate::compiler::{BuildScriptOutputs, UnitHash};
 
 const GENERATOR_UNIT_DOMAIN: &str = "generator-unit-v1";
@@ -53,10 +53,12 @@ impl Dependencies {
         }
         let mut externs = Vec::new();
         for (id, (_, messages)) in &self.compiler {
-            match Diagnostics::read(messages)? {
+            match Diagnostics::read_report(messages)? {
                 Diagnostics::Silent => {}
                 Diagnostics::EmptyUnusedExterns => externs.push((*id, Vec::new())),
                 Diagnostics::UnusedExterns(names) => externs.push((*id, names)),
+                // A pruned unit cannot show its warnings.
+                Diagnostics::Messages(_) => return None,
             }
         }
         Some(Evidence { externs })
@@ -68,7 +70,7 @@ impl Dependencies {
             .into_iter()
             .map(|(id, names)| {
                 let (unit, _) = self.compiler.get(&id)?;
-                Diagnostics::UnusedExterns(names.clone()).message().ok()?;
+                Diagnostics::report(&names).ok()?;
                 Some((*unit, names))
             })
             .collect()

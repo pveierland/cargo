@@ -2,6 +2,7 @@
 
 mod coverage;
 mod crate_types;
+mod diagnostics;
 mod directory;
 mod external;
 #[cfg(unix)]

@@ -760,9 +760,10 @@ fn rustc(
                         report.entry.set(Some(staged.entry));
                         report.restored_bytes.set(staged.bytes);
                     }
-                    let message = staged.install(&root, &dep_info_loc, translate, write_unremap)?;
+                    let messages =
+                        staged.install(&root, &dep_info_loc, translate, write_unremap)?;
                     paths::set_file_time_no_err(dep_info_loc, timestamp);
-                    if let Some(line) = message {
+                    for line in messages {
                         on_stderr_line(
                             state,
                             &line,

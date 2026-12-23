@@ -184,6 +184,16 @@ fn file_read_by_another_thread() {
     assert_value(&p, 17);
 }
 
+/// The compiler asks the terminal for the width of its messages.
+#[cargo_test]
+fn terminal() {
+    let body = r#"
+        let _ = std::fs::File::open("/dev/tty");
+        "7".parse().unwrap()
+    "#;
+    build_twice(body, |_, _| {}, Reuse::Shared);
+}
+
 #[cargo_test]
 fn missing_file() {
     let p = build_twice(
