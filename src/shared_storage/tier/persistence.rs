@@ -1122,7 +1122,6 @@ impl Persistence {
         }
     }
 
-    #[allow(dead_code, reason = "the scheduler does not wait for lookups yet")]
     pub(crate) fn reading(&self, key: LookupKey) -> bool {
         self.cancelled.get().is_none() && self.reads.lock().unwrap().active.contains(&key)
     }

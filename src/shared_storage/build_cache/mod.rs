@@ -5,6 +5,7 @@
 mod dependencies;
 #[cfg(target_os = "linux")]
 mod file_identity;
+pub(crate) mod lease;
 #[cfg(target_os = "linux")]
 mod memo;
 mod options;
@@ -42,7 +43,7 @@ const RUSTC_REQUEST_DOMAIN: &str = "rustc-request-v1";
 const WORKSPACE_LIBRARY_DOMAIN: &str = "cargo-workspace-library-v1";
 
 /// Count decisions only when the worker installs a result or commits to
-/// running the command. Speculative lookups do neither.
+/// running the command. Speculative lookups and lease probes do neither.
 #[derive(Default)]
 pub(crate) struct Outcomes {
     hits: AtomicUsize,
@@ -172,6 +173,15 @@ impl UnitCache {
 
     pub(crate) fn has_provider(&self) -> bool {
         self.persistence.is_some()
+    }
+
+    pub(crate) fn reading(&self, index: UnitIndex) -> bool {
+        self.persistence.as_ref().is_some_and(|tier| {
+            self.lookups
+                .get()
+                .and_then(|keys| keys.get(&index))
+                .is_some_and(|&key| tier.reading(key))
+        })
     }
 
     pub(crate) fn runnable(&self, index: UnitIndex, priority: usize, mode: CompileMode) {

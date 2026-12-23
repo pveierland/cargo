@@ -109,6 +109,7 @@
 
 mod job;
 mod job_state;
+mod leases;
 mod polling;
 
 use std::cell::RefCell;
@@ -146,6 +147,7 @@ use crate::context::WarningHandling;
 use crate::diagnostics::GlobalDiagnosticStats;
 use crate::diagnostics::rules::unused_dependencies;
 use crate::resolver::ResolveBehavior;
+use crate::shared_storage::build_cache::lease;
 use crate::util::CargoResult;
 use crate::util::diagnostic_server::{self, DiagnosticPrinter};
 use crate::util::errors::AlreadyPrintedError;
@@ -234,6 +236,7 @@ struct DrainState<'gctx> {
     /// A key can change representatives or wait for a worker before its
     /// first lock conflict. Report each blocked key once per attempt.
     reported_waits: HashSet<LockKey>,
+    leases: leases::Leases,
     blocked_since: Option<Instant>,
     requests: TokenRequests,
     /// Synchronous replays still have pending messages but use no capacity.
@@ -431,6 +434,7 @@ struct Pending {
     priority: usize,
     probe: AdmissionProbe,
     wait_role: WaitRole,
+    lease_wait: Option<leases::Wait>,
 }
 
 /// A retry can move behind a local writer. It still deserves a shared
@@ -645,6 +649,7 @@ impl<'gctx> JobQueue<'gctx> {
             local: HashMap::default(),
             external: polling::Waits::new(),
             reported_waits: HashSet::default(),
+            leases: leases::Leases::default(),
             blocked_since: None,
             requests: TokenRequests::Active { outstanding: 0 },
             workers: HashSet::default(),
@@ -752,8 +757,18 @@ impl<'gctx> DrainState<'gctx> {
                         priority,
                         probe: AdmissionProbe::Initial,
                         wait_role: WaitRole::Independent,
+                        lease_wait: None,
                     },
                 );
+            }
+        }
+        if self.leases.deadline().is_some() {
+            let now = Instant::now();
+            for _ in 0..PROBES_PER_TURN {
+                let Some(job) = self.leases.due(now) else {
+                    break;
+                };
+                self.enqueue_ready(runner, job);
             }
         }
         if self.capacity(runner) && !self.external.is_empty() {
@@ -783,6 +798,7 @@ impl<'gctx> DrainState<'gctx> {
             let id = JobId(self.next_id);
             let dirty = pending.job.is_dirty();
             let mut promoted = false;
+            let mut lease = None;
             let admission = if let Some(owner) = self.conflicting_job(runner, unit) {
                 trace!(%owner, "waiting for a job with overlapping outputs");
                 Ok(Admission::Local(owner))
@@ -808,6 +824,34 @@ impl<'gctx> DrainState<'gctx> {
                     Ok(SharedProbe::Ready(None) | SharedProbe::Unavailable)
                         if self.capacity(runner) =>
                     {
+                        // Give another ready command the slot while an actual transfer
+                        // is in progress. Never hold a reservation or park a retried job.
+                        if pending.probe == AdmissionProbe::Initial
+                            && pending.wait_role == WaitRole::Independent
+                            && !self.pending_queue.is_empty()
+                            && !runner.locks.holds_guard(index)
+                            && !runner.locks.must_rebuild(index)
+                            && runner
+                                .unit_cache
+                                .as_ref()
+                                .is_some_and(|cache| cache.reading(index))
+                        {
+                            self.leases.yield_to_reader(pending, index);
+                            misses += 1;
+                            continue;
+                        }
+                        match self
+                            .leases
+                            .probe(runner, &pending, index, self.workers.len())
+                        {
+                            lease::Probe::Proceed => {}
+                            lease::Probe::Owner(file) => lease = Some(file),
+                            lease::Probe::Busy(hint) => {
+                                self.leases.park(pending, index, hint);
+                                misses += 1;
+                                continue;
+                            }
+                        }
                         runner.locks.admit(index, id, UnitAccess::Write)
                     }
                     Ok(SharedProbe::Ready(None)) => {
@@ -929,7 +973,8 @@ impl<'gctx> DrainState<'gctx> {
                 if reason.is_none() {
                     self.reserve_tokens(
                         helper,
-                        self.worker_demand().min(runner.locks.worker_limit()),
+                        self.worker_demand()
+                            .min(runner.locks.worker_limit(self.leases.owners.len())),
                     );
                 }
                 self.note_working_on(runner.bcx.gctx, runner.bcx.ws.root(), unit, reason)?;
@@ -955,6 +1000,11 @@ impl<'gctx> DrainState<'gctx> {
                     .locks
                     .settle(index, id, &mut result, &mut self.object_storage_outputs)?;
                 return result.map(|_| None).map_err(ErrorToHandle::job);
+            }
+            // The worker publishes the local cache index before sending
+            // its terminal event. A metadata event must not release ownership.
+            if let Some(file) = lease {
+                assert!(self.leases.owners.insert(id, file).is_none());
             }
             // Replay prints diagnostics inline. Process its warning counts
             // and terminal message before printing the next unit's output.
@@ -1081,6 +1131,7 @@ impl<'gctx> DrainState<'gctx> {
                         })?;
                         self.finished += 1;
                         self.workers.remove(&id);
+                        self.leases.owners.remove(&id);
                         self.wake_local(build_runner, id);
                         self.blocked_since = None;
                         self.external.progress();
@@ -1276,6 +1327,9 @@ impl<'gctx> DrainState<'gctx> {
                 progress_started = true;
             }
             let admitting = running && retry.is_none();
+            if !admitting {
+                self.leases.cancel_waits();
+            }
             if admitting
                 && !self.pending_queue.is_empty()
                 && (self.capacity(build_runner)
@@ -1287,12 +1341,14 @@ impl<'gctx> DrainState<'gctx> {
                 continue;
             }
             if self.active.is_empty() {
-                if !admitting || self.external.is_empty() {
+                if !admitting || (self.external.is_empty() && self.leases.deadline().is_none()) {
                     break;
                 }
                 // Only current blockers can form a cycle. A reader that
                 // gave way to a slow writer no longer counts against it.
-                if build_runner.locks.holds_writer() || self.external.has_readers() {
+                if !self.external.is_empty()
+                    && (build_runner.locks.holds_writer() || self.external.has_readers())
+                {
                     let now = Instant::now();
                     if now.duration_since(*self.blocked_since.get_or_insert(now)) >= CONFLICT_GRACE
                     {
@@ -1324,7 +1380,7 @@ impl<'gctx> DrainState<'gctx> {
             }
             let demand = if admitting {
                 let ready = self.worker_demand();
-                let limit = build_runner.locks.worker_limit();
+                let limit = build_runner.locks.worker_limit(self.leases.owners.len());
                 // Lending a vacant guard slot can put the current limit
                 // below the number of jobs already running. Only report
                 // the limit if it prevents starting another ready job.
@@ -1347,10 +1403,15 @@ impl<'gctx> DrainState<'gctx> {
             self.reserve_tokens(helper, demand);
             let heartbeat = Duration::from_millis(500);
             let timeout = if admitting && self.has_descriptor_capacity(build_runner) {
-                self.external.deadline().map_or(heartbeat, |tick| {
-                    tick.saturating_duration_since(Instant::now())
-                        .min(heartbeat)
-                })
+                self.external
+                    .deadline()
+                    .into_iter()
+                    .chain(self.leases.deadline())
+                    .min()
+                    .map_or(heartbeat, |tick| {
+                        tick.saturating_duration_since(Instant::now())
+                            .min(heartbeat)
+                    })
             } else {
                 heartbeat
             };
@@ -1358,8 +1419,11 @@ impl<'gctx> DrainState<'gctx> {
                 events.push(event);
             }
         }
+        debug_assert!(self.leases.owners.is_empty());
         self.progress.clear();
         if let Some(reason) = retry {
+            // A conflict can request recovery directly from the idle path.
+            self.leases.cancel_waits();
             // Account for any denied warnings before the retry. A peer can
             // replace the cached diagnostics, so replay may miss them.
             if errors.count == 0
@@ -1385,6 +1449,7 @@ impl<'gctx> DrainState<'gctx> {
             && (!self.queue.is_empty()
                 || !self.pending_queue.is_empty()
                 || !self.local.is_empty()
+                || self.leases.deadline().is_some()
                 || !self.external.is_empty())
         {
             debug!("queue: {:#?}", self.queue);
@@ -1758,7 +1823,7 @@ impl<'gctx> DrainState<'gctx> {
     }
 
     fn has_descriptor_capacity(&self, runner: &BuildRunner<'_, '_>) -> bool {
-        self.workers.len() < runner.locks.worker_limit()
+        self.workers.len() < runner.locks.worker_limit(self.leases.owners.len())
     }
 
     fn next_pending(&mut self, runner: &BuildRunner<'_, '_>) -> Option<Pending> {
