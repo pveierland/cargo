@@ -213,6 +213,11 @@ pub(crate) enum RootedPath {
     Ws(Vec<u8>),
     /// Relative to the `index`-th build script dependency's `OUT_DIR`.
     BuildScriptOut { index: usize, rel: Vec<u8> },
+    /// Relative to the working directory of the compiler, as it reports the
+    /// path. It can lead out of the directory.
+    Cwd(Vec<u8>),
+    /// The same location for every build.
+    Absolute(Vec<u8>),
 }
 
 /// Observed state of an input path recorded in a [`Candidate`](super::store::Candidate).

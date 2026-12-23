@@ -5,6 +5,7 @@
 mod components;
 mod dependencies;
 mod environment;
+mod external;
 #[cfg(target_os = "linux")]
 mod file_identity;
 pub(crate) mod lease;
@@ -808,29 +809,8 @@ impl Recipe {
         request
     }
 
-    /// Locate a recorded file of a dependency in this worktree.
-    fn dependency_path(&self, path: &RootedPath) -> Option<PathBuf> {
-        let (root, relative) = match path {
-            RootedPath::Ws(relative) => (self.cwd.as_path(), relative),
-            RootedPath::BuildScriptOut { index, rel } => {
-                (self.dependencies.script_outputs().nth(*index)?, rel)
-            }
-            RootedPath::Build(_) | RootedPath::Pkg(_) => return None,
-        };
-        let relative = paths::bytes2path(relative).ok()?;
-        within_root(&relative).then(|| root.join(relative))
-    }
-
-    /// Check a recorded file of a dependency against this worktree. The
-    /// request covers the other recorded files.
-    fn matches_dependency_file(&self, file: &CandidateFile) -> bool {
-        match (&file.path, &file.digest) {
-            (RootedPath::Build(_) | RootedPath::Pkg(_), _) => true,
-            (path, InputDigest::Blake3(expected)) => (self.dependency_path(path))
-                .and_then(|path| file_digest(&path))
-                .is_some_and(|digest| digest == *expected),
-            _ => false,
-        }
+    fn storage(&self) -> &Path {
+        &self.cache.store.layout.root
     }
 
     fn prepare_request(self, cmd: &ProcessBuilder) -> Option<Request> {
@@ -1547,14 +1527,15 @@ impl Request {
                 _ => None,
             })
             .peekable();
+        let digest = (self.recipe.hash_locations(self.digest, inputs)).unwrap_or(self.digest);
         if generated.peek().is_none() {
             return Conditions {
-                digest: self.digest,
+                digest,
                 out_dir: None,
             };
         }
         let mut hash = KeyHasher::new("rustc-generated-inputs-v1");
-        hash.hash_field("request", b"", self.digest);
+        hash.hash_field("request", b"", digest);
         // Only the package's own generated reads may be relocated. The
         // snapshot and dep-info checks still require each file by content.
         let out_dir = self
@@ -1614,7 +1595,7 @@ impl Request {
                 }
                 continue;
             }
-            if !(candidate.files.iter()).all(|file| self.recipe.matches_dependency_file(file)) {
+            if !(candidate.files.iter()).all(|file| self.recipe.matches_recorded_file(file)) {
                 if !matches!(reason, Miss::ManifestUnavailable) {
                     reason = Miss::SourceMismatch;
                 }
@@ -1656,24 +1637,11 @@ impl Request {
         let Some(diagnostics) = Diagnostics::read(&recipe.messages) else {
             return Ok(Capture::Rejected(PublicationStatus::Diagnostics));
         };
-        let projection = projection.map(dependencies::Projection::directory);
-        let dependency_files = match self.review(observation, projection) {
-            Ok(files) => files,
-            Err(withheld) => return Ok(Capture::Withheld(withheld)),
-        };
-        // Observe readiness *before* the final snapshot. A producer may
-        // finish during this check or while objects are being captured.
-        let provisional = !recipe
-            .dependencies
-            .producers
-            .is_subset(&recipe.cache.pipeline.lock().unwrap().completed);
-        if !self.unchanged() {
-            return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
-        }
         let dep = fingerprint::parse_rustc_dep_info(dep_info)?;
         let mut inputs = Vec::new();
-        for path in dep.files.keys() {
-            let path = recipe.cwd.join(path);
+        let mut external = BTreeSet::new();
+        for reported in dep.files.keys() {
+            let path = recipe.cwd.join(reported);
             if paths::mtime(&path)? >= started {
                 return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
             }
@@ -1694,6 +1662,9 @@ impl Request {
                     RootedPath::Pkg(paths::path2bytes(relative)?.to_vec()),
                     digest,
                 )
+            } else if let Some(path) = recipe.external_file(reported) {
+                external.insert(path);
+                continue;
             } else {
                 return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
             };
@@ -1705,12 +1676,27 @@ impl Request {
         if inputs.is_empty() {
             return Ok(Capture::Rejected(PublicationStatus::MissingInputs));
         }
-        for path in dependency_files {
-            let Some(location) = recipe.dependency_path(&path) else {
+        let projection = projection.map(dependencies::Projection::directory);
+        let dependency_files = match self.review(observation, projection, &external) {
+            Ok(files) => files,
+            Err(withheld) => return Ok(Capture::Withheld(withheld)),
+        };
+        // Observe readiness *before* the final snapshot. A producer may
+        // finish during this check or while objects are being captured.
+        let provisional = !recipe
+            .dependencies
+            .producers
+            .is_subset(&recipe.cache.pipeline.lock().unwrap().completed);
+        if !self.unchanged() {
+            return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
+        }
+        for path in external.into_iter().chain(dependency_files) {
+            let Some(location) = recipe.recorded_path(&path) else {
                 return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
             };
             // Check the time last, so that an edit during the read counts.
-            let Some(digest) = file_digest(&location)
+            let Some(digest) = (recipe.cache.artifacts)
+                .digest(&location, recipe.storage())
                 .filter(|_| paths::mtime(&location).is_ok_and(|mtime| mtime < started))
             else {
                 return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));

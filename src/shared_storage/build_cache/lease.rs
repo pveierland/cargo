@@ -103,11 +103,8 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
             .ok()?;
         for candidate in &index.candidates {
             let matches = candidate.files.iter().all(|file| {
-                if matches!(
-                    file.path,
-                    RootedPath::Ws(_) | RootedPath::BuildScriptOut { .. }
-                ) {
-                    return recipe.matches_dependency_file(file);
+                if !matches!(file.path, RootedPath::Build(_) | RootedPath::Pkg(_)) {
+                    return recipe.matches_recorded_file(file);
                 }
                 let (RootedPath::Pkg(path), InputDigest::Blake3(hash)) = (&file.path, &file.digest)
                 else {

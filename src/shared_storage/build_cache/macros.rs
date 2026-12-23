@@ -117,13 +117,15 @@ impl Request {
     }
 
     /// Return the files of dependencies that the compilation used. The result
-    /// is only valid for their contents.
+    /// is only valid for their contents, like it is for the `external` files
+    /// in dep-info.
     ///
     /// The error names the first input that nothing covers.
     pub(super) fn review(
         &self,
         observation: Observation,
         projection: Option<&Path>,
+        external: &BTreeSet<RootedPath>,
     ) -> Result<BTreeSet<RootedPath>, Withheld> {
         let mut dependency_files = BTreeSet::new();
         let macros = self.recipe.dependencies.macros();
@@ -141,7 +143,7 @@ impl Request {
                 return Err(withheld(UncoveredInput::Unobserved));
             }
         };
-        let known = Known::new(self, projection);
+        let known = Known::new(self, projection, external);
         // No macro can run before the compiler opens its library. Earlier
         // requests belong to the compiler, which can already have expanded a
         // macro that a dependency declares.
@@ -265,10 +267,16 @@ struct Known<'a> {
     artifacts: BTreeSet<PathBuf>,
     search: BTreeSet<PathBuf>,
     libraries: BTreeSet<PathBuf>,
+    /// Files outside the package that are recorded with the result.
+    external: BTreeSet<PathBuf>,
 }
 
 impl<'a> Known<'a> {
-    fn new(request: &'a Request, projection: Option<&Path>) -> Self {
+    fn new(
+        request: &'a Request,
+        projection: Option<&Path>,
+        external: &BTreeSet<RootedPath>,
+    ) -> Self {
         let real = |path: &Path| Location::of(path).path;
         let recipe: &Recipe = &request.recipe;
         let artifacts: BTreeSet<_> = recipe.dependencies.artifacts().map(real).collect();
@@ -291,9 +299,13 @@ impl<'a> Known<'a> {
             // A packaged toolchain can link each library into the sysroot.
             .chain(toolchain_storage(&recipe.target_libdir))
             .collect();
+        let external: Vec<_> = (external.iter())
+            .filter_map(|path| recipe.recorded_path(path))
+            .collect();
         let unresolved = (locations.into_iter())
             .chain(recipe.dependencies.artifacts().filter_map(Path::parent))
             .chain([recipe.package.as_path()])
+            .chain(external.iter().map(PathBuf::as_path))
             .map(Path::to_owned)
             .collect();
         Self {
@@ -309,6 +321,7 @@ impl<'a> Known<'a> {
                 .collect(),
             artifacts,
             libraries: recipe.dependencies.macros().libraries().map(real).collect(),
+            external: external.iter().map(|path| real(path)).collect(),
         }
     }
 
@@ -337,6 +350,7 @@ impl<'a> Known<'a> {
         let literal = !path.components().any(|part| part == Component::ParentDir);
         if (literal && self.toolchain.iter().any(|dir| path.starts_with(dir)))
             || self.artifacts.contains(&real)
+            || self.external.contains(&real)
             || self.search.contains(&real)
             || (kind == Kind::Missing
                 && real
@@ -393,6 +407,7 @@ impl<'a> Known<'a> {
                 .trees
                 .iter()
                 .chain(&self.search)
+                .chain(&self.external)
                 .chain([&self.package])
                 .any(|known| known.starts_with(&real))
     }
