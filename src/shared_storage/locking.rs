@@ -20,7 +20,6 @@ use crate::util::flock;
 pub(crate) struct StorageLock(File);
 
 impl StorageLock {
-    #[cfg(test)]
     pub(crate) fn file(&self) -> &File {
         &self.0
     }

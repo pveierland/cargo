@@ -288,21 +288,86 @@ fn concurrent_builds() {
             .collect();
         // The second round has a result to reuse.
         for _ in 0..2 {
-            let builds: Vec<_> = (worktrees.iter())
-                .map(|p| {
-                    p.cargo("clean").run();
-                    let mut build = cargo(p, "check").build_command();
-                    build.stdout(Stdio::piped()).stderr(Stdio::piped());
-                    build.spawn().unwrap()
-                })
-                .collect();
-            for build in builds {
-                execs().run_output(&build.wait_with_output().unwrap());
-            }
+            check_at_once(&worktrees, |_, _| {});
         }
         reuses(&worktree(&format!("{case}-last"), script, library));
     }
     assert_eq!(folders().len(), 2);
+}
+
+/// Build all worktrees at the same time and return their messages.
+fn check_at_once(
+    worktrees: &[Project],
+    configure: impl Fn(usize, &mut std::process::Command),
+) -> Vec<String> {
+    let builds: Vec<_> = (worktrees.iter().enumerate())
+        .map(|(n, p)| {
+            p.cargo("clean").run();
+            let mut build = cargo(p, "check").build_command();
+            configure(n, &mut build);
+            build.stdout(Stdio::piped()).stderr(Stdio::piped());
+            build.spawn().unwrap()
+        })
+        .collect();
+    (builds.into_iter())
+        .map(|build| {
+            let output = build.wait_with_output().unwrap();
+            execs().run_output(&output);
+            String::from_utf8(output.stderr).unwrap()
+        })
+        .collect()
+}
+
+fn count(messages: &[String], text: &str) -> usize {
+    messages
+        .iter()
+        .filter(|message| message.contains(text))
+        .count()
+}
+
+/// Long enough for the other builds to need the result in the meantime.
+const SLEEP: &str = "std::thread::sleep(std::time::Duration::from_secs(2));";
+const WAITS: &str = "note: waiting for another build that runs the build script of `member";
+
+#[cargo_test]
+fn concurrent_builds_run_a_script_once() {
+    let script = format!("{SLEEP} {GENERATE}");
+    let worktrees = [0, 1, 2, 3].map(|n| worktree(&format!("build-{n}"), &script, INCLUDE));
+    let messages = check_at_once(&worktrees, |_, _| {});
+    assert_eq!(count(&messages, "build_script_build`"), 1, "{messages:#?}");
+}
+
+#[cargo_test]
+fn nobody_waits_for_a_script_with_other_inputs() {
+    let script = format!("{SLEEP} println!(\"{{:?}}\", std::env::var(\"SOME_INPUT\"));");
+    let worktrees = [0, 1].map(|n| worktree(&format!("build-{n}"), &script, ""));
+    let messages = check_at_once(&worktrees, |n, build| {
+        build.env("SOME_INPUT", n.to_string());
+    });
+    assert_eq!(count(&messages, "build_script_build`"), 2);
+    assert_eq!(count(&messages, WAITS), 0, "{messages:#?}");
+}
+
+/// The script can start a compiler, which Cargo only knows afterwards.
+#[cargo_test]
+fn nobody_waits_for_a_script_in_another_native_environment() {
+    let script = format!("{SLEEP} {GENERATE}");
+    let worktrees = [0, 1].map(|n| worktree(&format!("build-{n}"), &script, INCLUDE));
+    let messages = check_at_once(&worktrees, |n, build| {
+        build.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", n.to_string());
+    });
+    assert_eq!(count(&messages, WAITS), 0, "{messages:#?}");
+}
+
+#[cargo_test]
+fn nobody_waits_again_for_a_script_with_a_local_result() {
+    let script = format!("{SLEEP} {GENERATE} std::fs::write(\"effect\", \"\").unwrap();");
+    let worktrees = [0, 1].map(|n| worktree(&format!("build-{n}"), &script, INCLUDE));
+    let messages = check_at_once(&worktrees, |_, _| {});
+    assert_eq!(count(&messages, "build_script_build`"), 2);
+    let messages = check_at_once(&worktrees, |_, _| {});
+    assert_eq!(count(&messages, "build_script_build`"), 2);
+    assert_eq!(count(&messages, WAITS), 0, "{messages:#?}");
 }
 
 #[cargo_test]

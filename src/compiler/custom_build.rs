@@ -848,12 +848,21 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             Ok(())
         };
         let mut rerun = None;
+        let mut turn = None;
         if let Some(shared) = &shared {
             let _restore = state
                 .measurement
                 .as_ref()
                 .map(|r| timer(&r.timings.restore_us));
-            let miss = match shared.plan(&cmd) {
+            let notify = || {
+                if verbosity == Verbosity::Verbose {
+                    // The message is only informative.
+                    let _ = state.stderr(format!(
+                        "note: waiting for another build that runs the build script of `{id}`"
+                    ));
+                }
+            };
+            let miss = match shared.plan(&cmd, state.measurement.as_deref(), notify) {
                 Plan::Restore(run) => match install(shared, &run.output) {
                     Ok(parsed) => {
                         if let Some(report) = &state.measurement {
@@ -873,7 +882,10 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     rerun = Some(folder);
                     Miss::NoMatch
                 }
-                Plan::RunLocally => Miss::NoMatch,
+                Plan::RunLocally(owned) => {
+                    turn = owned;
+                    Miss::NoMatch
+                }
             };
             shared.outcomes().miss(state.measurement.as_deref(), miss);
         }
@@ -1025,6 +1037,12 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             let measurement = state.measurement.as_deref();
             let verdict =
                 shared.finish(watch, &cmd, &output, &parsed_output, timestamp, measurement);
+            if let Some(turn) = turn
+                && !matches!(verdict, Ok(Verdict::Shared(..)))
+                && let Err(error) = turn.forgo()
+            {
+                tracing::debug!(%error, "failed to release a build script");
+            }
             let placed = match verdict {
                 Ok(Verdict::Shared(run, status)) => {
                     if let Some(report) = &state.measurement {
