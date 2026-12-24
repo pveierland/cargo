@@ -14,6 +14,7 @@ use crate::compiler::BuildContext;
 use crate::compiler::CompileTarget;
 use crate::compiler::RustdocFingerprint;
 use crate::compiler::apply_env_config;
+use crate::compiler::build_environment::Recipient;
 use crate::compiler::{CompileKind, Unit, UnitHash};
 use crate::util::{CargoResult, GlobalContext};
 use crate::workspace::Package;
@@ -133,6 +134,8 @@ pub struct Compilation<'gctx> {
     /// Optional rustc process to be used for primary crates instead of either `rustc_process` or
     /// `rustc_workspace_wrapper_process`
     primary_rustc_process: Option<ProcessBuilder>,
+    /// What runs in place of `rustc` for workspace crates.
+    workspace_recipient: Recipient,
 
     /// The runner to use for each host or target process.
     runners: HashMap<CompileKind, Option<(PathBuf, Vec<String>)>>,
@@ -207,6 +210,10 @@ impl<'gctx> Compilation<'gctx> {
             rustc_process,
             rustc_workspace_wrapper_process,
             primary_rustc_process,
+            workspace_recipient: match bcx.rustc().workspace_wrapper {
+                Some(_) => Recipient::WorkspaceWrapper,
+                None => Recipient::Compiler,
+            },
             runners,
             linkers,
             lint_warning_count: 0,
@@ -228,10 +235,15 @@ impl<'gctx> Compilation<'gctx> {
     ) -> CargoResult<ProcessBuilder> {
         let mut rustc = if is_primary && self.primary_rustc_process.is_some() {
             self.primary_rustc_process.clone().unwrap()
-        } else if is_workspace {
-            self.rustc_workspace_wrapper_process.clone()
         } else {
-            self.rustc_process.clone()
+            let (mut process, recipient) = if is_workspace {
+                let process = self.rustc_workspace_wrapper_process.clone();
+                (process, self.workspace_recipient)
+            } else {
+                (self.rustc_process.clone(), Recipient::Compiler)
+            };
+            (self.gctx.build_environment()?).apply(&mut process, recipient);
+            process
         };
         if self.gctx.extra_verbose() {
             rustc.display_env_vars();
@@ -275,7 +287,7 @@ impl<'gctx> Compilation<'gctx> {
     ) -> CargoResult<ProcessBuilder> {
         // Only use host runner when -Zhost-config is enabled
         // to ensure `target.<host>.runner` does not wrap build scripts.
-        let builder = if !self.gctx.target_applies_to_host()?
+        let mut builder = if !self.gctx.target_applies_to_host()?
             && let Some((runner, args)) = self
                 .runners
                 .get(&CompileKind::Host)
@@ -288,6 +300,7 @@ impl<'gctx> Compilation<'gctx> {
         } else {
             ProcessBuilder::new(cmd)
         };
+        (self.gctx.build_environment()?).apply(&mut builder, Recipient::BuildScript);
         self.fill_env(builder, pkg, None, CompileKind::Host, ToolKind::HostProcess)
     }
 
@@ -412,7 +425,13 @@ impl<'gctx> Compilation<'gctx> {
             }
         }
 
-        let dylib_path = paths::dylib_path();
+        let dylib_path = match tool_kind {
+            ToolKind::Rustc => (self.gctx.build_environment()?).dylib_path(Recipient::Compiler),
+            ToolKind::HostProcess => {
+                (self.gctx.build_environment()?).dylib_path(Recipient::BuildScript)
+            }
+            ToolKind::Rustdoc | ToolKind::TargetProcess => paths::dylib_path(),
+        };
         let dylib_path_is_empty = dylib_path.is_empty();
         if dylib_path.starts_with(&search_path) {
             search_path = dylib_path;

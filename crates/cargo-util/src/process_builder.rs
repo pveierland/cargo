@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::iter::once;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -14,6 +15,7 @@ use shell_escape::escape;
 use tempfile::NamedTempFile;
 
 use crate::accesses::AccessRecorder;
+use crate::paths;
 use crate::process_error::ProcessError;
 use crate::read2;
 
@@ -49,6 +51,8 @@ pub struct ProcessBuilder {
     args: Vec<OsString>,
     /// Any environment variables that should be set for the program.
     env: BTreeMap<String, Option<OsString>>,
+    /// See [`ProcessBuilder::inherit_only`].
+    inherited: Option<Arc<BTreeMap<OsString, OsString>>>,
     /// The directory to run the program from.
     cwd: Option<OsString>,
     /// A list of wrappers that wrap the original program when calling
@@ -107,6 +111,7 @@ impl ProcessBuilder {
             arg0: None,
             args: Vec::new(),
             env: BTreeMap::new(),
+            inherited: None,
             cwd: None,
             wrappers: Vec::new(),
             jobserver: None,
@@ -176,6 +181,15 @@ impl ProcessBuilder {
         self
     }
 
+    /// (chainable) Replaces the variables that the process inherits. Variables
+    /// set with [`ProcessBuilder::env`] still take precedence.
+    ///
+    /// The program itself is found through the `PATH` of the current process.
+    pub fn inherit_only(&mut self, env: &Arc<BTreeMap<OsString, OsString>>) -> &mut Self {
+        self.inherited = Some(Arc::clone(env));
+        self
+    }
+
     /// (chainable) Configure the process's stdout handle
     ///
     /// Only applies when used with [`Self::status`] and [`Self::exec`]
@@ -223,7 +237,12 @@ impl ProcessBuilder {
         self.env
             .get(var)
             .cloned()
-            .or_else(|| Some(env::var_os(var)))
+            .or_else(|| {
+                Some(match &self.inherited {
+                    Some(inherited) => inherited.get(OsStr::new(var)).cloned(),
+                    None => env::var_os(var),
+                })
+            })
             .and_then(|s| s)
     }
 
@@ -581,7 +600,17 @@ impl ProcessBuilder {
     fn build_command_without_args(&self) -> Command {
         let mut command = {
             let mut iter = self.wrappers.iter().rev().chain(once(&self.program));
-            let mut cmd = Command::new(iter.next().expect("at least one `program` exists"));
+            let program = iter.next().expect("at least one `program` exists");
+            let mut cmd = match &self.inherited {
+                Some(inherited) => {
+                    // The standard library would search the `PATH` of the child.
+                    let resolved = paths::resolve_executable(Path::new(program));
+                    let mut cmd = Command::new(resolved.unwrap_or_else(|_| program.into()));
+                    cmd.env_clear().envs(inherited.iter());
+                    cmd
+                }
+                None => Command::new(program),
+            };
             cmd.args(iter);
             cmd
         };

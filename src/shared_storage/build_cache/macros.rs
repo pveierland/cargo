@@ -9,7 +9,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use cargo_util::collections::HashSet;
-use cargo_util::{Access, AccessRecorder, Observation, paths};
+use cargo_util::{Access, AccessRecorder, Observation, ProcessBuilder, paths};
 use serde::{Deserialize, Serialize};
 
 use super::{Recipe, Request, RootedPath};
@@ -120,7 +120,7 @@ impl fmt::Display for Withheld {
 
 impl Request {
     /// Observe the compiler if it can load macros.
-    pub(crate) fn observer(&self) -> Option<AccessRecorder> {
+    pub(crate) fn observer(&self, cmd: &ProcessBuilder) -> Option<AccessRecorder> {
         if self.recipe.dependencies.macros().is_empty() {
             return None;
         }
@@ -128,7 +128,7 @@ impl Request {
         // The request covers the linker, and the host link identity covers
         // everything it reads.
         let linker = (self.recipe.product.is_linked())
-            .then(|| paths::resolve_executable(Path::new("cc")).ok())
+            .then(|| super::find_program(cmd, "cc"))
             .flatten();
         Some(match linker {
             Some(linker) => recorder.delegate(linker),

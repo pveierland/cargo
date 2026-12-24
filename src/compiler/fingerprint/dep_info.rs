@@ -302,6 +302,8 @@ impl EncodedDepInfo {
 ///
 /// The `env_config` argument is a set of environment variables that are
 /// defined in `[env]` table of the `config.toml`.
+///
+/// Return the names of the variables that the compiler inherited.
 pub fn translate_dep_info(
     rustc_dep_info: &Path,
     cargo_dep_info: &Path,
@@ -312,7 +314,7 @@ pub fn translate_dep_info(
     rustc_cmd: &ProcessBuilder,
     allow_package: bool,
     env_config: &Arc<HashMap<String, OsString>>,
-) -> CargoResult<()> {
+) -> CargoResult<Vec<String>> {
     let depinfo = parse_rustc_dep_info(rustc_dep_info)?;
 
     let build_root = crate::util::try_canonicalize(build_root)?;
@@ -407,7 +409,10 @@ pub fn translate_dep_info(
         ));
     }
     paths::write(cargo_dep_info, on_disk_info.serialize()?)?;
-    Ok(())
+    let inherited = (on_disk_info.env.into_iter())
+        .map(|(name, _)| name)
+        .filter(|name| !rustc_cmd.get_envs().contains_key(name));
+    Ok(inherited.collect())
 }
 
 /// Resolve a relative file while checking the entire original traversal.

@@ -2509,9 +2509,10 @@ first input that was not covered.
 Observation prevents mistakes. It does not contain a malicious macro. Cargo
 cannot detect a macro that reads a variable with a name it computes, lists
 the whole environment, or depends on the clock, a random number or the
-location of the package. [Compare the expansions](#verifying-macro-expansions)
-to find such a macro, and disable
-[sharing](#keeping-the-results-of-a-package-local) for it.
+location of the package. [Select the variables](#selecting-the-environment-of-a-build) that macros see to
+rule out the first two. [Compare the expansions](#verifying-macro-expansions)
+to find the others, and disable
+[sharing](#keeping-the-results-of-a-package-local) for such a macro.
 
 The registry source path normally affects the result. To make results portable
 across registry directories, consider setting
@@ -2797,6 +2798,71 @@ This takes longer than a build without a cache. Use it occasionally, for
 example in a scheduled job or after adding a macro. A macro that depends on
 the clock or a random number can still produce equal results by chance.
 
+### Selecting the environment of a build
+
+Compilers and build scripts inherit every variable of the shell that runs
+Cargo. Most of them have nothing to do with the build, but a program could use
+any of them. Cargo cannot see which ones it reads, so it looks for their names
+in the files of the program. This compares some variables without a reason, and
+misses names that a program computes.
+
+Select the variables that matter to avoid both. Compilers and build scripts
+then see nothing else, and Cargo compares everything that they inherit, except
+the location of temporary files and the settings for backtraces:
+
+```toml
+[storage.build-cache-environment]
+path = "/opt/toolchain/bin:/usr/bin"
+pass = ["LDFLAGS"]
+script-path = "/opt/protobuf/bin"
+script-pass = ["CC", "CFLAGS", "PKG_CONFIG_*"]
+```
+
+- `path` replaces `PATH`. The compiler finds the linker there, and a build script
+  finds its programs there. Entries that the shell adds to `PATH` no longer
+  affect the results. `path` has to contain everything that the build needs,
+  usually including `rustc` for scripts that run it.
+- `pass` lists the variables that remain visible. A trailing `*` stands for the
+  rest of a name.
+- `script-path` and `script-pass` add programs and variables that only build
+  scripts see.
+
+Any change to `path` or to a variable in `pass` compiles every crate that uses
+macros and everything that is linked again. Prefer the settings for scripts where
+they are enough. After such a change every script runs again, but Cargo still
+reuses the crates if the scripts have the same output.
+
+This only applies with `-Zbuild-cache` on Unix. Set it in the configuration in the
+Cargo home, on the command line, or through variables such as
+`CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_SCRIPT_PASS`, with names separated by
+spaces. A project cannot set it. A development shell with a fixed set of tools can
+export these variables, so that every shell for the project gets the same results.
+
+Cargo always passes `HOME`, `CARGO_HOME`, `TMPDIR`, the variables of rustup and
+those that configure rustc or its backtraces. It sets `SHELL` to `/bin/sh` unless
+the variable is listed. The variables that Cargo sets for
+[crates](environment-variables.md#environment-variables-cargo-sets-for-crates)
+and [build scripts](environment-variables.md#environment-variables-cargo-sets-for-build-scripts)
+and those in the [`[env]`](config.md#env) table are visible as usual. A value in
+this table replaces a hidden variable, even without `force = true`. The programs
+that `cargo run`, `cargo test` and `cargo bench` start get the whole environment.
+A program in `RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER` only sees the selected
+variables, except that `cargo clippy` keeps its own.
+
+If a build script declares a hidden variable with `cargo::rerun-if-env-changed`, or a
+crate asks for one with `env!` or `option_env!`, Cargo prints a warning with its
+name. Add the variable to one of the lists if it should affect the build. A program that
+reads a hidden variable without such a declaration behaves as if the variable
+is not set. Cargo also warns about programs that a build script looked for in vain
+although they are in the `PATH` of the shell. It repeats these warnings when it
+reuses a result in another worktree.
+
+Results in the build directory follow the same rules. They become outdated if
+the selection or the value of a selected variable changes, whether or not a package
+declares that it depends on it. Everything that runs Cargo in the same build
+directory should therefore use the same selection, including an editor.
+Otherwise each of them makes the results of the others outdated.
+
 ### Keeping the results of a package local
 
 To keep the results of a package in each worktree, disable sharing in the
@@ -2848,8 +2914,9 @@ Variables that describe the terminal or the shell and the settings of the
 standard library such as `RUST_BACKTRACE` are only compared if the script
 declares them. Cargo cannot detect that a script reads a variable with a name it
 computes, lists the whole environment, or depends on the clock or a random
-number. Declare such a variable, or disable
-[sharing](#keeping-the-results-of-a-package-local) for the package.
+number. Declare such a variable,
+[select the variables](#selecting-the-environment-of-a-build) that scripts see,
+or disable [sharing](#keeping-the-results-of-a-package-local) for the package.
 
 If another build is running the script with the same inputs, Cargo waits for its
 result. The builds have to agree on everything that Cargo knows before the

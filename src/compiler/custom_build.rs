@@ -48,6 +48,7 @@ use cargo_util_terminal::Verbosity;
 use super::{BuildRunner, Job, Unit, Work, fingerprint, get_dynamic_search_path};
 use crate::compiler::CompileMode;
 use crate::compiler::artifact;
+use crate::compiler::build_environment::Recipient;
 use crate::compiler::build_runner::UnitHash;
 use crate::compiler::fingerprint::{BuildWork, PreparedUnit, UnitPreparation};
 use crate::compiler::inspection::UnitRead;
@@ -659,6 +660,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
     let targets: Vec<Target> = unit.pkg.targets().to_vec();
     let msrv = unit.pkg.rust_version().cloned();
     let env_profile_name = unit.profile.name.to_uppercase();
+    let environment = Arc::clone(bcx.gctx.build_environment()?);
     let built_with_debuginfo = build_runner
         .bcx
         .unit_graph
@@ -756,7 +758,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             )
         };
         let parse = |bytes: &[u8]| parse_in(bytes, &script_out_dir);
-        let finish = |parsed| -> CargoResult<()> {
+        let finish = |parsed: BuildOutput| -> CargoResult<()> {
+            let names = parsed.rerun_if_env_changed.iter().map(String::as_str);
+            environment.request(Recipient::BuildScript, &id.name(), names);
             if json_messages {
                 emit_build_output(state, &parsed, script_out_dir.as_path(), id)?;
             }
@@ -869,6 +873,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                             report.entry.set(Some(run.entry));
                         }
                         shared.outcomes().hit(state.measurement.as_deref());
+                        environment.request_programs(&id.name(), &run.missing_programs);
                         tracing::trace!(%id, "reused the run of a build script");
                         show(&run.output.stdout, &run.output.stderr)?;
                         return finish(parsed);
@@ -993,6 +998,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
 
         // If the build failed
         if let Err(error) = output {
+            if let Some(watch) = watch {
+                watch.abandon();
+            }
             insert_log_messages_in_build_outputs(
                 build_script_outputs,
                 id,
@@ -1006,6 +1014,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             .iter()
             .any(|(severity, _)| *severity == Severity::Error)
         {
+            if let Some(watch) = watch {
+                watch.abandon();
+            }
             insert_log_messages_in_build_outputs(
                 build_script_outputs,
                 id,

@@ -3,6 +3,7 @@
 //! Cargo merges config lists across files. Check the origin of every
 //! argument, even when the executable and provider name are trusted.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -50,6 +51,103 @@ fn setting(gctx: &GlobalContext, key: &[&str]) -> CargoResult<Option<String>> {
 /// dep-info. Only the user can vouch for their immutable environment.
 pub(crate) fn host_link_id(gctx: &GlobalContext) -> CargoResult<Option<String>> {
     identity(gctx, "build-cache-host-link-id")
+}
+
+/// The variables that compilers and build scripts can see.
+pub(crate) struct EnvironmentSelection {
+    pub(crate) path: OsString,
+    pub(crate) pass: Vec<EnvironmentPattern>,
+    /// Starts with the directories in `path`.
+    pub(crate) script_path: OsString,
+    /// What scripts see in addition to `pass`.
+    pub(crate) script_pass: Vec<EnvironmentPattern>,
+}
+
+/// The name of a variable, or the start of several names.
+pub(crate) enum EnvironmentPattern {
+    Name(String),
+    Prefix(String),
+}
+
+impl EnvironmentPattern {
+    fn parse(text: &str) -> Option<Self> {
+        let is_name =
+            |name: &str| (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        match text.strip_suffix('*') {
+            Some(prefix) if is_name(prefix) => Some(Self::Prefix(prefix.to_owned())),
+            None if !text.is_empty() && is_name(text) => Some(Self::Name(text.to_owned())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Name(expected) => name == expected,
+            Self::Prefix(prefix) => name.starts_with(prefix),
+        }
+    }
+}
+
+/// A project cannot hide the variables of the user or select other programs.
+pub(crate) fn environment_selection(
+    gctx: &GlobalContext,
+) -> CargoResult<Option<EnvironmentSelection>> {
+    const TABLE: &str = "build-cache-environment";
+    let path = |key| -> CargoResult<Option<String>> {
+        let path = setting(gctx, &["storage", TABLE, key])?;
+        ensure!(
+            (path.iter())
+                .flat_map(std::env::split_paths)
+                .all(|directory| directory.is_absolute()),
+            "storage.{TABLE}.{key} needs absolute directories"
+        );
+        Ok(path)
+    };
+    let pass = |key| -> CargoResult<Option<Vec<EnvironmentPattern>>> {
+        let names = gctx.get::<Option<Vec<Value<String>>>>(["storage", TABLE, key].as_slice())?;
+        let parse = |name: Value<String>| {
+            ensure!(
+                trusted(gctx, &name.definition),
+                "storage.{TABLE}.{key} must be configured by the user"
+            );
+            EnvironmentPattern::parse(&name.val).ok_or_else(|| {
+                anyhow::format_err!("invalid name `{}` in storage.{TABLE}.{key}", name.val)
+            })
+        };
+        names
+            .map(|names| names.into_iter().map(parse).collect())
+            .transpose()
+    };
+    let programs = path("path")?;
+    let script_programs = path("script-path")?;
+    let variables = pass("pass")?;
+    let script_variables = pass("script-pass")?;
+    let Some(programs) = programs else {
+        for (key, is_set) in [
+            ("pass", variables.is_some()),
+            ("script-path", script_programs.is_some()),
+            ("script-pass", script_variables.is_some()),
+        ] {
+            ensure!(!is_set, "storage.{TABLE}.{key} needs a `path` for programs");
+        }
+        return Ok(None);
+    };
+    ensure!(
+        cfg!(unix),
+        "storage.{TABLE} is not supported on this platform"
+    );
+    let directories = [Some(&programs), script_programs.as_ref()];
+    let script_path = std::env::join_paths(
+        (directories.iter())
+            .flatten()
+            .flat_map(std::env::split_paths),
+    )?;
+    Ok(Some(EnvironmentSelection {
+        path: programs.into(),
+        pass: variables.unwrap_or_default(),
+        script_path,
+        script_pass: script_variables.unwrap_or_default(),
+    }))
 }
 
 /// The store of Nix, which never changes an entry after creating it.

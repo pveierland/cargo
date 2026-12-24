@@ -1,0 +1,792 @@
+//! Compilers and build scripts that only see selected variables.
+
+use std::path::{Path, PathBuf};
+
+use super::macros::{CONSUMER, assert_value, cargo as cached, worktree as macro_worktree};
+use crate::prelude::*;
+use cargo_test_support::{Execs, Project, paths, project};
+
+const PROBE: &str = "[RUNNING] [..]rustc --crate-name probe [..]";
+const APP: &str = "[RUNNING] [..]rustc --crate-name app [..]";
+const MEMBER: &str = "[RUNNING] [..]rustc --crate-name member [..]";
+const RUN: &str = "[RUNNING] `[ROOT]/[..]/build_script_build`";
+
+/// Read a variable with a name that no file contains.
+const COMPUTED: &str = r#"
+    let name = ["PROBE", "LIMIT"].join("_");
+    std::env::var(name).map_or(0, |value| value.parse().unwrap())
+"#;
+
+fn inherited_path() -> std::ffi::OsString {
+    std::env::var_os("PATH").unwrap()
+}
+
+fn with_front(directory: &Path) -> std::ffi::OsString {
+    let path = inherited_path();
+    let entries = [directory.to_owned()].into_iter();
+    std::env::join_paths(entries.chain(std::env::split_paths(&path))).unwrap()
+}
+
+/// Run a command whose compilers and scripts only see the variables in `pass`.
+fn closed(p: &Project, command: &str, pass: &str) -> Execs {
+    let mut cmd = cached(p, command);
+    cmd.env(
+        "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PATH",
+        inherited_path(),
+    )
+    .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PASS", pass);
+    cmd
+}
+
+#[cargo_test]
+fn hidden_variable_has_no_effect() {
+    let first = macro_worktree("first", COMPUTED);
+    closed(&first, "build", "")
+        .env("PROBE_LIMIT", "42")
+        .with_stderr_contains(CONSUMER)
+        .run();
+    assert_value(&first, 0);
+    let second = macro_worktree("second", COMPUTED);
+    closed(&second, "build", "")
+        .env("PROBE_LIMIT", "17")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .run();
+    assert_value(&second, 0);
+}
+
+/// Everything that a macro can see is compared, however it reads it.
+#[cargo_test]
+fn passed_variable_is_compared() {
+    for (index, body) in [
+        COMPUTED,
+        r#"
+            let mut values = std::env::vars().filter(|(name, _)| name.ends_with("_LIMIT"));
+            values.next().map_or(0, |(_, value)| value.parse().unwrap())
+        "#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let build = |name: &str, value: u32| {
+            let p = macro_worktree(&format!("{name}-{index}"), body);
+            let mut cmd = closed(&p, "build", "UNUSED PROBE_*");
+            cmd.env("PROBE_LIMIT", value.to_string());
+            (p, cmd)
+        };
+        let (first, mut cmd) = build("first", 42);
+        cmd.run();
+        assert_value(&first, 42);
+        let (same, mut cmd) = build("same", 42);
+        cmd.with_stderr_does_not_contain(CONSUMER).run();
+        assert_value(&same, 42);
+        let (other, mut cmd) = build("other", 17);
+        cmd.with_stderr_contains(CONSUMER).run();
+        assert_value(&other, 17);
+    }
+}
+
+#[cargo_test]
+fn path_of_the_shell_does_not_matter() {
+    let body = r#"std::env::var("PATH").unwrap().contains("/some-marker") as u32"#;
+    closed(&macro_worktree("first", body), "build", "")
+        .with_stderr_contains(PROBE)
+        .with_stderr_contains(APP)
+        .run();
+    let second = macro_worktree("second", body);
+    closed(&second, "build", "")
+        .env("PATH", with_front(&paths::root().join("some-marker")))
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .run();
+    assert_value(&second, 0);
+}
+
+/// The linker and the programs of a script come from the configured path.
+#[cargo_test]
+fn programs_come_from_the_configured_path() {
+    let shadow = paths::root().join("shadow");
+    for name in ["cc", "ld", "fixture-tool"] {
+        program(&shadow, name, 1);
+    }
+    let tools = program(&paths::root().join("tools"), "fixture-tool", 11);
+    let build = |root: &str, path: &Path| {
+        let p = script_worktree(
+            root,
+            r#"
+            let status = std::process::Command::new("fixture-tool").status().unwrap();
+            let value = status.code().unwrap();
+            "#,
+        );
+        let mut cmd = closed(&p, "build", "");
+        cmd.env(
+            "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PATH",
+            with_front(path),
+        )
+        .env("PATH", with_front(&shadow));
+        (p, cmd)
+    };
+    let (first, mut cmd) = build("first", &tools);
+    cmd.with_stderr_contains(RUN).run();
+    assert_member(&first, 11);
+    let (second, mut cmd) = build("second", &tools);
+    cmd.with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name member [..]")
+        .run();
+    assert_member(&second, 11);
+    program(&tools, "fixture-tool", 22);
+    let (third, mut cmd) = build("third", &tools);
+    cmd.with_stderr_contains(RUN).run();
+    assert_member(&third, 22);
+}
+
+/// Nothing else is visible to a script, so any way to read variables works.
+#[cargo_test]
+fn script_that_reads_all_variables() {
+    let build = |root: &str, limit: u32, noise: &str| {
+        let p = script_worktree(
+            root,
+            r#"
+            let environment = std::fs::read("/proc/self/environ").unwrap();
+            let text = String::from_utf8(environment).unwrap();
+            assert!(!text.contains("SOME_NOISE"));
+            assert!(std::env::vars().all(|(name, _)| name != "SOME_NOISE"));
+            let output = std::process::Command::new("sh")
+                .args(["-c", "A=PROBE; eval echo \\$${A}_LIMIT"])
+                .output()
+                .unwrap();
+            let value: u32 = String::from_utf8(output.stdout).unwrap().trim().parse().unwrap();
+            "#,
+        );
+        let mut cmd = closed(&p, "build", "PROBE_LIMIT");
+        cmd.env("PROBE_LIMIT", limit.to_string())
+            .env("SOME_NOISE", noise);
+        (p, cmd)
+    };
+    let (first, mut cmd) = build("first", 42, "1");
+    cmd.with_stderr_contains(RUN).run();
+    assert_member(&first, 42);
+    let (second, mut cmd) = build("second", 42, "2");
+    cmd.with_stderr_does_not_contain(RUN).run();
+    assert_member(&second, 42);
+    let (third, mut cmd) = build("third", 17, "2");
+    cmd.with_stderr_contains(RUN).run();
+    assert_member(&third, 17);
+}
+
+/// Without a selection, Cargo can miss a variable that a program reads. Such a
+/// result must not reach a build that relies on the selection.
+#[cargo_test]
+fn results_of_an_open_environment() {
+    let member = |root: &str| script_worktree(root, &format!("let value: u32 = {{{COMPUTED}}};"));
+    let open = |p: &Project| {
+        let mut cmd = cached(p, "build");
+        // Any other difference could keep the results apart as well.
+        for name in [
+            "LANG",
+            "LANGUAGE",
+            "LOCALE_ARCHIVE",
+            "LOCALE_ARCHIVE_2_27",
+            "TZDIR",
+        ] {
+            cmd.env_remove(name);
+        }
+        cmd.env("PROBE_LIMIT", "42").env("SHELL", "/bin/sh");
+        cmd
+    };
+    let first = member("first-script");
+    open(&first).run();
+    assert_member(&first, 42);
+    let second = member("second-script");
+    closed(&second, "build", "").run();
+    assert_member(&second, 0);
+
+    let first = macro_worktree("first-macro", COMPUTED);
+    open(&first).run();
+    assert_value(&first, 42);
+    let second = macro_worktree("second-macro", COMPUTED);
+    closed(&second, "build", "").run();
+    assert_value(&second, 0);
+}
+
+/// The configuration of a project replaces a variable that is hidden.
+#[cargo_test]
+fn configured_variable() {
+    let build = |root: &str, value: u32| {
+        let p = macro_worktree(root, COMPUTED);
+        p.change_file(
+            ".cargo/config.toml",
+            &format!("[env]\nPROBE_LIMIT = '{value}'"),
+        );
+        let mut cmd = closed(&p, "build", "");
+        cmd.env("PROBE_LIMIT", "1");
+        (p, cmd)
+    };
+    let (first, mut cmd) = build("first", 42);
+    cmd.run();
+    assert_value(&first, 42);
+    let (same, mut cmd) = build("same", 42);
+    cmd.with_stderr_does_not_contain(CONSUMER).run();
+    assert_value(&same, 42);
+    let (other, mut cmd) = build("other", 17);
+    cmd.with_stderr_contains(CONSUMER).run();
+    assert_value(&other, 17);
+}
+
+const TRACKED: &str = r#"
+    pub fn value() -> u32 {
+        probe::value!() + option_env!("SOME_OPTION").map_or(0, |value| value.len() as u32)
+    }
+"#;
+
+/// Cargo names the variables that a package asks for and cannot see.
+#[cargo_test]
+fn requested_variable_is_hidden() {
+    let p = macro_worktree("project", "42");
+    p.change_file("consumer/src/lib.rs", TRACKED);
+    p.change_file(
+        "consumer/build.rs",
+        r#"fn main() { println!("cargo::rerun-if-env-changed=SCRIPT_OPTION"); }"#,
+    );
+    let build = |pass: &str| {
+        let mut cmd = closed(&p, "build", pass);
+        cmd.env("SOME_OPTION", "123").env("SCRIPT_OPTION", "1");
+        cmd
+    };
+    build("")
+        .with_stderr_contains("[WARNING] environment variables that packages use are hidden")
+        .with_stderr_contains(
+            "[..]= [NOTE] `SCRIPT_OPTION` is used by the build script of consumer",
+        )
+        .with_stderr_contains("[..]= [NOTE] `SOME_OPTION` is used by consumer")
+        .with_stderr_contains(
+            "[..]= [HELP] add them to `storage.build-cache-environment.pass` if they matter[..]",
+        )
+        .run();
+    assert_value(&p, 42);
+    // The compiler did not see a value, so the result remains fresh.
+    build("")
+        .with_stderr_does_not_contain("[RUNNING] [..]")
+        .with_stderr_does_not_contain("[WARNING] [..]")
+        .run();
+    build("SCRIPT_OPTION SOME_OPTION")
+        .with_stderr_contains(CONSUMER)
+        .with_stderr_does_not_contain("[WARNING] [..]")
+        .run();
+    assert_value(&p, 45);
+}
+
+/// The compiler does not list what a failed compilation asked for.
+#[cargo_test]
+fn required_variable_is_hidden() {
+    let p = macro_worktree("project", "42");
+    p.change_file(
+        "consumer/src/lib.rs",
+        r#"
+        macro_rules! option { ($name:literal) => { env!($name) } }
+        pub fn value() -> u32 { option!("SOME_OPTION").len() as u32 + env!("NO_OPTION").len() as u32 }
+        "#,
+    );
+    closed(&p, "build", "")
+        .env("SOME_OPTION", "123")
+        .with_status(101)
+        .with_stderr_contains("[WARNING] environment variables that packages use are hidden")
+        .with_stderr_contains("[..]= [NOTE] `SOME_OPTION` is used by consumer")
+        // The user did not set this one.
+        .with_stderr_does_not_contain("[..]`NO_OPTION` is used by[..]")
+        .run();
+}
+
+/// Programs that Cargo runs for the user see everything.
+#[cargo_test]
+fn run_and_test_have_the_whole_environment() {
+    let p = macro_worktree("project", "42");
+    p.change_file(
+        "src/main.rs",
+        r#"
+        fn main() { println!("{} {}", consumer::value(), std::env::var("SOME_NOISE").unwrap()); }
+        #[test] fn noise() { assert_eq!(std::env::var("SOME_NOISE").unwrap(), "1"); }
+        "#,
+    );
+    closed(&p, "run", "")
+        .env("SOME_NOISE", "1")
+        .with_stdout_data("42 1\n")
+        .run();
+    closed(&p, "test", "").env("SOME_NOISE", "1").run();
+}
+
+/// A script can continue without a program that it does not find. Cargo names the
+/// programs that the user has.
+#[cargo_test]
+fn requested_program_is_hidden() {
+    let tools = program(&paths::root().join("tools"), "fixture-tool", 11);
+    let p = script_worktree(
+        "member",
+        r#"
+        for name in ["fixture-tool", "fixture-missing", "sh"] {
+            let _ = std::process::Command::new(name).arg("-c").arg("exit 1").status();
+        }
+        let found = std::process::Command::new("fixture-tool").status();
+        let value = found.map_or(0, |status| status.code().unwrap());
+        "#,
+    );
+    let build = || {
+        let mut cmd = closed(&p, "build", "");
+        cmd.env("PATH", with_front(&tools));
+        cmd
+    };
+    build()
+        .with_stderr_contains("[WARNING] programs that packages look for are hidden")
+        .with_stderr_contains("[..]= [NOTE] `fixture-tool` is used by the build script of member")
+        .with_stderr_does_not_contain("[..]= [NOTE] `sh` is used by [..]")
+        .with_stderr_does_not_contain("[..]fixture-missing[..]")
+        .with_stderr_contains(
+            "[..]= [HELP] add their directories to \
+             `storage.build-cache-environment.script-path` if they matter",
+        )
+        .run();
+    assert_member(&p, 0);
+    build()
+        .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_SCRIPT_PATH", &tools)
+        .with_stderr_does_not_contain("[WARNING] [..]")
+        .run();
+    assert_member(&p, 11);
+
+    let failing = script_worktree(
+        "failing",
+        r#"
+        let status = std::process::Command::new("fixture-tool").status().expect("no tool");
+        let value = status.code().unwrap();
+        "#,
+    );
+    closed(&failing, "build", "")
+        .env("PATH", with_front(&tools))
+        .with_status(101)
+        .with_stderr_contains("[..]= [NOTE] `fixture-tool` is used by the build script of member")
+        .run();
+}
+
+/// Read a program and a variable without declaring either of them.
+fn undeclared_inputs() -> String {
+    format!(
+        r#"
+        let found = std::process::Command::new("fixture-tool").status();
+        let code = found.map_or(0, |status| status.code().unwrap() as u32);
+        let limit: u32 = {{{COMPUTED}}};
+        let value = code + limit;
+        "#
+    )
+}
+
+/// A script runs again in the same build directory if it sees something else.
+#[cargo_test]
+fn changed_selection_for_scripts() {
+    let empty = paths::root().join("empty");
+    let tools = program(&paths::root().join("tools"), "fixture-tool", 11);
+    let p = script_worktree("member", &undeclared_inputs());
+    let build = |path: &Path, pass: &str, limit: &str| {
+        let mut cmd = closed(&p, "build", "");
+        cmd.env("PATH", with_front(&tools))
+            .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_SCRIPT_PATH", path)
+            .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_SCRIPT_PASS", pass)
+            .env("PROBE_LIMIT", limit);
+        cmd
+    };
+    build(&empty, "", "42").with_stderr_contains(RUN).run();
+    assert_member(&p, 0);
+    build(&tools, "", "42")
+        .with_stderr_contains("[DIRTY] member v0.1.0 ([ROOT]/member): the config settings changed")
+        .with_stderr_contains(RUN)
+        .run();
+    assert_member(&p, 11);
+    build(&tools, "PROBE_*", "42")
+        .with_stderr_contains(RUN)
+        .run();
+    assert_member(&p, 53);
+    build(&tools, "PROBE_*", "17")
+        .with_stderr_contains(RUN)
+        .run();
+    assert_member(&p, 28);
+    // Nothing that the script sees is different.
+    build(&tools, "PROBE_*", "17")
+        .env("PATH", inherited_path())
+        .env("SOME_NOISE", "1")
+        .env("TMPDIR", paths::root())
+        .env("RUST_BACKTRACE", "1")
+        .with_stderr_does_not_contain("[DIRTY] [..]")
+        .with_stderr_does_not_contain("[RUNNING] [..]")
+        .run();
+    build(&empty, "", "17").run();
+    assert_member(&p, 0);
+}
+
+/// The same applies to compilations with macros or a linker, but not to others.
+#[cargo_test]
+fn changed_selection_for_compilers() {
+    let p = macro_worktree("project", COMPUTED);
+    p.change_file(
+        "consumer/Cargo.toml",
+        r#"
+        [package]
+        name = "consumer"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        plain = { path = "../plain" }
+        probe = { path = "../probe" }
+        "#,
+    );
+    p.change_file(
+        "plain/Cargo.toml",
+        r#"
+        [package]
+        name = "plain"
+        version = "0.1.0"
+        edition = "2021"
+        "#,
+    );
+    p.change_file("plain/src/lib.rs", "");
+    let build = |pass: &str, limit: &str| {
+        let mut cmd = closed(&p, "build", pass);
+        cmd.env("PROBE_LIMIT", limit);
+        cmd
+    };
+    const PLAIN: &str = "[FRESH] plain v0.1.0 ([ROOT]/project/plain)";
+    build("", "42").run();
+    assert_value(&p, 0);
+    for (limit, value) in [("42", 42), ("17", 17)] {
+        build("PROBE_LIMIT", limit)
+            .with_stderr_contains(PLAIN)
+            .with_stderr_contains(PROBE)
+            .with_stderr_contains(CONSUMER)
+            .run();
+        assert_value(&p, value);
+    }
+    build("PROBE_LIMIT", "17")
+        .with_stderr_does_not_contain("[RUNNING] [..]")
+        .run();
+    // Another linker could come first.
+    build("PROBE_LIMIT", "17")
+        .env(
+            "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PATH",
+            with_front(&paths::root().join("other")),
+        )
+        .with_stderr_contains(PLAIN)
+        .with_stderr_contains(APP)
+        .run();
+    assert_value(&p, 17);
+}
+
+/// A build directory does not keep results from the other kind of environment.
+#[cargo_test]
+fn changed_kind_of_environment() {
+    let p = script_worktree("member", &undeclared_inputs());
+    let open = |limit: &str| {
+        let mut cmd = cached(&p, "build");
+        cmd.env("PROBE_LIMIT", limit);
+        cmd
+    };
+    open("42").run();
+    assert_member(&p, 42);
+    // As usual, Cargo does not know that this matters.
+    open("17")
+        .with_stderr_does_not_contain("[RUNNING] [..]")
+        .run();
+    closed(&p, "build", "").env("PROBE_LIMIT", "42").run();
+    assert_member(&p, 0);
+}
+
+/// The configuration of a project is a part of what a program sees.
+#[cargo_test]
+fn changed_configuration() {
+    let member = script_worktree("member", &undeclared_inputs());
+    let project = macro_worktree("project", COMPUTED);
+    for value in [42, 17] {
+        for p in [&member, &project] {
+            p.change_file(
+                ".cargo/config.toml",
+                &format!("[env]\nPROBE_LIMIT = '{value}'"),
+            );
+            closed(p, "build", "").run();
+        }
+        assert_member(&member, value);
+        assert_value(&project, value);
+    }
+}
+
+/// Hidden inputs do not become silent when another worktree reuses the result.
+#[cargo_test]
+fn restored_results_name_hidden_inputs() {
+    let tools = program(&paths::root().join("tools"), "fixture-tool", 11);
+    let build = |root: &str| {
+        let body = format!(
+            r#"println!("cargo::rerun-if-env-changed=SCRIPT_OPTION"); {}"#,
+            undeclared_inputs()
+        );
+        let p = script_worktree(root, &body);
+        p.change_file(
+            "src/main.rs",
+            r#"fn main() { option_env!("SOME_OPTION"); println!(env!("VALUE")); }"#,
+        );
+        (closed(&p, "build", ""), p)
+    };
+    let hidden = |cmd: &mut Execs| {
+        cmd.env("PATH", with_front(&tools))
+            .env("SOME_OPTION", "1")
+            .env("SCRIPT_OPTION", "1")
+            .with_stderr_contains("[..]= [NOTE] `SOME_OPTION` is used by member")
+            .with_stderr_contains(
+                "[..]= [NOTE] `SCRIPT_OPTION` is used by the build script of member",
+            )
+            .with_stderr_contains(
+                "[..]= [NOTE] `fixture-tool` is used by the build script of member",
+            )
+            .run();
+    };
+    let (mut cmd, _) = build("first");
+    hidden(cmd.with_stderr_contains(RUN));
+    let (mut cmd, _) = build("second");
+    hidden(
+        cmd.with_stderr_does_not_contain(RUN)
+            .with_stderr_does_not_contain(MEMBER),
+    );
+    // This user has none of them.
+    let (mut cmd, p) = build("third");
+    cmd.with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain(MEMBER)
+        .with_stderr_does_not_contain("[WARNING] [..]")
+        .run();
+    assert_member(&p, 0);
+}
+
+/// The files of an earlier run only prevent sharing.
+#[cargo_test]
+fn hidden_program_of_a_script_with_earlier_files() {
+    let tools = program(&paths::root().join("tools"), "fixture-tool", 11);
+    let body = format!(
+        r#"
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        std::fs::write(out.join("location"), std::env::var("CARGO_MANIFEST_DIR").unwrap()).unwrap();
+        {}
+        "#,
+        undeclared_inputs()
+    );
+    let p = script_worktree("member", &body);
+    for pass in ["", "PROBE_LIMIT"] {
+        closed(&p, "build", pass)
+            .env("PATH", with_front(&tools))
+            .env("PROBE_LIMIT", "42")
+            .with_stderr_contains(RUN)
+            .with_stderr_contains(
+                "[..]= [NOTE] `fixture-tool` is used by the build script of member",
+            )
+            .run();
+    }
+    assert_member(&p, 42);
+}
+
+/// What only build scripts see does not affect compilations directly.
+#[cargo_test]
+fn selection_for_scripts() {
+    let build = |root: &str, tool: u32, option: &str| {
+        let tools = program(&paths::root().join(format!("tools-{tool}")), "tool", tool);
+        let p = macro_worktree(root, COMPUTED);
+        p.change_file(
+            "consumer/build.rs",
+            r#"
+            fn main() {
+                println!("cargo::rerun-if-changed=build.rs");
+                let status = std::process::Command::new("tool").status().unwrap();
+                let limit = std::env::var("PROBE_LIMIT").unwrap();
+                println!("cargo::warning=tool {} limit {limit}", status.code().unwrap());
+            }
+            "#,
+        );
+        let mut cmd = closed(&p, "build", "UNUSED");
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_SCRIPT_PATH", tools)
+            .env(
+                "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_SCRIPT_PASS",
+                "PROBE_*",
+            )
+            .env("PROBE_LIMIT", option);
+        (p, cmd)
+    };
+    let (first, mut cmd) = build("first", 11, "42");
+    cmd.with_stderr_contains("[WARNING] consumer@0.1.0: tool 11 limit 42")
+        .with_stderr_contains(CONSUMER)
+        .run();
+    // A macro does not see the variable.
+    assert_value(&first, 0);
+    let (second, mut cmd) = build("second", 22, "17");
+    cmd.with_stderr_contains("[WARNING] consumer@0.1.0: tool 22 limit 17")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .run();
+    assert_value(&second, 0);
+    let (_, mut cmd) = build("third", 22, "17");
+    cmd.with_stderr_contains("[WARNING] consumer@0.1.0: tool 22 limit 17")
+        .with_stderr_does_not_contain("[RUNNING] [..]")
+        .run();
+}
+
+/// A crate cannot use a variable that only build scripts see.
+#[cargo_test]
+fn requested_variable_is_only_for_scripts() {
+    let p = macro_worktree("project", "42");
+    p.change_file("consumer/src/lib.rs", TRACKED);
+    p.change_file(
+        "consumer/build.rs",
+        r#"fn main() { println!("cargo::rerun-if-env-changed=SOME_OPTION"); }"#,
+    );
+    let build = |pass: &str, value: &str| {
+        let mut cmd = closed(&p, "build", pass);
+        cmd.env(
+            "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_SCRIPT_PASS",
+            "SOME_OPTION",
+        )
+        .env("SOME_OPTION", value);
+        cmd
+    };
+    build("", "123")
+        .with_stderr_contains("[..]= [NOTE] `SOME_OPTION` is used by consumer")
+        .run();
+    assert_value(&p, 42);
+    // Only the script depends on it.
+    build("", "1234").with_stderr_contains(RUN).run();
+    assert_value(&p, 42);
+    build("SOME_OPTION", "1234")
+        .with_stderr_contains(CONSUMER)
+        .with_stderr_does_not_contain("[..]= [NOTE] `SOME_OPTION` is used by consumer")
+        .run();
+    assert_value(&p, 46);
+}
+
+/// `cargo clippy` configures its driver with variables that the user cannot be
+/// expected to select.
+#[cargo_test]
+fn workspace_wrapper() {
+    let wrapper = paths::root().join("wrapper");
+    // Cargo also asks the driver for its version.
+    let body = r#"
+        case "$*" in
+            *--emit*) test "$CLIPPY_ARGS" = 1 && test -z "$SOME_NOISE" || exit 1
+        esac
+        exec "$@"
+    "#;
+    script(&wrapper, "driver", body);
+    let p = macro_worktree("project", "42");
+    closed(&p, "build", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", wrapper.join("driver"))
+        .env("CLIPPY_ARGS", "1")
+        .env("SOME_NOISE", "1")
+        .run();
+    assert_value(&p, 42);
+}
+
+/// Without the cache, the setting has no effect.
+#[cargo_test]
+fn without_the_cache() {
+    let p = macro_worktree("project", COMPUTED);
+    p.cargo("build")
+        .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PATH", "/nonexistent")
+        .env("PROBE_LIMIT", "17")
+        .run();
+    assert_value(&p, 17);
+}
+
+#[cargo_test]
+fn invalid_settings() {
+    let p = macro_worktree("project", "42");
+    p.change_file(
+        ".cargo/config.toml",
+        "[storage.build-cache-environment]\npath = '/usr/bin'",
+    );
+    cached(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-environment.path must be configured by the user",
+        )
+        .run();
+    p.change_file(".cargo/config.toml", "");
+    cached(&p, "build")
+        .env(
+            "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PATH",
+            "relative:/bin",
+        )
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-environment.path needs absolute directories",
+        )
+        .run();
+    cached(&p, "build")
+        .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PASS", "SOME_OPTION")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-environment.pass needs a `path` for programs",
+        )
+        .run();
+    cached(&p, "build")
+        .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_SCRIPT_PATH", "/bin")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-environment.script-path needs a `path` for programs",
+        )
+        .run();
+    closed(&p, "build", "SOME*OPTION")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] invalid name `SOME*OPTION` in storage.build-cache-environment.pass",
+        )
+        .run();
+}
+
+/// Create a program that exits with `code`.
+fn program(directory: &Path, name: &str, code: u32) -> PathBuf {
+    script(directory, name, &format!("exit {code}"));
+    directory.to_owned()
+}
+
+fn script(directory: &Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(directory).unwrap();
+    let path = directory.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Create a program that prints the `value` that its build script computes.
+fn script_worktree(root: &str, body: &str) -> Project {
+    project()
+        .at(root)
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "member"
+            version = "0.1.0"
+            edition = "2021"
+            [profile.dev]
+            debug = false
+            incremental = false
+            trim-paths = "all"
+            "#,
+        )
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                fn main() {{
+                    println!("cargo::rerun-if-changed=build.rs");
+                    {body}
+                    println!("cargo::rustc-env=VALUE={{value}}");
+                }}
+                "#
+            ),
+        )
+        .file("src/main.rs", r#"fn main() { println!(env!("VALUE")); }"#)
+        .build()
+}
+
+fn assert_member(p: &Project, value: u32) {
+    p.process(p.bin("member"))
+        .with_stdout_data(&format!("{value}\n"))
+        .run();
+}

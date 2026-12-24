@@ -31,6 +31,7 @@
 pub mod artifact;
 mod build_config;
 pub(crate) mod build_context;
+pub(crate) mod build_environment;
 pub(crate) mod build_runner;
 mod compilation;
 mod compile_kind;
@@ -110,6 +111,7 @@ pub use self::build_context::FileFlavor;
 pub use self::build_context::FileType;
 pub use self::build_context::RustcTargetData;
 pub use self::build_context::TargetInfo;
+use self::build_environment::Recipient;
 pub use self::build_runner::{BuildRunner, Metadata, UnitHash};
 pub use self::compilation::{Compilation, Doctest, UnitOutput};
 pub use self::compile_kind::{CompileKind, CompileKindFallback, CompileTarget};
@@ -665,6 +667,8 @@ fn rustc(
         Err(Bypass::AuxiliaryOutput)
     };
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+    let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
+    let package_name = unit.pkg.name();
     return Ok(Work::new(move |state| {
         prepare_out_dir(&root, incremental)?;
 
@@ -714,8 +718,8 @@ fn rustc(
             }
             Ok(())
         };
-        let translate = |raw: &Path, dest: &Path| {
-            fingerprint::translate_dep_info(
+        let translate = |raw: &Path, dest: &Path| -> CargoResult<()> {
+            let inherited = fingerprint::translate_dep_info(
                 raw,
                 dest,
                 &cwd,
@@ -726,7 +730,13 @@ fn rustc(
                 // Registry source files do not enter the local fingerprint.
                 is_local,
                 &env_config,
-            )
+            )?;
+            environment.request(
+                Recipient::WorkspaceWrapper,
+                &package_name,
+                inherited.iter().map(String::as_str),
+            );
+            Ok(())
         };
         let prepare = state
             .measurement
@@ -809,7 +819,7 @@ fn rustc(
         };
         let mut command_line =
             Cow::Borrowed(projection.as_ref().map_or(&rustc, |view| &view.command));
-        let observer = request.as_ref().and_then(|request| request.observer());
+        let observer = (request.as_ref()).and_then(|request| request.observer(&command_line));
         if let Some(observer) = &observer {
             command_line.to_mut().record_accesses(observer);
         }
@@ -835,6 +845,7 @@ fn rustc(
             mode,
             &mut |line| on_stdout_line(state, line, package_id, &target),
             &mut |line| {
+                environment.request_undefined(&package_name, line);
                 on_stderr_line(
                     state,
                     line,
@@ -1318,6 +1329,8 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
     let bcx = build_runner.bcx;
     // script_metadata is not needed here, it is only for tests.
     let mut rustdoc = build_runner.compilation.rustdoc_process(unit, None)?;
+    // A documentation test gets the whole environment, because it also runs.
+    (bcx.gctx.build_environment()?).apply(&mut rustdoc, Recipient::Compiler);
     let wants_json_output = build_runner.bcx.build_config.intent.wants_doc_json_output();
     if unit.pkg.manifest().is_embedded() {
         if !bcx.gctx.cli_unstable().script {
@@ -1490,6 +1503,8 @@ fn rustdoc(
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let is_local = unit.is_local();
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+    let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
+    let package_name = unit.pkg.name();
     let capture_rusage = build_runner.bcx.capture_rusage();
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
 
@@ -1583,6 +1598,7 @@ fn rustdoc(
         let (stats, result) = rustdoc.exec_with_streaming(
             &mut |line| on_stdout_line(state, line, package_id, &target),
             &mut |line| {
+                environment.request_undefined(&package_name, line);
                 on_stderr_line(
                     state,
                     line,
@@ -1610,7 +1626,7 @@ fn rustdoc(
             return Err(e);
         }
         if rustdoc_depinfo_enabled && rustdoc_dep_info_loc.exists() {
-            fingerprint::translate_dep_info(
+            let inherited = fingerprint::translate_dep_info(
                 &rustdoc_dep_info_loc,
                 &dep_info_loc,
                 &cwd,
@@ -1628,6 +1644,11 @@ fn rustdoc(
                     rustdoc_dep_info_loc.display()
                 ))
             })?;
+            environment.request(
+                Recipient::WorkspaceWrapper,
+                &package_name,
+                inherited.iter().map(String::as_str),
+            );
             // This mtime shift allows Cargo to detect if a source file was
             // modified in the middle of the build.
             paths::set_file_time_no_err(dep_info_loc, timestamp);

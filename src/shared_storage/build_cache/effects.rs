@@ -39,6 +39,7 @@ const MAX_INPUTS: usize = 16 * 1024;
 /// The directories that a script knows.
 pub(super) struct Surroundings {
     pub(super) cache: Arc<UnitCache>,
+    name: String,
     package: PathBuf,
     source: Source,
     workspace: PathBuf,
@@ -70,6 +71,7 @@ pub(super) struct Evidence {
     pub(super) inputs: Vec<CandidateFile>,
     /// The programs and libraries that could read the environment.
     pub(super) programs: BTreeSet<PathBuf>,
+    pub(super) missing_programs: BTreeSet<String>,
     pub(super) placement: Placement,
 }
 
@@ -115,6 +117,7 @@ impl Surroundings {
         let source = unit.pkg.package_id().source_id();
         Some(Self {
             cache,
+            name: unit.pkg.name().to_string(),
             package: unit.pkg.root().to_owned(),
             source: if source.is_registry() || source.is_git() {
                 Source::Immutable
@@ -268,7 +271,9 @@ impl Surroundings {
                 }
                 Access::List(path) => (path, Aspect::Names),
                 Access::Open(path) => {
-                    if reveals_environment(&path) {
+                    // Cargo compares all variables of a closed environment.
+                    let is_compared = self.cache.environment.is_closed() && is_process_state(&path);
+                    if reveals_environment(&path) && !is_compared {
                         return Err(UncoveredInput::File(path));
                     }
                     (path, Aspect::Contents)
@@ -449,6 +454,37 @@ impl Slot {
 }
 
 impl Watch<'_> {
+    /// Only find out which hidden programs the script looked for. Cargo cannot
+    /// share the result, or the script failed, possibly for lack of a program.
+    pub(crate) fn abandon(self) {
+        if let Observation::Complete(accesses) = self.recorder.finish() {
+            self.request_missing_programs(&accesses);
+        }
+    }
+
+    /// Return the programs that the script looked for in vain in a closed
+    /// environment, and warn about those that the shell of the user has.
+    fn request_missing_programs(&self, accesses: &[Access]) -> BTreeSet<String> {
+        let environment = &self.surroundings.cache.environment;
+        if !environment.is_closed() {
+            return BTreeSet::new();
+        }
+        let missing = (accesses.iter())
+            .filter_map(|access| match access {
+                Access::Execute(path) | Access::Inspect(path) => Some(path),
+                _ => None,
+            })
+            .filter(|path| (path.parent()).is_some_and(|parent| self.search.contains(parent)))
+            .filter_map(|path| path.file_name())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|name| !(self.search.iter()).any(|directory| directory.join(name).is_file()))
+            .filter_map(|name| name.to_str().map(ToOwned::to_owned))
+            .collect();
+        environment.request_programs(&self.surroundings.name, &missing);
+        missing
+    }
+
     /// Return what another worktree needs to know about the finished run, or
     /// the reason why it has to run the script again.
     pub(super) fn finish(self, started: FileTime) -> Result<Evidence, Unshared> {
@@ -466,6 +502,7 @@ impl Watch<'_> {
                 return Err(unshared(UncoveredInput::Unobserved, None));
             }
         };
+        let missing_programs = self.request_missing_programs(&accesses);
         let own = [self.out.as_path(), self.temporary.path()];
         let real = own.map(|directory| Location::of(directory).path);
         let private = Private(own.map(Path::to_owned).into_iter().chain(real).collect());
@@ -484,6 +521,7 @@ impl Watch<'_> {
             (Ok((inputs, programs)), Ok(placement)) => Ok(Evidence {
                 inputs,
                 programs,
+                missing_programs,
                 placement,
             }),
             (Err(input), placement) => Err(unshared(input, placement.ok())),

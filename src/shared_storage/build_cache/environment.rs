@@ -1,4 +1,7 @@
-//! Find the environment variables that a macro can read.
+//! Find the environment variables that a macro or a script can read.
+//!
+//! The user can select the variables that they see. Cargo then compares all of
+//! them. Otherwise it has to guess which ones matter.
 //!
 //! Reading a variable needs no system call, so observing the compiler cannot
 //! reveal it. The library of a macro does contain every name that its source
@@ -8,19 +11,22 @@
 //! environment. A name can also match a part of an unrelated text, which only
 //! adds a condition.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use aho_corasick::AhoCorasick;
+use cargo_util::collections::HashMap;
 use cargo_util::{ProcessBuilder, paths};
 
 use super::relocation::{Relocation, Role};
-use super::{ContentHash, KeyHasher, Recipe};
+use super::{BuildEnvironment, ContentHash, KeyHasher, Recipe, Recipient};
+use crate::util::hash_u64;
 
 /// Variables that the compiler reads without listing them in dep-info.
-pub(super) const COMPILER_ENVIRONMENT: [&str; 10] = [
+pub(crate) const COMPILER_ENVIRONMENT: [&str; 10] = [
     "RUSTC_BOOTSTRAP",
     "SOURCE_DATE_EPOCH",
     "MACOSX_DEPLOYMENT_TARGET",
@@ -51,22 +57,65 @@ const SESSION: [&str; 12] = [
 
 /// Variables that the standard library reads, so every program contains their
 /// names. They only affect panics and the size of a stack.
-const STANDARD_LIBRARY: [&str; 3] = ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE", "RUST_MIN_STACK"];
+pub(crate) const STANDARD_LIBRARY: [&str; 3] =
+    ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE", "RUST_MIN_STACK"];
 
 /// The standard library also contains this name. The variable selects the
 /// programs that a build script starts, and a program can use its text.
-pub(super) const SEARCH_PATH: &str = "PATH";
+pub(crate) const SEARCH_PATH: &str = "PATH";
 
 /// Variables that name the directory for temporary files. A shell can have a
 /// directory of its own. Observation covers the files in it.
-pub(super) const TEMPORARY_DIRECTORY: [&str; 4] = ["TEMP", "TEMPDIR", "TMP", "TMPDIR"];
+pub(crate) const TEMPORARY_DIRECTORY: [&str; 4] = ["TEMP", "TEMPDIR", "TMP", "TMPDIR"];
 
-/// Whether the value of a variable should not matter to a program, unless the
-/// program declares it.
-pub(super) fn is_irrelevant(name: &str) -> bool {
-    [&SESSION[..], &STANDARD_LIBRARY, &TEMPORARY_DIRECTORY]
-        .iter()
-        .any(|names| names.contains(&name))
+impl BuildEnvironment {
+    /// Keep results that rely on a guess away from builds that do not guess.
+    pub(super) fn hash_kind(&self, hash: &mut KeyHasher) {
+        if self.is_closed() {
+            hash.str_field("environment", "closed");
+        }
+    }
+
+    /// Return the inherited variables with values that can matter to a
+    /// program.
+    pub(super) fn relevant(&self, recipient: Recipient) -> impl Iterator<Item = &str> {
+        self.variables(recipient).keys_str().filter(|name| {
+            let is_session = !self.is_closed() && SESSION.contains(name);
+            !name.is_empty()
+                && !is_session
+                && !STANDARD_LIBRARY.contains(name)
+                && !TEMPORARY_DIRECTORY.contains(name)
+                // Observation covers what programs load through this path.
+                && *name != paths::dylib_path_envvar()
+        })
+    }
+
+    /// Identify everything that a program sees besides the variables that Cargo
+    /// sets for a package. `configured` is the `[env]` table. Return `None` in an
+    /// open environment, where Cargo does not know what matters.
+    pub(crate) fn identify(
+        &self,
+        recipient: Recipient,
+        configured: &HashMap<String, OsString>,
+    ) -> Option<u64> {
+        if !self.is_closed() {
+            return None;
+        }
+        let inherited = self.variables(recipient);
+        let names: BTreeSet<_> = (self.relevant(recipient))
+            // A local result has no record of what its programs loaded.
+            .chain([paths::dylib_path_envvar()])
+            .chain(configured.keys().map(String::as_str))
+            .collect();
+        let variables: Vec<_> = (names.into_iter())
+            .map(|name| {
+                let value = (configured.get(name).map(OsString::as_os_str))
+                    .or_else(|| inherited.get_env_os(name));
+                (name, value)
+            })
+            .collect();
+        Some(hash_u64(variables))
+    }
 }
 
 /// Names searched for in libraries during this build.
@@ -175,26 +224,35 @@ enum Mention {
 }
 
 impl Recipe {
-    /// Add the variables that the macros of this compilation mention.
-    pub(super) fn hash_macro_environment(
+    /// Add the variables that can affect the macros or the linker of this
+    /// compilation.
+    pub(super) fn hash_visible_environment(
         &self,
         hash: &mut KeyHasher,
         cmd: &ProcessBuilder,
     ) -> Option<()> {
-        for name in self.mentioned_environment(cmd)? {
+        if self.runs_programs() {
+            self.cache.environment.hash_kind(hash);
+        }
+        let locations = OnceCell::new();
+        for name in self.compared_environment(cmd)? {
             // The name can be set for Cargo and removed for the compiler.
             let Some(value) = cmd.get_env(name.to_str()?) else {
                 continue;
             };
             hash.field("macro-env", name.as_encoded_bytes());
-            if name == SEARCH_PATH {
-                let locations = [
-                    (Role::Package, self.package.clone()),
-                    (Role::Build, self.build.clone()),
-                    (Role::Workspace, self.cwd.clone()),
-                ];
-                let value = Relocation::new(locations).generalize(value.as_encoded_bytes())?;
-                hash.field("search-path", &value);
+            if name == SEARCH_PATH || !cmd.get_envs().contains_key(name.to_str()?) {
+                let locations = locations.get_or_init(|| {
+                    Relocation::new([
+                        (Role::Package, self.package.clone()),
+                        (Role::Build, self.build.clone()),
+                        (Role::Workspace, self.cwd.clone()),
+                    ])
+                });
+                hash.field(
+                    "inherited",
+                    &locations.generalize(value.as_encoded_bytes())?,
+                );
                 continue;
             }
             let (root, value) = self.relocate(&value);
@@ -203,33 +261,50 @@ impl Recipe {
         Some(())
     }
 
-    /// Return the names of variables that occur in macros.
-    pub(super) fn mentioned_environment(&self, cmd: &ProcessBuilder) -> Option<BTreeSet<OsString>> {
+    /// Whether macros or a linker can read variables during this compilation.
+    fn runs_programs(&self) -> bool {
+        self.product.is_linked() || !self.dependencies.macros().is_empty()
+    }
+
+    /// Return the names of variables that have to be the same for a result to
+    /// be valid.
+    pub(super) fn compared_environment(&self, cmd: &ProcessBuilder) -> Option<BTreeSet<OsString>> {
         let macros = self.dependencies.macros();
+        let environment = &self.cache.environment;
+        let mut compared = BTreeSet::new();
+        if environment.is_closed() && self.runs_programs() {
+            // The result can depend on anything that is visible. The request
+            // already contains what Cargo itself derives from the package.
+            let configured = self.cache.configured.keys().map(String::as_str);
+            compared.extend(
+                environment
+                    .relevant(Recipient::Compiler)
+                    .chain(configured)
+                    .map(OsString::from),
+            );
+        }
         if macros.is_empty() {
-            return Some(BTreeSet::new());
+            return Some(compared);
         }
         let digest = |path: &Path| {
             let storage = &self.cache.store.layout.root;
             self.cache.artifacts.digest(path, storage)
         };
-        let names: BTreeSet<_> = (self.cache.inherited.keys_str())
+        let names: BTreeSet<_> = (environment.relevant(Recipient::Compiler))
             .chain(cmd.get_envs().keys().map(String::as_str))
-            .filter(|name| !is_irrelevant(name) && *name != SEARCH_PATH)
+            // Cargo sets the library search path.
+            .filter(|name| *name != SEARCH_PATH && *name != paths::dylib_path_envvar())
             .map(OsString::from)
-            // Cargo sets the library search path. Observation covers what the
-            // compiler loads through it.
-            .filter(|name| !name.is_empty() && name != paths::dylib_path_envvar())
+            .filter(|name| !compared.contains(name))
             .collect();
-        let mut mentioned = BTreeSet::new();
         for path in macros.libraries() {
             let digest = digest(path)?;
-            mentioned.append(&mut self.cache.mentions.find(path, digest, &names)?);
+            compared.append(&mut self.cache.mentions.find(path, digest, &names)?);
             if self.cache.mentions.reader(path, digest)? == Reader::General {
-                mentioned.insert(SEARCH_PATH.into());
+                compared.insert(SEARCH_PATH.into());
             }
         }
-        Some(mentioned)
+        Some(compared)
     }
 
     /// Cargo describes locations of this worktree in variables such as

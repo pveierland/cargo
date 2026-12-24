@@ -22,7 +22,7 @@ use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 
 use super::effects::{Evidence, Placement, Surroundings, Unshared, Watch};
-use super::environment::{SEARCH_PATH, is_irrelevant};
+use super::environment::SEARCH_PATH;
 use super::lease::Turn;
 use super::macros::Withheld;
 use super::relocation::Relocation;
@@ -33,6 +33,7 @@ use super::{
 };
 use crate::CargoResult;
 use crate::compiler::BuildOutput;
+use crate::compiler::build_environment::Recipient;
 use crate::shared_storage::folders::{FolderName, Folders};
 use crate::shared_storage::locking::StorageLock;
 use crate::shared_storage::store::LoadedManifest;
@@ -89,6 +90,7 @@ impl Recipe {
         let folders = surroundings.cache.store.folders();
         // The files and the environment of a result contain this location.
         key.field("folders", folders.root().as_os_str().as_encoded_bytes());
+        surroundings.cache.environment.hash_kind(&mut key);
         Some(Self {
             surroundings,
             key: key.finish_key(),
@@ -220,6 +222,7 @@ impl Drop for Claim<'_> {
 pub(crate) struct Finished {
     pub(crate) entry: ContentHash,
     pub(crate) output: ScriptOutput,
+    pub(crate) missing_programs: BTreeSet<String>,
 }
 
 /// The output of a script whose files have a permanent folder.
@@ -259,6 +262,10 @@ struct Conditions {
     programs: Vec<RootedPath>,
     /// Variables that the programs do not mention.
     unused: BTreeSet<String>,
+    /// Programs that the script looked for in vain in a closed environment. The
+    /// inputs do not name those in immutable directories.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    missing_programs: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -456,7 +463,11 @@ impl Request {
         };
         let folder = manifest.folder.context("missing folder")?;
         let output = self.place(folder, tree, manifest.files, &stdout, &stderr)?;
-        Ok(Match::Finished(Finished { entry, output }))
+        Ok(Match::Finished(Finished {
+            entry,
+            output,
+            missing_programs: manifest.evidence.missing_programs,
+        }))
     }
 
     /// Adapt the output of a script to this worktree and to a folder.
@@ -522,13 +533,9 @@ impl Request {
 
     /// Return the variables that the script inherits from the user.
     fn inherited_names(&self, cmd: &ProcessBuilder) -> BTreeSet<OsString> {
-        (self.recipe.surroundings.cache.inherited.keys_str())
-            .filter(|name| {
-                valid_env_name(name)
-                    && !is_irrelevant(name)
-                    && *name != paths::dylib_path_envvar()
-                    && !cmd.get_envs().contains_key(*name)
-            })
+        (self.recipe.surroundings.cache.environment)
+            .relevant(Recipient::BuildScript)
+            .filter(|name| valid_env_name(name) && !cmd.get_envs().contains_key(*name))
             .map(OsString::from)
             .collect()
     }
@@ -539,6 +546,10 @@ impl Request {
         names: &BTreeSet<OsString>,
         programs: impl Iterator<Item = &'a Path>,
     ) -> Option<BTreeSet<OsString>> {
+        if self.recipe.surroundings.cache.environment.is_closed() {
+            // The script can use everything that it sees.
+            return Some(names.clone());
+        }
         let mentions = &self.recipe.surroundings.cache.mentions;
         // Every script can start a program.
         let mut mentioned: BTreeSet<_> =
@@ -582,11 +593,15 @@ impl Request {
         }))
     }
 
-    /// Observe the next run in the ordinary `OUT_DIR`.
+    /// Observe the next run in the ordinary `OUT_DIR`, either to share its result
+    /// or to find out which hidden programs it looks for.
     pub(crate) fn watch(&self, cmd: &mut ProcessBuilder) -> CargoResult<Option<Watch<'_>>> {
+        let surroundings = &self.recipe.surroundings;
         match self.previous {
-            PreviousFiles::Absent => Ok(Some(self.recipe.surroundings.watch(cmd, &self.out)?)),
-            PreviousFiles::Present => Ok(None),
+            PreviousFiles::Present if !surroundings.cache.environment.is_closed() => Ok(None),
+            PreviousFiles::Absent | PreviousFiles::Present => {
+                Ok(Some(surroundings.watch(cmd, &self.out)?))
+            }
         }
     }
 
@@ -638,6 +653,10 @@ impl Request {
         started: FileTime,
         measurement: Option<&Measurement>,
     ) -> CargoResult<Verdict> {
+        if self.previous == PreviousFiles::Present {
+            watch.abandon();
+            return Ok(Verdict::Local);
+        }
         let evidence = match watch.finish(started) {
             Ok(evidence) => evidence,
             Err(Unshared { reason, placement }) => {
@@ -743,6 +762,7 @@ impl Request {
                 .filter_map(|name| name.into_string().ok())
                 .filter(|name| !used.contains(name))
                 .collect(),
+            missing_programs: evidence.missing_programs,
         })
     }
 
@@ -891,6 +911,7 @@ mod tests {
                     env: Vec::new(),
                     programs: Vec::new(),
                     unused: BTreeSet::new(),
+                    missing_programs: BTreeSet::new(),
                 },
                 result: RunResult::Finished {
                     stdout: stdout.to_owned(),

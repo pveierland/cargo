@@ -101,8 +101,10 @@
 //! [^4]: `__CARGO_DEFAULT_LIB_METADATA` is set by rustbuild to embed the
 //!        release channel (bootstrap/stable/beta/nightly) in libstd.
 //!
-//! [^5]: Config settings that are not otherwise captured anywhere else.
-//!       Currently, this is only `doc.extern-map`.
+//! [^5]: Config settings that are not otherwise captured anywhere else, such as
+//!       `doc.extern-map`. If `storage.build-cache-environment` selects what
+//!       programs see, this includes all of it for build scripts, for
+//!       compilations that can load macros and for those that run a linker.
 //!
 //! [^6]: Via [`Manifest::lint_rustflags`][crate::workspace::Manifest::lint_rustflags]
 //!
@@ -417,6 +419,7 @@ use super::Unit;
 use super::UnitIndex;
 use super::custom_build::{BuildDeps, PreviousRun};
 use super::inspection::UnitRead;
+use crate::compiler::build_environment::{BuildEnvironment, Recipient};
 use crate::compiler::unit_graph::UnitDep;
 use crate::context::FingerprintMethod;
 use crate::util;
@@ -730,6 +733,17 @@ pub struct Fingerprint {
     /// fingerprints output files are regenerated and look newer than this one.
     #[serde(skip)]
     outputs: Vec<PathBuf>,
+    #[serde(skip)]
+    macros: Macros,
+}
+
+/// Whether a compilation can load procedural macros. They can come from its own
+/// dependencies or from those of another library.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Macros {
+    #[default]
+    Unreachable,
+    Reachable,
 }
 
 /// Indication of the status on the filesystem for a particular unit.
@@ -959,11 +973,15 @@ impl LocalFingerprint {
     fn from_env<K: AsRef<str>>(
         key: K,
         env_config: &Arc<HashMap<String, OsString>>,
+        environment: &BuildEnvironment,
     ) -> LocalFingerprint {
         let key = key.as_ref();
         let var = key.to_owned();
         let val = if let Some(val) = env_config.get(key) {
             val.to_str().map(ToOwned::to_owned)
+        } else if environment.is_closed() {
+            let variables = environment.variables(Recipient::BuildScript);
+            variables.get_env(key).ok().map(ToOwned::to_owned)
         } else {
             env::var(key).ok()
         };
@@ -1030,7 +1048,12 @@ impl LocalFingerprint {
                         if let Some(value) = gctx.env_config()?.get(key) {
                             value.to_str()
                         } else {
-                            gctx.get_env(key).ok()
+                            // Other compilers ignore the variables of a wrapper.
+                            let environment = gctx.build_environment()?;
+                            environment
+                                .variables(Recipient::WorkspaceWrapper)
+                                .get_env(key)
+                                .ok()
                         }
                     };
                     if current == previous.as_deref() {
@@ -1115,6 +1138,7 @@ impl Fingerprint {
             index: UnitIndex::default(),
             fs_status: FsStatus::Stale,
             outputs: Vec::new(),
+            macros: Macros::default(),
         }
     }
 
@@ -1447,6 +1471,7 @@ impl Hash for FingerprintInputs<'_> {
             index: _,
             fs_status: _,
             outputs: _,
+            macros: _,
         } = *self.fingerprint;
         (
             rustc,
@@ -1648,6 +1673,7 @@ fn calculate_normal(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> CargoResult<Fingerprint> {
+    let mut macros = Macros::Unreachable;
     let deps = {
         // Recursively calculate the fingerprint for all of our dependencies.
         //
@@ -1661,7 +1687,15 @@ fn calculate_normal(
         let mut deps = deps
             .into_iter()
             .filter(|dep| !dep.unit.target.is_bin() || dep.unit.artifact.is_true())
-            .map(|dep| DepFingerprint::new(build_runner, &dep))
+            .map(|dep| {
+                let fingerprint = DepFingerprint::new(build_runner, &dep)?;
+                if dep.unit.target.proc_macro()
+                    || fingerprint.fingerprint.macros == Macros::Reachable
+                {
+                    macros = Macros::Reachable;
+                }
+                Ok(fingerprint)
+            })
             .collect::<CargoResult<Vec<_>>>()?;
         deps.sort_by(|a, b| a.pkg_id.cmp(&b.pkg_id));
         deps
@@ -1769,6 +1803,12 @@ fn calculate_normal(
         .should_embed_metadata
         .not()
         .hash(&mut config);
+    let is_linked = !unit.mode.is_check() && !is_any_doc_gen && unit.requires_upstream_objects();
+    if (is_linked || macros == Macros::Reachable)
+        && let Some(environment) = identify_environment(build_runner, Recipient::Compiler)?
+    {
+        environment.hash(&mut config);
+    }
 
     let compile_kind = unit.kind.fingerprint_hash();
     let mut declared_features = unit.pkg.summary().features().keys().collect::<Vec<_>>();
@@ -1817,7 +1857,18 @@ fn calculate_normal(
         index: build_runner.bcx.unit_to_index[unit],
         fs_status: FsStatus::Stale,
         outputs,
+        macros,
     })
+}
+
+/// Identify what a program sees if the user selected it. Otherwise only the
+/// variables that the program declares can make its result outdated.
+fn identify_environment(
+    build_runner: &BuildRunner<'_, '_>,
+    recipient: Recipient,
+) -> CargoResult<Option<u64>> {
+    let gctx = build_runner.bcx.gctx;
+    Ok((gctx.build_environment()?).identify(recipient, gctx.env_config()?))
 }
 
 fn script_inputs(
@@ -1902,6 +1953,11 @@ fn calculate_run_custom_build(
     };
 
     let rustflags = unit.rustflags.to_vec();
+    let environment = if overridden {
+        None
+    } else {
+        identify_environment(build_runner, Recipient::BuildScript)?
+    };
 
     Ok(Fingerprint {
         // A planned result replaces the executable fingerprint. Without
@@ -1914,6 +1970,7 @@ fn calculate_run_custom_build(
         deps,
         local: Mutex::new(local),
         rustflags,
+        config: environment.unwrap_or(0),
         index: build_runner.bcx.unit_to_index[unit],
         outputs: if overridden { Vec::new() } else { vec![output] },
 
@@ -1957,6 +2014,7 @@ fn build_script_local_fingerprints(
     let pkg_root = unit.pkg.root().to_path_buf();
     let build_dir = build_root(build_runner);
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+    let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
     let calculate =
         move |deps: &BuildDeps, pkg_fingerprint: Option<&dyn Fn() -> CargoResult<String>>| {
             if deps.rerun_if_changed.is_empty() && deps.rerun_if_env_changed.is_empty() {
@@ -1991,6 +2049,7 @@ fn build_script_local_fingerprints(
                 &build_dir,
                 &pkg_root,
                 &env_config,
+                &environment,
             )))
         };
 
@@ -2026,6 +2085,7 @@ fn local_fingerprints_deps(
     build_root: &Path,
     pkg_root: &Path,
     env_config: &Arc<HashMap<String, OsString>>,
+    environment: &BuildEnvironment,
 ) -> Vec<LocalFingerprint> {
     debug!("new local fingerprints deps {:?}", pkg_root);
     let mut local = Vec::new();
@@ -2050,7 +2110,7 @@ fn local_fingerprints_deps(
     local.extend(
         deps.rerun_if_env_changed
             .iter()
-            .map(|s| LocalFingerprint::from_env(s, env_config)),
+            .map(|s| LocalFingerprint::from_env(s, env_config, environment)),
     );
 
     local

@@ -418,6 +418,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         if let Some(cache) = &cache {
             cache.report_verification(gctx)?;
         }
+        gctx.build_environment()?.report(gctx)?;
         let result = result?;
         if let Some(cache) = cache {
             cache.finish(gctx)?;

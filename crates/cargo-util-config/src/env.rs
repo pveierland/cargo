@@ -66,7 +66,8 @@ impl Env {
         Self::from_map_os(env)
     }
 
-    pub(crate) fn from_map_os(env: HashMap<OsString, OsString>) -> Self {
+    /// Set the env directly from a `HashMap`, including values that are not UTF-8.
+    pub fn from_map_os(env: HashMap<OsString, OsString>) -> Self {
         #[cfg(windows)]
         let case_insensitive_env = make_case_insensitive_env(&env);
         let normalized_env = make_normalized_env(&env);

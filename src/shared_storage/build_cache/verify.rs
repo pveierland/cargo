@@ -17,7 +17,7 @@ use serde::Deserialize;
 
 use super::environment::COMPILER_ENVIRONMENT;
 use super::stage::Staged;
-use super::{Recipe, Request, RootedPath, within_root};
+use super::{Recipe, Recipient, Request, RootedPath, within_root};
 use crate::workspace::PackageId;
 use crate::{CargoResult, GlobalContext};
 
@@ -252,9 +252,9 @@ impl Request {
         }
         // The compiler or a dynamic library can need these to start.
         const KEPT: [&str; 4] = ["HOME", "PATH", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"];
-        let mentioned = (self.recipe.mentioned_environment(cmd))
+        let compared = (self.recipe.compared_environment(cmd))
             .ok_or_else(|| anyhow::anyhow!("macro libraries changed"))?;
-        let inherited = &self.recipe.cache.inherited;
+        let inherited = (self.recipe.cache.environment).variables(Recipient::Compiler);
         for name in inherited.keys_str() {
             if KEPT.contains(&name)
                 || COMPILER_ENVIRONMENT.contains(&name)
@@ -264,7 +264,7 @@ impl Request {
             {
                 continue;
             }
-            if !mentioned.contains(OsStr::new(name)) {
+            if !compared.contains(OsStr::new(name)) {
                 cmd.env_remove(name);
             } else if let Some(value) = inherited.get_env_os(name)
                 && let Some(value) = copy.path(&self.recipe, Path::new(value))

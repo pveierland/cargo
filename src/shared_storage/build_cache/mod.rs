@@ -6,7 +6,7 @@ mod components;
 mod dependencies;
 mod diagnostics;
 mod effects;
-mod environment;
+pub(crate) mod environment;
 mod external;
 #[cfg(target_os = "linux")]
 mod file_identity;
@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::compiler::{BuildScriptOutputs, BuildScripts, DiagnosticWidth};
-use cargo_util::collections::HashSet;
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util::{Observation, ProcessBuilder, paths};
 use cargo_util_schemas::core::CrateType;
 use cargo_util_schemas::manifest::TomlTrimPaths;
@@ -48,8 +48,8 @@ use self::report::{Miss, PublicationStatus};
 use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
 use super::tier::Persistence;
+use crate::compiler::build_environment::{BuildEnvironment, Recipient};
 use crate::compiler::{BuildRunner, CompileMode, Unit, UnitIndex, fingerprint};
-use crate::config::Env;
 use crate::workspace::BuildCacheSharing;
 use crate::{CargoResult, GlobalContext};
 
@@ -110,7 +110,9 @@ pub(crate) struct UnitCache {
     artifacts: dependencies::Artifacts,
     mentions: environment::Mentions,
     /// The variables that a compiler inherits from Cargo.
-    inherited: Arc<Env>,
+    environment: Arc<BuildEnvironment>,
+    /// The variables that the `[env]` table adds.
+    configured: Arc<HashMap<String, OsString>>,
     verification: Option<verify::Verification>,
 }
 
@@ -151,7 +153,8 @@ impl UnitCache {
             pipeline: Mutex::default(),
             artifacts: dependencies::Artifacts::default(),
             mentions: environment::Mentions::default(),
-            inherited: gctx.env_snapshot(),
+            environment: gctx.build_environment()?.clone(),
+            configured: gctx.env_config()?.clone(),
             verification: verify::Verification::new(gctx)?,
         }))
     }
@@ -280,7 +283,7 @@ impl UnitCache {
             // Apply the same user overrides as command preparation. A build
             // script could supply its own values, so leave those graphs to
             // the final command check. Windows names are case insensitive.
-            let inherited = runner.bcx.gctx.env_snapshot();
+            let inherited = self.environment.variables(Recipient::Compiler).clone();
             let overrides = runner.bcx.gctx.env_config().ok().cloned().filter(|values| {
                 (!cfg!(windows) || values.is_empty())
                     && !runner
@@ -833,7 +836,7 @@ impl Recipe {
                 },
             );
         }
-        self.hash_macro_environment(&mut hash, cmd)?;
+        self.hash_visible_environment(&mut hash, cmd)?;
         let environment = hash.checkpoint();
         for name in &self.outputs {
             hash.field("output", name.as_os_str().as_encoded_bytes());
@@ -991,9 +994,7 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
         {
             // Only accept an explicit selection of the same GNU driver
             // we fingerprint below. Preserve its spelling in the request.
-            if driver != "cc"
-                && Path::new(driver) != paths::resolve_executable(Path::new("cc")).ok()?
-            {
+            if driver != "cc" && Path::new(driver) != find_program(cmd, "cc")? {
                 return None;
             }
             hash.str_field("host-linker", driver);
@@ -1125,12 +1126,12 @@ fn hash_linker(
         options::LinkerSelection::Bfd => Some("ld.bfd"),
     };
     let selected = selected
-        .map(|name| paths::resolve_executable(Path::new(name)))
+        .map(|name| find_program(cmd, name).ok_or(()))
         .transpose()
         .ok()?;
     for tool in [
-        paths::resolve_executable(Path::new("cc")).ok()?,
-        paths::resolve_executable(Path::new("ld")).ok()?,
+        find_program(cmd, "cc")?,
+        find_program(cmd, "ld")?,
         bin.join("gcc-ld/ld.lld"),
         bin.join("rust-lld"),
     ]
@@ -1148,6 +1149,11 @@ fn hash_linker(
         );
     }
     Some(())
+}
+
+/// Find a program that `cmd` can start.
+fn find_program(cmd: &ProcessBuilder, name: &str) -> Option<PathBuf> {
+    paths::resolve_executable_in(Path::new(name), &cmd.get_env("PATH")?).ok()
 }
 
 /// A driver can skip a PATH candidate that the current user cannot run.
@@ -1361,7 +1367,7 @@ struct Manifest {
     env: Vec<CandidateEnv>,
 }
 
-fn valid_env_name(name: &str) -> bool {
+pub(crate) fn valid_env_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 

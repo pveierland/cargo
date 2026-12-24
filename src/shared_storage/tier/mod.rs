@@ -12,7 +12,8 @@ pub(super) use persistence::{collect_obsolete_intents, pending_uploads};
 #[cfg(unix)]
 mod protocol;
 pub(crate) use config::{
-    Destination, history_project, history_settings, host_link_id, immutable_roots, publication_wait,
+    Destination, EnvironmentSelection, environment_selection, history_project, history_settings,
+    host_link_id, immutable_roots, publication_wait,
 };
 pub(crate) use persistence::Persistence;
 #[cfg(test)]

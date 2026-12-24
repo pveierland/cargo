@@ -183,7 +183,8 @@ mod tests {
             admission: Default::default(),
             artifacts: Default::default(),
             mentions: Default::default(),
-            inherited: Default::default(),
+            environment: Arc::new(BuildEnvironment::Open(Arc::default())),
+            configured: Arc::default(),
             verification: None,
         });
         (

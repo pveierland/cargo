@@ -6,6 +6,8 @@ mod diagnostics;
 mod directory;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod effects;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+mod environment;
 mod executables;
 mod external;
 #[cfg(unix)]

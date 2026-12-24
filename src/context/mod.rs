@@ -85,6 +85,7 @@ use jiff::Timestamp;
 use url::Url;
 
 use self::ConfigValue as CV;
+use crate::compiler::build_environment::{BuildEnvironment, Recipient};
 use crate::config::ConfigLoader;
 use crate::config::ConfigReader;
 use crate::config::Env;
@@ -218,6 +219,7 @@ pub struct GlobalContext {
     doc_extern_map: OnceLock<RustdocExternMap>,
     progress_config: ProgressConfig,
     env_config: OnceLock<Arc<HashMap<String, OsString>>>,
+    build_environment: OnceLock<Arc<BuildEnvironment>>,
     /// This should be false if:
     /// - this is an artifact of the rustc distribution process for "stable" or for "beta"
     /// - this is an `#[test]` that does not opt in with `enable_nightly_features`
@@ -352,6 +354,7 @@ impl GlobalContext {
             doc_extern_map: Default::default(),
             progress_config: ProgressConfig::default(),
             env_config: Default::default(),
+            build_environment: Default::default(),
             nightly_features_allowed: matches!(&*features::channel(), "nightly" | "dev"),
             ws_roots: Default::default(),
             cache_analysis: None,
@@ -1370,6 +1373,8 @@ impl GlobalContext {
         let env_config = self.env_config.try_borrow_with(|| {
             CargoResult::Ok(Arc::new({
                 let env_config = self.get::<EnvConfig>(["env"])?;
+                // A variable that the user hides from compilers does not count.
+                let inherited = self.build_environment()?.variables(Recipient::BuildScript);
                 // Reasons for disallowing these values:
                 //
                 // - CARGO_HOME: The initial call to cargo does not honor this value
@@ -1396,7 +1401,7 @@ impl GlobalContext {
                 env_config
                     .into_iter()
                     .filter_map(|(k, v)| {
-                        if v.is_force() || self.get_env_os(&k).is_none() {
+                        if v.is_force() || inherited.get_env_os(&k).is_none() {
                             Some((k, v.resolve(self.cwd()).to_os_string()))
                         } else {
                             None
@@ -1407,6 +1412,11 @@ impl GlobalContext {
         })?;
 
         Ok(env_config)
+    }
+
+    /// The variables that compilers and build scripts inherit.
+    pub(crate) fn build_environment(&self) -> CargoResult<&Arc<BuildEnvironment>> {
+        (self.build_environment).try_borrow_with(|| Ok(Arc::new(BuildEnvironment::new(self)?)))
     }
 
     /// This is used to validate the `term` table has valid syntax.

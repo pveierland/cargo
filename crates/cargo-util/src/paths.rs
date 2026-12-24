@@ -125,7 +125,16 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 pub fn resolve_executable(exec: &Path) -> Result<PathBuf> {
     if exec.components().count() == 1 {
         let paths = env::var_os("PATH").ok_or_else(|| anyhow::format_err!("no PATH"))?;
-        let candidates = env::split_paths(&paths).flat_map(|path| {
+        resolve_executable_in(exec, &paths)
+    } else {
+        Ok(exec.into())
+    }
+}
+
+/// Like [`resolve_executable`], but searches the directories in `path`.
+pub fn resolve_executable_in(exec: &Path, path: &OsStr) -> Result<PathBuf> {
+    if exec.components().count() == 1 {
+        let candidates = env::split_paths(path).flat_map(|path| {
             let candidate = path.join(&exec);
             let with_exe = if env::consts::EXE_EXTENSION.is_empty() {
                 None
