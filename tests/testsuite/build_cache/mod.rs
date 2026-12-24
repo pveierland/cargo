@@ -24,6 +24,8 @@ mod provider;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod runs;
 mod scripts;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+mod searches;
 
 use crate::prelude::*;
 use crate::utils::tools;

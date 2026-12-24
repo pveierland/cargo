@@ -191,7 +191,10 @@ impl Surroundings {
             RootedPath::Absolute(path) => {
                 (paths::bytes2path(path).ok()).filter(|path| path.is_absolute())
             }
-            RootedPath::BuildScriptOut { .. } | RootedPath::Cwd(_) => None,
+            RootedPath::BuildScriptOut { .. }
+            | RootedPath::Cwd(_)
+            | RootedPath::Program(_)
+            | RootedPath::SearchPath => None,
         }
     }
 
@@ -245,6 +248,8 @@ impl Surroundings {
             }
             let (path, aspect) = match access {
                 Access::Socket => return Err(UncoveredInput::Socket),
+                // A script has no delegates.
+                Access::Delegated(_) => continue,
                 Access::Modify(path) => {
                     let real = Location::of(&path).path;
                     if !is_device(&path) && !is_descriptor(&path) && !private.contains(&real) {

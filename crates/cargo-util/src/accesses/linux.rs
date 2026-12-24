@@ -14,12 +14,12 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
-use super::{Access, Observation, Scope, Unavailable};
+use super::{Access, Delegates, Observation, Scope, Unavailable};
 
 /// `AUDIT_ARCH_X86_64` from `linux/audit.h`.
 const NATIVE_ARCH: u32 = 0xc000_003e;
@@ -69,6 +69,23 @@ const INPUTS: [c_long; 20] = [
     libc::SYS_stat,
     libc::SYS_statx,
     libc::SYS_uselib,
+];
+
+/// The part of [`INPUTS`] that can reveal whether a directory has a program. A
+/// ring can make the same requests without another call.
+const SEARCHES: [c_long; 12] = [
+    libc::SYS_access,
+    libc::SYS_execve,
+    libc::SYS_execveat,
+    libc::SYS_faccessat,
+    libc::SYS_faccessat2,
+    libc::SYS_getdents,
+    libc::SYS_getdents64,
+    libc::SYS_io_uring_setup,
+    libc::SYS_lstat,
+    libc::SYS_newfstatat,
+    libc::SYS_stat,
+    libc::SYS_statx,
 ];
 
 /// `SYS_fchmodat2` from `asm/unistd_64.h`, which `libc` does not define.
@@ -122,10 +139,10 @@ const CHANGES: [c_long; 41] = [
 pub(super) fn attach(
     command: &mut Command,
     scope: Scope,
-    delegates: &[PathBuf],
+    delegates: &Delegates,
 ) -> Option<Receiver<Observation>> {
     let (sender, observation) = channel();
-    let delegates = delegates.to_vec();
+    let delegates = delegates.clone();
     let Ok((ours, theirs)) = UnixStream::pair() else {
         return Some(observation);
     };
@@ -173,11 +190,12 @@ fn filter(scope: Scope) -> Vec<libc::sock_filter> {
         jump(libc::BPF_JGE, X32_BIT, 0, 1),
         suspend,
     ];
-    let changes: &[c_long] = match scope {
-        Scope::Inputs => &[],
-        Scope::Changes => &CHANGES,
+    let (reads, changes): (&[c_long], &[c_long]) = match scope {
+        Scope::Inputs => (&INPUTS, &[]),
+        Scope::Changes => (&INPUTS, &CHANGES),
+        Scope::Searches => (&SEARCHES, &[]),
     };
-    for number in INPUTS.iter().chain(changes) {
+    for number in reads.iter().chain(changes) {
         filter.extend([jump(libc::BPF_JEQ, *number as u32, 0, 1), suspend]);
     }
     filter.push(statement(
@@ -310,7 +328,7 @@ enum PathArgument {
 
 struct Supervisor {
     listener: OwnedFd,
-    delegates: Vec<PathBuf>,
+    delegates: Delegates,
     /// Processes that run a delegate.
     delegated: BTreeSet<libc::pid_t>,
     /// The first undecodable request ends recording. The supervisor still
@@ -319,7 +337,7 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn new(listener: OwnedFd, delegates: Vec<PathBuf>) -> Self {
+    fn new(listener: OwnedFd, delegates: Delegates) -> Self {
         Self {
             listener,
             delegates,
@@ -375,7 +393,7 @@ impl Supervisor {
         }
         let task = request.pid as libc::pid_t;
         let decoded = if self.is_delegated(task) {
-            Some(Vec::new())
+            self.decode_search(task, &request.data)
         } else {
             self.decode(task, &request.data)
         };
@@ -384,6 +402,26 @@ impl Supervisor {
             (_, Err(_)) => {}
             (None, accesses) => *accesses = Err(Unavailable::Undecodable),
         }
+    }
+
+    /// Return the part of a delegate's request that searches a directory.
+    fn decode_search(
+        &mut self,
+        task: libc::pid_t,
+        call: &libc::seccomp_data,
+    ) -> Option<Vec<Access>> {
+        if self.delegates.search.is_empty() || !SEARCHES.contains(&c_long::from(call.nr)) {
+            return Some(Vec::new());
+        }
+        let mut accesses = self.decode(task, call)?;
+        let is_searched = |path: &Path| self.delegates.search.iter().any(|dir| dir == path);
+        accesses.retain(|access| match access {
+            Access::Execute(path) | Access::Inspect(path) => path.parent().is_some_and(is_searched),
+            Access::List(path) => is_searched(path),
+            _ => false,
+        });
+        let delegated = |access| Access::Delegated(Box::new(access));
+        Some(accesses.into_iter().map(delegated).collect())
     }
 
     /// Return `None` for a request that cannot be decoded.
@@ -484,13 +522,14 @@ impl Supervisor {
     }
 
     fn execute(&mut self, task: libc::pid_t, program: PathBuf) -> Option<Vec<Access>> {
-        if self.delegates.contains(&program) {
+        if self.delegates.programs.contains(&program) {
             self.delegated.insert(Status::read(task)?.process);
             return Some(Vec::new());
         }
         // A search for the delegate can fail in other directories first.
         let searching = !program.exists()
-            && (self.delegates.iter()).any(|delegate| delegate.file_name() == program.file_name());
+            && (self.delegates.programs.iter())
+                .any(|delegate| delegate.file_name() == program.file_name());
         Some(if searching {
             Vec::new()
         } else {
@@ -644,8 +683,6 @@ fn read_memory(task: libc::pid_t, address: u64, buffer: &mut [u8]) -> Option<usi
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
     use crate::accesses::AccessRecorder;
     use crate::{ProcessBuilder, paths};
@@ -756,6 +793,66 @@ mod tests {
                 .iter()
                 .all(|a| !matches!(a, Access::Execute(p) if p.ends_with("cat")))
         );
+    }
+
+    #[test]
+    fn searches_of_delegates() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, other] = ["first", "second", "other"].map(|name| {
+            let dir = dir.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            dir
+        });
+        fs::write(other.join("input"), "").unwrap();
+        // The recorder must not mistake the outer shell for the delegate.
+        let shell = dir.path().join("delegate");
+        std::os::unix::fs::symlink(program("sh"), &shell).unwrap();
+        let script = format!(
+            "{} -c 'PATH={}:{}; missing; test -e {input}; read x <{input}' 2>/dev/null; true",
+            shell.display(),
+            first.display(),
+            second.display(),
+            input = other.join("input").display(),
+        );
+        let recorder =
+            (AccessRecorder::new().delegate(shell)).search([first.clone(), second.clone()]);
+        let accesses = accesses(&script, &recorder);
+        let mentions = |path: &Path| {
+            accesses.iter().any(|access| match access {
+                Access::Delegated(access) => match &**access {
+                    Access::Execute(p) | Access::Inspect(p) => p == path,
+                    _ => false,
+                },
+                _ => false,
+            })
+        };
+        assert!(mentions(&first.join("missing")), "{accesses:?}");
+        assert!(mentions(&second.join("missing")), "{accesses:?}");
+        assert!(!format!("{accesses:?}").contains("input"), "{accesses:?}");
+    }
+
+    #[test]
+    fn scope_of_searches() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input");
+        fs::write(&file, "").unwrap();
+        let script = format!(
+            "test -e {path}; cat <{path}; {} {}",
+            program("ls").display(),
+            dir.path().display(),
+            path = file.display(),
+        );
+        let recorder = AccessRecorder::new().scope(Scope::Searches);
+        let accesses = accesses(&script, &recorder);
+        assert!(
+            accesses.contains(&Access::Inspect(file.clone())),
+            "{accesses:?}"
+        );
+        assert!(
+            accesses.contains(&Access::List(dir.path().to_owned())),
+            "{accesses:?}"
+        );
+        assert!(!accesses.contains(&Access::Open(file)), "{accesses:?}");
     }
 
     #[test]

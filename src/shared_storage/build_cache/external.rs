@@ -12,9 +12,11 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use cargo_util::paths;
+use cargo_util::{ProcessBuilder, paths};
 
-use super::{CandidateFile, ContentHash, InputDigest, KeyHasher, Recipe, RootedPath, within_root};
+use super::{
+    CandidateFile, ContentHash, InputDigest, KeyHasher, Recipe, RootedPath, searches, within_root,
+};
 
 const RUSTC_LOCATED_INPUTS_DOMAIN: &str = "rustc-located-inputs-v1";
 
@@ -54,7 +56,10 @@ impl Recipe {
             within_root(&relative).then(|| root.join(relative))
         };
         match path {
-            RootedPath::Build(_) | RootedPath::Pkg(_) => None,
+            RootedPath::Build(_)
+            | RootedPath::Pkg(_)
+            | RootedPath::Program(_)
+            | RootedPath::SearchPath => None,
             RootedPath::Ws(relative) => confined(&self.cwd, relative),
             RootedPath::BuildScriptOut { index, rel } => {
                 confined(self.dependencies.script_outputs().nth(*index)?, rel)
@@ -72,8 +77,9 @@ impl Recipe {
     }
 
     /// Check a recorded file against this worktree.
-    pub(super) fn matches_recorded_file(&self, file: &CandidateFile) -> bool {
+    pub(super) fn matches_recorded_file(&self, file: &CandidateFile, cmd: &ProcessBuilder) -> bool {
         match (&file.path, &file.digest) {
+            (RootedPath::Program(_) | RootedPath::SearchPath, _) => searches::is_current(file, cmd),
             (RootedPath::Build(_) | RootedPath::Pkg(_), _) => true,
             (path, InputDigest::Blake3(expected)) => (self.recorded_path(path))
                 .and_then(|path| self.cache.artifacts.digest(&path, self.storage()))

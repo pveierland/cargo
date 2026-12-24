@@ -220,6 +220,10 @@ pub(crate) enum RootedPath {
     Cwd(Vec<u8>),
     /// The same location for every build.
     Absolute(Vec<u8>),
+    /// The program that a search through `PATH` finds for this name.
+    Program(Vec<u8>),
+    /// The text of `PATH` itself.
+    SearchPath,
 }
 
 /// Observed state of an input path recorded in a [`Candidate`](super::store::Candidate).

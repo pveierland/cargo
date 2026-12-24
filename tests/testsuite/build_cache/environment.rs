@@ -738,12 +738,12 @@ fn invalid_settings() {
 }
 
 /// Create a program that exits with `code`.
-fn program(directory: &Path, name: &str, code: u32) -> PathBuf {
+pub(super) fn program(directory: &Path, name: &str, code: u32) -> PathBuf {
     script(directory, name, &format!("exit {code}"));
     directory.to_owned()
 }
 
-fn script(directory: &Path, name: &str, body: &str) {
+pub(super) fn script(directory: &Path, name: &str, body: &str) {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::create_dir_all(directory).unwrap();

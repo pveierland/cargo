@@ -117,6 +117,10 @@ impl Request {
     ) -> CargoResult<String> {
         let mut inputs = Vec::new();
         for file in &manifest.inputs {
+            if matches!(file.path, RootedPath::Program(_) | RootedPath::SearchPath) {
+                // Only the linker used it, which the compiler does not report.
+                continue;
+            }
             let digest = match &file.digest {
                 InputDigest::Blake3(digest) => digest,
                 // Only a macro used it, which the compiler does not report.
@@ -164,7 +168,10 @@ impl Request {
                     }
                 }
                 // The compiler does not report these files.
-                RootedPath::Ws(_) | RootedPath::BuildScriptOut { .. } => continue,
+                RootedPath::Ws(_)
+                | RootedPath::BuildScriptOut { .. }
+                | RootedPath::Program(_)
+                | RootedPath::SearchPath => continue,
             };
             inputs.push(
                 input

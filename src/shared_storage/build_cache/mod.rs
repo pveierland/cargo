@@ -23,6 +23,7 @@ mod relocation;
 pub(crate) mod report;
 pub(crate) mod runs;
 pub(crate) mod script;
+mod searches;
 mod sharing;
 mod stage;
 mod toolchain;
@@ -45,6 +46,7 @@ use serde::{Deserialize, Serialize};
 
 use self::diagnostics::Diagnostics;
 use self::report::{Miss, PublicationStatus};
+use self::searches::Searches;
 use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
 use super::tier::Persistence;
@@ -821,7 +823,7 @@ impl Recipe {
         hash_arguments(&mut hash, cmd, &self)?;
         let arguments = hash.checkpoint();
         if self.product.is_linked() {
-            hash_linker(&mut hash, cmd, &self.sysroot, self.linker)?;
+            hash_linker(&mut hash, cmd, &self.sysroot, self.linker, self.searches())?;
         }
         let linker = hash.checkpoint();
         // Other environment reads are reported in dep-info by env!/option_env!.
@@ -1090,6 +1092,7 @@ fn hash_linker(
     cmd: &ProcessBuilder,
     sysroot: &Path,
     selection: options::LinkerSelection,
+    searches: Searches,
 ) -> Option<()> {
     // The compiler can run in a different working directory. Only resolve
     // the inherited search path when every entry is absolute.
@@ -1112,7 +1115,9 @@ fn hash_linker(
             return None;
         }
     }
-    hash.field("link-path", path.as_encoded_bytes());
+    if searches == Searches::Unobserved {
+        hash.field("link-path", path.as_encoded_bytes());
+    }
     // On GNU hosts rustc can prepend its own driver shim to the
     // linker's search path. Fingerprint both the shim and rust-lld.
     let bin = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
@@ -1461,7 +1466,7 @@ impl Request {
                 }
                 continue;
             }
-            if !(candidate.files.iter()).all(|file| self.recipe.matches_recorded_file(file)) {
+            if !(candidate.files.iter()).all(|file| self.recipe.matches_recorded_file(file, cmd)) {
                 if !matches!(reason, Miss::ManifestUnavailable) {
                     reason = Miss::SourceMismatch;
                 }
@@ -1544,6 +1549,7 @@ impl Request {
         if inputs.is_empty() {
             return Ok(Capture::Rejected(PublicationStatus::MissingInputs));
         }
+        inputs.extend(recipe.record_searches(&observation, cmd)?);
         let projection = projection.map(dependencies::Projection::directory);
         let reviewed = match self.review(observation, projection, &external) {
             Ok(inputs) => inputs,

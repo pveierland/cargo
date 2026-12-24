@@ -9,9 +9,10 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use cargo_util::collections::HashSet;
-use cargo_util::{Access, AccessRecorder, Observation, ProcessBuilder, paths};
+use cargo_util::{Access, AccessRecorder, Observation, ProcessBuilder, Scope, paths};
 use serde::{Deserialize, Serialize};
 
+use super::searches::{self, Searches};
 use super::{Recipe, Request, RootedPath};
 use crate::workspace::PackageId;
 
@@ -119,18 +120,22 @@ impl fmt::Display for Withheld {
 }
 
 impl Request {
-    /// Observe the compiler if it can load macros.
+    /// Observe the compiler if it can load macros or starts a linker.
     pub(crate) fn observer(&self, cmd: &ProcessBuilder) -> Option<AccessRecorder> {
-        if self.recipe.dependencies.macros().is_empty() {
-            return None;
-        }
+        let is_observed = self.recipe.searches() == Searches::Observed;
         let recorder = AccessRecorder::new();
+        if self.recipe.dependencies.macros().is_empty() {
+            return is_observed.then(|| recorder.scope(Scope::Searches));
+        }
         // The request covers the linker, and the host link identity covers
         // everything it reads.
         let linker = (self.recipe.product.is_linked())
             .then(|| super::find_program(cmd, "cc"))
             .flatten();
         Some(match linker {
+            Some(linker) if is_observed => {
+                (recorder.delegate(linker)).search(searches::directories(cmd))
+            }
             Some(linker) => recorder.delegate(linker),
             None => recorder,
         })
@@ -373,6 +378,7 @@ impl<'a> Known<'a> {
                 .then_some(UncoveredInput::File(path)),
             Access::Execute(path) => Some(UncoveredInput::Program(path)),
             Access::Socket => Some(UncoveredInput::Socket),
+            Access::Delegated(_) => None,
         }
     }
 
@@ -447,9 +453,11 @@ impl<'a> Known<'a> {
                 path
             }
             Access::Inspect(path) | Access::List(path) => path,
-            Access::Modify(_) | Access::Replace(_) | Access::Execute(_) | Access::Socket => {
-                return None;
-            }
+            Access::Modify(_)
+            | Access::Replace(_)
+            | Access::Execute(_)
+            | Access::Socket
+            | Access::Delegated(_) => return None,
         };
         let location = self.request.recipe.cache.immutable.locate(path)?;
         Some(Immutable {

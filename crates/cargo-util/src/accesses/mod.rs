@@ -43,6 +43,9 @@ pub enum Access {
     Execute(PathBuf),
     /// Create a network or local socket.
     Socket,
+    /// A delegate looked for a name in one of the directories given to
+    /// [`AccessRecorder::search`], or listed that directory.
+    Delegated(Box<Access>),
 }
 
 /// The kinds of requests to record.
@@ -54,6 +57,9 @@ pub enum Scope {
     /// Also requests that change the file system without opening a file.
     /// Moving to another root or mount ends the observation.
     Changes,
+    /// Only requests that can be part of a search for a program. Opening a
+    /// file is not recorded.
+    Searches,
 }
 
 /// Why the accesses of a command are not known.
@@ -86,8 +92,16 @@ pub enum Observation {
 #[derive(Clone, Debug, Default)]
 pub struct AccessRecorder {
     scope: Scope,
-    delegates: Vec<PathBuf>,
+    delegates: Delegates,
     observation: Arc<Mutex<Option<Receiver<Observation>>>>,
+}
+
+/// Programs whose accesses are not recorded.
+#[derive(Clone, Debug, Default)]
+struct Delegates {
+    programs: Vec<PathBuf>,
+    /// Searches in these directories are recorded regardless.
+    search: Vec<PathBuf>,
 }
 
 impl AccessRecorder {
@@ -104,7 +118,13 @@ impl AccessRecorder {
     /// Omit `program` and everything it does or starts. Use this for a tool
     /// whose inputs the caller accounts for in another way.
     pub fn delegate(mut self, program: PathBuf) -> Self {
-        self.delegates.push(program);
+        self.delegates.programs.push(program);
+        self
+    }
+
+    /// Record how delegates search the given directories.
+    pub fn search(mut self, directories: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.delegates.search.extend(directories);
         self
     }
 

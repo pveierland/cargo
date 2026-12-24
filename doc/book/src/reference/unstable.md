@@ -2478,8 +2478,15 @@ and bundled tools. Repeated identical selections are supported. Conflicting
 selections, relative `PATH` entries and custom library search paths prevent
 reuse. Include any wrappers and tools located through the driver's internal
 search paths in the native link identity.
-Cargo checks the compiler driver, linker binaries, and search paths, but
-does not track every native library or linker configuration file.
+Cargo checks the compiler driver and linker binaries, but does not track every
+native library or linker configuration file.
+
+`PATH` can differ between two shells that share linked outputs. Cargo observes
+which programs the compiler and the linker look for, and reuses the result
+wherever a search for each of these names leads to the same location or still
+finds nothing. If a program lists a directory of `PATH`, or if Cargo cannot
+observe the link, the whole `PATH` has to be the same. Cargo cannot notice a
+linker wrapper that uses the text of `PATH` in another way.
 
 A procedural macro runs inside the compiler and can use inputs that dep-info
 does not list. On `x86_64-unknown-linux-gnu` Cargo observes each compilation
