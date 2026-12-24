@@ -2498,7 +2498,9 @@ consumers normally on other hosts.
 
 The request contains the bytes of each macro library. It also contains the
 value of every environment variable with a name that occurs in one of these
-libraries. Variables that describe the terminal or the shell, `PATH`, `TMPDIR`
+libraries. Every library contains the name `PATH`, so Cargo compares this
+variable only if a library contains the general function to read variables or
+has no symbols. Variables that describe the terminal or the shell, `TMPDIR`
 and the settings of the standard library such as `RUST_BACKTRACE` are not
 compared. Pass `-v` to learn why a package is not shared. With history
 enabled, `cargo report cache` lists these packages, their macros and the
@@ -2783,9 +2785,9 @@ empty target directory with `build-cache.verify` set to `"macros"`:
 $ cargo +nightly build -Zbuild-cache --config 'build-cache.verify="macros"' --target-dir verify
 ```
 
-Cargo compiles a copy of each restored package in a temporary directory,
-without the environment variables that the request does not contain. It
-compares the metadata, which covers all code of a library, or the finished
+Cargo compiles two copies of each restored package in a temporary directory,
+one with the environment of the build and one without the environment variables
+that the request does not contain. It compares the metadata, which covers all code of a library, or the finished
 executable. If the results differ, Cargo names the macros and compiles the
 package normally. It does not share the new result. The last line counts the
 results that were equal, different or not comparable. An incremental build
@@ -2836,11 +2838,13 @@ A result is reused only where all of the following are the same:
   names in each directory that they listed, and the absence of each file that
   they looked for. Files in the package or the workspace can be at another
   location.
+- `PATH`, and which of the files that they found there can be executed. The
+  directories of `PATH` in the worktree can be at another location.
 - The variables that the script declares with `cargo::rerun-if-env-changed`, and
   each inherited variable with a name that occurs in the executable of the
   script or of a program that it started.
 
-Variables that describe the terminal or the shell, `PATH` and the settings of the
+Variables that describe the terminal or the shell and the settings of the
 standard library such as `RUST_BACKTRACE` are only compared if the script
 declares them. Cargo cannot detect that a script reads a variable with a name it
 computes, lists the whole environment, or depends on the clock or a random

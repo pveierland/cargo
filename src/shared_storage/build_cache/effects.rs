@@ -28,7 +28,7 @@ use super::{
     file_digest, sharing,
 };
 use crate::CargoResult;
-use crate::shared_storage::keys::EntryKind;
+use crate::shared_storage::keys::{EntryKind, Execution};
 use crate::workspace::BuildCacheSharing;
 
 const DIRECTORY_LISTING_DOMAIN: &str = "directory-listing-v1";
@@ -57,6 +57,8 @@ enum Source {
 pub(crate) struct Watch<'a> {
     surroundings: &'a Surroundings,
     recorder: AccessRecorder,
+    /// The directories in which the script finds programs.
+    search: BTreeSet<PathBuf>,
     out: PathBuf,
     /// The directory for temporary files, so that they are not mistaken for
     /// changes that matter to other programs.
@@ -100,6 +102,7 @@ impl Private {
 enum Aspect {
     Existence,
     Contents,
+    Execution,
     Names,
 }
 
@@ -133,9 +136,13 @@ impl Surroundings {
         for name in TEMPORARY_DIRECTORY {
             cmd.env(name, temporary.path());
         }
+        let search = (cmd.get_env("PATH").iter())
+            .flat_map(std::env::split_paths)
+            .collect();
         Ok(Watch {
             surroundings: self,
             recorder,
+            search,
             out: out.to_owned(),
             temporary,
         })
@@ -193,6 +200,7 @@ impl Surroundings {
         let state = match &input.digest {
             InputDigest::Absent | InputDigest::Kind(_) => self.state(&path, Aspect::Existence),
             InputDigest::Blake3(_) => self.state(&path, Aspect::Contents),
+            InputDigest::Execution(_) => self.state(&path, Aspect::Execution),
             InputDigest::Listing(_) => self.state(&path, Aspect::Names),
             InputDigest::Link(_) => link(&path),
             InputDigest::Immutable(_) => (self.cache.immutable.resolve(&path))
@@ -221,6 +229,7 @@ impl Surroundings {
     fn inputs(
         &self,
         accesses: Vec<Access>,
+        search: &BTreeSet<PathBuf>,
         private: &Private,
         started: FileTime,
     ) -> Result<(Vec<CandidateFile>, BTreeSet<PathBuf>), UncoveredInput> {
@@ -250,11 +259,23 @@ impl Surroundings {
                     }
                     continue;
                 }
-                Access::Inspect(path) => (path, Aspect::Existence),
+                Access::Inspect(path) => {
+                    // A shell looks for a program without trying to run it.
+                    if path.parent().is_some_and(|parent| search.contains(parent)) {
+                        used.insert((path.clone(), Aspect::Execution));
+                    }
+                    (path, Aspect::Existence)
+                }
                 Access::List(path) => (path, Aspect::Names),
-                Access::Open(path) => (path, Aspect::Contents),
+                Access::Open(path) => {
+                    if reveals_environment(&path) {
+                        return Err(UncoveredInput::File(path));
+                    }
+                    (path, Aspect::Contents)
+                }
                 Access::Execute(path) => {
                     programs.insert(path.clone());
+                    used.insert((path.clone(), Aspect::Execution));
                     (path, Aspect::Contents)
                 }
             };
@@ -385,10 +406,14 @@ impl Surroundings {
         Some(if metadata.is_dir() {
             match aspect {
                 Aspect::Names => InputDigest::Listing(listing(path)?),
-                Aspect::Existence | Aspect::Contents => InputDigest::Kind(EntryKind::Directory),
+                Aspect::Existence | Aspect::Contents | Aspect::Execution => {
+                    InputDigest::Kind(EntryKind::Directory)
+                }
             }
         } else if !metadata.is_file() {
             return None;
+        } else if aspect == Aspect::Execution {
+            InputDigest::Execution(execution(path)?)
         } else if aspect == Aspect::Existence {
             InputDigest::Kind(EntryKind::File)
         } else if is_kernel_state(path) {
@@ -405,6 +430,7 @@ impl Surroundings {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Slot {
     Contents,
+    Execution,
     Existence,
     Link,
     Names,
@@ -415,6 +441,7 @@ impl Slot {
         match digest {
             InputDigest::Blake3(_) | InputDigest::Immutable(_) => Self::Contents,
             InputDigest::Absent | InputDigest::Kind(_) => Self::Existence,
+            InputDigest::Execution(_) => Self::Execution,
             InputDigest::Link(_) => Self::Link,
             InputDigest::Listing(_) | InputDigest::DirTree(_) => Self::Names,
         }
@@ -442,7 +469,7 @@ impl Watch<'_> {
         let own = [self.out.as_path(), self.temporary.path()];
         let real = own.map(|directory| Location::of(directory).path);
         let private = Private(own.map(Path::to_owned).into_iter().chain(real).collect());
-        let inputs = self.surroundings.inputs(accesses, &private, started);
+        let inputs = (self.surroundings).inputs(accesses, &self.search, &private, started);
         // Another file of the build can contain the path of `OUT_DIR`.
         if let Err(UncoveredInput::Change(path)) = &inputs
             && self.surroundings.is_in_build(path)
@@ -581,6 +608,25 @@ fn is_process_state(path: &Path) -> bool {
     ];
     let literal = !path.components().any(|part| part == Component::ParentDir);
     literal && STATE.iter().any(|root| path.starts_with(root))
+}
+
+/// Whether a file lists all environment variables of a process.
+fn reveals_environment(path: &Path) -> bool {
+    path.starts_with("/proc") && path.file_name().is_some_and(|name| name == "environ")
+}
+
+fn execution(path: &Path) -> Option<Execution> {
+    #[cfg(target_os = "linux")]
+    return Some(if super::can_execute(path) {
+        Execution::Permitted
+    } else {
+        Execution::Denied
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 fn is_kernel_state(path: &Path) -> bool {

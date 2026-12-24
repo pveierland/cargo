@@ -123,6 +123,7 @@ impl Request {
                 InputDigest::Immutable(_) => continue,
                 InputDigest::Absent
                 | InputDigest::DirTree(_)
+                | InputDigest::Execution(_)
                 | InputDigest::Kind(_)
                 | InputDigest::Link(_)
                 | InputDigest::Listing(_) => anyhow::bail!("invalid source digest"),

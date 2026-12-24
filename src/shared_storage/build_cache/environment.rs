@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use aho_corasick::AhoCorasick;
 use cargo_util::{ProcessBuilder, paths};
 
+use super::relocation::{Relocation, Role};
 use super::{ContentHash, KeyHasher, Recipe};
 
 /// Variables that the compiler reads without listing them in dep-info.
@@ -49,14 +50,12 @@ const SESSION: [&str; 12] = [
 ];
 
 /// Variables that the standard library reads, so every program contains their
-/// names. `PATH` selects programs, which observation covers. The others only
-/// affect panics and the size of a stack.
-const STANDARD_LIBRARY: [&str; 4] = [
-    "PATH",
-    "RUST_BACKTRACE",
-    "RUST_LIB_BACKTRACE",
-    "RUST_MIN_STACK",
-];
+/// names. They only affect panics and the size of a stack.
+const STANDARD_LIBRARY: [&str; 3] = ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE", "RUST_MIN_STACK"];
+
+/// The standard library also contains this name. The variable selects the
+/// programs that a build script starts, and a program can use its text.
+pub(super) const SEARCH_PATH: &str = "PATH";
 
 /// Variables that name the directory for temporary files. A shell can have a
 /// directory of its own. Observation covers the files in it.
@@ -80,6 +79,39 @@ pub(super) struct Mentions {
 struct Library {
     mentioned: BTreeSet<OsString>,
     absent: BTreeSet<OsString>,
+    reader: Option<Reader>,
+}
+
+/// How a library reads environment variables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reader {
+    /// Only the panic handler of the standard library reads any.
+    Panics,
+    /// The library can read any variable.
+    General,
+}
+
+impl Reader {
+    /// Linkers drop the general functions of the standard library if nothing
+    /// calls them. Their symbols remain, unless the library is stripped. Code
+    /// that calls the C library itself goes unnoticed.
+    fn of(library: &[u8]) -> Self {
+        let has = |name: &[u8]| memchr::memmem::find(library, name).is_some();
+        let has_symbols = has(b"3std3sys3env4unix6getenv");
+        let is_called = [
+            // The end of the name with each of the two manglings.
+            &b"3std3sys3env4unix6getenv\0"[..],
+            b"3std3sys3env4unix6getenv17h",
+            b"3std3env7vars_os",
+        ]
+        .into_iter()
+        .any(has);
+        if has_symbols && !is_called {
+            Self::Panics
+        } else {
+            Self::General
+        }
+    }
 }
 
 impl Mentions {
@@ -90,13 +122,7 @@ impl Mentions {
         digest: ContentHash,
         names: &BTreeSet<OsString>,
     ) -> Option<BTreeSet<OsString>> {
-        let library = self
-            .libraries
-            .lock()
-            .unwrap()
-            .entry(digest)
-            .or_default()
-            .clone();
+        let library = self.library(digest);
         // Another consumer of the same library waits instead of repeating
         // the search.
         let mut library = library.lock().unwrap();
@@ -126,6 +152,20 @@ impl Mentions {
         }
         Some(names & &library.mentioned)
     }
+
+    fn reader(&self, path: &Path, digest: ContentHash) -> Option<Reader> {
+        let library = self.library(digest);
+        let mut library = library.lock().unwrap();
+        if library.reader.is_none() {
+            library.reader = Some(Reader::of(&paths::read_bytes(path).ok()?));
+        }
+        library.reader
+    }
+
+    fn library(&self, digest: ContentHash) -> Arc<Mutex<Library>> {
+        let mut libraries = self.libraries.lock().unwrap();
+        libraries.entry(digest).or_default().clone()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +187,16 @@ impl Recipe {
                 continue;
             };
             hash.field("macro-env", name.as_encoded_bytes());
+            if name == SEARCH_PATH {
+                let locations = [
+                    (Role::Package, self.package.clone()),
+                    (Role::Build, self.build.clone()),
+                    (Role::Workspace, self.cwd.clone()),
+                ];
+                let value = Relocation::new(locations).generalize(value.as_encoded_bytes())?;
+                hash.field("search-path", &value);
+                continue;
+            }
             let (root, value) = self.relocate(&value);
             hash.field(root, value.as_encoded_bytes());
         }
@@ -165,7 +215,7 @@ impl Recipe {
         };
         let names: BTreeSet<_> = (self.cache.inherited.keys_str())
             .chain(cmd.get_envs().keys().map(String::as_str))
-            .filter(|name| !is_irrelevant(name))
+            .filter(|name| !is_irrelevant(name) && *name != SEARCH_PATH)
             .map(OsString::from)
             // Cargo sets the library search path. Observation covers what the
             // compiler loads through it.
@@ -173,7 +223,11 @@ impl Recipe {
             .collect();
         let mut mentioned = BTreeSet::new();
         for path in macros.libraries() {
-            mentioned.append(&mut self.cache.mentions.find(path, digest(path)?, &names)?);
+            let digest = digest(path)?;
+            mentioned.append(&mut self.cache.mentions.find(path, digest, &names)?);
+            if self.cache.mentions.reader(path, digest)? == Reader::General {
+                mentioned.insert(SEARCH_PATH.into());
+            }
         }
         Some(mentioned)
     }
@@ -198,6 +252,29 @@ impl Recipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readers() {
+        let of = |symbols: &str| Reader::of(symbols.as_bytes());
+        let panics = "_RNCNvNtNtNtCs1_3std3sys3env4unix6getenv0B9_\0";
+        let general = "_RNvNtNtNtCs1_3std3sys3env4unix6getenv\0";
+        assert_eq!(of(panics), Reader::Panics);
+        assert_eq!(of(&format!("{general}{panics}")), Reader::General);
+        assert_eq!(
+            of(&format!("{panics}_RNvNtCs1_3std3env7vars_os\0")),
+            Reader::General
+        );
+        assert_eq!(
+            of("_ZN3std3sys3env4unix6getenv28_$u7b$$u7b$closure$u7d$$u7d$17h01E\0"),
+            Reader::Panics
+        );
+        assert_eq!(
+            of("_ZN3std3sys3env4unix6getenv17h0123456789abcdefE\0"),
+            Reader::General
+        );
+        // Nothing is known about a library without symbols.
+        assert_eq!(of(""), Reader::General);
+    }
 
     #[test]
     fn mentioned_names() {

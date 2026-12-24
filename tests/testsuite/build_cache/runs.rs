@@ -171,7 +171,7 @@ fn files_with_the_output_directory() {
 fn script_that_needs_the_build_directory() {
     let script = r#"
         std::fs::write(out.join("path"), out.to_str().unwrap()).unwrap();
-        assert!(out.components().any(|part| part.as_os_str() == "target"));
+        assert!(out.components().any(|part| part.as_os_str() == "debug"));
     "#;
     let count = |p: &Project| {
         cargo(p, "check").with_stderr_contains(RUN).run();
@@ -468,4 +468,131 @@ fn garbage_collection() {
     first.build_dir().rm_rf();
     collect();
     assert!(folders().is_empty());
+}
+
+/// Create a directory with a program that exits with `code`.
+fn tool(directory: &str, code: u32, mode: u32) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = paths::root().join(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let program = directory.join("fixture-tool");
+    std::fs::write(&program, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(mode)).unwrap();
+    directory
+}
+
+/// Return `PATH` with other directories in front.
+fn path_with(directories: &[&std::path::Path]) -> std::ffi::OsString {
+    let inherited = std::env::var_os("PATH").unwrap();
+    let directories = directories.iter().map(|path| path.to_path_buf());
+    std::env::join_paths(directories.chain(std::env::split_paths(&inherited))).unwrap()
+}
+
+/// Write the exit code of a program that the script finds through `PATH`.
+const START_TOOL: &str = r#"
+    let status = std::process::Command::new("fixture-tool").status();
+    let code = status.map_or(0, |status| status.code().unwrap());
+    std::fs::write(out.join("value.rs"), format!("pub const VALUE: i32 = {code};")).unwrap();
+"#;
+const TOOL_VALUE: &str = r#"include!(concat!(env!("OUT_DIR"), "/value.rs"));"#;
+
+/// Build a worktree and return the value that its script generated.
+fn value_with_path(root: &str, script: &str, path: &std::ffi::OsStr) -> String {
+    let p = worktree(root, script, TOOL_VALUE);
+    p.change_file(
+        "src/main.rs",
+        r#"fn main() { println!("{}", member::VALUE); }"#,
+    );
+    cargo(&p, "build").env("PATH", path).run();
+    let output = p.process(p.bin("member")).run();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[cargo_test]
+fn program_found_earlier_on_path() {
+    let old = tool("old", 11, 0o755);
+    let new = tool("new", 22, 0o755);
+    let build =
+        |root, path: &[&std::path::Path]| value_with_path(root, START_TOOL, &path_with(path));
+    assert_eq!(build("first", &[&old]), "11");
+    assert_eq!(build("second", &[&new, &old]), "22");
+    assert_eq!(build("third", &[&old, &new]), "11");
+}
+
+#[cargo_test]
+fn program_that_was_missing_from_path() {
+    let new = tool("new", 22, 0o755);
+    let build =
+        |root, path: &[&std::path::Path]| value_with_path(root, START_TOOL, &path_with(path));
+    assert_eq!(build("first", &[]), "0");
+    assert_eq!(build("second", &[&new]), "22");
+}
+
+/// The contents of the files and `PATH` stay the same.
+#[cargo_test]
+fn program_that_becomes_executable() {
+    let front = tool("front", 22, 0o644);
+    let back = tool("back", 11, 0o755);
+    let path = path_with(&[&front, &back]);
+    assert_eq!(value_with_path("first", START_TOOL, &path), "11");
+    tool("front", 22, 0o755);
+    assert_eq!(value_with_path("second", START_TOOL, &path), "22");
+    tool("front", 22, 0o644);
+    assert_eq!(value_with_path("third", START_TOOL, &path), "11");
+}
+
+/// A script can use the text of `PATH` without starting a program.
+#[cargo_test]
+fn text_of_path() {
+    let script = r#"
+        let path = std::env::var("PATH").unwrap();
+        let code = path.contains("/some-marker") as u32;
+        std::fs::write(out.join("value.rs"), format!("pub const VALUE: u32 = {code};")).unwrap();
+    "#;
+    let marker = paths::root().join("some-marker");
+    assert_eq!(value_with_path("first", script, &path_with(&[])), "0");
+    assert_eq!(
+        value_with_path("second", script, &path_with(&[&marker])),
+        "1"
+    );
+    assert_eq!(value_with_path("third", script, &path_with(&[])), "0");
+}
+
+/// This file reveals variables without naming them.
+#[cargo_test]
+fn environment_from_the_kernel() {
+    let script = r#"
+        let environment = std::fs::read("/proc/self/environ").unwrap();
+        let name = ["SOME", "OPTION="].join("_");
+        let code = environment.windows(name.len()).any(|part| part == name.as_bytes()) as u32;
+        std::fs::write(out.join("value"), code.to_string()).unwrap();
+    "#;
+    cargo(&worktree("first", script, ""), "check")
+        .with_stderr_contains(RUN)
+        .run();
+    cargo(&worktree("second", script, ""), "check")
+        .env("SOME_OPTION", "1")
+        .with_stderr_contains(RUN)
+        .run();
+}
+
+/// A shell can add a directory of the worktree to `PATH`.
+#[cargo_test]
+fn path_with_the_worktree() {
+    let build = |root: &str, expected: &str| {
+        let own = tool(&format!("{root}/tools"), 11, 0o755);
+        let p = worktree(root, START_TOOL, TOOL_VALUE);
+        // Creating the project removed the tool.
+        assert_eq!(tool(&format!("{root}/tools"), 11, 0o755), own);
+        let mut cmd = cargo(&p, "check");
+        cmd.env("PATH", path_with(&[&own]));
+        match expected {
+            "runs" => cmd.with_stderr_contains(RUN),
+            _ => cmd.with_stderr_does_not_contain(RUN),
+        };
+        cmd.run();
+    };
+    build("first", "runs");
+    build("second", "reuses");
 }

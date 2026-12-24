@@ -1,8 +1,9 @@
 //! Compare restored macro expansions with a private rebuild.
 //!
 //! Observation cannot reveal every input of a macro. Compile a copy of the
-//! package at another path, with a different environment. An expansion that
-//! depends on either of them then differs from the restored result.
+//! package at another path, first with the environment of this build and then
+//! with a different one. An expansion that depends on the path or on an
+//! unknown variable then differs from the restored result.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -35,6 +36,15 @@ pub(crate) enum Comparison {
     Different,
     /// The rebuild failed, or its outputs differ even for equal inputs.
     Unavailable,
+}
+
+/// The inherited variables of a rebuild.
+#[derive(Clone, Copy, Debug)]
+enum Environment {
+    /// Those of this build.
+    Actual,
+    /// Only those that the restored result depends on.
+    Reduced,
 }
 
 /// Verification during one build.
@@ -111,10 +121,17 @@ impl Request {
             Selection::Macros if self.recipe.dependencies.macros().is_empty() => return None,
             Selection::Macros => {}
         }
-        let comparison = self.rebuild(cmd, restored).unwrap_or_else(|error| {
-            tracing::debug!(%error, "could not rebuild a restored result");
-            Comparison::Unavailable
-        });
+        // A stale result can be the correct one for another environment.
+        let comparison = [Environment::Actual, Environment::Reduced]
+            .into_iter()
+            .map(|environment| {
+                (self.rebuild(cmd, restored, environment)).unwrap_or_else(|error| {
+                    tracing::debug!(%error, ?environment, "could not rebuild a restored result");
+                    Comparison::Unavailable
+                })
+            })
+            .find(|comparison| *comparison != Comparison::Equal)
+            .unwrap_or(Comparison::Equal);
         tracing::debug!(?comparison, key = %self.recipe.key, "build cache verified");
         match comparison {
             Comparison::Equal => {
@@ -132,7 +149,12 @@ impl Request {
         Some(comparison)
     }
 
-    fn rebuild(&self, cmd: &ProcessBuilder, restored: &Staged) -> CargoResult<Comparison> {
+    fn rebuild(
+        &self,
+        cmd: &ProcessBuilder,
+        restored: &Staged,
+        environment: Environment,
+    ) -> CargoResult<Comparison> {
         let recipe = &self.recipe;
         let Some(evidence) = Evidence::select(recipe) else {
             return Ok(Comparison::Unavailable);
@@ -167,7 +189,12 @@ impl Request {
             .map_or(cmd, |view| &view.command)
             .clone();
         copy.relocate(&mut cmd, recipe)?;
-        self.change_environment(&mut cmd, &copy, restored)?;
+        match environment {
+            Environment::Actual => {
+                cmd.env("TMPDIR", &copy.temporary);
+            }
+            Environment::Reduced => self.reduce_environment(&mut cmd, &copy, restored)?,
+        }
         cmd.exec_with_output()?;
 
         for name in evidence.files {
@@ -212,7 +239,7 @@ impl Request {
 
     /// Remove inherited variables that the restored result does not depend on,
     /// because another worktree can have different values for them.
-    fn change_environment(
+    fn reduce_environment(
         &self,
         cmd: &mut ProcessBuilder,
         copy: &Copy,

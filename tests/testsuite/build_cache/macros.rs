@@ -814,3 +814,61 @@ fn verification_of_a_registry_package() {
         )
         .run();
 }
+
+/// The value differs from the producer, so a rebuild without the variable
+/// would confirm the stale result.
+#[cargo_test]
+fn verification_uses_the_actual_environment() {
+    const BODY: &str = r#"
+        let name = ["PROBE", "LIMIT"].join("_");
+        std::env::var(name).map_or(0, |value| value.parse().unwrap())
+    "#;
+    cargo(&worktree("producer", BODY), "build").run();
+    let p = worktree("verified", BODY);
+    cargo(&p, "build")
+        .env("PROBE_LIMIT", "17")
+        .args(&["--config", "build-cache.verify='macros'"])
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 0 equal, 1 different, 0 not comparable",
+        )
+        .run();
+    assert_value(&p, 17);
+}
+
+/// Most macros cannot read any variable, although they contain this name.
+#[cargo_test]
+fn path_without_a_reader() {
+    let mut directories = ["first", "second"].into_iter();
+    for reuse in [Reuse::Local, Reuse::Shared] {
+        let root = directories.next().unwrap();
+        let mut cmd = cargo(&worktree(root, "42"), "build");
+        let inherited = std::env::var_os("PATH").unwrap();
+        let path = [paths::root().join(format!("tools-{root}"))];
+        let path = path.into_iter().chain(std::env::split_paths(&inherited));
+        cmd.env("PATH", std::env::join_paths(path).unwrap());
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+    }
+}
+
+/// The name of this variable occurs in every library.
+#[cargo_test]
+fn text_of_path() {
+    const BODY: &str = r#"std::env::var("PATH").unwrap().contains("/some-marker") as u32"#;
+    let build = |root: &str, directory: Option<&str>| {
+        let p = worktree(root, BODY);
+        let mut cmd = cargo(&p, "build");
+        if let Some(directory) = directory {
+            let inherited = std::env::var_os("PATH").unwrap();
+            let directory = paths::root().join(directory);
+            let path = [directory]
+                .into_iter()
+                .chain(std::env::split_paths(&inherited));
+            cmd.env("PATH", std::env::join_paths(path).unwrap());
+        }
+        cmd.run();
+        p
+    };
+    assert_value(&build("producer", None), 0);
+    assert_value(&build("other", Some("some-marker")), 1);
+}

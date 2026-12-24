@@ -232,6 +232,8 @@ pub(crate) enum InputDigest {
     /// Directory tree whose sorted relative paths and file hashes match the
     /// given BLAKE3 digest.
     DirTree(ContentHash),
+    /// Whether the user can run the file.
+    Execution(Execution),
     /// The path leads to this location, whose contents never change.
     Immutable(Vec<u8>),
     /// Only the type of the path is relevant.
@@ -240,6 +242,13 @@ pub(crate) enum InputDigest {
     Link(Vec<u8>),
     /// A directory whose entries have the given names and types.
     Listing(ContentHash),
+}
+
+/// A search for a program skips a file that the user cannot run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub(crate) enum Execution {
+    Permitted,
+    Denied,
 }
 
 /// The type of an existing path after following symbolic links.

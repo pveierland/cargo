@@ -22,7 +22,7 @@ use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 
 use super::effects::{Evidence, Placement, Surroundings, Unshared, Watch};
-use super::environment::is_irrelevant;
+use super::environment::{SEARCH_PATH, is_irrelevant};
 use super::lease::Turn;
 use super::macros::Withheld;
 use super::relocation::Relocation;
@@ -540,7 +540,9 @@ impl Request {
         programs: impl Iterator<Item = &'a Path>,
     ) -> Option<BTreeSet<OsString>> {
         let mentions = &self.recipe.surroundings.cache.mentions;
-        let mut mentioned = BTreeSet::new();
+        // Every script can start a program.
+        let mut mentioned: BTreeSet<_> =
+            (names.iter().filter(|name| *name == SEARCH_PATH).cloned()).collect();
         for path in programs.chain([self.program.as_path()]) {
             mentioned.append(&mut mentions.find(path, self.recipe.digest(path)?, names)?);
         }
