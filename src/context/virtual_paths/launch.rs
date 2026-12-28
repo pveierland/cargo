@@ -453,6 +453,7 @@ impl GlobalContext {
                 saved.root == layout.root
                     && saved.restricted == layout.restricted
                     && saved.host_policy == layout.host_policy
+                    && saved.relative == layout.relative
                     && saved.mounts().eq(layout.mounts())
                     && saved.snapshots().eq(layout.snapshots()),
                 "the virtual layout or its immutable inputs have changed"
@@ -564,9 +565,14 @@ impl VirtualPaths {
         ] {
             ensure!(layout.find(role).is_some(), "incomplete virtual layout");
         }
+        layout.validate_relative()?;
         for m in &layout.entries {
             let expected = root.join(m.role.directory());
-            let valid = if m.role == Role::Input {
+            let valid = if layout.relative.is_some() && m.is_source() {
+                layout
+                    .sibling(m)
+                    .is_none_or(|alias| same_file::is_same_file(alias, &m.logical).unwrap_or(false))
+            } else if m.role == Role::Input {
                 m.logical.parent() == Some(expected.as_path()) && m.logical.file_name().is_some()
             } else {
                 m.logical == expected
@@ -677,8 +683,8 @@ impl VirtualPaths {
                     }
                 }
                 Role::Input => {
-                    // Preserve direct sibling paths used by include!, native
-                    // compilers and scripts without exposing the parent tree.
+                    // Keep a direct sibling alias in the flat layout. With
+                    // relative roots the alias is the declared input name.
                     if let Some(alias) = self.sibling(m) {
                         ensure!(
                             alias != self.root.join(DESCRIPTOR)

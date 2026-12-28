@@ -19,6 +19,8 @@ pub(crate) use library::LibraryInputs;
 #[cfg(target_os = "linux")]
 mod proof;
 #[cfg(target_os = "linux")]
+mod relative;
+#[cfg(target_os = "linux")]
 mod restricted;
 #[cfg(target_os = "linux")]
 mod selection;
@@ -133,6 +135,9 @@ struct HostPolicy {
 pub(crate) struct VirtualPaths {
     root: PathBuf,
     entries: Vec<Mount>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relative: Option<relative::Relative>,
     seed_budget: Option<u64>,
     restricted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +368,12 @@ impl VirtualPaths {
     }
 
     fn sibling(&self, mount: &Mount) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        if self.relative.is_some() {
+            return self
+                .relative_name(mount)
+                .map(|name| self.root.join(Role::Input.directory()).join(name));
+        }
         if mount.role == Role::Input
             && mount.origin().parent() == self.find(Role::Source)?.host.parent()
         {
@@ -381,6 +392,12 @@ impl VirtualPaths {
             self.entries
                 .iter()
                 .find_map(|m| translate(path, &m.logical, &m.host))
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .filter(|m| m.role == Role::Input)
+                        .find_map(|m| translate(path, &self.sibling(m)?, &m.host))
+                })
         };
         // Resolve aliases and parent components in the mount namespace.
         // Lexical normalization could traverse a different symlink on the host.
@@ -399,6 +416,13 @@ impl VirtualPaths {
     }
 
     pub(crate) fn dependency(&self, base: &Path, value: &Path) -> CargoResult<PathBuf> {
+        #[cfg(target_os = "linux")]
+        if self.relative.is_some()
+            && value.is_relative()
+            && base.starts_with(self.root.join(Role::Source.directory()))
+        {
+            return self.relative_dependency(base, value);
+        }
         // Resolve against the declared source graph. A pinned package
         // may exist only at its digest in the build directory, and can
         // itself depend on another pinned sibling.
@@ -470,47 +494,89 @@ impl VirtualPaths {
             }
             _ => ("", value),
         };
-        format!("{}{}", prefix, self.host(Path::new(path)).display())
+        let host = self.host(Path::new(path));
+        match host.to_str() {
+            Some(host) => format!("{prefix}{host}"),
+            None => value.to_owned(),
+        }
     }
 
-    /// Only rewrite filenames. Diagnostic text, suggested replacements and
-    /// quoted source may themselves contain intentional virtual path literals.
+    /// Visit only typed span fields. Borrow nested objects as raw JSON so a
+    /// chain of macro expansions can exceed serde's ordinary recursion limit.
+    /// Splice in just the filename tokens, preserving source text, rendered
+    /// diagnostics, suggestions and the original byte representation.
     pub(crate) fn host_spans(&self, raw: &mut Box<serde_json::value::RawValue>) {
-        use serde_json::Value;
-        // Very deeply nested macro diagnostics can exceed serde's recursion
-        // limit. Forward them verbatim as Cargo normally does.
-        if !raw.get().contains(self.root.to_str().unwrap()) {
+        use serde_json::value::RawValue;
+
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Node<'a> {
+            byte_start: Option<u64>,
+            #[serde(borrow)]
+            file_name: Option<&'a RawValue>,
+            #[serde(borrow)]
+            spans: Vec<&'a RawValue>,
+            #[serde(borrow)]
+            children: Vec<&'a RawValue>,
+            #[serde(borrow)]
+            expansion: Option<&'a RawValue>,
+            #[serde(borrow)]
+            span: Option<&'a RawValue>,
+            #[serde(borrow)]
+            def_site_span: Option<&'a RawValue>,
+        }
+
+        let json = raw.get();
+        if !json.contains(self.root.to_str().unwrap()) {
             return;
         }
-        let Ok(mut message) = serde_json::from_str::<Value>(raw.get()) else {
-            return;
-        };
-        let mut changed = false;
-        let mut stack = vec![&mut message];
+        let mut stack = vec![raw.as_ref()];
+        let mut edits = Vec::new();
+        // Bound total rescans of nested JSON, including hostile diagnostics
+        // from wrappers. An oversized message is forwarded intact.
+        let mut remaining = 64 * 1024 * 1024;
         while let Some(value) = stack.pop() {
-            match value {
-                Value::Object(obj) => {
-                    if obj.contains_key("byte_start")
-                        && let Some(Value::String(name)) = obj.get_mut("file_name")
-                        && let Cow::Owned(host) = self.host(Path::new(name))
-                    {
-                        *name = host.display().to_string();
-                        changed = true;
-                    }
-                    stack.extend(obj.iter_mut().filter_map(|(key, value)| {
-                        matches!(
-                            key.as_str(),
-                            "spans" | "children" | "expansion" | "span" | "def_site_span"
-                        )
-                        .then_some(value)
-                    }));
-                }
-                Value::Array(values) => stack.extend(values),
-                _ => {}
+            if value.get().len() > remaining {
+                return;
             }
+            remaining -= value.get().len();
+            let Ok(node) = serde_json::from_str::<Node<'_>>(value.get()) else {
+                return;
+            };
+            if node.byte_start.is_some()
+                && let Some(token) = node.file_name
+                && let Ok(name) = serde_json::from_str::<String>(token.get())
+                && let Cow::Owned(host) = self.host(Path::new(&name))
+                && let Some(host) = host.to_str()
+            {
+                // RawValue borrows a complete token from the same input.
+                let start = token.get().as_ptr() as usize - json.as_ptr() as usize;
+                edits.push((
+                    start,
+                    start + token.get().len(),
+                    serde_json::to_string(host).unwrap(),
+                ));
+            }
+            stack.extend(node.spans);
+            stack.extend(node.children);
+            stack.extend(node.expansion);
+            stack.extend(node.span);
+            stack.extend(node.def_site_span);
         }
-        if changed {
-            *raw = serde_json::value::to_raw_value(&message).unwrap();
+        if edits.is_empty() {
+            return;
+        }
+        edits.sort_unstable_by_key(|e| e.0);
+        let mut updated = String::with_capacity(json.len());
+        let mut end = 0;
+        for (start, next, value) in edits {
+            updated.push_str(&json[end..start]);
+            updated.push_str(&value);
+            end = next;
+        }
+        updated.push_str(&json[end..]);
+        if let Ok(result) = RawValue::from_string(updated) {
+            *raw = result;
         }
     }
 }

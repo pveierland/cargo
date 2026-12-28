@@ -19,11 +19,69 @@ use crate::{CargoResult, GlobalContext};
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Identity {
+    #[serde(with = "executable_path")]
     executable: PathBuf,
     digest: ContentHash,
     inputs: BTreeMap<PathBuf, String>,
     restricted: bool,
     host_policy: Option<super::HostPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relative: Option<super::relative::Relative>,
+}
+
+impl Identity {
+    fn version(&self) -> u8 {
+        if self.relative.is_some() || self.executable.to_str().is_none() {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Preserve non-UTF-8 ELF filenames without conflating them with the
+/// replacement character or reinterpreting any ordinary UTF-8 string.
+mod executable_path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::path::{Path, PathBuf};
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Bytes {
+        unix_bytes: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Name {
+        Text(String),
+        Bytes(Bytes),
+    }
+
+    pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(text) = path.to_str() {
+            return serializer.serialize_str(text);
+        }
+        Bytes {
+            unix_bytes: hex::encode(path.as_os_str().as_bytes()),
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        match Name::deserialize(d)? {
+            Name::Text(text) => Ok(PathBuf::from(text)),
+            Name::Bytes(raw) => {
+                let bytes = hex::decode(raw.unix_bytes).map_err(D::Error::custom)?;
+                if bytes.contains(&0) || std::str::from_utf8(&bytes).is_ok() {
+                    return Err(D::Error::custom("invalid encoded executable name"));
+                }
+                Ok(PathBuf::from(OsString::from_vec(bytes)))
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,6 +142,7 @@ impl VirtualPaths {
                     .collect(),
                 restricted: self.restricted,
                 host_policy: self.host_policy.clone(),
+                relative: self.relative.clone(),
             },
             file,
         ))
@@ -94,9 +153,14 @@ impl VirtualPaths {
         open(map)?.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= 1024 * 1024, "oversized virtual artifact map");
         let saved: SourceMap = serde_json::from_slice(&bytes)?;
+        if let Some(relative) = &saved.identity.relative {
+            relative.validate()?;
+        }
         let (identity, file) = self.executable(path)?;
         ensure!(
-            saved.version == 1 && saved.identity == identity,
+            saved.version == identity.version()
+                && saved.identity.executable.as_os_str() == path.as_os_str()
+                && saved.identity == identity,
             "virtual artifact or input identity changed"
         );
         // Retain the checked descriptor across exec setup, including a
@@ -120,7 +184,7 @@ impl GlobalContext {
             .map(|(a, b)| (a.to_owned(), b.to_owned()))
             .collect();
         let data = serde_json::to_string(&SourceMap {
-            version: 1,
+            version: identity.version(),
             identity,
             mappings,
         })?;

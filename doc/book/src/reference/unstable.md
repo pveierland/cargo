@@ -2415,10 +2415,36 @@ Cargo resolves manifest dependencies using the original package relationships.
 A sibling of the source root is also accessible by its original basename
 under the virtual root. For instance `../schemas` from `/cargo/source` points
 to `/cargo/dependencies/schemas`. Conflicting aliases are rejected. Arbitrary
-programs can compute paths Cargo cannot discover. For a project relying on
-deeper relative traversal use the explicit logical path or choose a common
-source root with `-Zroot-dir`. Avoid mapping broad directories containing
-unrelated or private files. Set `discover = false` to require explicit mappings.
+programs can compute paths Cargo cannot discover. Set `discover = false`
+to require explicit mappings.
+
+For paths through several parent directories, use `virtual-paths.relative-depth`.
+Suppose the workspace is `apps/team/app` under a common ancestor. The following
+configuration makes its logical path `/cargo/source/apps/team/app` and preserves
+the relative path from the workspace to one file.
+
+```toml
+[virtual-paths]
+relative-depth = 3
+snapshot = true
+
+[virtual-paths.inputs]
+schema = "../../../assets/schemas/value"
+```
+
+Cargo creates the parent directories under `/cargo/source` and mounts each
+input separately. The file appears at `/cargo/source/assets/schemas/value`
+and also through the alias `/cargo/dependencies/schema`. Other files under
+`assets` stay out of this tree. Normal mode still exposes host paths.
+Use the restricted mode options below to limit host access.
+
+The depth counts parents of the source root, which defaults to the workspace
+and can be set with `-Zroot-dir`. Choose 1 to 32 parents below the filesystem
+root. All mapped and discovered inputs must be below that ancestor. Use
+disjoint canonical roots with UTF-8 path components. Cargo rejects overlapping
+roots, ambiguous aliases and relative manifest dependencies that leave the
+ancestor. Include only the directories and files needed by the build. This
+option changes compiler-visible names and participates in cache identity.
 
 By default the source is the live checkout. Cargo projects linked Git and
 Jujutsu administration files into the view so read-only version queries
@@ -2672,10 +2698,14 @@ the required subtrees explicitly, for example
 `--export -Zroot-dir=../.. --include dir/app --include other/schema`.
 Include all required manifests, the lockfile, configuration, source files
 and other inputs. This selection covers the source root. Separately mapped
-siblings are captured in full. External inputs must
-be direct siblings of the selected root, named after their files or directories.
-The graph contains the virtual prefix, relative workspace location when
-needed and pins for source and siblings.
+inputs are captured in full. By default external inputs must be direct
+siblings of the selected root, named after their files or directories.
+With `virtual-paths.relative-depth`, graph version 4 records the relative
+location of each root and preserves input aliases on replay. Review the
+relative names as well as the content IDs with `--inspect-graph`. A version
+4 graph requires distinct root IDs because each ID has one editor-facing
+projection. The graph also contains the virtual prefix, relative workspace
+location when needed and pins for source and other inputs.
 The same snapshot exclusions apply. Keep the lockfile and workspace
 manifests in the captured source. Omit `--publish` for a local graph.
 Garbage collection can evict individual objects or manifests.
@@ -2874,10 +2904,18 @@ policy before executing the checked file descriptor. Saved host paths are
 debugger hints only. You must retain the binary, runtime libraries and
 any data outside the frozen inputs. The sidecar neither authenticates the
 producer nor proves which inputs were used to build the binary.
+Version 2 sidecars also check the relative root and alias layout when
+`virtual-paths.relative-depth` is active. On Linux, a non-UTF-8 executable
+name uses a version 2 `executable` object with a `unix_bytes` field holding
+the hexadecimal path bytes. Pass the same byte spelling when launching it.
+Ordinary UTF-8 artifact maps without relative roots still use version 1.
 
 Cargo translates artifact and build script JSON, diagnostic span filenames,
 exported `.d` files and documentation links back to the host. Human-readable
 progress, rendered diagnostics and custom messages can show virtual names.
+Span translation follows nested macro expansions and leaves quoted source
+and suggested replacements unchanged. Cargo preserves the original message
+if nested JSON processing would exceed its scan budget.
 
 ### Cache behavior
 

@@ -3230,3 +3230,279 @@ fn restricted_clean_home_masks_credentials_caches_and_aliases() {
         .with_stderr_contains("[..]must be separate[..]")
         .run();
 }
+
+#[cargo_test]
+fn relative_mounts_keep_multiple_ancestor_levels_after_export_and_relaunch() {
+    if !supported() {
+        return;
+    }
+    let p=project().no_manifest()
+        .file("root/apps/team/app/Cargo.toml","[workspace]\n[package]\nname='scoped'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nutil={path='../../../libs/util'}")
+        .file("root/apps/team/app/.cargo/config.toml","[virtual-paths]\nrelative-depth=3\nsnapshot=true\n[virtual-paths.inputs]\nspec='../../../assets/docs with spaces/schema'\n")
+        .file("root/apps/team/app/build.rs",r#"fn main() {
+            assert_eq!(std::fs::read_to_string("../../../assets/docs with spaces/schema").unwrap(), "one");
+            assert!(!std::path::Path::new("../../../other").exists());
+            assert!(!std::path::Path::new("../../admin").exists());
+        }"#)
+        .file("root/apps/team/app/src/main.rs",r#"fn main(){
+            let data = include_str!("../../../../assets/docs with spaces/schema");
+            assert_eq!(data, std::fs::read_to_string("/cargo/dependencies/spec").unwrap());
+            assert_eq!(data, util::SCHEMA);
+            assert_eq!(util::VALUE, 42);
+            assert!(!std::path::Path::new("/cargo/source/assets/docs with spaces/private").exists());
+            assert!(!std::path::Path::new("/cargo/source/apps/team/sibling").exists());
+            println!("{} {}",env!("CARGO_MANIFEST_DIR"),data);
+        }"#)
+        .file("root/libs/util/Cargo.toml","[package]\nname='util'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nother={path='../../packages/other'}")
+        .file("root/libs/util/src/lib.rs",r#"pub const SCHEMA:&str=include_str!("../../../assets/docs with spaces/schema"); pub use other::VALUE;"#)
+        .file("root/packages/other/Cargo.toml","[package]\nname='other'\nversion='1.0.0'\nedition='2024'")
+        .file("root/packages/other/src/lib.rs","pub const VALUE:u32=42;")
+        .file("root/assets/docs with spaces/schema","one")
+        .file("root/assets/docs with spaces/private","no")
+        .file("root/apps/team/sibling","no")
+        .file("root/apps/admin","no")
+        .file("root/other","no")
+        .build();
+    let source = p.root().join("root/apps/team/app");
+    let result = "/cargo/source/apps/team/app one\n";
+    p.cargo("generate-lockfile").cwd(&source).run();
+    virtual_cargo(&p, "run")
+        .cwd(&source)
+        .with_stdout_data(result)
+        .run();
+    let out = virtual_cargo(&p, "vfs --export")
+        .cwd(&source)
+        .exec_with_output()
+        .unwrap();
+    let id = std::str::from_utf8(&out.stdout).unwrap().trim();
+    let graph = virtual_cargo(&p, "vfs")
+        .args(&["--inspect-graph", id])
+        .exec_with_output()
+        .unwrap();
+    let graph: serde_json::Value = serde_json::from_slice(&graph.stdout).unwrap();
+    assert_eq!(graph["version"], 4);
+    assert_eq!(graph["relative"]["source"], "apps/team/app");
+    assert_eq!(
+        graph["relative"]["inputs"]["spec"],
+        "assets/docs with spaces/schema"
+    );
+    assert!(graph["relative"]["inputs"].get("private").is_none());
+    std::fs::remove_dir_all(p.root().join("root")).unwrap();
+    let replay = || {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.args(&["--replay", id, "--"]);
+        cmd
+    };
+    replay().arg("run").with_stdout_data(result).run();
+    let artifact = "/cargo/build/debug/scoped";
+    let out = replay()
+        .args(&["vfs", "--map", "json", "--artifact", artifact])
+        .exec_with_output()
+        .unwrap();
+    let mut map: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(map["version"], 2);
+    let file = p.root().join("app.map");
+    std::fs::write(&file, &out.stdout).unwrap();
+    let run = || {
+        let mut cmd = replay();
+        cmd.args(&["vfs", "--require-map"])
+            .arg(&file)
+            .args(&["--", artifact]);
+        cmd
+    };
+    run().with_stdout_data(result).run();
+    map["identity"]["relative"]["inputs"]["spec"] = serde_json::json!("other");
+    std::fs::write(&file, serde_json::to_vec(&map).unwrap()).unwrap();
+    run()
+        .with_status(101)
+        .with_stderr_contains("[..]virtual artifact or input identity changed[..]")
+        .run();
+}
+
+#[cargo_test]
+fn relative_mounts_reject_undeclared_ancestors_collisions_and_symlinks() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .no_manifest()
+        .file(
+            "root/dir/app/Cargo.toml",
+            "[workspace]\n[package]\nname='scoped'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file("root/dir/app/src/lib.rs", "pub const X:u32=1;")
+        .file("root/data/value", "value")
+        .file("outside", "outside")
+        .build();
+    let source = p.root().join("root/dir/app");
+    std::os::unix::fs::symlink("data", p.root().join("root/alias")).unwrap();
+    for (depth, first, second, expected) in [
+        (0, "../../data", None, "relative-depth requires"),
+        (1, "../../data", None, "outside the selected ancestor"),
+        (2, "../../../outside", None, "outside the selected ancestor"),
+        (2, "../../alias/value", None, "must be canonical"),
+        (
+            2,
+            "../../data",
+            Some("../../data/value"),
+            "overlapping relative virtual input",
+        ),
+        (
+            2,
+            "../../data",
+            Some("../../data"),
+            "duplicate virtual input",
+        ),
+        (2, "src", None, "overlapping relative virtual input"),
+    ] {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.cwd(&source)
+            .arg("--config")
+            .arg(format!("virtual-paths.relative-depth={depth}"))
+            .arg("--config")
+            .arg(format!("virtual-paths.inputs.one='{first}'"));
+        if let Some(second) = second {
+            cmd.arg("--config")
+                .arg(format!("virtual-paths.inputs.two='{second}'"));
+        }
+        cmd.with_status(101)
+            .with_stderr_contains(format!("[..]{expected}[..]"))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn relative_mounts_relaunch_non_utf8_artifact_names_exactly() {
+    if !supported() {
+        return;
+    }
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    let p = project()
+        .file("src/main.rs", "fn main(){println!(\"saved\");}")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let cargo = |command: &str| {
+        let mut cmd = virtual_cargo(&p, command);
+        cmd.arg("--config").arg("virtual-paths.snapshot=true");
+        cmd
+    };
+    cargo("build").run();
+    let name = OsStr::from_bytes(b"saved-\xff");
+    let artifact = Path::new("/cargo/build/debug").join(name);
+    std::fs::copy(p.bin("foo"), p.root().join("target/debug").join(name)).unwrap();
+    let output = cargo("vfs --map json")
+        .arg("--artifact")
+        .arg(&artifact)
+        .exec_with_output()
+        .unwrap();
+    let map: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(map["version"], 2);
+    assert_eq!(
+        map["identity"]["executable"]["unix_bytes"],
+        hex::encode(artifact.as_os_str().as_bytes())
+    );
+    let file = p.root().join("target/app.map");
+    std::fs::write(&file, output.stdout).unwrap();
+    cargo("vfs")
+        .arg("--require-map")
+        .arg(file)
+        .arg("--")
+        .arg(artifact)
+        .with_stdout_data("saved\n")
+        .run();
+}
+
+#[cargo_test]
+fn relative_mounts_translate_deep_expansions_without_editing_literals() {
+    if !supported() {
+        return;
+    }
+    let mut macros = String::from("macro_rules! m0 { () => { missing() } }\n");
+    for i in 1..=80 {
+        macros.push_str(&format!(
+            "macro_rules! m{i} {{ () => {{ m{}!() }} }}\n",
+            i - 1
+        ));
+    }
+    let p = project()
+        .no_manifest()
+        .file(
+            "root/dir/app/Cargo.toml",
+            "[workspace]\n[package]\nname='deep'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file(
+            "root/dir/app/src/main.rs",
+            r#"
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../macros/all.rs"));
+            fn main() { m80!() }
+        "#,
+        )
+        .file("root/macros/all.rs", &macros)
+        .build();
+    let out = virtual_cargo(&p, "check --message-format=json")
+        .arg("--config")
+        .arg("virtual-paths.relative-depth=2")
+        .arg("--config")
+        .arg("virtual-paths.inputs.macros='../../macros'")
+        .cwd(p.root().join("root/dir/app"))
+        .build_command()
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(101));
+    let raw = std::str::from_utf8(&out.stdout).unwrap();
+    let host = p.root().join("root/macros/all.rs");
+    let field = format!(r#""file_name":{}"#, serde_json::to_string(&host).unwrap());
+    assert!(
+        raw.matches(&field).count() >= 80,
+        "host spans in deep diagnostic: {}",
+        raw.matches(&field).count()
+    );
+    assert!(!raw.contains(r#""file_name":"/cargo/source/dir/app/../../macros"#));
+}
+
+#[cargo_test]
+fn relative_mounts_replay_a_bundle_from_a_cold_home() {
+    if !supported() {
+        return;
+    }
+    Package::new("locked", "1.0.0")
+        .file("src/lib.rs", "pub const VALUE:u32=42;")
+        .publish();
+    let p=project().no_manifest()
+        .file("tree/group/app/Cargo.toml","[workspace]\n[package]\nname='scoped'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nlocked='1'")
+        .file("tree/group/app/src/main.rs",r#"fn main(){
+            println!("{} {}",include_str!("../../../values/message"),locked::VALUE);
+        }"#)
+        .file("tree/values/message","answer")
+        .file("tree/values/private","unrelated")
+        .build();
+    let source = p.root().join("tree/group/app");
+    let store = p.root().join("provider");
+    p.cargo("generate-lockfile").cwd(&source).run();
+    let export = || {
+        let mut cmd = virtual_cargo(
+            &p,
+            "vfs --export --bundle --locked --include Cargo.toml --include Cargo.lock --include src",
+        );
+        cmd.cwd(&source).env("CARGO_STORAGE_DIR", &store).args(&[
+            "--config",
+            "virtual-paths.relative-depth=2",
+            "--config",
+            "virtual-paths.inputs.message='../../values/message'",
+        ]);
+        cmd
+    };
+    let out = export().exec_with_output().unwrap();
+    let id = std::str::from_utf8(&out.stdout).unwrap().trim();
+    export().args(&["--publish", "--expect", id]).run();
+    std::fs::remove_dir_all(p.root().join("tree")).unwrap();
+    let home = p.root().join("cold");
+    virtual_cargo(&p, "vfs")
+        .env("CARGO_STORAGE_DIR", &store)
+        .env("CARGO_HOME", &home)
+        .args(&["--replay", id, "--", "run"])
+        .with_stdout_data("answer 42\n")
+        .run();
+    assert!(!home.join("registry/cache").exists());
+}

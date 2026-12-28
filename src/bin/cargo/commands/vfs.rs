@@ -11,7 +11,7 @@ pub fn cli() -> Command {
         .arg(
             flag(
                 "export",
-                "Capture the workspace and sibling inputs as a portable source graph",
+                "Capture the workspace and mapped inputs as a portable source graph",
             )
             .conflicts_with_all(["capture", "materialize", "map", "program", "replay"]),
         )
@@ -66,7 +66,7 @@ pub fn cli() -> Command {
         .arg(
             opt(
                 "inspect-graph",
-                "Show the source and sibling IDs of a verified graph",
+                "Show the source and input IDs of a verified graph",
             )
             .value_name("ID")
             .conflicts_with_all([
@@ -410,7 +410,7 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
                     "llvm-cov" => {
                         if [from, to]
                             .iter()
-                            .any(|p| p.to_string_lossy().contains([',', '\n', '\r']))
+                            .any(|p| p.to_str().is_none_or(|s| s.contains([',', '\n', '\r'])))
                         {
                             return Err(anyhow::anyhow!("invalid coverage path").into());
                         }

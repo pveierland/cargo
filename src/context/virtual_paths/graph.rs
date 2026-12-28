@@ -1,4 +1,4 @@
-//! A portable set of content pins for a workspace and its sibling inputs.
+//! A portable set of content pins for a workspace and its mapped inputs.
 //! No command lines, host prefixes, writable paths or build results are
 //! serialized. A local check receipt is independent of the portable graph.
 use std::collections::BTreeMap;
@@ -26,6 +26,8 @@ struct Graph {
     workspace: Option<PathBuf>,
     siblings: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    relative: Option<super::relative::Relative>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     bundle: Option<bundle::Bundle>,
 }
 
@@ -34,7 +36,7 @@ impl Graph {
         let bytes = snapshot::read_file(gctx, id, 256 * 1024)?;
         let graph: Self = serde_json::from_slice(&bytes)?;
         graph.validate()?;
-        if graph.bundle.is_some() {
+        if graph.bundle.is_some() || graph.relative.is_some() {
             ensure!(
                 serde_json::to_vec(&graph)? == bytes,
                 "noncanonical portable source graph"
@@ -46,11 +48,37 @@ impl Graph {
     fn validate(&self) -> CargoResult<()> {
         ensure!(
             matches!(
-                (self.version, &self.workspace, &self.bundle),
-                (1, None, None) | (2, Some(_), None) | (3, _, Some(_))
+                (self.version, &self.workspace, &self.bundle, &self.relative),
+                (1, None, None, None)
+                    | (2, Some(_), None, None)
+                    | (3, _, Some(_), None)
+                    | (4, _, _, Some(_))
             ),
             "unsupported virtual source graph version"
         );
+        if let Some(relative) = &self.relative {
+            relative.validate()?;
+            if self.bundle.is_some() {
+                for path in relative.inputs.values().chain([&relative.source]) {
+                    for component in path.iter() {
+                        bundle::check_name(Path::new(component))?;
+                    }
+                }
+            }
+            ensure!(
+                relative.inputs.keys().eq(self.siblings.keys()),
+                "relative virtual graph input mismatch"
+            );
+            let mut ids = std::collections::BTreeSet::new();
+            ensure!(
+                self.siblings
+                    .values()
+                    .chain([&self.source])
+                    .chain(self.bundle.iter().map(|b| &b.vendor))
+                    .all(|id| ids.insert(id)),
+                "ambiguous relative virtual graph projection"
+            );
+        }
         if let Some(bundle) = &self.bundle {
             bundle.validate()?;
             ensure!(
@@ -80,6 +108,30 @@ impl Graph {
         }
         Ok(())
     }
+}
+
+/// Graph replay supplies a digest, never raw path fragments interpreted as CLI
+/// configuration. Check that all pins still refer to the same declaration.
+pub(super) fn relationships(
+    gctx: &GlobalContext,
+    id: &str,
+    root: &Path,
+    source: &str,
+    pins: &BTreeMap<String, String>,
+) -> CargoResult<super::relative::Relative> {
+    let mut graph = Graph::load(gctx, id)?;
+    if let Some(bundle) = graph.bundle {
+        graph
+            .siblings
+            .insert(bundle::VENDOR.to_owned(), bundle.vendor);
+    }
+    ensure!(
+        graph.root == root && graph.source == source && graph.siblings == *pins,
+        "relative virtual graph pins changed"
+    );
+    graph
+        .relative
+        .context("missing relative virtual graph layout")
 }
 
 impl GlobalContext {
@@ -144,13 +196,17 @@ impl GlobalContext {
         // Validate every relationship before publishing any source data.
         for input in layout.entries.iter().filter(|m| m.role == Role::Input) {
             ensure!(
-                input.origin().parent() == source.parent()
-                    && input.origin().file_name() == input.logical.file_name(),
+                layout.relative.is_some()
+                    || input.origin().parent() == source.parent()
+                        && input.origin().file_name() == input.logical.file_name(),
                 "portable graphs require sibling inputs named after their directory or file"
             );
         }
         let mut graph = Graph {
-            version: if bundle.is_some() {
+            relative: layout.relative.clone(),
+            version: if layout.relative.is_some() {
+                4
+            } else if bundle.is_some() {
                 3
             } else if workspace.is_some() {
                 2
@@ -214,7 +270,10 @@ impl GlobalContext {
                 graph.source = id;
             } else {
                 graph.siblings.insert(
-                    m.logical.file_name().unwrap().to_str().unwrap().to_owned(),
+                    layout
+                        .relative_name(m)
+                        .unwrap_or_else(|| m.logical.file_name().unwrap().to_str().unwrap())
+                        .to_owned(),
                     id,
                 );
             }
@@ -354,6 +413,7 @@ impl GlobalContext {
             && private.is_none()
             && command == "check"
             && args == ["--lib", "--quiet", "--frozen"]
+            && graph.relative.is_none()
             && graph.workspace.is_none()
             && graph.siblings.is_empty())
         .then(|| super::proof::Check::plan(self, id, &source, &target, &graph.root))
@@ -376,6 +436,11 @@ impl GlobalContext {
             .arg(format!("virtual-paths.root='{}'", graph.root.display()))
             .arg("--config")
             .arg(format!("virtual-paths.source-id='{}'", graph.source));
+        if graph.relative.is_some() {
+            cargo
+                .arg("--config")
+                .arg(format!("virtual-paths.relative-graph='{id}'"));
+        }
         if let Some((identity, sdk)) = requirements {
             cargo
                 .arg("--config")

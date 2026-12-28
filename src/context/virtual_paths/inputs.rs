@@ -14,6 +14,8 @@ use std::path::{Component, Path, PathBuf};
 #[serde(default, rename_all = "kebab-case")]
 pub(super) struct Options {
     pub root: Option<PathBuf>,
+    relative_depth: Option<usize>,
+    relative_graph: Option<String>,
     pub commands: Option<Vec<String>>,
     pub seed_budget: Option<u64>,
     pub restricted: bool,
@@ -64,7 +66,12 @@ impl Options {
                 "virtual source bundles require frozen snapshot replay"
             );
         }
+        ensure!(
+            options.relative_graph.is_none() || options.source_id.is_some(),
+            "a relative virtual graph requires a pinned source"
+        );
         if options.source_id.is_some() {
+            options.relative_depth = None;
             // Graph replay supplies pins in place of the producer's local
             // paths, including those in a captured .cargo/config.toml.
             options.snapshot = true;
@@ -322,6 +329,7 @@ impl VirtualPaths {
         validate_root(&root)?;
         Ok(Self {
             root,
+            relative: None,
             entries: Vec::new(),
             seed_budget: options.seed_budget.filter(|n| *n > 0),
             restricted: options.restricted,
@@ -501,7 +509,15 @@ impl VirtualPaths {
             .chain(&options.immutable)
         {
             ensure!(valid_name(name), "invalid virtual input name {name:?}");
-            let path = paths::normalize_path(&ws.root().join(path));
+            let declared = ws.root().join(path);
+            let path = paths::normalize_path(&declared);
+            if options.relative_depth.is_some() {
+                ensure!(
+                    declared.canonicalize()? == path,
+                    "relative virtual input {} must be canonical",
+                    declared.display()
+                );
+            }
             ensure!(
                 !source.starts_with(&path),
                 "input {} contains the workspace",
@@ -563,6 +579,18 @@ impl VirtualPaths {
                 snapshot: Some(id.clone()),
                 backing: None,
             });
+        }
+        if let Some(depth) = options.relative_depth {
+            super::relative::Relative::capture(self, depth)?.apply(self)?;
+        } else if let Some(graph) = &options.relative_graph {
+            super::graph::relationships(
+                ws.gctx(),
+                graph,
+                &self.root,
+                options.source_id.as_deref().unwrap(),
+                &options.snapshots,
+            )?
+            .apply(self)?;
         }
         Ok(())
     }
