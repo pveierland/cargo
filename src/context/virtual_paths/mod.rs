@@ -10,6 +10,8 @@ mod graph;
 mod inputs;
 #[cfg(target_os = "linux")]
 mod launch;
+mod library;
+pub(crate) use library::LibraryInputs;
 #[cfg(target_os = "linux")]
 mod proof;
 #[cfg(target_os = "linux")]
@@ -282,18 +284,14 @@ impl VirtualPaths {
             .filter_map(|m| Some((m.logical.as_path(), m.snapshot.as_deref()?)))
     }
 
-    /// Without macros, attributes, scripts, or dependencies, an ordinary
-    /// library can only discover Rust modules under its source directory.
-    /// Cover the complete directory, including newly appearing alternatives
-    /// to previously resolved modules. Any ambiguity keeps the broad key.
+    /// Narrow only pure checks. For live inputs still require a single file
+    /// and let the shared cache validate the complete mutable package.
     pub(crate) fn isolated_check(
         &self,
         runner: &crate::compiler::BuildRunner<'_, '_>,
         unit: &crate::compiler::Unit,
-    ) -> Option<std::collections::BTreeMap<PathBuf, crate::shared_storage::keys::ContentHash>> {
+    ) -> Option<LibraryInputs> {
         use crate::compiler::{CompileKind, CompileMode};
-        use crate::shared_storage::keys::ContentHash;
-        use std::io::Read as _;
 
         let bcx = runner.bcx;
         if self.snapshots().next().is_none()
@@ -304,6 +302,7 @@ impl VirtualPaths {
             || !bcx.ws.is_member(&unit.pkg)
             || !runner.unit_deps(unit).is_empty()
             || !unit.rustflags.is_empty()
+            || !unit.profile.rustflags.is_empty()
             || bcx.extra_args_for(unit).is_some()
             || bcx.rustc().wrapper.is_some()
             || bcx.rustc().workspace_wrapper.is_some()
@@ -315,62 +314,15 @@ impl VirtualPaths {
             return None;
         }
         let path = unit.target.src_path().path()?;
-        let relative = path.strip_prefix(unit.pkg.root()).ok()?;
-        if !path.starts_with(self.source())
-            || path.canonicalize().ok()? != path
-            || !path.symlink_metadata().ok()?.is_file()
-        {
+        if !path.starts_with(self.source()) {
             return None;
         }
-        let mut left = 1024 * 1024;
-        let mut sources = std::collections::BTreeMap::new();
-        let mut observe = |file: &Path| -> Option<bool> {
-            let mut bytes = Vec::new();
-            std::fs::File::open(file)
-                .ok()?
-                .take(left + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            left = left.checked_sub(bytes.len() as u64)?;
-            if memchr::memchr2(b'!', b'#', &bytes).is_some() {
-                return None;
-            }
-            sources.insert(
-                file.strip_prefix(unit.pkg.root()).ok()?.to_owned(),
-                ContentHash::of_bytes(&bytes),
-            );
-            Some(memchr::memmem::find(&bytes, b"mod").is_some())
-        };
-        if observe(path)? {
-            // Preserve the single-file path for live workspaces. For a
-            // module closure require the frozen source and standard root.
-            if relative != Path::new("src/lib.rs") || self.find(Role::Source)?.snapshot.is_none() {
-                return None;
-            }
-            for (n, entry) in walkdir::WalkDir::new(path.parent()?)
-                .follow_root_links(false)
-                .into_iter()
-                .enumerate()
-            {
-                let entry = entry.ok()?;
-                if n >= 1024 || !(entry.file_type().is_file() || entry.file_type().is_dir()) {
-                    return None;
-                }
-                if entry.path() != path && entry.path().extension().is_some_and(|ext| ext == "rs") {
-                    if !entry.file_type().is_file() {
-                        return None;
-                    }
-                    observe(entry.path())?;
-                }
-            }
+        let root = unit.pkg.root();
+        if path == root.join("src/lib.rs") && self.find(Role::Source)?.snapshot.is_some() {
+            LibraryInputs::frozen(root)
+        } else {
+            LibraryInputs::single(root, path)
         }
-        Some(sources)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn isolated_source(source: &[u8]) -> bool {
-        memchr::memchr2(b'!', b'#', source).is_none()
-            && memchr::memmem::find(source, b"mod").is_none()
     }
 
     /// Keep an explicit sysroot supplied by the user (for example an SDK).

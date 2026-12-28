@@ -667,7 +667,7 @@ impl Product {
 
 pub(crate) struct Recipe {
     unit: UnitIndex,
-    isolated: Option<BTreeMap<PathBuf, ContentHash>>,
+    isolated: Option<crate::context::LibraryInputs>,
     excluded: Vec<PathBuf>,
     product: Product,
     linker: options::LinkerSelection,
@@ -892,26 +892,47 @@ impl Recipe {
         for name in &self.outputs {
             hash.field("output", name.as_os_str().as_encoded_bytes());
         }
-        let sources = package_snapshot(&self.package, &self.excluded, self.checkout.as_deref())?;
-        if let Some(observed) = &self.isolated {
-            // Match observed modules to the regular request snapshot.
-            // A competing module name also enters the full file set below.
-            for (path, digest) in observed {
-                if sources.files.get(path) != Some(digest) || sources.links.contains_key(path) {
-                    return None;
+        let sources = if let Some(observed) = &self.isolated
+            && observed.frozen
+        {
+            if !unambiguous_modules(&self.excluded)
+                || self.excluded.iter().any(|dir| {
+                    observed
+                        .files
+                        .keys()
+                        .any(|file| self.package.join(file).starts_with(dir))
+                })
+            {
+                return None;
+            }
+            hash.field("virtual-library-closure-v3", b"");
+            PackageSources {
+                files: observed.files.clone(),
+                frozen_library: true,
+                ..Default::default()
+            }
+        } else {
+            let sources =
+                package_snapshot(&self.package, &self.excluded, self.checkout.as_deref())?;
+            if let Some(observed) = &self.isolated {
+                for (path, digest) in &observed.files {
+                    if sources.files.get(path) != Some(digest) || sources.links.contains_key(path) {
+                        return None;
+                    }
+                    hash.hash_field(
+                        "virtual-library-source-v3",
+                        path.as_os_str().as_encoded_bytes(),
+                        *digest,
+                    );
                 }
-                hash.hash_field(
-                    "virtual-library-source-v2",
-                    path.as_os_str().as_encoded_bytes(),
-                    *digest,
-                );
+            } else if let Some(layout) = &self.cache.virtual_paths {
+                for (path, digest) in layout.snapshots() {
+                    hash.field("snapshot", path.as_os_str().as_encoded_bytes());
+                    hash.str_field("digest", digest);
+                }
             }
-        } else if let Some(layout) = &self.cache.virtual_paths {
-            for (path, digest) in layout.snapshots() {
-                hash.field("snapshot", path.as_os_str().as_encoded_bytes());
-                hash.str_field("digest", digest);
-            }
-        }
+            sources
+        };
         for (path, target) in &sources.links {
             hash.field("symlink", path.as_os_str().as_encoded_bytes());
             hash.field("target", target.as_encoded_bytes());
@@ -1242,6 +1263,7 @@ fn can_execute(path: &Path) -> bool {
 
 #[derive(Debug, Default)]
 pub(crate) struct PackageSources {
+    frozen_library: bool,
     files: BTreeMap<PathBuf, ContentHash>,
     large_files: BTreeMap<PathBuf, u64>,
     links: BTreeMap<PathBuf, OsString>,
@@ -1338,6 +1360,10 @@ fn unchanged_inputs(
 ) -> bool {
     if !unambiguous_modules(excluded) {
         return false;
+    }
+    if expected.frozen_library {
+        return crate::context::LibraryInputs::frozen(root)
+            .is_some_and(|closure| closure.files == expected.files);
     }
     visit_inputs(
         root,

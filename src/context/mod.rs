@@ -111,8 +111,8 @@ pub use crate::config::{
 mod target;
 mod virtual_paths;
 pub use target::{TargetCfgConfig, TargetConfig};
-pub(crate) use virtual_paths::VirtualPaths;
 pub use virtual_paths::VirtualSession;
+pub(crate) use virtual_paths::{LibraryInputs, VirtualPaths};
 
 pub use crate::config::schema::*;
 

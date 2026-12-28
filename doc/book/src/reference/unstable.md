@@ -2629,8 +2629,8 @@ cargo vfs -Zvirtual-paths --replay "$graph" --reuse-check -- check --lib --quiet
 The first successful check must start with an empty or absent target,
 emit no output, and run with nonterminal stdout and stderr. The initial
 implementation accepts this exact argument order, a single dependency-free
-package with an empty `[workspace]`, a simple `src/lib.rs`, no scripts,
-modules, macros, wrappers or Cargo config, and immutable Nix host tools.
+package with an empty `[workspace]`, a simple `src/lib.rs` with optional plain file
+modules, no scripts, macros, wrappers or Cargo config, and immutable Nix host tools.
 It verifies the graph, full environment digest, tool identities, target
 membership, timestamps and content. The target limit is 1,024 entries
 and 32 MiB. Receipts live under `checks-v1` in local storage. A missing or
@@ -2749,9 +2749,11 @@ transfers and the initial graph lookup are outside this per-build history.
 
 For a conservative subset of dependency-free library checks Cargo keys
 freshness on the source files. For frozen libraries with a conventional
-`src/lib.rs`, this can include every Rust source under `src`, covering
-alternative module names. Attributes, macros, links in a module tree,
-compiler wrappers and other uncertain inputs retain broad invalidation.
+`src/lib.rs`, Cargo follows plain `mod name;` declarations, checks both
+`name.rs` and `name/mod.rs` and includes the package manifest. It limits this
+shortcut to 1,024 files and 1 MiB combined. Unloaded source files do not
+invalidate these checks. Attributes, macros, inline modules, links on a
+probed path, wrappers and other uncertain inputs retain broad invalidation.
 
 ```console
 $ cargo check --lib -Zvirtual-paths -Zbuild-cache --config virtual-paths.seed-budget=268435456

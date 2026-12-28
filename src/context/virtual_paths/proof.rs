@@ -10,7 +10,7 @@ use std::process::{Command, ExitStatus};
 
 use cargo_util::paths;
 
-use super::{VirtualPaths, launch};
+use super::{LibraryInputs, launch};
 use crate::shared_storage::{locking, snapshot, user_root};
 use crate::{CargoResult, GlobalContext};
 
@@ -56,8 +56,7 @@ fn isolated(source: &Path) -> Option<()> {
             .keys()
             .all(|key| matches!(key.as_str(), "name" | "version" | "edition"))
         || !absent(&source.join("build.rs"))
-        || !source.join("src").symlink_metadata().ok()?.is_dir()
-        || !VirtualPaths::isolated_source(&small(&source.join("src/lib.rs"))?)
+        || LibraryInputs::frozen(source).is_none()
     {
         return None;
     }

@@ -1778,7 +1778,7 @@ fn calculate_normal(
         paths.host(build_runner.bcx.ws.root()).hash(&mut config);
         // Restored files can deliberately have normalized mtimes.
         if let Some(source) = paths.isolated_check(build_runner, unit) {
-            "virtual-library-sources-v2".hash(&mut config);
+            "virtual-library-sources-v3".hash(&mut config);
             source.hash(&mut config);
         } else {
             for input in paths.snapshots() {

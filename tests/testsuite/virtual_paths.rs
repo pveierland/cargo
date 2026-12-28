@@ -1413,6 +1413,66 @@ fn declared_live_and_immutable_inputs_do_not_install_objects() {
 }
 
 #[cargo_test]
+fn frozen_library_probes_both_module_locations_on_reuse() {
+    if !supported() {
+        return;
+    }
+    let package = |name| {
+        let p = project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='scope'\nversion='1.0.0'\nedition='2024'\n[workspace]",
+            )
+            .file("src/lib.rs", "pub mod inner;")
+            .file("src/inner.rs", "pub mod item;")
+            .file("src/inner/item/mod.rs", "pub const V:u8=1;")
+            .file("src/unloaded.rs", name)
+            .file("unrelated", name)
+            .build();
+        p.cargo("generate-lockfile").run();
+        p
+    };
+    let a = package("a");
+    let b = package("b");
+    let check = |p: &Project| {
+        let mut cmd = virtual_cargo(p, "check --lib -v --frozen -Zbuild-cache");
+        cmd.args(&["--config", "virtual-paths.snapshot=true"])
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=debug");
+        cmd
+    };
+    check(&a).run();
+    a.change_file("src/unloaded.rs", "compile_error!(\"unreachable\");");
+    check(&a)
+        .with_stderr_contains("[FRESH] scope v1.0.0 [..]")
+        .run();
+    check(&b)
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+    b.change_file("src/inner/item.rs", "pub const V:u8=2;");
+    check(&b)
+        .with_status(101)
+        .with_stderr_contains("[..]file for module [..] found at both [..]")
+        .run();
+    std::fs::remove_file(b.root().join("src/inner/item.rs")).unwrap();
+    b.change_file("src/inner/item/mod.rs", "pub const V:u8=300;");
+    check(&b)
+        .with_status(101)
+        .with_stderr_contains("[ERROR] literal out of range for [..]")
+        .run();
+    b.change_file("src/inner/item/mod.rs", "pub const V:u8=1;");
+    check(&b).run();
+    b.change_file("src/inner.rs", "pub mod /* comment */ item;");
+    check(&b).run();
+    b.change_file("src/inner/item.rs", "pub const V:u8=2;");
+    check(&b)
+        .with_status(101)
+        .with_stderr_contains("[..]file for module [..] found at both [..]")
+        .run();
+}
+
+#[cargo_test]
 fn narrow_checks_keep_implicit_module_and_macro_reads() {
     if !supported() {
         return;
