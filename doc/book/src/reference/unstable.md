@@ -2895,6 +2895,13 @@ or missing timing file leaves the other measurements available.
 A kernel-assisted copy need not share physical blocks. Standalone snapshot
 transfers and the initial graph lookup are outside this per-build history.
 
+Before sharing Linux compiler artifacts and generated files, Cargo also
+looks for physical aliases in UTF-16, JSON and file URL spellings and
+checks zlib-compressed ELF sections in ordinary objects and archives.
+The inspector bounds the table and decompression work. Malformed or
+unsupported compressed ELF inputs can prevent sharing. This check cannot
+detect arbitrary encodings or reconstruct paths assembled at runtime.
+
 For a conservative subset of dependency-free library checks Cargo keys
 freshness on the source files. For frozen libraries with a conventional
 `src/lib.rs`, Cargo follows plain `mod name;` declarations, checks both

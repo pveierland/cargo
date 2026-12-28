@@ -174,6 +174,8 @@ mod tests {
             immutable: Default::default(),
             folders: crate::shared_storage::folders::Folders::new(&store.layout),
             virtual_paths: None,
+            #[cfg(target_os = "linux")]
+            physical_scanner: OnceLock::new(),
             compilations: Default::default(),
             scripts: Default::default(),
             persistence: None,

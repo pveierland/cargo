@@ -31,9 +31,8 @@ struct Member {
     chunks: Vec<ContentHash>,
 }
 
-/// The padding byte belongs to the preceding payload. Keep it verbatim.
-/// Do not interpret name tables, symbol tables or object formats.
-fn payload(header: &[u8]) -> Option<usize> {
+/// Unpadded member size, shared with the compiler output inspector.
+pub(super) fn member_size(header: &[u8]) -> Option<usize> {
     if header.len() != HEADER || !header.ends_with(b"\x60\n") {
         return None;
     }
@@ -43,7 +42,12 @@ fn payload(header: &[u8]) -> Option<usize> {
     if !size.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let size = size.parse::<usize>().ok()?;
+    size.parse().ok()
+}
+
+/// Keep the padding byte verbatim as part of the stored payload.
+fn payload(header: &[u8]) -> Option<usize> {
+    let size = member_size(header)?;
     size.checked_add(size % 2)
 }
 

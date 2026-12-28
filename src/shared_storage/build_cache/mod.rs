@@ -3,6 +3,8 @@
 //! predicates from the compiler's dep-info can authorize reuse.
 
 mod components;
+#[cfg(target_os = "linux")]
+mod compressed;
 mod dependencies;
 mod diagnostics;
 mod effects;
@@ -102,6 +104,8 @@ pub(crate) struct UnitCache {
     immutable: immutable::ImmutableRoots,
     folders: Folders,
     virtual_paths: Option<Arc<crate::context::VirtualPaths>>,
+    #[cfg(target_os = "linux")]
+    physical_scanner: OnceLock<Arc<ArtifactScanner>>,
     compilations: Outcomes,
     scripts: Outcomes,
     persistence: Option<Persistence>,
@@ -160,6 +164,8 @@ impl UnitCache {
             immutable: immutable::ImmutableRoots::configured(gctx, &folders)?,
             folders,
             virtual_paths: gctx.virtual_paths.clone(),
+            #[cfg(target_os = "linux")]
+            physical_scanner: OnceLock::new(),
             compilations: Outcomes::default(),
             scripts: Outcomes::default(),
             lookups: OnceLock::new(),
@@ -1859,6 +1865,8 @@ struct ArtifactScanner {
     patterns: Vec<memchr::memmem::Finder<'static>>,
     many: Option<aho_corasick::AhoCorasick>,
     overlap: usize,
+    #[cfg(target_os = "linux")]
+    inspect_elf: bool,
 }
 
 impl ArtifactScanner {
@@ -1890,7 +1898,37 @@ impl ArtifactScanner {
             patterns,
             many,
             overlap,
+            #[cfg(target_os = "linux")]
+            inspect_elf: false,
         }
+    }
+
+    /// Check path spellings also used by generated resources, URIs and
+    /// JSON documents. Preserve the raw bytes of non-Unicode Unix paths.
+    #[cfg(target_os = "linux")]
+    fn physical(roots: &[PathBuf]) -> Self {
+        let mut patterns = Vec::new();
+        for path in roots {
+            let raw = path.as_os_str().as_encoded_bytes();
+            patterns.push(raw.to_vec());
+            if let Ok(url) = url::Url::from_file_path(path)
+                && url.path().as_bytes() != raw
+            {
+                patterns.push(url.path().as_bytes().to_vec());
+            }
+            if let Some(text) = path.to_str() {
+                patterns.push(text.encode_utf16().flat_map(u16::to_le_bytes).collect());
+                patterns.push(text.encode_utf16().flat_map(u16::to_be_bytes).collect());
+                if let Ok(json) = serde_json::to_vec(text)
+                    && json.len() > raw.len() + 2
+                {
+                    patterns.push(json[1..json.len() - 1].to_vec());
+                }
+            }
+        }
+        let mut scanner = Self::new(patterns);
+        scanner.inspect_elf = true;
+        scanner
     }
 
     fn contains(&self, data: &[u8]) -> bool {
@@ -1901,7 +1939,18 @@ impl ArtifactScanner {
     }
 }
 
-fn artifact_scanner(recipe: &Recipe) -> ArtifactScanner {
+#[cfg(target_os = "linux")]
+impl UnitCache {
+    fn physical_scanner(&self) -> Option<&Arc<ArtifactScanner>> {
+        let paths = self.virtual_paths.as_ref()?;
+        Some(
+            self.physical_scanner
+                .get_or_init(|| Arc::new(ArtifactScanner::physical(paths.host_locations()))),
+        )
+    }
+}
+
+fn artifact_scanner(recipe: &Recipe) -> Arc<ArtifactScanner> {
     let mut roots = vec![&recipe.build, &recipe.output];
     if recipe.cache.virtual_paths.is_some() || matches!(recipe.trim, TomlTrimPaths::All) {
         roots.push(&recipe.cwd);
@@ -1910,31 +1959,60 @@ fn artifact_scanner(recipe: &Recipe) -> ArtifactScanner {
     }
     // Inside a namespace the logical paths are stable and part of the
     // request. Still withhold a product that leaked their physical names.
+    #[cfg(not(target_os = "linux"))]
     let physical;
     if let Some(paths) = &recipe.cache.virtual_paths {
-        physical = roots
+        let aliases = paths.host_locations();
+        let mut extra = roots
             .iter()
             .map(|path| paths.host(path).into_owned())
-            .chain(paths.host_locations().iter().cloned())
-            .collect::<std::collections::BTreeSet<_>>();
-        roots = physical.iter().collect();
+            .filter(|path| !aliases.iter().any(|alias| path.starts_with(alias)))
+            .collect::<Vec<_>>();
+        #[cfg(target_os = "linux")]
+        if extra.is_empty()
+            && let Some(scanner) = recipe.cache.physical_scanner()
+        {
+            return scanner.clone();
+        }
+        extra.extend_from_slice(aliases);
+        #[cfg(target_os = "linux")]
+        return Arc::new(ArtifactScanner::physical(&extra));
+        #[cfg(not(target_os = "linux"))]
+        {
+            physical = extra;
+            roots = physical.iter().collect();
+        }
     }
-    ArtifactScanner::new(
+    Arc::new(ArtifactScanner::new(
         roots
             .iter()
             .map(|p| p.as_os_str().as_encoded_bytes().to_vec()),
-    )
+    ))
 }
 
 /// Scan and hash in a single pass, carrying enough bytes between reads
 /// to catch paths split across buffer boundaries.
 fn artifact_digest(path: &Path, scanner: &ArtifactScanner) -> io::Result<Option<ContentHash>> {
-    use std::io::Read as _;
+    let mut file = fs::File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    if !scan_artifact(&mut file, scanner, Some(&mut hash))? {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    if scanner.inspect_elf && !compressed::clean(&file, scanner).unwrap_or(false) {
+        return Ok(None);
+    }
+    Ok(Some(hash.finalize().into()))
+}
+
+fn scan_artifact(
+    mut file: impl io::Read,
+    scanner: &ArtifactScanner,
+    mut hash: Option<&mut blake3::Hasher>,
+) -> io::Result<bool> {
     let overlap = scanner.overlap;
     let mut bytes = vec![0; 64 * 1024 + overlap];
     let mut retained = 0;
-    let mut hash = blake3::Hasher::new();
-    let mut file = fs::File::open(path)?;
     loop {
         let n = file.read(&mut bytes[retained..])?;
         if n == 0 {
@@ -1942,13 +2020,15 @@ fn artifact_digest(path: &Path, scanner: &ArtifactScanner) -> io::Result<Option<
         }
         let end = retained + n;
         if scanner.contains(&bytes[..end]) {
-            return Ok(None);
+            return Ok(false);
         }
-        hash.update(&bytes[retained..end]);
+        if let Some(hash) = &mut hash {
+            hash.update(&bytes[retained..end]);
+        }
         retained = overlap.min(end);
         bytes.copy_within(end - retained..end, 0);
     }
-    Ok(Some(hash.finalize().into()))
+    Ok(true)
 }
 
 /// The store's shared lock keeps the manifest and its objects alive until

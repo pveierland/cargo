@@ -249,7 +249,7 @@ impl VirtualPaths {
         self.host_locations.get_or_init(|| {
             let mut roots = std::collections::BTreeSet::new();
             for m in self.entries.iter().filter(|m| m.role != Role::Toolchain) {
-                for path in [m.host.as_path(), m.source()] {
+                for path in [m.host.as_path(), m.source(), m.origin()] {
                     if roots.insert(path.to_owned())
                         && let Ok(real) = path.canonicalize()
                     {
@@ -278,7 +278,8 @@ impl VirtualPaths {
     /// belong to freshness checks, not the name of the incremental directory.
     pub(crate) fn hash_layout(&self, h: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
-        "cargo-virtual-paths-v2".hash(h);
+        // Earlier entries did not inspect encoded paths or ELF sections.
+        "cargo-virtual-paths-v3".hash(h);
         self.root.hash(h);
         self.restricted.hash(h);
         if let Some(policy) = &self.host_policy {

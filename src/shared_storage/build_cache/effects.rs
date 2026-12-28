@@ -644,7 +644,15 @@ impl Watch<'_> {
                 }
             } else if entry.file_type().is_file() {
                 bytes.clear();
-                std::fs::File::open(entry.path())?.read_to_end(&mut bytes)?;
+                let mut file = std::fs::File::open(entry.path())?;
+                file.read_to_end(&mut bytes)?;
+                #[cfg(target_os = "linux")]
+                if let Some(scanner) = self.surroundings.cache.physical_scanner()
+                    && (scanner.contains(&bytes)
+                        || !super::compressed::clean(&file, scanner).unwrap_or(false))
+                {
+                    return Ok(Err(UncoveredInput::Location(entry.path().to_owned())));
+                }
                 check(&bytes)
             } else {
                 Ok(())

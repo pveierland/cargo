@@ -3083,3 +3083,53 @@ fn automatic_library_selection_checks_the_workspace_and_module_alternatives() {
         .with_stderr_contains("[..]plain Rust libraries[..]")
         .run();
 }
+
+#[cargo_test]
+fn compressed_physical_paths_are_not_published_in_virtual_libraries() {
+    if !supported() {
+        return;
+    }
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+    let lib = |name| {
+        project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='hidden'\nversion='1.0.0'\nedition='2024'",
+            )
+            .file("src/lib.rs", "")
+            .build()
+    };
+    let a = lib("from");
+    let b = lib("to");
+    let run = |p: &Project| {
+        let mut cmd = virtual_cargo(p, "build --lib -Zbuild-cache");
+        cmd.env("CARGO_LOG", "cargo::shared_storage::build_cache=debug")
+            .env("CARGO_INCREMENTAL", "0");
+        cmd
+    };
+    for (source, status) in [
+        (a.root(), "[..]compiler_hits=0 compiler_misses=1[..]"),
+        (
+            "/cargo/source".into(),
+            "[..]compiler_hits=1 compiler_misses=0[..]",
+        ),
+    ] {
+        let mut data = vec![0; 65_533];
+        data.extend_from_slice(source.as_os_str().as_encoded_bytes());
+        let mut zlib = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(&data).unwrap();
+        let mut section = b"ZLIB".to_vec();
+        section.extend_from_slice(&(data.len() as u64).to_be_bytes());
+        section.extend(zlib.finish().unwrap());
+        let code = format!(
+            "#[used]\n#[unsafe(link_section=\".zdebug_paths\")]\npub static PART: [u8; {}] = {section:?};",
+            section.len()
+        );
+        a.change_file("src/lib.rs", &code);
+        b.change_file("src/lib.rs", &code);
+        run(&a).run();
+        run(&b).with_stderr_contains(status).run();
+    }
+}
