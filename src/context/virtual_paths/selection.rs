@@ -103,7 +103,7 @@ fn manifest(root: &Path, package: &Path, files: &mut Files) -> Option<toml::Tabl
     std::str::from_utf8(&bytes).ok()?.parse().ok()
 }
 
-fn workspace_files(root: &Path) -> Option<Files> {
+pub(super) fn workspace_files(root: &Path) -> Option<Files> {
     let mut files = Files::new();
     record(root, Path::new("Cargo.lock"), &mut files)?;
     let mut top = manifest(root, Path::new(""), &mut files)?;

@@ -3055,11 +3055,7 @@ fn bundle_checks_the_effective_wrapper_and_keys_builds_on_sdk_content() {
         .run();
 }
 
-#[cargo_test]
-fn automatic_library_selection_checks_the_workspace_and_module_alternatives() {
-    if !supported() {
-        return;
-    }
+fn library_workspace() -> Project {
     let p = project()
         .file("Cargo.toml", "[workspace]\nmembers=['app','base']\nresolver='3'")
         .file("app/Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nbase={path='../base'}")
@@ -3071,6 +3067,65 @@ fn automatic_library_selection_checks_the_workspace_and_module_alternatives() {
         .file("app/private", "unrelated")
         .build();
     p.cargo("generate-lockfile").run();
+    p
+}
+
+#[cargo_test]
+fn workspace_receipt_checks_local_dependencies_and_the_command_scope() {
+    if !supported() {
+        return;
+    }
+    let p = library_workspace();
+    let home = p.root().parent().unwrap().join("workspace-home");
+    let export = || {
+        let mut cmd = virtual_cargo(&p, "vfs --export --library-inputs");
+        let output = cmd.env("CARGO_HOME", &home).exec_with_output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let check = |id: &str, workspace: bool| {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.env("CARGO_HOME", &home)
+            .env("CARGO_LOG", "cargo::context::virtual_paths::proof=debug")
+            .args(&["--replay", id, "--reuse-check", "--", "check"]);
+        if workspace {
+            cmd.arg("--workspace");
+        }
+        cmd.args(&["--lib", "--quiet", "--frozen"]);
+        cmd
+    };
+    let original = export();
+    let output = check(&original, true).exec_with_output().unwrap();
+    let recorded = String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("recorded virtual command receipt");
+    let again = check(&original, true).exec_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8(again.stderr)
+            .unwrap()
+            .contains("hit=true"),
+        recorded
+    );
+    let package = check(&original, false).exec_with_output().unwrap();
+    assert!(
+        !String::from_utf8(package.stderr)
+            .unwrap()
+            .contains("hit=true")
+    );
+    p.change_file("base/src/sub.rs", "pub const X:u16=9;");
+    let changed = export();
+    assert_ne!(changed, original);
+    check(&changed, true)
+        .with_status(101)
+        .with_stderr_contains("[..]mismatched types[..]")
+        .run();
+}
+
+#[cargo_test]
+fn automatic_library_selection_checks_the_workspace_and_module_alternatives() {
+    if !supported() {
+        return;
+    }
+    let p = library_workspace();
     let preview = || virtual_cargo(&p, "vfs --preview . --library-inputs --directory-objects");
     let review: serde_json::Value =
         serde_json::from_slice(&preview().exec_with_output().unwrap().stdout).unwrap();

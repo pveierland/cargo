@@ -2809,14 +2809,19 @@ local receipt to avoid launching another compiler namespace.
 
 ```sh
 cargo vfs -Zvirtual-paths --replay "$graph" --reuse-check -- check --lib --quiet --frozen
+cargo vfs -Zvirtual-paths --replay "$graph" --reuse-check -- check --workspace --lib --quiet --frozen
 ```
 
 The first successful check must start with an empty or absent target,
-emit no output, and run with nonterminal stdout and stderr. The initial
-implementation accepts this exact argument order, a single dependency-free
-package with an empty `[workspace]`, a simple `src/lib.rs` with optional plain file
-modules, no scripts, macros, wrappers or Cargo config, and immutable Nix host tools.
-It verifies the graph, full environment digest, tool identities, target
+emit no output, and run with nonterminal stdout and stderr. Use the exact
+argument order above. The first form accepts one dependency-free package with
+an empty `[workspace]` and a simple library with optional plain file modules.
+The second accepts a workspace of plain libraries with local dependencies.
+Its source snapshot must contain exactly the files selected by
+`--library-inputs`. The two commands have separate receipts.
+Both require immutable Nix host tools and exclude scripts, macros, wrappers
+and Cargo configuration.
+Cargo verifies the graph, full environment digest, tool identities, target
 membership, timestamps and content. The target limit is 1,024 entries
 and 32 MiB. Receipts live under `checks-v1` in local storage. A missing or
 invalid receipt falls back to Cargo. A nonempty target cannot issue a new

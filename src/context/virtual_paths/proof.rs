@@ -1,7 +1,7 @@
-//! Local receipts for one command with an empty dependency and effect graph.
+//! Local receipts for silent checks of a closed library graph.
 //! A receipt is never imported, published, or inferred from existing products.
 //! Ineligible commands take the usual Cargo path, including run/test/bench.
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, IsTerminal as _, Read as _, Seek as _};
 use std::os::unix::fs::MetadataExt as _;
@@ -14,7 +14,26 @@ use super::{LibraryInputs, launch};
 use crate::shared_storage::{locking, snapshot, user_root};
 use crate::{CargoResult, GlobalContext};
 
+#[derive(Clone, Copy)]
+pub(super) enum Scope<'a> {
+    Package,
+    Workspace { source_id: &'a str },
+}
+
+impl<'a> Scope<'a> {
+    pub(super) fn from_args(args: &[OsString], source_id: &'a str) -> Option<Self> {
+        if args == ["--lib", "--quiet", "--frozen"] {
+            Some(Self::Package)
+        } else if args == ["--workspace", "--lib", "--quiet", "--frozen"] {
+            Some(Self::Workspace { source_id })
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) struct Check<'a> {
+    scope: Scope<'a>,
     gctx: &'a GlobalContext,
     graph: &'a str,
     source: &'a Path,
@@ -93,8 +112,21 @@ impl<'a> Check<'a> {
         source: &'a Path,
         target: &'a Path,
         root: &'a Path,
+        scope: Scope<'a>,
     ) -> Option<Self> {
-        isolated(source)?;
+        let domain = match scope {
+            Scope::Package => {
+                isolated(source)?;
+                "cargo.virtual-check.v1"
+            }
+            Scope::Workspace { source_id } => {
+                // Verify the restricted dependency closure against the
+                // actual manifest, including when the graph came from a peer.
+                let files = super::selection::workspace_files(source)?;
+                snapshot::check_selected_files(gctx, source_id, &files).ok()?;
+                "cargo.virtual-check.workspace.v1"
+            }
+        };
         if io::stdout().is_terminal()
             || io::stderr().is_terminal()
             || std::env::split_paths(gctx.get_env_os("PATH")?).any(|dir| !dir.is_absolute())
@@ -109,7 +141,7 @@ impl<'a> Check<'a> {
         {
             return None;
         }
-        let mut h = blake3::Hasher::new_derive_key("cargo.virtual-check.v1");
+        let mut h = blake3::Hasher::new_derive_key(domain);
         h.update(graph.as_bytes());
         for path in [gctx.cwd(), source, target, root] {
             field(&mut h, path.as_os_str());
@@ -171,6 +203,7 @@ impl<'a> Check<'a> {
                 .as_str(),
         );
         Some(Self {
+            scope,
             gctx,
             graph,
             source,
@@ -261,8 +294,15 @@ impl<'a> Check<'a> {
             && out == 0
             && err == 0
             && snapshot::describe(self.source, &[]).is_ok_and(|id| id == source_id)
-            && Self::plan(self.gctx, self.graph, self.source, self.target, self.root)
-                .is_some_and(|after| after.key == self.key)
+            && Self::plan(
+                self.gctx,
+                self.graph,
+                self.source,
+                self.target,
+                self.root,
+                self.scope,
+            )
+            .is_some_and(|after| after.key == self.key)
             && let Some(receipt) = self.receipt()
             && let Some(dir) = self.record.parent()
             && fs::create_dir_all(dir).is_ok()

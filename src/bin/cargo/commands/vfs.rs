@@ -50,7 +50,7 @@ pub fn cli() -> Command {
         .arg(
             flag(
                 "reuse-check",
-                "Reuse a verified silent, dependency-free library check when possible",
+                "Reuse a verified silent check of a closed library graph when possible",
             )
             .requires("replay"),
         )

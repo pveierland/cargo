@@ -412,12 +412,14 @@ impl GlobalContext {
         let proof = (reuse_check
             && private.is_none()
             && command == "check"
-            && args == ["--lib", "--quiet", "--frozen"]
             && graph.relative.is_none()
             && graph.workspace.is_none()
             && graph.siblings.is_empty())
-        .then(|| super::proof::Check::plan(self, id, &source, &target, &graph.root))
-        .flatten();
+        .then(|| super::proof::Scope::from_args(args, &graph.source))
+        .flatten()
+        .and_then(|scope| {
+            super::proof::Check::plan(self, id, &source, &target, &graph.root, scope)
+        });
         if proof.as_ref().is_some_and(|proof| proof.hit()) {
             return Ok(());
         }
