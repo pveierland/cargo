@@ -3133,3 +3133,100 @@ fn compressed_physical_paths_are_not_published_in_virtual_libraries() {
         run(&b).with_stderr_contains(status).run();
     }
 }
+
+#[cargo_test]
+fn restricted_clean_home_masks_credentials_caches_and_aliases() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .at("crate")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='isolated'\nversion='1.0.0'\nedition='2024'\n[workspace]",
+        )
+        .file("src/lib.rs", "pub fn value()->u8{7}")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let base = p.root().parent().unwrap().to_owned();
+    let home = base.join("external-home");
+    let outputs = base.join("outputs");
+    for name in [
+        "credentials.toml",
+        "registry/marker",
+        "git/checkouts/marker",
+        "storage/v2/out/marker",
+    ] {
+        let path = home.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "# fixture\n").unwrap();
+    }
+    let roots = ["/nix/store", "/usr", "/bin", "/lib", "/lib64"]
+        .into_iter()
+        .filter(|s| Path::new(s).exists())
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let run = |command: &str, extra: &str| {
+        let mut cmd = virtual_cargo(&p, command);
+        cmd.env("CARGO_HOME", &home)
+            .env("CARGO_TARGET_DIR", &outputs)
+            .args(&[
+                "--frozen",
+                "--config",
+                "virtual-paths.restricted=true",
+                "--config",
+                "virtual-paths.clean-home=true",
+                "--config",
+                "virtual-paths.pass-env=['__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS']",
+                "--config",
+            ])
+            .arg(format!("virtual-paths.host-inputs=[{roots}{extra}]"));
+        cmd
+    };
+    for _ in 0..2 {
+        run("vfs", "")
+            .args(&[
+                "--",
+                "/bin/sh",
+                "-ec",
+                r#"
+            test ! -e "$CARGO_HOME/credentials.toml"
+            test ! -e "$CARGO_HOME/created"
+            test ! -e /cargo/registry/marker
+            test ! -e /cargo/git/marker
+            test ! -e /cargo/generated/marker
+            echo local >"$CARGO_HOME/created"
+            echo local >/cargo/registry/created
+            test -f "$CARGO_HOME/registry/created"
+        "#,
+            ])
+            .run();
+    }
+    run("check --lib", "").run();
+    assert!(!home.join("created").exists());
+    assert!(!home.join("registry/created").exists());
+    assert_eq!(
+        std::fs::read_to_string(home.join("credentials.toml")).unwrap(),
+        "# fixture\n"
+    );
+    for (name, path) in [
+        ("home", home.clone()),
+        ("root", "/".into()),
+        ("proc", "/proc".into()),
+        ("output", outputs.clone()),
+        ("source", p.root()),
+    ] {
+        let alias = base.join(format!("alias-{name}"));
+        std::os::unix::fs::symlink(path, &alias).unwrap();
+        run("vfs", &format!(",'{}'", alias.display()))
+            .with_status(101)
+            .with_stderr_contains("[..]overlaps a managed mount[..]")
+            .run();
+    }
+    run("vfs", "")
+        .env("CARGO_TARGET_DIR", home.join("out"))
+        .with_status(101)
+        .with_stderr_contains("[..]must be separate[..]")
+        .run();
+}

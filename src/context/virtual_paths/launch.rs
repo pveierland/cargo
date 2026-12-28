@@ -245,7 +245,12 @@ impl GlobalContext {
         };
         let cwd = host(original_cwd);
         layout.setup_us = start.elapsed().as_micros() as u64;
-        let history = layout_history::Supervisor::start(self, command).map(|(handle, launch)| {
+        let history = if layout.host_policy.as_ref().is_some_and(|p| p.clean_home) {
+            None
+        } else {
+            layout_history::Supervisor::start(self, command)
+        }
+        .map(|(handle, launch)| {
             layout.launch = Some(launch);
             handle
         });
@@ -628,10 +633,19 @@ impl VirtualPaths {
                 }
             }
         }
+        // Bind an empty home and its submounts from the same private stage.
+        // Keep the paths stable for nested Cargo and never expose the host's
+        // credentials, package cache or generated files through aliases.
+        let clean_home = self
+            .host_policy
+            .as_ref()
+            .is_some_and(|p| p.clean_home)
+            .then(|| dir.join("home"));
+        let home = gctx.cargo_home().as_path_unlocked();
         if self.restricted {
-            let home = gctx.cargo_home();
-            let home = home.as_path_unlocked();
-            cmd.arg("--bind").arg(home).arg(home);
+            let backing = clean_home.as_deref().unwrap_or(home);
+            paths::create_dir_all(backing)?;
+            cmd.arg("--bind").arg(backing).arg(home);
         }
         if let Some(private) = private {
             cmd.arg("--ro-bind").arg(private).arg(private);
@@ -639,6 +653,16 @@ impl VirtualPaths {
         cmd.arg("--dir").arg(&self.root);
         let mut aliases = Vec::new();
         for m in &self.entries {
+            if let Some(root) = &clean_home
+                && matches!(m.role, Role::Registry | Role::Git | Role::Generated)
+            {
+                let path = root.join(m.host.strip_prefix(home).context(
+                    "a clean Cargo home requires standard registry, Git and storage roots",
+                )?);
+                paths::create_dir_all(&path)?;
+                cmd.arg("--bind").arg(&path).arg(&m.logical);
+                continue;
+            }
             match m.role {
                 Role::Build | Role::Target | Role::Registry => {
                     paths::create_dir_all_excluded_from_backups_atomic(&m.host)?;

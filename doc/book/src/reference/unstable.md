@@ -2526,6 +2526,16 @@ Cargo home, including any credentials and caches, and outputs remain
 accessible. Use a dedicated home and trusted projects. This feature
 does not isolate untrusted code.
 
+With `restricted = true` and `host-inputs`, set `clean-home = true` for
+a fresh writable Cargo home per launch. The registry, Git and generated
+mounts then use the same empty home. Put outputs outside it. The build
+cannot rely on the original Cargo configuration, caches, credentials or
+history. Supply the policy in the command or captured configuration so
+that it can be loaded again in the namespace. Use frozen projects whose
+dependencies are already included in their inputs, such as vendored
+sources. The host still prepares the snapshot and toolchain before entry.
+Explicit host inputs and output locations remain trusted.
+
 ### Transferring snapshots
 
 ```sh

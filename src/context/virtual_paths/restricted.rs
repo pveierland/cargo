@@ -1,6 +1,7 @@
 //! Optional positive list for host reads. The launcher still trusts Cargo
 //! configuration, the toolchain, the cache and programs in the workspace.
 //! This reduces ambient input discovery. It is not a security sandbox.
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::ensure;
@@ -8,9 +9,39 @@ use anyhow::ensure;
 use super::{HostPolicy, Role, VirtualPaths, inputs};
 use crate::{CargoResult, GlobalContext};
 
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+// Output roots may not exist yet. Resolve their existing ancestors without
+// treating a dangling symlink, permission error or loop as a missing name.
+fn resolved(path: &Path) -> CargoResult<PathBuf> {
+    for base in path.ancestors() {
+        match base.symlink_metadata() {
+            Ok(_) => return Ok(base.canonicalize()?.join(path.strip_prefix(base)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("cannot resolve restricted path {}", path.display())
+}
+
+fn permitted(path: &Path) -> bool {
+    path.is_absolute()
+        && path.parent().is_some()
+        && !["/proc", "/dev", "/sys"]
+            .iter()
+            .any(|p| path.starts_with(p))
+        && cargo_util::paths::normalize_path(path).as_os_str() == path.as_os_str()
+}
+
 impl HostPolicy {
     pub(super) fn from_options(options: &inputs::Options) -> CargoResult<Option<Self>> {
         let Some(roots) = &options.host_inputs else {
+            ensure!(
+                !options.clean_home,
+                "virtual-paths.clean-home requires host-inputs"
+            );
             ensure!(
                 options.pass_env.is_empty(),
                 "virtual-paths.pass-env requires host-inputs"
@@ -23,12 +54,7 @@ impl HostPolicy {
         );
         for path in roots {
             ensure!(
-                path.is_absolute()
-                    && path.parent().is_some()
-                    && !["/proc", "/dev", "/sys"]
-                        .iter()
-                        .any(|p| path.starts_with(p))
-                    && cargo_util::paths::normalize_path(path).as_os_str() == path.as_os_str(),
+                permitted(path),
                 "invalid restricted host input {}",
                 path.display()
             );
@@ -42,6 +68,7 @@ impl HostPolicy {
             );
         }
         Ok(Some(Self {
+            clean_home: options.clean_home,
             inputs: roots.clone(),
             pass_env: options.pass_env.clone(),
         }))
@@ -55,14 +82,24 @@ impl HostPolicy {
     ) -> CargoResult<()> {
         let source = &layout.find(Role::Source).unwrap().host;
         let home = gctx.cargo_home().as_path_unlocked();
-        for path in [
-            home,
-            layout.host(layout.build()).as_ref(),
-            layout.host(layout.target()).as_ref(),
-        ] {
+        let build = layout.host(layout.build());
+        let target = layout.host(layout.target());
+        let outputs = [build.as_ref(), target.as_ref()];
+        let managed = [source.as_path(), home, outputs[0], outputs[1]];
+        let real = managed
+            .map(resolved)
+            .into_iter()
+            .collect::<CargoResult<Vec<_>>>()?;
+        ensure!(
+            !managed[1..].iter().any(|path| overlaps(path, source))
+                && !real[1..].iter().any(|path| overlaps(path, &real[0])),
+            "restricted host inputs require Cargo home, target and build directories outside the source"
+        );
+        if self.clean_home {
             ensure!(
-                !path.starts_with(source),
-                "restricted host inputs require Cargo home, target and build directories outside the source"
+                !outputs.iter().any(|path| overlaps(path, home))
+                    && !real[2..].iter().any(|path| overlaps(path, &real[1])),
+                "a clean Cargo home must be separate from build and target directories"
             );
         }
         cmd.args([
@@ -93,13 +130,14 @@ impl HostPolicy {
             layout.host(layout.build()).as_ref(),
         );
         for path in &self.inputs {
+            let resolved = path.canonicalize()?;
             ensure!(
-                !path.starts_with(&layout.root)
-                    && !source.starts_with(path)
-                    && !path.starts_with(source)
-                    && !home.starts_with(path)
-                    && !path.starts_with(home),
-                "restricted host input overlaps a managed mount"
+                permitted(&resolved)
+                    && !overlaps(path, &layout.root)
+                    && !overlaps(&resolved, &layout.root)
+                    && !managed.iter().any(|other| overlaps(path, other))
+                    && !real.iter().any(|other| overlaps(&resolved, other)),
+                "restricted host input overlaps a managed mount or reserved path"
             );
             let meta = path.metadata()?;
             ensure!(

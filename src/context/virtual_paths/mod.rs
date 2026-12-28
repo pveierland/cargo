@@ -123,6 +123,8 @@ pub(crate) struct Preparation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct HostPolicy {
+    #[serde(default)]
+    clean_home: bool,
     inputs: Vec<PathBuf>,
     pass_env: Vec<String>,
 }

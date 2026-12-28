@@ -18,6 +18,7 @@ pub(super) struct Options {
     pub seed_budget: Option<u64>,
     pub restricted: bool,
     pub host_inputs: Option<Vec<PathBuf>>,
+    pub clean_home: bool,
     pub pass_env: Vec<String>,
     pub snapshot: bool,
     pub ephemeral: bool,
