@@ -1,0 +1,197 @@
+name: Build cache benchmarks
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  schedule:
+    - cron: '17 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      tier:
+        type: choice
+        options: [quick, weekly]
+        default: quick
+        required: true
+
+permissions:
+  contents: read
+
+# Serialize reads and writes of the combined Pages archive across both tiers.
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  queue: max
+
+env:
+  TIER: ${{ inputs.tier || (github.event_name == 'schedule' && 'weekly' || 'quick') }}
+
+jobs:
+  plan:
+    if: github.repository == 'pveierland/cargo'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s ci/benchmarks
+      - run: node --check ci/benchmarks/report.js
+      - id: plan
+        run: echo "matrix=$(python3 ci/benchmarks/suite.py "$TIER")" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      matrix:
+        component: [upstream, fork, provider]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      COMPONENT: ${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache pinned binaries
+        if: matrix.component != 'fork'
+        id: binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/build/tools
+          key: >-
+            bench-${{ runner.os }}-${{ runner.arch }}-${{ matrix.component }}-${{
+              hashFiles('flake.nix', 'flake.lock', 'ci/benchmarks/environment.nix', 'ci/benchmarks/build.sh')
+            }}-${{
+              matrix.component == 'provider' && hashFiles('nix/cargo-casita.rs', 'nix/test-cargo-casita.sh') || 'cargo'
+            }}
+      - name: Cache compiled dependencies for the fork
+        if: matrix.component == 'fork'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/build/build-fork
+            ${{ runner.temp }}/build/registry/registry/cache
+            ${{ runner.temp }}/build/registry/registry/index
+          key: >-
+            bench-${{ runner.os }}-${{ runner.arch }}-fork-deps-${{
+              hashFiles('flake.nix', 'flake.lock', 'ci/benchmarks/environment.nix', 'ci/benchmarks/build.sh',
+                        '.cargo/config.toml', 'Cargo.lock', 'Cargo.toml',
+                        'crates/*/Cargo.toml', 'credential/*/Cargo.toml', 'benches/*/Cargo.toml')
+            }}
+      # A cached binary can be packaged directly. Weekly also prepares peer tools.
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        id: nix
+        if: steps.binary.outputs.cache-hit != 'true' || (env.TIER == 'weekly' && matrix.component == 'upstream')
+      - name: Prepare benchmark environment
+        if: steps.nix.outcome == 'success'
+        run: nix build --no-write-lock-file .#benchmark-env -o "$RUNNER_TEMP/env"
+      - name: Build tool
+        if: matrix.component == 'fork' || steps.binary.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p build
+          cd build
+          "$RUNNER_TEMP/env/bin/bench" bash "$GITHUB_WORKSPACE/ci/benchmarks/build.sh" "$COMPONENT"
+      - name: Verify immutable native links outside timed trials
+        if: matrix.component == 'fork'
+        run: |
+          bash ci/benchmarks/hosted.sh --check-links \
+            --system --tools "$RUNNER_TEMP/build/tools"
+      - name: Package tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          # Keep weekly peer downloads outside the pinned binary cache.
+          cp -a build/tools tools
+          if [[ $TIER == weekly && $COMPONENT == upstream ]]; then
+            "$RUNNER_TEMP/env/bin/bench" bash "$GITHUB_WORKSPACE/ci/benchmarks/peers.sh"
+          fi
+          tar cf "$COMPONENT.tar" tools
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.component }}
+          path: ${{ runner.temp }}/${{ matrix.component }}.tar
+          retention-days: 2
+
+  measure:
+    needs: [plan, build]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Prepare benchmark environment
+        run: nix build --no-write-lock-file .#benchmark-env -o "$RUNNER_TEMP/env"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin-archives
+      - name: Require working namespaces and run paired trials
+        env:
+          PROJECT: ${{ matrix.project }}
+          CASE: ${{ matrix.case }}
+        run: |
+          for archive in "$RUNNER_TEMP"/bin-archives/*.tar; do tar xf "$archive"; done
+          bash ci/benchmarks/hosted.sh "$TIER" "$PROJECT" "$CASE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && hashFiles('samples/*.json') != ''
+        with:
+          name: samples-${{ matrix.project }}-${{ matrix.case }}
+          path: samples/
+          if-no-files-found: error
+
+  report:
+    needs: measure
+    runs-on: ubuntu-24.04
+    env:
+      PUBLISH: ${{ github.ref == 'refs/heads/master' && github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: samples-*
+          merge-multiple: true
+          path: samples
+      - name: Validate and render
+        run: |
+          history=()
+          if [[ $PUBLISH == true ]]; then
+            status=$(curl -sSL --retry 3 -o previous.json -w '%{http_code}' \
+              "https://pveierland.github.io/cargo/history.json?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
+            case "$status" in
+              200) history=(--history previous.json) ;;
+              404) echo "No previous report" ;;
+              *) echo "Cannot load history ($status)"; exit 1 ;;
+            esac
+          fi
+          python3 ci/benchmarks/report.py "$TIER" "${history[@]}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-report
+          path: site/
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: env.PUBLISH == 'true'
+        with:
+          path: site/
+
+  publish:
+    needs: report
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

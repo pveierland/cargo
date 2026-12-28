@@ -77,6 +77,8 @@
           };
 
           casita-cargo-storage = casita.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          benchmark-env = pkgs.callPackage ./ci/benchmarks/environment.nix { };
+          benchmark-stable = pkgs.rust-bin.stable."1.100.1".minimal;
           default = packages.cargo-casita;
         }
       );

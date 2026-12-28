@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="only light">
+  <title>Cargo build cache benchmarks</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&amp;display=swap">
+  <style>/*STYLE*/</style>
+</head>
+<body>
+<aside>
+  <div>
+    <h1>Cargo build cache benchmarks</h1>
+    <p>Compare upstream Cargo with Casita using physical and virtual paths across worktrees.</p>
+  </div>
+  <div class="run">
+    <label>Suite <select id="tiers"></select></label>
+    <label>Run <select id="runs"></select></label>
+  </div>
+  <label class="narrow">Scenario <select id="jobs"></select></label>
+  <div id="scenarios"></div>
+  <nav>
+    <a href="https://github.com/pveierland/cargo">Repository</a>
+    <a href="https://github.com/pveierland/cargo/tree/master/ci/benchmarks">Methods</a>
+    <a id="download" download>Run data</a>
+    <a href="history.json" download>Archive</a>
+  </nav>
+</aside>
+<main>
+  <noscript>Enable JavaScript to explore measurements or <a href="history.json">download all runs</a>.</noscript>
+  <div class="title">
+    <h2 id="scenario"></h2>
+    <div id="measures" role="group" aria-label="Measure"></div>
+  </div>
+  <p id="command"></p>
+
+  <section aria-labelledby="phases-title">
+    <div class="heading">
+      <h3 id="phases-title">Performance by phase</h3>
+      <label class="pair">Compare <select id="pair"></select></label>
+    </div>
+    <div id="phase-chart"></div>
+  </section>
+
+  <section aria-labelledby="tools-title">
+    <h3 id="tools-title"></h3>
+    <div id="plot" role="table" aria-labelledby="tools-title" aria-live="polite"></div>
+    <div id="notes" class="fine"></div>
+  </section>
+
+  <details>
+    <summary>Every round <span id="units"></span></summary>
+    <div class="scroll"><table id="samples" aria-label="Individual measurements"></table></div>
+    <p id="checks" class="fine"></p>
+  </details>
+  <details>
+    <summary>Run history</summary>
+    <div class="scroll"><table id="history" aria-label="Run history"></table></div>
+    <p class="fine">Ratios use the selected pair in each run. Hardware can differ between runs.</p>
+  </details>
+  <details>
+    <summary>Environment and cache diagnostics</summary>
+    <div id="provenance"></div>
+  </details>
+  <footer class="fine">
+    <p id="context"></p>
+    <p>Within a scenario, all tools run on the same Linux machine. Cold builds start with empty tool caches and dependencies already downloaded. The operating system’s page cache is left alone.</p>
+  </footer>
+</main>
+<script type="application/json" id="data">/*DATA*/</script>
+<script>/*SCRIPT*/</script>
+</body>
+</html>

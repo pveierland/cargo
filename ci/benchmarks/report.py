@@ -1,0 +1,312 @@
+"""Validate a complete run and render a bounded Pages archive."""
+
+import argparse
+import json
+import math
+import os
+import re
+from datetime import UTC, datetime
+from html import escape
+from pathlib import Path
+from statistics import median
+
+import suite
+
+HERE = Path(__file__).resolve().parent
+TIERS = ("quick", "weekly")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def validate(job, tier, sha, run):
+    name, case = job["project"], job["case"]
+    require(
+        (job["tier"], job["sha"], job["run"]) == (tier, sha, run), "mixed workflow runs"
+    )
+    require(job["revision"] == suite.PROJECTS[name].revision, "wrong revision")
+    count = suite.rounds(tier, name, case)
+    expected = {(tool, i + 1) for tool in suite.tools(tier, name) for i in range(count)}
+    baselines = {r["round"]: r for r in job["rows"] if r["tool"] == "cargo"}
+    for row in job["rows"]:
+        tool = row["tool"]
+        key = (tool, row["round"])
+        require(key in expected, f"duplicate or unexpected trial {key}")
+        expected.remove(key)
+        if row["status"] != "ok":
+            require(
+                tool not in suite.CORE + suite.REPLAY
+                and row["status"] in ("invalid", "error"),
+                f"failed trial {key}",
+            )
+            continue
+        if tool in suite.CORE + suite.REPLAY:
+            virtual = tool == "virtual" or tool in suite.REPLAY
+            require(("-Zvirtual-paths" in row["command"]) == virtual, "wrong layout")
+        if case not in ("check", "repeat"):
+            require(
+                row["output"] == baselines[row["round"]]["output"], "mismatched output"
+            )
+        phases = {"cold"}
+        if case != "release":
+            phases.update(("fresh", "noop"))
+            if case not in ("check", "repeat"):
+                phases.update(("first", "second", "revert"))
+            if case.isdigit() and tool != "shared":
+                phases.update(("parallel_edit", "parallel_revert"))
+            if tool in suite.CASITA:
+                require(row["diagnostics"], "missing reuse check")
+                if name != "omp-diff":
+                    require(
+                        row["diagnostics"].get("installed", 0) > 0,
+                        "no cache installations",
+                    )
+        if case == "repeat":
+            sample = row["samples"]["noop"]
+            checks = sample.get("checks", [])
+            require(
+                len(checks) == suite.REPEATS
+                and all(math.isfinite(value) and value > 0 for value in checks),
+                "missing repeated checks",
+            )
+            if tool in suite.REPLAY:
+                require(
+                    row["graph"]
+                    and row["graph"] in row["command"]
+                    and math.isfinite(row["export_seconds"])
+                    and row["export_seconds"] > 0,
+                    "missing graph export",
+                )
+                require(
+                    ("--reuse-check" in row["command"]) == (tool == "receipt"),
+                    "wrong replay mode",
+                )
+            if tool == "receipt":
+                require(
+                    sample.get("receipt_hits") == suite.REPEATS, "missing receipt hits"
+                )
+        if case == "worktree" and suite.PROJECTS[name].test_filter:
+            require(isinstance(row["preserved_mtime"], bool), "missing mtime check")
+        require(row["samples"].keys() == phases, "missing or extra phase")
+        for phase, sample in row["samples"].items():
+            width = (
+                int(case)
+                if case.isdigit()
+                and phase in ("cold", "parallel_edit", "parallel_revert")
+                else 1
+            )
+            require(len(sample["workers"]) == width, "wrong worker count")
+            values = [sample["wall"], sample["cpu"], *sample["workers"]]
+            if phase in ("cold", "fresh"):
+                values.append(sample["disk"])
+            require(
+                all(math.isfinite(v) and v > 0 for v in values), "invalid measurement"
+            )
+    require(not expected, f"missing trials {expected}")
+    if case == "repeat":
+        require(
+            len({r["graph"] for r in job["rows"] if r["tool"] in suite.REPLAY}) == 1,
+            "inconsistent replay graph",
+        )
+
+
+def collect(directory, tier):
+    sha = os.getenv("GITHUB_SHA", "local")
+    run = os.getenv("GITHUB_RUN_ID", "0")
+    jobs = {}
+    for path in directory.glob("*.json"):
+        job = json.loads(path.read_text())
+        key = (job["project"], job["case"])
+        require(key not in jobs, f"duplicate job {key}")
+        validate(job, tier, sha, run)
+        jobs[key] = job
+    keys = [(entry["project"], entry["case"]) for entry in suite.matrix(tier)]
+    require(set(keys) == jobs.keys(), "matrix incomplete")
+    return {
+        "tier": tier,
+        "sha": sha,
+        "run": run,
+        "date": datetime.now(UTC).isoformat(),
+        "jobs": [jobs[k] for k in keys],
+    }
+
+
+def merge(history, current):
+    # The workflow serializes publishers. A rerun replaces its own entry.
+    archive = {tier: [] for tier in TIERS}
+    for item in [current, *history]:
+        tier, run = item["tier"], item["run"]
+        require(re.fullmatch(r"[0-9]+", run) and tier in TIERS, "bad archive key")
+        require(re.fullmatch(r"[0-9a-f]{40}|local", item["sha"]), "bad revision")
+        bucket = archive[tier]
+        if all(old["run"] != run for old in bucket):
+            bucket.append(item)
+    return [
+        item
+        for bucket in archive.values()
+        for item in sorted(bucket, key=lambda x: int(x["run"]), reverse=True)[:10]
+    ]
+
+
+def paired_times(job, phases):
+    return {
+        tool: {
+            row["round"]: sum(row["samples"][phase]["wall"] for phase in phases)
+            for row in job["rows"]
+            if row["tool"] == tool
+        }
+        for tool in suite.CORE + suite.REPLAY
+    }
+
+
+def ratio(times, base, tool):
+    return median(value / times[tool][i] for i, value in times[base].items())
+
+
+def overview(item, *, projects=suite.PROJECTS):
+    """README and Actions use the same paired wall times as the report."""
+    for job in item["jobs"]:
+        if job["project"] not in projects or job["case"] not in ("worktree", "4"):
+            continue
+        times = paired_times(job, ("fresh", "first"))
+        label = "Stress, 4 workers" if job["case"] == "4" else job["project"]
+        yield (
+            label,
+            median(times["cargo"].values()),
+            median(times["casita"].values()),
+            ratio(times, "cargo", "casita"),
+        )
+
+
+def comparison_table(item):
+    """Keep the incremental effect of switching layouts visible in Actions."""
+    yield "### Paired wall times\n"
+    yield "| Workload | Phase | Cargo | Casita | Casita virtual | Cargo / Casita | Casita / virtual |"
+    yield "|---|---|---:|---:|---:|---:|---:|"
+    for job in item["jobs"]:
+        case = job["case"]
+        if case == "repeat":
+            phases, label = ("noop",), "Repeated check"
+        elif case in ("check", "release"):
+            phases, label = ("cold",), f"Cold {case}"
+        else:
+            phases, label = ("fresh", "first"), "New worktree + first edit"
+        name = f"Stress, {case} workers" if case.isdigit() else job["project"]
+        times = paired_times(job, phases)
+        values = " | ".join(f"{median(times[t].values()):.3f} s" for t in suite.CORE)
+        yield (
+            f"| {name} | {label} | {values} | {ratio(times, 'cargo', 'casita'):.2f}× "
+            f"| {ratio(times, 'casita', 'virtual'):.2f}× |"
+        )
+    for job in item["jobs"]:
+        if job["case"] == "repeat":
+            times = paired_times(job, ("noop",))
+            yield (
+                f"\nLocal graph replay took {median(times['replay'].values()):.3f} s per check. "
+                f"Verified replay took {median(times['receipt'].values()):.3f} s "
+                f"({ratio(times, 'replay', 'receipt'):.2f}× paired speedup)."
+            )
+
+
+def time_axis(maximum):
+    """Use the same zero-based, evenly spaced ticks as the Explorer."""
+    target = maximum / 5
+    power = 10 ** math.floor(math.log10(target))
+    step = next(n * power for n in (1, 2, 2.5, 5, 10) if n * power >= target)
+    return step, math.ceil(maximum / step)
+
+
+def summary_svg(item):
+    # Keep the same three workloads when Weekly supplies the first report.
+    rows = list(overview(item, projects=suite.HEADLINE))
+    step, intervals = time_axis(max(max(base, fork) for _, base, fork, _ in rows))
+    left, width = 172, 244
+    top, row_height = 60, 31
+    bottom = top + row_height * len(rows)
+    height = bottom + 31
+    scale = width / (intervals * step)
+    cargo, casita = "#8a919c", "#d4500c"
+    stamp = f"{item['tier'].upper()} · {item['date'][:10]} · {item['sha'][:8]}"
+    parts = [
+        f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 {height}"
+  width="760" height="{height}" role="img" aria-labelledby="title description"
+  font-family="IBM Plex Sans, system-ui, sans-serif" font-size="15" fill="#1a1c20"
+  style="font-variant-numeric:tabular-nums">
+  <title id="title">New worktree + first edit</title>
+  <desc id="description">Median wall times in seconds. The upper bar shows Cargo and the lower bar shows Cargo + Casita. Speedup is the median of the per-round ratios.</desc>
+  <rect width="760" height="{height}" fill="white"/>
+  <text x="16" y="25" font-size="18" font-weight="600">New worktree + first edit</text>
+  <g fill="#5b616b" font-size="13">
+    <text x="744" y="24" text-anchor="end">{escape(stamp)}</text>
+    <text x="16" y="51">Workload</text>
+    <rect x="455" y="43" width="13" height="7" fill="{cargo}"/>
+    <rect x="532" y="43" width="13" height="7" fill="{casita}"/>
+    <g text-anchor="end">
+      <text x="514" y="51">Cargo</text>
+      <text x="648" y="51">Cargo + Casita</text>
+      <text x="744" y="51">Speedup</text>
+    </g>"""
+    ]
+    for i in range(intervals + 1):
+        x = left + width * i / intervals
+        line = "#9aa1ab" if i == 0 else "#e1e4e8"
+        parts.append(f"""    <text x="{x:g}" y="51" text-anchor="middle">{i * step:g}</text>
+    <path d="M{x:g} {top}V{bottom}" stroke="{line}"/>""")
+    parts.append(f"""  </g>
+  <path d="M16 {top}H744" stroke="#9aa1ab"/>""")
+    for i, (label, base, fork, ratio) in enumerate(rows):
+        y = top + i * row_height
+        parts.append(f"""  <g transform="translate(0 {y})">
+    <text x="16" y="21">{escape(label)}</text>
+    <rect x="{left}" y="7" width="{base * scale:.3f}" height="8" fill="{cargo}"/>
+    <rect x="{left}" y="17" width="{fork * scale:.3f}" height="8" fill="{casita}"/>
+    <g text-anchor="end">
+      <text x="514" y="21">{base:.3f}</text>
+      <text x="648" y="21">{fork:.3f}</text>
+      <text x="744" y="21" font-weight="600">{ratio:.2f}×</text>
+    </g>
+    <path d="M16 {row_height}H744" stroke="#e1e4e8"/>
+  </g>""")
+    parts.append(f"""  <text x="16" y="{bottom + 21}" font-size="13" fill="#5b616b">Median wall time in seconds. Paired speedups above 1× favor Cargo + Casita.</text>
+</svg>""")
+    return "\n".join(parts)
+
+
+def render(site, history):
+    site.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(history, allow_nan=False, separators=(",", ":"))
+    (site / "history.json").write_text(data)
+    (site / "summary.svg").write_text(summary_svg(history[0]))
+    # Serve a fully functional local preview even under file://.
+    payload = json.dumps(
+        {"history": history, "tools": suite.TOOLS},
+        allow_nan=False,
+        separators=(",", ":"),
+    ).replace("<", r"\u003c")
+    html = (HERE / "index.html").read_text()
+    html = html.replace("/*STYLE*/", (HERE / "style.css").read_text())
+    html = html.replace("/*SCRIPT*/", (HERE / "report.js").read_text())
+    (site / "index.html").write_text(html.replace("/*DATA*/", payload))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tier", choices=TIERS)
+    parser.add_argument("--samples", type=Path, default=Path("samples"))
+    parser.add_argument("--site", type=Path, default=Path("site"))
+    parser.add_argument("--history", type=Path)
+    args = parser.parse_args()
+    current = collect(args.samples, args.tier)
+    previous = json.loads(args.history.read_text()) if args.history else []
+    render(args.site, merge(previous, current))
+    print("\n".join(comparison_table(current)))
+    rows = [row for job in current["jobs"] for row in job["rows"]]
+    excluded = sum(row["status"] != "ok" for row in rows)
+    failed = sum(row.get("preserved_mtime") is False for row in rows)
+    print(
+        f"\n{excluded} of {len(rows)} trials excluded. "
+        f"{failed} separate preserved-timestamp probes failed. "
+        "See the benchmark-report artifact for details."
+    )
