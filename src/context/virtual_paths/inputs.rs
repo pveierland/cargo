@@ -10,9 +10,18 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+#[derive(Clone, Copy, Default, Deserialize, Hash, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Runtime {
+    #[default]
+    Layout,
+    Host,
+}
+
 #[derive(Default, Deserialize, Hash)]
 #[serde(default, rename_all = "kebab-case")]
 pub(super) struct Options {
+    pub runtime: Runtime,
     pub root: Option<PathBuf>,
     relative_depth: Option<usize>,
     relative_graph: Option<String>,
@@ -44,6 +53,34 @@ impl Options {
         let mut options = gctx
             .get::<Option<Self>>(["virtual-paths"])?
             .unwrap_or_default();
+        if options.runtime == Runtime::Host {
+            // Tuning knobs (worker count, budgets, root spelling, etc.)
+            // have no effect outside the layout. Never silently discard
+            // source selection, input bindings or isolation requirements.
+            for (key, active) in [
+                ("restricted", options.restricted),
+                ("host-inputs", options.host_inputs.is_some()),
+                ("clean-home", options.clean_home),
+                ("pass-env", !options.pass_env.is_empty()),
+                ("snapshot", options.snapshot),
+                ("private-budget", options.private_budget.is_some()),
+                ("source-id", options.source_id.is_some()),
+                ("bundle-id", options.bundle_id.is_some()),
+                ("bundle-sdk", options.bundle_sdk.is_some()),
+                ("relative-depth", options.relative_depth.is_some()),
+                ("relative-graph", options.relative_graph.is_some()),
+                ("inputs", !options.inputs.is_empty()),
+                ("live", !options.live.is_empty()),
+                ("immutable", !options.immutable.is_empty()),
+                ("exclude", !options.exclude.is_empty()),
+                ("snapshots", !options.snapshots.is_empty()),
+            ] {
+                ensure!(
+                    !active,
+                    "virtual-paths.runtime = 'host' cannot be combined with virtual-paths.{key}"
+                );
+            }
+        }
         if let Some(limit) = options.private_budget {
             ensure!(
                 limit >= 4096 && limit <= i64::MAX as u64,

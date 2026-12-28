@@ -34,6 +34,21 @@ impl GlobalContext {
     ) -> CargoResult<()> {
         let start = Instant::now();
         let options = inputs::Options::load(self)?;
+        // Use Cargo's ordinary path and fingerprint machinery from the
+        // start. Changing only the launched process would leave compile-time
+        // env! paths and generated files pointing into a vanished layout.
+        if options.runtime == inputs::Runtime::Host {
+            ensure!(
+                command != "vfs",
+                "cargo vfs needs a virtual layout, select virtual-paths.runtime = 'layout'"
+            );
+            ensure!(
+                self.get_env_os(PREFIX).is_none(),
+                "virtual-paths.runtime = 'host' requires a top-level build outside a virtual layout"
+            );
+            tracing::debug!("building on the host for physical runtime paths");
+            return Ok(());
+        }
         let excluded = command != "vfs"
             && options
                 .commands
@@ -596,7 +611,8 @@ impl GlobalContext {
 fn configure_session(cmd: &mut Command) -> CargoResult<()> {
     cmd.env(SESSION, "1")
         .env("CARGO", env::current_exe()?)
-        .env("CARGO_UNSTABLE_VIRTUAL_PATHS", "true");
+        .env("CARGO_UNSTABLE_VIRTUAL_PATHS", "true")
+        .env("CARGO_VIRTUAL_PATHS_RUNTIME", "layout");
     Ok(())
 }
 

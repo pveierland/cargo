@@ -209,6 +209,8 @@ mod version;
 #[cfg(target_os = "linux")]
 mod virtual_paths;
 #[cfg(target_os = "linux")]
+mod virtual_runtime;
+#[cfg(target_os = "linux")]
 mod virtual_seeds;
 #[cfg(target_os = "linux")]
 mod virtual_sessions;

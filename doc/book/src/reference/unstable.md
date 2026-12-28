@@ -2844,6 +2844,29 @@ file on the host. Use the same layout at runtime, embed the contents with
 `include_bytes!`, or provide a runtime data directory. Cargo leaves arbitrary
 arguments, environment values, generated text and literals intact.
 
+The default `[virtual-paths]` setting `runtime = "layout"` keeps compilation
+and execution together in the namespace. If a program needs physical paths
+when launched directly from an editor or shell, select `runtime = "host"`
+before building it. You can override a workspace opt-in for one build.
+
+```sh
+cargo build -Zvirtual-paths --config 'virtual-paths.runtime="host"'
+./target/debug/app
+```
+
+Host mode uses ordinary Cargo paths for compilation, build scripts and
+launch, including `run`, `test` and `bench`. It forgoes virtual-path sharing
+and requires the physical checkout to remain available for source file reads.
+It cannot translate a previously built executable or make one relocatable.
+Host mode requires a top-level invocation outside a layout. It rejects
+graph replay and other layout options such as snapshots, input mappings
+or restrictions. Settings such as `root`, `workers` and `seed-budget` have
+no effect on host builds. For a session or graph replay, pass
+`--config 'virtual-paths.runtime="layout"'` to `cargo vfs`. The layout
+choice carries over to nested session commands and replayed Cargo.
+
+The following commands use the default layout.
+
 ```sh
 cargo build -Zvirtual-paths
 cargo vfs -Zvirtual-paths >target/view.json

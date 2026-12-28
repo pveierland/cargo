@@ -339,6 +339,11 @@ impl GlobalContext {
         sdks: &[String],
         vendor_from: Option<&Path>,
     ) -> CargoResult<()> {
+        ensure!(
+            self.get::<Option<inputs::Runtime>>(["virtual-paths", "runtime"])?
+                != Some(inputs::Runtime::Host),
+            "virtual-paths.runtime = 'host' cannot replay a virtual graph"
+        );
         let (command, args) = args.split_first().context("missing replay command")?;
         ensure!(
             matches!(
@@ -434,6 +439,8 @@ impl GlobalContext {
             .arg(command)
             .args(["-Zvirtual-paths", "--locked", "--target-dir"])
             .arg(&target)
+            .arg("--config")
+            .arg("virtual-paths.runtime='layout'")
             .arg("--config")
             .arg(format!("virtual-paths.root='{}'", graph.root.display()))
             .arg("--config")
