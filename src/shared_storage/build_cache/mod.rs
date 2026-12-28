@@ -106,6 +106,8 @@ pub(crate) struct UnitCache {
     scripts: Outcomes,
     persistence: Option<Persistence>,
     local_archives: bool,
+    /// Non-root units for which all local consumers use separate metadata.
+    metadata_only: BTreeSet<UnitIndex>,
     publication_wait: Option<std::time::Duration>,
     lookups: OnceLock<BTreeMap<UnitIndex, LookupKey>>,
     store: Arc<Store>,
@@ -135,7 +137,8 @@ impl Drop for UnitCache {
 }
 
 impl UnitCache {
-    pub(crate) fn new(gctx: &GlobalContext) -> CargoResult<Option<Self>> {
+    pub(crate) fn new(runner: &BuildRunner<'_, '_>) -> CargoResult<Option<Self>> {
+        let gctx = runner.bcx.gctx;
         let publication_wait = super::tier::publication_wait(gctx)?;
         let Some(store) = gctx.shared_store().cloned() else {
             anyhow::ensure!(
@@ -163,6 +166,7 @@ impl UnitCache {
             publication_wait,
             persistence,
             local_archives,
+            metadata_only: Self::metadata_only_dependencies(runner)?,
             store,
             toolchains: toolchain::Toolchains::default(),
             admission: Default::default(),
@@ -173,6 +177,62 @@ impl UnitCache {
             configured: gctx.env_config()?.clone(),
             verification: verify::Verification::new(gctx)?,
         }))
+    }
+
+    /// Restrict the entire graph, including transitive consumers. A direct
+    /// metadata edge alone says nothing about a later final link. A local
+    /// miss must be able to compile with exactly the same selection.
+    fn metadata_only_dependencies(
+        runner: &BuildRunner<'_, '_>,
+    ) -> CargoResult<BTreeSet<UnitIndex>> {
+        let bcx = runner.bcx;
+        let config = &bcx.build_config;
+        let unstable = bcx.gctx.cli_unstable();
+        if bcx.gctx.virtual_paths.is_none()
+            || !bcx
+                .gctx
+                .get::<Option<bool>>(["build-cache", "metadata-only-dependencies"])?
+                .unwrap_or(false)
+            || !matches!(config.intent, crate::compiler::UserIntent::Build)
+            || config.emit_json()
+            || config.export_dir.is_some()
+            || config.primary_unit_rustc.is_some()
+            || config.force_rebuild
+            || config.compile_time_deps_only
+            || config.sbom
+            || unstable.shared_object_storage
+            || unstable.binary_dep_depinfo
+            || unstable.checksum_freshness
+            || bcx.rustc().wrapper.is_some()
+            || bcx.rustc().workspace_wrapper.is_some()
+        {
+            return Ok(BTreeSet::new());
+        }
+        let mut selected = BTreeSet::new();
+        for (unit, deps) in bcx.unit_graph.iter() {
+            if !matches!(Product::classify(runner, unit), Ok(Product::Library))
+                || unit.is_std
+                || unit.artifact.is_true()
+                || unit.profile.codegen_backend.is_some()
+                || !unit.profile.rustflags.is_empty()
+                || !unit.rustflags.is_empty()
+                || runner.compilation.target_linker(unit.kind).is_some()
+                || bcx.extra_args_for(unit).is_some()
+                || !deps
+                    .iter()
+                    .all(|edge| runner.only_requires_rmeta(unit, &edge.unit))
+            {
+                return Ok(BTreeSet::new());
+            }
+            if !bcx.roots.contains(unit) {
+                selected.insert(bcx.unit_to_index[unit]);
+            }
+        }
+        Ok(selected)
+    }
+
+    fn metadata_only(&self, unit: UnitIndex) -> bool {
+        self.verification.is_none() && self.metadata_only.contains(&unit)
     }
 
     /// Report the comparisons of a build, including one that failed.
@@ -308,10 +368,22 @@ impl UnitCache {
                         .keys()
                         .any(|unit| unit.mode.is_run_custom_build())
             });
+            // If a lookup key has several consumers, one full consumer
+            // takes precedence over all the metadata-only ones.
+            let mut metadata = BTreeSet::new();
+            if !self.metadata_only.is_empty() {
+                metadata.extend(lookups.values().copied());
+                for (&index, key) in &lookups {
+                    if !self.metadata_only(index) {
+                        metadata.remove(key);
+                    }
+                }
+            }
             tier.prefetch_matching(
                 &self.store,
                 keys.into_iter(),
                 jobs,
+                metadata,
                 move |key, candidate| {
                     overrides.as_ref().is_none_or(|values| {
                         matches_inherited_env(candidate, |name| {
@@ -839,6 +911,19 @@ impl Recipe {
             tracing::trace!(%key, "build cache request rejected");
         }
         request
+    }
+
+    fn metadata_only(&self) -> bool {
+        self.cache.metadata_only(self.unit)
+            && self
+                .outputs
+                .iter()
+                .any(|p| p.extension() == Some(OsStr::new("rlib")))
+            && self.product == Product::Library
+            && self
+                .outputs
+                .iter()
+                .any(|p| p.extension() == Some(OsStr::new("rmeta")))
     }
 
     fn storage(&self) -> &Path {
@@ -1559,7 +1644,15 @@ impl Request {
         let mut reason = Miss::EmptyIndex;
         let mut compare = None;
         let store = &self.recipe.cache.store;
-        for candidate in store.read_index(self.recipe.key).candidates {
+        let index = if self.recipe.metadata_only()
+            && let Some(tier) = &self.recipe.cache.persistence
+        {
+            tier.metadata_index(store, self.recipe.key)
+                .map_err(|_| Miss::ManifestUnavailable)?
+        } else {
+            store.read_index(self.recipe.key)
+        };
+        for candidate in index.candidates {
             let digest = self.request_digest(&candidate.files);
             if candidate.request != Some(digest) {
                 if matches!(reason, Miss::EmptyIndex) {

@@ -407,7 +407,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         }
         if self.bcx.gctx.cli_unstable().build_cache {
             self.unit_cache =
-                crate::shared_storage::build_cache::UnitCache::new(self.bcx.gctx)?.map(Arc::new);
+                crate::shared_storage::build_cache::UnitCache::new(&self)?.map(Arc::new);
         }
         // Keep the persistence worker alive across both attempts. Flush
         // after the runners and their unit guards are gone, including on

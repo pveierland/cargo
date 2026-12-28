@@ -431,13 +431,26 @@ fn members(
     layout: &SharedStorageLayout,
     manifest: ContentHash,
 ) -> CargoResult<BTreeSet<ContentHash>> {
+    selected_members(layout, manifest, false)
+}
+
+fn selected_members(
+    layout: &SharedStorageLayout,
+    manifest: ContentHash,
+    metadata_only: bool,
+) -> CargoResult<BTreeSet<ContentHash>> {
     let bytes = read_manifest(&layout.manifest_path(manifest), manifest)?;
     let manifest: ManifestFiles = decode_manifest(&bytes)?;
     ensure!(
         manifest.local_rlib_v1.is_empty(),
         "cannot transfer a local archive recipe"
     );
-    Ok(manifest.files.into_values().map(|file| file.hash).collect())
+    Ok(manifest
+        .files
+        .into_iter()
+        .filter(|(name, _)| !metadata_only || name.extension().is_none_or(|ext| ext != "rlib"))
+        .map(|(_, file)| file.hash)
+        .collect())
 }
 
 fn present(tier: &mut dyn Tier, local: &SharedStorageLayout, blob: Blob) -> CargoResult<bool> {
@@ -669,7 +682,7 @@ fn fetch(
     key: LookupKey,
     interested: impl Fn(LookupKey, &Candidate) -> bool,
 ) -> CargoResult<Lookup> {
-    fetch_shared(&Downloads::default(), tier, store, key, interested)
+    fetch_shared(&Downloads::default(), tier, store, key, false, interested)
 }
 
 /// Make immutable data available first. The caller can then merge the
@@ -679,6 +692,7 @@ fn fetch_shared(
     tier: &mut dyn Tier,
     store: &Store,
     key: LookupKey,
+    metadata_only: bool,
     interested: impl Fn(LookupKey, &Candidate) -> bool,
 ) -> CargoResult<Lookup> {
     let Some(root) = tier.read(key)? else {
@@ -729,7 +743,7 @@ fn fetch_shared(
             fetched.local += 1;
             continue;
         }
-        for hash in members(local, candidate.entry)? {
+        for hash in selected_members(local, candidate.entry, metadata_only)? {
             if downloads.install(tier, local, Blob::Object(hash))? == Fetch::Missing {
                 fetched.incomplete += 1;
                 continue 'candidate;

@@ -197,6 +197,15 @@ impl InvalidatedUnit {
         if let Some(link_targets) = body.link_targets {
             link_targets.call(state)?;
         }
+        if state.metadata_only_restore.get() {
+            // The unit can satisfy this graph, but no other invocation
+            // should accept it as a complete compilation.
+            anyhow::ensure!(
+                storage_publisher.is_none() && state.cache_publication.take().is_none(),
+                "cannot publish a metadata-only restore"
+            );
+            return Ok(None);
+        }
         let hash = match storage_publisher {
             Some(publisher) => publisher.store()?,
             None => None,

@@ -185,6 +185,217 @@ fn json_names_host_files_even_on_fresh_builds() {
     }
 }
 
+fn archive_chain(root: &str) -> Project {
+    project()
+        .at(root)
+        .file("Cargo.toml",
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2024'\n[workspace]\n[dependencies]\nmiddle={path='middle'}\n[profile.dev]\nincremental=false")
+        .file("src/lib.rs", "pub fn value() -> u8 { middle::value() }")
+        .file("middle/Cargo.toml",
+            "[package]\nname='middle'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nbase={path='../base'}")
+        .file("middle/src/lib.rs", "pub fn value() -> u8 { base::DATA[0] }")
+        .file("base/Cargo.toml", "[package]\nname='base'\nversion='0.1.0'\nedition='2024'")
+        .file("base/src/lib.rs", "pub static DATA: [u8; 9 << 20] = [19; 9 << 20];")
+        .build()
+}
+
+fn metadata_build(p: &Project, args: &str) -> Execs {
+    let mut cmd = virtual_cargo(p, args);
+    cmd.arg("-Zbuild-cache")
+        .args(&["--config", "build-cache.metadata-only-dependencies=true"])
+        .env("CARGO_LOG", "cargo::shared_storage=debug");
+    cmd
+}
+
+fn base_archive(p: &Project) -> Option<std::path::PathBuf> {
+    p.glob("target/debug/build/base/*/out/*.rlib")
+        .next()
+        .map(Result::unwrap)
+}
+
+#[cargo_test]
+fn metadata_dependencies_skip_transfer_and_require_complete_json_outputs() {
+    if !supported() {
+        return;
+    }
+    let provider = cargo_test_support::paths::root().join("library-provider");
+    let build = |p: &Project, args| {
+        let mut cmd = metadata_build(p, args);
+        cmd.env("CARGO_STORAGE_DIR", &provider)
+            .env("CARGO_STORAGE_BUILD_CACHE_WAIT", "20")
+            .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "5000");
+        cmd
+    };
+    let first = archive_chain("initial");
+    build(&first, "build -v").run();
+    let archive = std::fs::read(base_archive(&first).unwrap()).unwrap();
+    let library = std::fs::read(
+        first
+            .glob("target/debug/build/leaf/*/out/*.rlib")
+            .next()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let hash = blake3::hash(&archive).to_hex();
+    let home = cargo_test_support::paths::root().join("receiver");
+    let object = home
+        .join("storage/v2/objects")
+        .join(&hash[..2])
+        .join(&hash[2..]);
+    let second = archive_chain("consumer");
+    build(&second, "build -v")
+        .env("CARGO_HOME", &home)
+        .with_stderr_contains("[..]compiler_hits=3 compiler_misses=0[..]")
+        .with_stderr_contains("[..]skipped intermediate library archive[..]")
+        .run();
+    assert!(!object.exists());
+    assert!(base_archive(&second).is_none());
+    assert_eq!(
+        std::fs::read(
+            second
+                .glob("target/debug/build/leaf/*/out/*.rlib")
+                .next()
+                .unwrap()
+                .unwrap()
+        )
+        .unwrap(),
+        library
+    );
+    let metadata = second
+        .glob("target/debug/build/base/*/out/*.rmeta")
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(metadata.is_file());
+    let dep_info = metadata
+        .parent()
+        .unwrap()
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "d"))
+        .unwrap();
+    assert!(
+        !std::fs::read_to_string(dep_info)
+            .unwrap()
+            .contains(".rlib:")
+    );
+    // Evict all local objects. A partial restoration has no durable
+    // candidate and the next invocation must recover from the provider.
+    second
+        .cargo("clean gc -Zgc -Zshared-object-storage --max-shared-storage-size=0")
+        .env("CARGO_HOME", &home)
+        .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+        .run();
+    // The same target must reacquire all the omitted files and must
+    // never describe an incomplete dependency as fresh.
+    for fresh in [false, true] {
+        let output = build(&second, "build --message-format=json")
+            .env("CARGO_HOME", &home)
+            .exec_with_output()
+            .unwrap();
+        let mut deps = 0;
+        for line in std::str::from_utf8(&output.stdout).unwrap().lines() {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            if value["reason"] == "compiler-artifact" && value["target"]["name"] != "leaf" {
+                assert_eq!(value["fresh"], fresh);
+                let paths = value["filenames"].as_array().unwrap();
+                assert!(
+                    paths
+                        .iter()
+                        .any(|path| path.as_str().unwrap().ends_with(".rlib"))
+                );
+                assert!(
+                    paths
+                        .iter()
+                        .all(|path| Path::new(path.as_str().unwrap()).is_file())
+                );
+                deps += 1;
+            }
+        }
+        assert_eq!(deps, 2);
+        assert_eq!(std::fs::read(&object).unwrap(), archive);
+        assert_eq!(
+            std::fs::read(base_archive(&second).unwrap()).unwrap(),
+            archive
+        );
+    }
+}
+
+#[cargo_test]
+fn metadata_dependencies_allow_local_misses_and_restore_before_linking() {
+    if !supported() {
+        return;
+    }
+    let build = |p: &Project| {
+        let mut cmd = metadata_build(p, "build -v");
+        cmd.args(&["--config", "build-cache.local-archives=true"]);
+        cmd
+    };
+    let first = archive_chain("initial");
+    build(&first)
+        .with_stderr_contains("[..]captured local library archive[..]")
+        .run();
+    let archive = std::fs::read(base_archive(&first).unwrap()).unwrap();
+    let second = archive_chain("edited");
+    second.change_file("src/lib.rs", "pub fn value() -> u8 { middle::value() + 1 }");
+    build(&second)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name leaf [..]")
+        .with_stderr_contains("[..]compiler_hits=2 compiler_misses=1[..]")
+        .run();
+    assert!(base_archive(&second).is_none());
+    second.change_file("src/main.rs", r#"fn main(){println!("{}",leaf::value())}"#);
+    metadata_build(&second, "run")
+        .with_stdout_data("20\n")
+        .with_stderr_does_not_contain("[..]skipped intermediate library archive[..]")
+        .run();
+    assert_eq!(
+        std::fs::read(base_archive(&second).unwrap()).unwrap(),
+        archive
+    );
+}
+
+#[cargo_test]
+fn metadata_dependencies_do_not_apply_to_object_or_custom_consumers() {
+    if !supported() {
+        return;
+    }
+    let first = archive_chain("first");
+    metadata_build(&first, "build").run();
+    for (name, cmd) in [
+        ("all-roots", "build --workspace"),
+        ("compiler", "rustc --lib"),
+        ("json", "build --message-format=json"),
+        ("verify", "build"),
+        ("script", "build"),
+        ("linker", "build"),
+        ("flags", "build"),
+    ] {
+        let p = archive_chain(name);
+        if name == "script" {
+            p.change_file("build.rs", "fn main() {}");
+        }
+        let mut command = metadata_build(&p, cmd);
+        if name == "compiler" {
+            command.args(&["--", "-Copt-level=1"]);
+        }
+        if name == "linker" {
+            command.args(&["--config", "target.'cfg(unix)'.linker='cc'"]);
+        }
+        if name == "flags" {
+            command.env("RUSTFLAGS", "--cfg other");
+        }
+        if name == "verify" {
+            command.args(&["--config", "build-cache.verify='macros'"]);
+        }
+        command
+            .with_stderr_does_not_contain("[..]skipped intermediate library archive[..]")
+            .run();
+        assert!(base_archive(&p).is_some(), "{name}");
+    }
+}
+
 #[cargo_test]
 fn local_archives_preserve_library_bytes_through_collection_and_repair() {
     if !supported() {

@@ -59,6 +59,8 @@ pub struct JobState<'a, 'gctx> {
         Option<Box<crate::shared_storage::build_cache::report::Measurement>>,
     pub(in crate::compiler) paths: Option<Arc<crate::context::VirtualPaths>>,
     metadata: Cell<MetadataState>,
+    /// A partial cache restore must leave the publication marker invalid.
+    pub(in crate::compiler) metadata_only_restore: Cell<bool>,
     /// A compiled library is discoverable only after the local write succeeds.
     pub(in crate::compiler) cache_publication:
         Cell<Option<Box<crate::shared_storage::build_cache::Publication>>>,
@@ -82,6 +84,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             messages,
             output,
             id,
+            metadata_only_restore: Cell::new(false),
             cache_publication: Cell::new(None),
             measurement: None,
             paths: None,

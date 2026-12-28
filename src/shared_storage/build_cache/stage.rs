@@ -9,6 +9,7 @@ use super::*;
 pub(crate) struct Staged {
     pub(crate) entry: ContentHash,
     pub(crate) bytes: u64,
+    pub(crate) metadata_only: bool,
     /// Variables that the compiler reported in dep-info.
     pub(super) environment: BTreeSet<String>,
     /// Files outside the package that the compiler reported in dep-info.
@@ -78,12 +79,17 @@ impl Request {
         );
         let dir = tempfile::tempdir_in(recipe.output.parent().unwrap())?;
         let mut bytes = 0;
+        let metadata_only = recipe.metadata_only();
         for (name, file) in &manifest.files {
             if matches!(recipe.product, Product::BuildScript | Product::Executable) {
                 anyhow::ensure!(
                     file.mode.is_some_and(|mode| mode & 0o100 != 0),
                     "non-executable program"
                 );
+            }
+            if metadata_only && name.extension() == Some(OsStr::new("rlib")) {
+                tracing::debug!(key = %recipe.key, "skipped intermediate library archive");
+                continue;
             }
             let dst = dir.path().join(name);
             let store = &recipe.cache.store;
@@ -92,7 +98,7 @@ impl Request {
                 None => store.materialize_object(file, &dst)?,
             };
         }
-        let contents = self.dep_info(&manifest, cmd, dep_info)?;
+        let contents = self.dep_info(&manifest, cmd, dep_info, metadata_only)?;
         let raw = dir.path().join(dep_info.file_name().unwrap());
         use std::io::Write as _;
         fs::File::create_new(&raw)?.write_all(contents.as_bytes())?;
@@ -106,6 +112,7 @@ impl Request {
         Ok(Restore::Staged(Staged {
             entry,
             bytes,
+            metadata_only,
             environment: manifest.env.iter().map(|env| env.name.clone()).collect(),
             external: (manifest.inputs.iter())
                 .map(|input| &input.path)
@@ -125,6 +132,7 @@ impl Request {
         manifest: &Manifest,
         cmd: &ProcessBuilder,
         path: &Path,
+        metadata_only: bool,
     ) -> CargoResult<String> {
         let mut inputs = Vec::new();
         for file in &manifest.inputs {
@@ -196,6 +204,9 @@ impl Request {
         let mut text = String::new();
         writeln!(text, "{}: {prerequisites}\n", path.display())?;
         for name in &self.recipe.outputs {
+            if metadata_only && name.extension() == Some(OsStr::new("rlib")) {
+                continue;
+            }
             writeln!(
                 text,
                 "{}: {prerequisites}\n",

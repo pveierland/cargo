@@ -37,6 +37,7 @@ use crate::{CargoResult, GlobalContext};
 
 const OUTBOX_DOMAIN: &[u8] = b"cargo-storage-outbox-v1";
 const SUMMARY_RECORD: &str = "storage-summary-v1";
+const MAX_PRIVATE_INDEX_BYTES: usize = 32 << 20;
 
 const PREFETCH: Duration = Duration::from_millis(250);
 const FLUSH: Duration = Duration::from_millis(500);
@@ -721,6 +722,9 @@ impl Schedule {
 #[derive(Default)]
 struct Consumers {
     counts: BTreeMap<LookupKey, AtomicUsize>,
+    /// A partial import must never appear in the durable local index.
+    metadata: BTreeMap<LookupKey, OnceLock<Vec<u8>>>,
+    metadata_bytes: AtomicUsize,
 }
 
 impl Consumers {
@@ -756,7 +760,11 @@ struct Ready {
 }
 
 impl Ready {
-    fn import(self, store: &Store) {
+    /// Partial candidates can satisfy this build. Only complete entries
+    /// and conflict withdrawals are visible to another command.
+    fn import(self, store: &Store, consumers: &Consumers) {
+        let partial = consumers.metadata.get(&self.key);
+        let mut transient = None;
         let entries = store.observer.as_ref().map(|_| {
             self.index
                 .candidates
@@ -769,12 +777,47 @@ impl Ready {
                 local.add_records(&self.index);
                 let found = Index::new(self.index.candidates);
                 let mut output = |entry| store.output(entry);
-                found.merge_newer_with_limit(local, MAX_CANDIDATES, &mut output)
+                if partial.is_none() {
+                    return found.merge_newer_with_limit(local, MAX_CANDIDATES, &mut output);
+                }
+                // Compare the *full* output identities and persist conflict
+                // withdrawals as usual. Keep new, incomplete entries private.
+                let mut merged =
+                    found.merge_newer_with_limit(local.clone(), MAX_CANDIDATES, &mut output)?;
+                let mut imports = Vec::new();
+                merged.candidates.retain(|candidate| {
+                    if local.candidates.contains(candidate) {
+                        return true;
+                    }
+                    imports.push(candidate.clone());
+                    false
+                });
+                if !imports.is_empty() {
+                    transient = Some(serde_json::to_vec(&Index::new(imports))?);
+                }
+                Ok(merged)
             })
             .is_err()
         {
             tracing::debug!(key = %self.key, "could not import shared storage index");
         } else {
+            if let Some(slot) = partial {
+                // Bound retained index bytes independently of graph size.
+                // The shared store already pins the manifest and objects.
+                if let Some(bytes) = transient
+                    && consumers
+                        .metadata_bytes
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                            used.checked_add(bytes.len())
+                                .filter(|&n| n <= MAX_PRIVATE_INDEX_BYTES)
+                        })
+                        .is_ok()
+                {
+                    let _ = slot.set(bytes);
+                    tracing::trace!(key = %self.key, "private metadata index imported");
+                }
+                return;
+            }
             if let (Some(sink), Some(entries)) = (&store.observer, entries) {
                 for entry in entries {
                     sink.send(crate::shared_storage::analysis::Event::Imported { entry });
@@ -1134,7 +1177,36 @@ impl Persistence {
     }
 
     pub(crate) fn prefetch(&self, store: &Store, keys: impl Iterator<Item = LookupKey>) {
-        self.prefetch_matching(store, keys, 1, |_, _| true);
+        self.prefetch_matching(store, keys, 1, BTreeSet::new(), |_, _| true);
+    }
+
+    /// Recheck local withdrawals and newly published results at admission.
+    pub(crate) fn metadata_index(&self, store: &Store, key: LookupKey) -> CargoResult<Index> {
+        let current = store.current_index(key)?;
+        let Some(bytes) = self
+            .consumers
+            .get()
+            .and_then(|consumers| consumers.metadata.get(&key))
+            .and_then(OnceLock::get)
+        else {
+            return Ok(current);
+        };
+        let mut merged = decode_index(bytes)?.merge_newer_with_limit(
+            current.clone(),
+            MAX_CANDIDATES,
+            &mut |entry| store.output(entry),
+        )?;
+        // A concurrent publication may have conflicted since import. Do
+        // not let the end of this invocation erase a newly found conflict.
+        merged.retain_new_records(&current);
+        if merged.has_records() {
+            store.edit_index(key, |mut local| {
+                local.add_records(&merged);
+                local.discard_withdrawn(&mut |entry| store.output(entry))?;
+                Ok(local)
+            })?;
+        }
+        Ok(merged)
     }
 
     /// Filter before moving any payload. The consumer still rechecks all
@@ -1144,17 +1216,24 @@ impl Persistence {
         store: &Store,
         keys: impl Iterator<Item = LookupKey>,
         jobs: u32,
+        metadata: BTreeSet<LookupKey>,
         interested: impl Fn(LookupKey, &Candidate) -> bool + Send + Sync + 'static,
     ) {
         let deadline = Instant::now() + self.prefetch_timeout;
-        let mut consumers = Consumers::default();
+        let mut consumers = Consumers {
+            metadata: metadata
+                .into_iter()
+                .map(|key| (key, OnceLock::new()))
+                .collect(),
+            ..Default::default()
+        };
         let keys: Vec<_> = keys.filter(|&key| consumers.register(key)).collect();
         let consumers = Arc::new(consumers);
         // Even a small graph can have a tail after a slow handshake.
         let _ = self.consumers.set(consumers.clone());
         let (reply, results) = mpsc::sync_channel(0);
         let task = Work::Fetch {
-            consumers,
+            consumers: consumers.clone(),
             keys,
             readers: (jobs as usize).clamp(1, MAX_READERS),
             interested: Box::new(interested),
@@ -1176,7 +1255,7 @@ impl Persistence {
             if Instant::now() >= deadline {
                 break;
             }
-            ready.import(store);
+            ready.import(store, &consumers);
         }
     }
 
@@ -1395,6 +1474,7 @@ impl Lookups<'_> {
                 &mut transfer,
                 self.store,
                 key,
+                self.consumers.metadata.contains_key(&key),
                 self.interested,
             ) {
                 _ if budget.retired() => {
@@ -1431,7 +1511,7 @@ impl Lookups<'_> {
                             break;
                         }
                     } else {
-                        ready.import(self.store);
+                        ready.import(self.store, self.consumers);
                     }
                     totals.prefetched += usize::from(is_found);
                 }
@@ -2201,7 +2281,7 @@ mod tests {
         let (resume, hold) = mpsc::channel();
         let (started, waiting) = mpsc::channel();
         let hold = Mutex::new(hold);
-        worker.prefetch_matching(&store, keys.into_iter(), 1, move |_, _| {
+        worker.prefetch_matching(&store, keys.into_iter(), 1, BTreeSet::new(), move |_, _| {
             started.send(()).unwrap();
             hold.lock()
                 .unwrap()
@@ -2827,6 +2907,93 @@ mod tests {
         }
     }
 
+    fn library(store: &Store, archive: &[u8]) -> CargoResult<Candidate> {
+        let metadata = ContentHash::of_bytes(b"metadata");
+        store.store_buffer(metadata, b"metadata")?;
+        let hash = ContentHash::of_bytes(archive);
+        store.store_buffer(hash, archive)?;
+        let (entry, _pin) = store.write_manifest(&serde_json::json!({
+            "files": {
+                "libtest.rmeta": {"hash": metadata},
+                "libtest.rlib": {"hash": hash}
+            }
+        }))?;
+        Ok(Candidate {
+            request: Some(ContentHash::of_bytes(b"conditions")),
+            ..Candidate::unconditional(entry)
+        })
+    }
+
+    #[test]
+    fn metadata_import_is_private_and_respects_withdrawals() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = Store::open(&tmp.path().join("source"))?;
+        let store = Arc::new(Store::open(&tmp.path().join("consumer"))?);
+        let path = tmp.path().join("remote");
+        let mut remote = Directory::new(&path);
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+        let original = library(&source, b"original")?;
+        publish(&mut remote, &source.layout, key, original.clone())?;
+
+        // The private candidate does not promise a complete local build.
+        let worker = Persistence::spawn(
+            store.clone(),
+            path.clone(),
+            Box::new(remote),
+            Duration::from_secs(5),
+        )?;
+        worker.prefetch_matching(&store, [key].into_iter(), 1, [key].into(), |_, _| true);
+        assert_eq!(worker.metadata_index(&store, key)?.candidates, [original]);
+        assert!(store.current_index(key)?.candidates.is_empty());
+        assert!(store.object_present(ContentHash::of_bytes(b"metadata")));
+        assert!(
+            !store
+                .layout
+                .object_path(ContentHash::of_bytes(b"original"))
+                .exists()
+        );
+
+        // A different archive with identical metadata still conflicts.
+        // Withdrawals learned after the provider lookup matter as well.
+        let later = library(&store, b"other")?;
+        store.update_index(key, later.clone())?;
+        assert!(worker.metadata_index(&store, key)?.candidates.is_empty());
+        let current = store.current_index(key)?;
+        assert!(current.has_records() && current.candidates.is_empty());
+        assert!(worker.metadata_index(&store, key)?.candidates.is_empty());
+        store.update_index(key, later)?;
+        assert!(store.current_index(key)?.candidates.is_empty());
+        worker.finish(Duration::from_secs(5))
+    }
+
+    #[test]
+    fn metadata_import_requires_intact_selected_files() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = Store::open(&tmp.path().join("source"))?;
+        let store = Store::open(&tmp.path().join("consumer"))?;
+        let path = tmp.path().join("remote");
+        let mut remote = Directory::new(&path);
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+        publish(
+            &mut remote,
+            &source.layout,
+            key,
+            library(&source, b"archive")?,
+        )?;
+        let layout = SharedStorageLayout::new(&path);
+        let file = layout.object_path(ContentHash::of_bytes(b"metadata"));
+        fs::write(&file, b"corrupted")?;
+        let fetch = |remote: &mut Directory| {
+            fetch_shared(&Default::default(), remote, &store, key, true, |_, _| true)
+        };
+        assert!(fetch(&mut remote).is_err());
+        fs::remove_file(file)?;
+        let missing = fetch(&mut remote)?;
+        assert_eq!(missing.incomplete, 1);
+        assert!(missing.index.candidates.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn repeated_delivery_does_not_restore_a_withdrawn_output() -> CargoResult<()> {
         let tmp = tempfile::tempdir()?;
@@ -2873,7 +3040,7 @@ mod tests {
         let z = with_same_inputs(&first, b"third output");
         publish(&mut remote, &first.layout, key, z.clone())?;
         let index = fetch(&mut remote, &second, key, |_, _| true)?.index;
-        Ready { key, index }.import(&second);
+        Ready { key, index }.import(&second, &Consumers::default());
         assert_eq!(second.current_index(key)?.candidates, [z]);
         Ok(())
     }
@@ -2913,7 +3080,7 @@ mod tests {
         assert_eq!((found.local, found.incomplete), (1, 0));
         // This also holds if it published the result during the lookup.
         let index = Index::new(vec![x]);
-        Ready { key, index }.import(&second);
+        Ready { key, index }.import(&second, &Consumers::default());
         assert_eq!(second.current_index(key)?.candidates, [y]);
         Ok(())
     }
@@ -3027,7 +3194,7 @@ mod tests {
 
         let index = fetch(&mut remote, &second, key, |_, _| true)?.index;
         assert_eq!(index.candidates.len(), 1);
-        Ready { key, index }.import(&second);
+        Ready { key, index }.import(&second, &Consumers::default());
         assert!(second.current_index(key)?.candidates.is_empty());
         for _ in 0..2 {
             let delivery = outbox.replay(&mut remote, &second, &request)?;

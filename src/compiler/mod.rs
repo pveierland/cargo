@@ -786,6 +786,7 @@ fn rustc(
                         report.entry.set(Some(staged.entry));
                         report.restored_bytes.set(staged.bytes);
                     }
+                    state.metadata_only_restore.set(staged.metadata_only);
                     let entry = staged.entry;
                     let messages =
                         staged.install(&root, &dep_info_loc, translate, write_unremap)?;

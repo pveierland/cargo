@@ -2337,6 +2337,36 @@ available. Nested virtual Cargo commands can reuse a compatible view or
 create a new one for a different target directory. Use separate build
 directories to avoid waiting on locks held by the outer Cargo.
 
+### Metadata-only dependency restores
+
+When building a Rust library in a fresh worktree, the compiler may need
+only its dependencies' metadata. To skip downloading and installing
+unneeded intermediate archives, use `-Zbuild-cache` and
+`-Zvirtual-paths` with this setting.
+
+```toml
+[build-cache]
+metadata-only-dependencies = true
+```
+
+Cargo checks the whole graph before applying this option. All units must
+build ordinary Rust libraries, and every dependency edge must use a
+separate `.rmeta` file. On a cache hit Cargo verifies and installs that
+file, replays diagnostics and can omit the dependency's `.rlib`.
+Requested libraries and local compilations still produce complete outputs.
+An invocation that links a program, uses build scripts, procedural macros,
+wrappers, custom compiler arguments or a configured linker, requests JSON,
+or exports artifacts retains the usual behavior. Verification, shared
+object storage, binary dependency tracking and checksum freshness also
+disable this option.
+
+Use this option only when no other tool or source file needs the
+intermediate archives. A partial restore leaves the unit's fingerprint
+invalid and does not publish an incomplete cache entry. Subsequent builds
+may repeat cache lookups. A later command needing full outputs fetches
+or rebuilds them. Turn this setting off to populate an offline cache or
+to keep the target ready for repeated commands.
+
 ### Local library archives
 
 To save local storage across related builds, try the following with
