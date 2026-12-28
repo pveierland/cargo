@@ -17,6 +17,7 @@ use cargo_util::paths;
 use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 
+use self::workers::Workers;
 use super::analysis::SnapshotWork;
 use super::keys::{ContentHash, LookupKey};
 use super::store::{self, Candidate, Index, LoadedManifest, Store, StoredFile};
@@ -163,7 +164,11 @@ pub(crate) fn capture_selected(
         .filter_map(|p| p.strip_prefix(source).ok())
         .collect();
     let manifest = Capture::selected(
-        Operation::Store { store, stream },
+        Operation::Store {
+            store,
+            stream,
+            workers: Workers::new(gctx)?,
+        },
         source,
         excluded,
         include,
@@ -183,8 +188,13 @@ pub(crate) fn capture_selected(
     })
 }
 
+#[derive(Clone, Copy)]
 enum Operation<'a> {
-    Store { store: &'a Store, stream: bool },
+    Store {
+        store: &'a Store,
+        stream: bool,
+        workers: Workers<'a>,
+    },
     Verify,
     Describe,
 }
@@ -208,6 +218,26 @@ pub(crate) fn describe_selected(
     Ok(manifest.id()?.to_string())
 }
 
+// The directory containing each descriptor-relative path stays open
+// until its pending files have been hashed and checked a second time.
+struct Pending {
+    path: PathBuf,
+    name: String,
+    before: fs::Metadata,
+}
+
+fn unchanged(path: &Path, before: &fs::Metadata) -> CargoResult<()> {
+    let after = path.symlink_metadata()?;
+    ensure!(
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec(),
+        "virtual snapshot source changed"
+    );
+    Ok(())
+}
+
 struct Capture<'a> {
     operation: Operation<'a>,
     excluded: BTreeSet<&'a Path>,
@@ -215,6 +245,7 @@ struct Capture<'a> {
     manifest: Manifest,
     bytes_left: u64,
     names_left: usize,
+    pending: Vec<Pending>,
 }
 
 impl<'a> Capture<'a> {
@@ -267,6 +298,7 @@ impl<'a> Capture<'a> {
             manifest: Manifest::default(),
             bytes_left: MAX_BYTES,
             names_left: store::MAX_MANIFEST as usize,
+            pending: Vec::new(),
         };
         capture.visit(source, Path::new(""), 0)?;
         let tree = capture.manifest.validate()?;
@@ -298,7 +330,7 @@ impl<'a> Capture<'a> {
         }
         ensure!(depth <= MAX_DEPTH, "virtual snapshot too deep");
         ensure!(
-            self.manifest.len() < MAX_ENTRIES,
+            self.manifest.len() + self.pending.len() < MAX_ENTRIES,
             "too many virtual snapshot members"
         );
         let name = self.encode(relative)?;
@@ -337,8 +369,34 @@ impl<'a> Capture<'a> {
                     visit(self, &child?.file_name())?;
                 }
             }
+            // Once dir is dropped the fd can be reused for an unrelated
+            // directory. Always join readers before leaving this scope.
+            self.flush_files()?;
         } else if meta.is_file() {
-            self.file(path, name, &meta)?;
+            let size = meta.len();
+            ensure!(size <= tier::MAX_OBJECT, "virtual snapshot file too large");
+            self.bytes_left = self
+                .bytes_left
+                .checked_sub(size)
+                .context("virtual snapshot too large")?;
+            if depth != 0
+                && let Operation::Store { workers, .. } = self.operation
+                && workers.parallel()
+            {
+                self.pending.push(Pending {
+                    path: path.to_owned(),
+                    name,
+                    before: meta,
+                });
+                if self.pending.len() == 512 {
+                    self.flush_files()?;
+                }
+                return Ok(());
+            }
+            let hash = self
+                .operation
+                .hash(path, size, |hash| !self.manifest.sizes.contains_key(&hash))?;
+            self.record(name, &meta, hash);
         } else if meta.is_symlink() && depth != 0 {
             let target = self.encode(&fs::read_link(path)?)?;
             self.manifest.links.insert(name, target);
@@ -347,26 +405,60 @@ impl<'a> Capture<'a> {
                 "virtual snapshots require regular files, directories or internal relative links"
             );
         }
-        let after = path.symlink_metadata()?;
-        ensure!(
-            meta.dev() == after.dev()
-                && meta.ino() == after.ino()
-                && meta.ctime() == after.ctime()
-                && meta.ctime_nsec() == after.ctime_nsec(),
-            "virtual snapshot source changed"
-        );
-        Ok(())
+        unchanged(path, &meta)
     }
 
-    fn file(&mut self, path: &Path, name: String, meta: &fs::Metadata) -> CargoResult<()> {
-        let size = meta.len();
-        ensure!(size <= tier::MAX_OBJECT, "virtual snapshot file too large");
-        self.bytes_left = self
-            .bytes_left
-            .checked_sub(size)
-            .context("virtual snapshot too large")?;
+    fn record(&mut self, name: String, meta: &fs::Metadata, hash: ContentHash) {
+        self.manifest.files.insert(
+            name,
+            StoredFile {
+                hash,
+                mode: Some(meta.mode() & 0o777),
+            },
+        );
+        self.manifest.sizes.insert(hash, meta.len());
+    }
+
+    fn flush_files(&mut self) -> CargoResult<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let operation = self.operation;
+        let Operation::Store { workers, .. } = operation else {
+            unreachable!("only storage captures enqueue files");
+        };
+        let known = &self.manifest.sizes;
+        let installing = std::sync::Mutex::new(BTreeSet::new());
+        let batch = std::mem::take(&mut self.pending);
+        let captured = workers.run(
+            "capture",
+            batch.into_iter(),
+            |pending, files: &mut Vec<(Pending, ContentHash)>| {
+                let hash = operation.hash(&pending.path, pending.before.len(), |hash| {
+                    !known.contains_key(&hash) && installing.lock().unwrap().insert(hash)
+                })?;
+                unchanged(&pending.path, &pending.before)?;
+                files.push((pending, hash));
+                Ok(())
+            },
+        )?;
+        // No partial batch can be registered if one of its writers failed.
+        for (pending, hash) in captured.into_iter().flatten() {
+            self.record(pending.name, &pending.before, hash);
+        }
+        Ok(())
+    }
+}
+
+impl Operation<'_> {
+    fn hash(
+        self,
+        path: &Path,
+        size: u64,
+        first: impl FnOnce(ContentHash) -> bool,
+    ) -> CargoResult<ContentHash> {
         let source = open_regular(path)?;
-        let hash = match self.operation {
+        let hash = match self {
             Operation::Store { store, .. } if size <= 128 * 1024 => {
                 let mut bytes = Vec::with_capacity(size as usize + 1);
                 source.take(size + 1).read_to_end(&mut bytes)?;
@@ -375,7 +467,7 @@ impl<'a> Capture<'a> {
                     "virtual snapshot source changed"
                 );
                 let hash = ContentHash::of_bytes(&bytes);
-                if !self.manifest.sizes.contains_key(&hash) {
+                if first(hash) {
                     store.store_buffer(hash, &bytes)?;
                 }
                 hash
@@ -383,27 +475,22 @@ impl<'a> Capture<'a> {
             Operation::Store {
                 store,
                 stream: true,
+                ..
             } => store.stream_object(source, size)?,
             _ => {
                 let mut hasher = blake3::Hasher::new();
                 hasher.update_reader(source.take(size + 1))?;
                 ensure!(hasher.count() == size, "virtual snapshot source changed");
                 let hash = ContentHash::from_blake3(hasher.finalize());
-                if let Operation::Store { store, .. } = self.operation
-                    && !self.manifest.sizes.contains_key(&hash)
+                if let Operation::Store { store, .. } = self
+                    && first(hash)
                 {
                     store.store_object(path, hash)?;
                 }
                 hash
             }
         };
-        let file = StoredFile {
-            hash,
-            mode: Some(meta.mode() & 0o777),
-        };
-        self.manifest.files.insert(name, file);
-        self.manifest.sizes.insert(hash, size);
-        Ok(())
+        Ok(hash)
     }
 }
 
@@ -597,16 +684,6 @@ impl Tree<'_> {
         store: &Store,
         root: &Path,
     ) -> CargoResult<SnapshotWork> {
-        use crate::context::JobsConfig;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::thread;
-        let workers = gctx
-            .get::<Option<u32>>(["virtual-paths", "workers"])?
-            .unwrap_or(1);
-        ensure!(
-            (1..=4).contains(&workers),
-            "virtual-paths.workers must be between 1 and 4"
-        );
         let populate = |path: &Path,
                         file: &StoredFile,
                         size: u64,
@@ -632,65 +709,16 @@ impl Tree<'_> {
             }
             Ok(())
         };
-        if workers == 1 || self.files.len() < 2 {
-            let mut work = SnapshotWork::default();
-            for (path, &(file, size)) in &self.files {
-                populate(path, file, size, &mut work)?;
-            }
-            return Ok(work);
+        let completed = Workers::new(gctx)?.run(
+            "restore",
+            self.files.iter(),
+            |(path, &(file, size)), work| populate(path, file, size, work),
+        )?;
+        let mut work = SnapshotWork::default();
+        for part in completed {
+            work += part;
         }
-        let cpus = thread::available_parallelism().map_or(1, |n| n.get());
-        let jobs = match &gctx.build_config()?.jobs {
-            Some(JobsConfig::Integer(n)) if *n < 0 => cpus.saturating_add_signed(*n as isize),
-            Some(JobsConfig::Integer(n)) => *n as usize,
-            _ => cpus,
-        };
-        let count = (workers as usize)
-            .min(self.files.len())
-            .min(cpus)
-            .min(jobs)
-            .max(1);
-        let queue = std::sync::Mutex::new(self.files.iter());
-        let cancelled = AtomicBool::new(false);
-        let drain = || -> CargoResult<SnapshotWork> {
-            let mut work = SnapshotWork::default();
-            while !cancelled.load(Ordering::Relaxed) {
-                let Some((path, &(file, size))) = queue.lock().unwrap().next() else {
-                    break;
-                };
-                populate(path, file, size, &mut work)
-                    .inspect_err(|_| cancelled.store(true, Ordering::Relaxed))?;
-            }
-            Ok(work)
-        };
-        thread::scope(|scope| {
-            let mut helpers = Vec::new();
-            for _ in 1..count {
-                // Never wait for a token while another Cargo holds a lease.
-                let token = if let Some(client) = gctx.jobserver_from_env() {
-                    let Ok(Some(token)) = client.try_acquire() else {
-                        break;
-                    };
-                    Some(token)
-                } else {
-                    None
-                };
-                let Ok(worker) = thread::Builder::new().spawn_scoped(scope, drain) else {
-                    break;
-                };
-                helpers.push((token, worker));
-            }
-            tracing::debug!(
-                workers = helpers.len() + 1,
-                files = self.files.len(),
-                "populating virtual snapshot"
-            );
-            let mut work = drain()?;
-            for (_token, worker) in helpers {
-                work += worker.join().unwrap()?;
-            }
-            Ok(work)
-        })
+        Ok(work)
     }
 }
 
@@ -727,6 +755,7 @@ pub(crate) fn materialize_subtree(
 }
 
 mod changes;
+mod workers;
 pub(crate) use changes::derive;
 mod selection;
 pub(crate) use selection::{inspect, preview};

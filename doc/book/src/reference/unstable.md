@@ -2446,8 +2446,11 @@ incompatible with live external inputs, ephemeral staging and memory-budget.
 The extra namespace and private copies make sense when several commands
 share one session. A same-user debugger can still inspect processes.
 
-Use `workers = 2` to populate a new tree with up to two concurrent file
-writers. The default is one. Values from one through four are supported.
+Use `workers = 2` to hash and store files or populate a new tree with up
+to two concurrent workers. Capture processes batches of up to 512 names
+while the containing directory stays open. It joins all writers before
+publishing the manifest. The default is one. Values from one through four
+are supported.
 Cargo caps workers by available parallelism and configured build jobs.
 With an inherited jobserver, helpers need an immediately available token.
 Ancestors, links and final directory modes are handled serially.

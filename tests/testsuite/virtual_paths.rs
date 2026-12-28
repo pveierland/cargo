@@ -2282,6 +2282,18 @@ fn parallel_snapshot_members_are_verified_before_installation() {
     let id = virtual_cargo(&p, "vfs --capture tree")
         .exec_with_output()
         .unwrap();
+    for count in [1, 2, 4] {
+        let output = virtual_cargo(&p, "vfs --capture tree")
+            .arg("--config")
+            .arg(format!("virtual-paths.workers={count}"))
+            .exec_with_output()
+            .unwrap();
+        assert_eq!(id.stdout, output.stdout);
+    }
+    virtual_cargo(&p, "vfs --capture tree --config virtual-paths.workers=0")
+        .with_status(101)
+        .with_stderr_contains("[..]workers must be between 1 and 4[..]")
+        .run();
     let materialize = |count| {
         let mut cmd = virtual_cargo(&p, "vfs");
         cmd.arg("--config")
