@@ -58,7 +58,16 @@ jobs:
           JSON_NEEDS: ${{ toJson(needs) }}
 
   virtual-paths:
-    runs-on: ubuntu-22.04
+    name: Virtual paths on Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
     env:
       CARGO_TEST_REQUIRE_VIRTUAL_PATHS: "1"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -66,10 +75,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y bubblewrap
-      - run: bwrap --unshare-user --unshare-pid --dev-bind / / --proc /proc -- true
       - run: rustup toolchain install nightly-2026-12-04 --profile minimal
-      - run: cargo +nightly-2026-12-04 test --locked -p cargo --lib --test testsuite -- virtual_ shared_storage::snapshot:: compiler::seed:: shared_storage::tier::packs:: scan_physical_aliases
+      - name: Require native Linux and working user and mount namespaces
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          uname -a
+          test "$(uname -m)" = "$ARCH"
+          rustc +nightly-2026-12-04 -vV | grep -Fx "host: $ARCH-unknown-linux-gnu"
+          bwrap --version
+          bwrap --unshare-user --unshare-pid --dev-bind / / --proc /proc -- true
+      - run: >-
+          cargo +nightly-2026-12-04 test --locked -p cargo --lib --test testsuite --
+          virtual_paths virtual_sources virtual_storage:: virtual_seeds:: shared_storage::snapshot::
+          compiler::seed:: shared_storage::tier::
+          shared_storage::store:: build_cache::ipc:: scan_physical_aliases
       - run: cargo +nightly-2026-12-04 test --locked -p cargo-util --lib accesses::imp::tests
+        if: matrix.arch == 'x86_64'
 
   # Check Code style quickly by running `rustfmt` over all code
   rustfmt:

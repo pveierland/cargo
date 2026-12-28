@@ -248,3 +248,48 @@ fn provider_outlives_the_checkout_in_the_host_namespace() {
         .run();
     assert_eq!(namespaces(), host.repeat(3));
 }
+
+#[cargo_test]
+fn competing_snapshot_installers_leave_one_complete_generation() {
+    use std::process::Stdio;
+
+    let p = project().file("src/lib.rs", "").build();
+    let vfs = || {
+        let mut cmd = p.cargo("vfs -Zvirtual-paths");
+        cmd.masquerade_as_nightly_cargo(&["virtual-paths"]);
+        cmd
+    };
+    let capture = |tree: &str| {
+        let output = vfs().args(&["--capture", tree]).exec_with_output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let install = |id: &str| {
+        vfs()
+            .args(&["--materialize", id, "--output", "result/current"])
+            .build_command()
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let prepare = |tree: &str| {
+        let dir = p.root().join(tree);
+        fs::create_dir(&dir).unwrap();
+        for i in 0..64 {
+            fs::write(dir.join(i.to_string()), format!("{tree} {i}")).unwrap();
+        }
+        capture(tree)
+    };
+    let a = prepare("first");
+    let b = prepare("second");
+    assert_ne!(a, b);
+    fs::create_dir(p.root().join("result")).unwrap();
+    let children = [install(&a), install(&b)];
+    let [one, two] = children.map(|child| child.wait_with_output().unwrap());
+    let expected = match (one.status.code(), two.status.code()) {
+        (Some(0), Some(101)) => a,
+        (Some(101), Some(0)) => b,
+        _ => panic!("unexpected installer results {one:?} {two:?}"),
+    };
+    assert_eq!(capture("result/current"), expected);
+    assert_eq!(fs::read_dir(p.root().join("result")).unwrap().count(), 1);
+}

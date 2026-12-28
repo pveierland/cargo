@@ -118,6 +118,58 @@ fn reuse_after_provider_restart() {
 
 #[cfg(target_os = "linux")]
 #[cargo_test]
+fn snapshot_restore_requires_a_compatible_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let repo = paths::root().join("shared");
+    let server = Server::start(&socket, &repo);
+    let p = project().file("src/lib.rs", "pub fn original() {}").build();
+    let vfs = || {
+        let mut cmd = p.cargo("vfs -Zvirtual-paths");
+        cmd.masquerade_as_nightly_cargo(&["virtual-paths"])
+            .env("CARGO_STORAGE_ENDPOINT", &socket);
+        cmd
+    };
+    let captured = vfs()
+        .args(&["--capture", "src", "--publish"])
+        .exec_with_output()
+        .unwrap();
+    let id = std::str::from_utf8(&captured.stdout).unwrap().trim();
+    let restore = |out: &str| {
+        let mut cmd = vfs();
+        cmd.args(&["--materialize", id, "--output", out]);
+        cmd
+    };
+    restore("good").run();
+    drop(server);
+    evict();
+
+    for (fault, message) in [
+        (Fault::NoCapabilities, "[ERROR] storage request rejected"),
+        (Fault::WrongService, "[ERROR] incompatible storage service"),
+    ] {
+        let server = Server::start(&socket, &repo);
+        server.fault(fault);
+        restore("retry")
+            .with_status(101)
+            .with_stderr_contains(message)
+            .run();
+        assert!(server.count("GetCapabilities") > 0);
+        for method in ["Get", "Put", "PutIf"] {
+            assert_eq!(server.count(method), 0);
+        }
+        assert!(!p.root().join("retry").exists());
+        assert_eq!(p.read_file("good/lib.rs"), "pub fn original() {}");
+    }
+
+    let server = Server::start(&socket, &repo);
+    restore("retry").run();
+    assert!(server.count("Get") > 0);
+    assert_eq!(p.read_file("retry/lib.rs"), "pub fn original() {}");
+}
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
 fn snapshot_pack_selection_failure_and_resume() {
     use std::fs;
 
@@ -328,6 +380,7 @@ fn failed_transfers_fall_back_to_the_compiler() {
         ("unavailable-service", Fault::Unavailable),
         ("late", Fault::Delay(Duration::from_secs(30))),
         ("incompatible", Fault::WrongService),
+        ("legacy", Fault::NoCapabilities),
     ] {
         evict();
         server.fault(fault);

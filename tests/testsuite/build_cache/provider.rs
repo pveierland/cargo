@@ -36,6 +36,8 @@ pub(super) enum Fault {
     Oversized,
     Disconnect,
     WrongService,
+    /// An older endpoint without the capability negotiation method.
+    NoCapabilities,
     /// Allow only downloads.
     ReadOnly,
     Corrupt,
@@ -55,7 +57,7 @@ impl State {
     fn request(&mut self, method: &str, key: &str) -> Option<Fault> {
         *self.requests.entry(method.to_string()).or_default() += 1;
         match self.fault? {
-            Fault::WrongService | Fault::ReadOnly => self.fault,
+            Fault::WrongService | Fault::ReadOnly | Fault::NoCapabilities => self.fault,
             Fault::BusyOnce if method == "Put" => {
                 self.fault.take();
                 Some(Fault::Unavailable)
@@ -304,6 +306,11 @@ impl Repository {
             let reply = if method == "GetCapabilities" {
                 let offer = Offer::decode(&*body)?;
                 let fault = self.state.lock().unwrap().request(method, "");
+                if matches!(fault, Some(Fault::NoCapabilities)) {
+                    let mut stream = stream;
+                    stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")?;
+                    continue;
+                }
                 Capabilities {
                     service: if matches!(fault, Some(Fault::WrongService)) {
                         "unrelated".into()
