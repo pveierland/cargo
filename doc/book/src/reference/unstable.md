@@ -2466,6 +2466,20 @@ use. Cargo also checks available memory and visible cgroup v2 limits.
 A missing or tight limit can rule out tmpfs. Pinned snapshots and replay
 still use shared views with this policy.
 
+With `ephemeral = true`, a positive `cleanup-budget` in bytes lets Cargo
+keep one completed disk input under `$CARGO_HOME/.virtual-retired-v1`.
+The next such command removes it, overlapping removal with preparation
+when a helper is available. Set `cleanup-budget = 0` for one invocation
+to drain the slot without keeping a replacement. Otherwise the last
+retired input remains on disk, including its source contents.
+
+Cargo considers directories of at least 128 entries and charges their
+file bytes plus 8 KiB per entry. Actual filesystem usage can differ.
+The slot is private to the Cargo home. A busy slot, insufficient free
+space, different mounts or command failure leave cleanup synchronous.
+Restricted builds, private snapshots, memory stages and retained shared
+views never enter the queue. The default is immediate removal.
+
 For stronger protection from edits through host aliases, set
 `private-budget = 67108864` under `[virtual-paths]`. Cargo creates a private
 64 MiB tmpfs in a separate namespace, populates it from verified snapshots

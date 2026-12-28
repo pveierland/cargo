@@ -21,6 +21,7 @@ pub(super) struct Options {
     pub pass_env: Vec<String>,
     pub snapshot: bool,
     pub ephemeral: bool,
+    cleanup_budget: Option<u64>,
     pub private_budget: Option<u64>,
     workers: Option<u32>,
     memory_budget: u64,
@@ -100,6 +101,15 @@ impl Options {
 pub(super) struct Leases {
     projections: Vec<snapshot::Projection>,
     stages: Vec<super::launch::Stage>,
+    cleanup: Option<super::cleanup::Queue>,
+}
+
+impl Leases {
+    pub(super) fn finish(self, success: bool) {
+        if success && let Some(cleanup) = self.cleanup {
+            cleanup.retire();
+        }
+    }
 }
 
 mod memory {
@@ -349,6 +359,14 @@ impl VirtualPaths {
         let mut budget = options.memory_budget;
         self.plan_inputs(ws, options)?;
         let gctx = ws.gctx();
+        if let Some(budget) = options.cleanup_budget
+            && (options.ephemeral || budget == 0)
+            && !options.restricted
+            && private.is_none()
+        {
+            leases.cleanup =
+                super::cleanup::Queue::start(gctx, budget, options.workers.unwrap_or(1));
+        }
         let outputs = [
             ws.build_dir().into_path_unlocked(),
             ws.target_dir().into_path_unlocked(),
@@ -443,6 +461,9 @@ impl VirtualPaths {
                     let dest = staging.join(format!("tree-{i}"));
                     self.preparation.work += snapshot::materialize(gctx, &id, &dest)?;
                     self.preparation.work.disk += 1;
+                    if let Some(cleanup) = &mut leases.cleanup {
+                        cleanup.consider(&tree, &dest);
+                    }
                     m.backing = Some(dest);
                 }
             } else {

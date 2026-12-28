@@ -293,3 +293,65 @@ fn competing_snapshot_installers_leave_one_complete_generation() {
     assert_eq!(capture("result/current"), expected);
     assert_eq!(fs::read_dir(p.root().join("result")).unwrap().count(), 1);
 }
+
+#[cargo_test]
+fn deferred_input_cleanup_keeps_one_completed_tree() {
+    if !supported() {
+        return;
+    }
+    let p = project().file("src/lib.rs", "first").build();
+    for i in 0..128 {
+        fs::write(p.root().join(format!("data-{i}")), i.to_string()).unwrap();
+    }
+    let queue = paths::cargo_home().join(".virtual-retired-v1");
+    let tmp = p.root().parent().unwrap().join("temporary");
+    fs::create_dir(&tmp).unwrap();
+    let run = |budget: u64| {
+        let mut cmd = p.cargo("vfs -Zvirtual-paths");
+        cmd.masquerade_as_nightly_cargo(&["virtual-paths"])
+            .env("TMPDIR", &tmp)
+            .args(&["--config", "virtual-paths.snapshot=true"])
+            .args(&["--config", "virtual-paths.ephemeral=true"])
+            .arg("--config")
+            .arg(format!("virtual-paths.cleanup-budget={budget}"));
+        cmd
+    };
+    let one = || {
+        let mut items = fs::read_dir(&queue).unwrap();
+        let root = items.next().unwrap().unwrap().path();
+        assert!(items.next().is_none());
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+        root
+    };
+    let budget = 4 << 20;
+    run(budget).run();
+    let first = one();
+    assert_eq!(
+        fs::read_to_string(first.join("src/lib.rs")).unwrap(),
+        "first"
+    );
+
+    // Simulate an interrupted drain and an edit before the next launch.
+    fs::remove_file(first.join("data-1")).unwrap();
+    p.change_file("src/lib.rs", "second");
+    run(budget)
+        .args(&["--", "cat", "src/lib.rs"])
+        .with_stdout_data("second")
+        .run();
+    assert_eq!(
+        fs::read_to_string(one().join("src/lib.rs")).unwrap(),
+        "second"
+    );
+
+    run(1).run();
+    assert_eq!(fs::read_dir(&queue).unwrap().count(), 0);
+    run(budget).run();
+    run(0).run();
+    assert_eq!(fs::read_dir(&queue).unwrap().count(), 0);
+
+    // Never follow a forged queue entry or delete unrelated files.
+    std::os::unix::fs::symlink(p.root(), queue.join("input-42")).unwrap();
+    run(budget).run();
+    assert!(one().is_symlink());
+    assert_eq!(p.read_file("src/lib.rs"), "second");
+}

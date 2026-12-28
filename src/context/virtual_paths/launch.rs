@@ -255,7 +255,7 @@ impl GlobalContext {
                 "failed to enter -Zvirtual-paths (requires bubblewrap and Linux user namespaces)",
             )?;
         let cleanup = Instant::now();
-        drop(leases);
+        leases.finish(status.success());
         drop(stage);
         let elapsed = cleanup.elapsed();
         if let Some(history) = history {
