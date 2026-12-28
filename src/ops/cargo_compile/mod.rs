@@ -333,7 +333,8 @@ pub fn create_bcx<'a, 'gctx>(
 
     let mut target_data = RustcTargetData::new(ws, &build_config.requested_kinds)?;
 
-    let specs = spec.to_package_id_specs(ws)?;
+    let mut urls = Vec::new();
+    let mut specs = spec.specs_with_urls(ws, &mut urls)?;
     let has_dev_units = {
         // Rustdoc itself doesn't need dev-dependencies. But to scrape examples from packages in the
         // workspace, if any of those packages need dev-dependencies, then we need include dev-dependencies
@@ -401,6 +402,7 @@ pub fn create_bcx<'a, 'gctx>(
     // Find the packages in the resolver that the user wants to build (those
     // passed in with `-p` or the defaults from the workspace), and convert
     // Vec<PackageIdSpec> to a Vec<PackageId>.
+    packages::resolve_file_urls(&resolve, &mut specs, urls)?;
     let to_build_ids = resolve.specs_to_ids(&specs)?;
     // Now get the `Package` for each `PackageId`. This may trigger a download
     // if the user specified `-p` for a dependency that is not downloaded.

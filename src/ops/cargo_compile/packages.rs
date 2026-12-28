@@ -5,9 +5,10 @@ use std::collections::BTreeSet;
 use anyhow::{Context as _, bail};
 use cargo_util::is_glob_pattern;
 
+use crate::resolver::Resolve;
 use crate::util::CargoResult;
 use crate::workspace::{Package, PackageIdSpecQuery};
-use crate::workspace::{PackageIdSpec, Workspace};
+use crate::workspace::{PackageIdSpec, SourceId, SourceKind, Workspace};
 
 /// Represents the selected packages that will be built.
 ///
@@ -44,6 +45,16 @@ impl Packages {
 
     /// Converts selected packages to [`PackageIdSpec`]s.
     pub fn to_package_id_specs(&self, ws: &Workspace<'_>) -> CargoResult<Vec<PackageIdSpec>> {
+        self.specs_with_urls(ws, &mut Vec::new())
+    }
+
+    // Keep the original bare URLs for a second check after resolution.
+    // Workspace member matching is needed earlier for feature selection.
+    pub(super) fn specs_with_urls(
+        &self,
+        ws: &Workspace<'_>,
+        urls: &mut Vec<FileSelector>,
+    ) -> CargoResult<Vec<PackageIdSpec>> {
         let specs = match self {
             Packages::All(packages) => {
                 emit_packages_not_found_within_workspace(ws, packages)?;
@@ -53,7 +64,7 @@ impl Packages {
                     .collect()
             }
             Packages::OptOut(opt_out) => {
-                let (mut patterns, mut ids) = opt_patterns_and_ids(opt_out)?;
+                let (mut patterns, mut ids) = opt_patterns_and_ids(ws, opt_out)?;
                 let specs = ws
                     .members()
                     .filter(|pkg| {
@@ -79,7 +90,7 @@ impl Packages {
                 vec![ws.current()?.package_id().to_spec()]
             }
             Packages::Packages(opt_in) => {
-                let (mut patterns, mut specs) = opt_patterns_and_ids(opt_in)?;
+                let (mut patterns, mut specs) = parse_selectors(ws, opt_in, urls)?;
                 if !patterns.is_empty() {
                     let matched_pkgs = ws
                         .members()
@@ -119,7 +130,7 @@ impl Packages {
                 ws.members().collect()
             }
             Packages::OptOut(opt_out) => {
-                let (mut patterns, mut ids) = opt_patterns_and_ids(opt_out)?;
+                let (mut patterns, mut ids) = opt_patterns_and_ids(ws, opt_out)?;
                 let packages = ws
                     .members()
                     .filter(|pkg| {
@@ -139,7 +150,7 @@ impl Packages {
                 packages
             }
             Packages::Packages(opt_in) => {
-                let (mut patterns, mut ids) = opt_patterns_and_ids(opt_in)?;
+                let (mut patterns, mut ids) = opt_patterns_and_ids(ws, opt_in)?;
                 let packages = ws
                     .members()
                     .filter(|pkg| {
@@ -217,7 +228,7 @@ fn emit_packages_not_found_within_workspace(
     ws: &Workspace<'_>,
     packages: &[String],
 ) -> CargoResult<()> {
-    let (mut patterns, mut ids) = opt_patterns_and_ids(packages)?;
+    let (mut patterns, mut ids) = opt_patterns_and_ids(ws, packages)?;
     let _: Vec<_> = ws
         .members()
         .filter(|pkg| {
@@ -242,13 +253,39 @@ fn emit_packages_not_found_within_workspace(
 /// Given a list opt-in or opt-out package selection strings, generates two
 /// collections that represent glob patterns and package id specs respectively.
 fn opt_patterns_and_ids(
+    ws: &Workspace<'_>,
     opt: &[String],
+) -> CargoResult<(Vec<(glob::Pattern, bool)>, BTreeSet<PackageIdSpec>)> {
+    parse_selectors(ws, opt, &mut Vec::new())
+}
+
+fn parse_selectors(
+    ws: &Workspace<'_>,
+    opt: &[String],
+    urls: &mut Vec<FileSelector>,
 ) -> CargoResult<(Vec<(glob::Pattern, bool)>, BTreeSet<PackageIdSpec>)> {
     let mut opt_patterns = Vec::new();
     let mut opt_ids = BTreeSet::new();
     for x in opt.iter() {
         match PackageIdSpec::parse(x) {
-            Ok(spec) => {
+            Ok(mut spec) => {
+                if let Some(layout) = &ws.gctx().virtual_paths
+                    && matches!(spec.kind(), None | Some(SourceKind::Path))
+                    && let Some(mapped) = spec.url().and_then(|url| layout.package_url(url))
+                {
+                    if spec.kind().is_some() {
+                        spec.set_url(mapped);
+                    } else {
+                        let path = spec.clone().with_url(mapped).with_kind(SourceKind::Path);
+                        let bare = spec;
+                        spec = if ws.members().any(|pkg| path.matches(pkg.package_id())) {
+                            path.clone()
+                        } else {
+                            bare.clone()
+                        };
+                        urls.push(FileSelector { bare, path });
+                    }
+                }
                 opt_ids.insert(spec);
             }
             Err(_) if is_glob_pattern(x) => opt_patterns.push((build_glob(x)?, false)),
@@ -256,6 +293,37 @@ fn opt_patterns_and_ids(
         }
     }
     Ok((opt_patterns, opt_ids))
+}
+
+pub(super) struct FileSelector {
+    bare: PackageIdSpec,
+    path: PackageIdSpec,
+}
+
+/// A bare file URL can refer to either a Git repository or a path
+/// package. Check both spellings against the targeted graph, including
+/// when the mapped member was used for feature selection.
+pub(super) fn resolve_file_urls(
+    resolve: &Resolve,
+    specs: &mut [PackageIdSpec],
+    urls: Vec<FileSelector>,
+) -> CargoResult<()> {
+    for FileSelector { bare, path } in urls {
+        let Some(local) = resolve.iter().find(|id| path.matches(*id)) else {
+            continue;
+        };
+        if resolve.iter().any(|id| bare.matches(id)) {
+            // Use the host spelling only for the ordinary ambiguity
+            // diagnostic. Never put a synthetic ID into the build graph.
+            let host = bare.url().unwrap().to_file_path().unwrap();
+            let alias = local.with_source_id(SourceId::for_path(&host)?);
+            bare.query(resolve.iter().chain([alias]))?;
+        }
+        for spec in specs.iter_mut().filter(|spec| **spec == bare) {
+            *spec = path.clone();
+        }
+    }
+    Ok(())
 }
 
 /// Checks whether a package matches any of a list of glob patterns generated

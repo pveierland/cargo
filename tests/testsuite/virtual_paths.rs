@@ -1337,16 +1337,46 @@ fn pinned_path_dependency_does_not_need_its_checkout() {
         .file("from_store/Cargo.toml","[package]\nname='schema'\nversion='1.0.0'\nedition='2024'")
         .file("from_store/src/lib.rs",r#"pub const DATA:&str=include_str!("../data");"#)
         .file("from_store/data","pinned").build();
+    let home = p.root().join(".cargo");
     let snapshot = virtual_cargo(&p, "vfs --capture from_store")
+        .env("CARGO_HOME", &home)
         .exec_with_output()
         .unwrap();
     let id = std::str::from_utf8(&snapshot.stdout).unwrap().trim();
+    let invoke = |args| {
+        let mut cmd = virtual_cargo(&p, args);
+        cmd.env("CARGO_HOME", &home)
+            .arg("--config")
+            .arg(format!("virtual-paths.snapshots.schema='{id}'"));
+        cmd
+    };
     p.change_file("from_store/data", "edited");
-    virtual_cargo(&p, "run")
-        .arg("--config")
-        .arg(format!("virtual-paths.snapshots.schema='{id}'"))
-        .with_stdout_data("pinned\n")
-        .run();
+    invoke("run").with_stdout_data("pinned\n").run();
+    let origin = url::Url::from_file_path(p.root().parent().unwrap().join("schema")).unwrap();
+    for prefix in ["", "path+"] {
+        invoke("check")
+            .arg("-p")
+            .arg(format!("{prefix}{origin}#1.0.0"))
+            .run();
+    }
+    // Pass the exact ID seen by editor clients back to Cargo. Its source
+    // is the projection under the nested home, not the declared sibling.
+    let output = invoke("check --message-format=json")
+        .exec_with_output()
+        .unwrap();
+    let message = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "schema")
+        .unwrap();
+    let emitted = message["package_id"].as_str().unwrap();
+    let home_url = url::Url::from_directory_path(&home).unwrap();
+    assert!(
+        emitted.starts_with(&format!("path+{home_url}")),
+        "{emitted}"
+    );
+    invoke("check").arg("-p").arg(emitted).run();
     assert!(!p.root().parent().unwrap().join("schema").exists());
 }
 
@@ -3868,4 +3898,172 @@ fn nested_fixture_under_excluded_target_obeys_the_command_filter() {
             .with_stderr_contains("[..]would replace a frozen virtual input[..]")
             .run();
     }
+}
+
+#[cargo_test]
+fn physical_path_package_ids_select_virtual_workspace_members() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .at("editor #100%")
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['member', 'broken']\nresolver='3'",
+        )
+        .file(
+            "member/Cargo.toml",
+            "[package]\nname='editor'\nversion='0.1.0'\nedition='2024'",
+        )
+        .file("member/src/lib.rs", "pub fn answer() {}")
+        .file(
+            "broken/Cargo.toml",
+            "[package]\nname='broken'\nversion='0.1.0'\nedition='2024'",
+        )
+        .file(
+            "broken/src/lib.rs",
+            "compile_error!(\"unselected member\");",
+        )
+        .build();
+    let url = url::Url::from_file_path(p.root().join("member")).unwrap();
+    let excluded = url::Url::from_file_path(p.root().join("broken")).unwrap();
+    let spec = format!("path+{url}#editor@0.1.0");
+    virtual_cargo(&p, "vfs --session")
+        .args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#""$CARGO" check -p "$1" --lib --offline"#,
+            "editor",
+            &spec,
+        ])
+        .run();
+    virtual_cargo(&p, "check --workspace")
+        .arg("--exclude")
+        .arg(format!("path+{excluded}#0.1.0"))
+        .run();
+    for invalid in [
+        format!("path+{url}#editor@0.2.0"),
+        format!("git+{url}#editor@0.1.0"),
+        spec.replace("/member#", "%2Fmember#"),
+    ] {
+        virtual_cargo(&p, "check")
+            .arg("-p")
+            .arg(&invalid)
+            .with_status(101)
+            .with_stderr_contains("[..]did not match any packages[..]")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn physical_root_package_id_keeps_its_inferred_name() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .at("app")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2024'",
+        )
+        .file("src/main.rs", r#"fn main(){println!("selected");}"#)
+        .build();
+    let url = url::Url::from_file_path(p.root()).unwrap();
+    // The logical URL ends in "source", but the inferred package is "app".
+    for spec in [format!("path+{url}#0.1.0"), format!("{url}#0.1.0")] {
+        virtual_cargo(&p, "run")
+            .arg("-p")
+            .arg(spec)
+            .with_stdout_data("selected\n")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn physical_file_url_requires_a_kind_when_both_path_and_git_match() {
+    if !supported() {
+        return;
+    }
+    for (name, workspace) in [("member", "[workspace]"), ("external", "")] {
+        let p = project().at(name).file("src/lib.rs", "").build();
+        let dep = cargo_test_support::git::repo(&p.root().join("upstream"))
+            .file(
+                "Cargo.toml",
+                "[package]\nname='upstream'\nversion='1.0.0'\nedition='2024'",
+            )
+            .file("src/lib.rs", "")
+            .build();
+        let url = dep.url();
+        p.change_file(
+            "Cargo.toml",
+            &format!(
+                r#"
+            {workspace}
+            [package]
+            name = "app"
+            version = "1.0.0"
+            edition = "2024"
+            [dependencies]
+            upstream = {{ git = "{url}" }}
+            local = {{ package = "upstream", path = "upstream" }}
+        "#
+            ),
+        );
+        // Keep the Git package in the selected graph even when Cargo
+        // narrows resolution to the upstream workspace member.
+        if name == "member" {
+            let manifest = p.read_file("upstream/Cargo.toml");
+            p.change_file(
+                "upstream/Cargo.toml",
+                &format!("{manifest}\n[dependencies]\nprevious={{package='upstream',git='{url}'}}"),
+            );
+        }
+        let bare = format!("{url}#upstream@1.0.0");
+        p.cargo("check")
+            .arg("-p")
+            .arg(&bare)
+            .with_status(101)
+            .with_stderr_contains("[..]is ambiguous[..]")
+            .run();
+        virtual_cargo(&p, "check")
+            .arg("-p")
+            .arg(&bare)
+            .with_status(101)
+            .with_stderr_contains("[..]is ambiguous[..]")
+            .run();
+        virtual_cargo(&p, "check")
+            .arg("-p")
+            .arg(format!("path+{bare}"))
+            .run();
+        // Only the path package sees this dirty edit.
+        p.change_file(
+            "upstream/src/lib.rs",
+            r#"compile_error!("path not selected");"#,
+        );
+        virtual_cargo(&p, "check")
+            .arg("-p")
+            .arg(format!("git+{bare}"))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn physical_file_url_selects_transitive_nonmember_path_dependency() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nmiddle={path='middle'}")
+        .file("src/lib.rs", "compile_error!(\"app not selected\");")
+        .file("middle/Cargo.toml", "[package]\nname='middle'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nleaf={path='../leaf'}")
+        .file("middle/src/lib.rs", "compile_error!(\"middle not selected\");")
+        .file("leaf/Cargo.toml", "[package]\nname='leaf'\nversion='1.0.0'\nedition='2024'")
+        .file("leaf/src/lib.rs", "pub fn leaf() {}")
+        .build();
+    let url = url::Url::from_file_path(p.root().join("leaf")).unwrap();
+    virtual_cargo(&p, "check")
+        .arg("-p")
+        .arg(format!("{url}#1.0.0"))
+        .run();
 }

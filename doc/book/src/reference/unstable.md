@@ -2868,10 +2868,17 @@ inside a session. Each command still runs Cargo's checks and requested actions.
 Session commands have a separate counter in `cargo report cache` so setup
 and capture time are counted only at entry.
 
-For a plain live session started inside the source tree, Cargo can launch
-the requested program directly through Bubblewrap. Nested Cargo commands
-still validate the mounted layout. Sessions with external inputs, snapshots,
-restrictions or a saved layout go through Cargo inside the namespace first.
+Start a long-lived editor or shell directly in a session to amortize startup.
+For example, `cargo vfs -Zvirtual-paths --session -- rust-analyzer` lets the
+editor launch fresh Cargo checks in the same view. The language client can
+keep its physical project root. Nested commands check the output directories
+and compiler sysroot. A changed external snapshot or new dependency root
+requires restarting a live session. A frozen session deliberately keeps its
+captured inputs. Independent nested workspaces can still use their own
+targets. For a live session started in the source tree, Cargo can launch the
+requested program directly through Bubblewrap. Sessions with external
+inputs, snapshots, restrictions or a saved layout go through Cargo inside
+the namespace first.
 
 If you use a native compiler cache, start its server **inside** the session.
 A server started on the host or in another session can resolve the same

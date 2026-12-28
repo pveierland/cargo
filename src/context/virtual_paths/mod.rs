@@ -378,6 +378,37 @@ impl VirtualPaths {
             .map_or(Cow::Borrowed(path), Cow::Owned)
     }
 
+    // A pinned input has both a declared checkout path and a local
+    // projection. Package selectors and dependencies must recognize both.
+    fn source_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        self.entries
+            .iter()
+            .filter(|m| m.is_source())
+            // A projection in a nested Cargo home also matches the workspace
+            // origin. Rank both spellings together so the deeper mount wins.
+            .flat_map(|m| {
+                std::iter::once(&m.host)
+                    .chain(m.origin.iter())
+                    .map(move |prefix| (prefix, &m.logical))
+            })
+            .filter(|(prefix, _)| path.starts_with(prefix))
+            .max_by_key(|(prefix, _)| prefix.components().count())
+            .and_then(|(prefix, logical)| translate(path, prefix, logical))
+            .map_or(Cow::Borrowed(path), Cow::Owned)
+    }
+
+    pub(crate) fn package_url(&self, url: &url::Url) -> Option<url::Url> {
+        let host = url.to_file_path().ok()?;
+        // Don't turn encoded separators into path components.
+        if url::Url::from_file_path(&host).ok()?.as_str() != url.as_str() {
+            return None;
+        }
+        let Cow::Owned(path) = self.source_path(&host) else {
+            return None;
+        };
+        url::Url::from_file_path(path).ok()
+    }
+
     pub(crate) fn dependency(&self, base: &Path, value: &Path) -> CargoResult<PathBuf> {
         #[cfg(target_os = "linux")]
         if self.relative.is_some()
@@ -395,13 +426,7 @@ impl VirtualPaths {
             .find_map(|m| translate(base, &m.logical, m.origin()))
             .map_or(Cow::Borrowed(base), Cow::Owned);
         let path = cargo_util::paths::normalize_path(&original.join(value));
-        let mapped = self
-            .entries
-            .iter()
-            .filter(|m| m.is_source() && path.starts_with(m.origin()))
-            .max_by_key(|m| m.origin().components().count())
-            .and_then(|m| translate(&path, m.origin(), &m.logical))
-            .map_or_else(|| self.workspace_path(&path), Cow::Owned);
+        let mapped = self.source_path(&path);
         if self.mapped_source(base) && !self.mapped_source(&mapped) {
             anyhow::bail!(
                 "path dependency {} leaves the virtual sources, declare it in [virtual-paths.inputs] or select a common -Zroot-dir",
