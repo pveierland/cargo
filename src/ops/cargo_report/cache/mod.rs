@@ -76,6 +76,7 @@ struct Run {
     project: Option<String>,
     worktree: Option<String>,
     virtual_paths: Option<analysis::LayoutStats>,
+    cleanup_us: Option<u64>,
     seeds: Vec<analysis::SeedObservation>,
     jobs: u32,
     graphs: usize,
@@ -187,6 +188,11 @@ impl Run {
             }
         }
         ensure!(complete, "incomplete cache history");
+        if let Some(layout) = &run.virtual_paths
+            && let Some(file) = &layout.lifecycle_file
+        {
+            run.cleanup_us = crate::shared_storage::layout_history::cleanup_us(path, file);
+        }
         Ok(run)
     }
 }
@@ -262,6 +268,11 @@ struct VirtualPathsSummary {
     runs: usize,
     session_runs: usize,
     setup_us: u128,
+    entry_us: u128,
+    cleanup_us: u128,
+    cleanup_runs: usize,
+    /// Reason, package and compilation mode. No paths or input IDs.
+    affected: BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>>,
     snapshots: u128,
     capture_us: u128,
     projection_us: u128,
@@ -310,6 +321,7 @@ struct Aggregate {
     withheld: BTreeMap<WithheldPackage, usize>,
     published: BTreeMap<ContentHash, String>,
     aliases: BTreeMap<String, usize>,
+    launches: BTreeSet<String>,
 }
 
 impl Aggregate {
@@ -427,6 +439,19 @@ impl Aggregate {
                 _ => None,
             };
             if let Some(reason) = reason {
+                if run.virtual_paths.is_some() {
+                    let package = self.label(&opts.labels, "package", &unit.package);
+                    *self
+                        .virtual_paths
+                        .get_or_insert_default()
+                        .affected
+                        .entry(reason.clone())
+                        .or_default()
+                        .entry(package)
+                        .or_default()
+                        .entry(label(unit.mode))
+                        .or_default() += 1;
+                }
                 self.misses.entry(reason).or_default().add(&job);
             }
             totals.add(&job);
@@ -459,18 +484,28 @@ impl Aggregate {
             if let Some(mode) = layout.mode {
                 *summary.modes.entry(mode).or_default() += 1;
             }
-            summary.work += layout.work;
             for observation in run.seeds {
                 summary.seeds.get_or_insert_default().record(observation);
             }
-            summary.setup_us += u128::from(layout.setup_us);
+            let first = layout
+                .lifecycle_file
+                .is_none_or(|name| self.launches.insert(name));
+            if first {
+                summary.work += layout.work;
+                summary.snapshots += layout.snapshots as u128;
+                summary.capture_us += u128::from(layout.capture_us);
+                summary.projection_us += u128::from(layout.projection_us);
+                summary.reused += layout.reused as u128;
+                summary.files += layout.files as u128;
+                summary.bytes += u128::from(layout.bytes);
+                summary.setup_us += u128::from(layout.setup_us);
+                summary.entry_us += u128::from(layout.entry_us);
+                if let Some(us) = run.cleanup_us {
+                    summary.cleanup_us += u128::from(us);
+                    summary.cleanup_runs += 1;
+                }
+            }
             summary.session_runs += usize::from(layout.session_reused);
-            summary.snapshots += layout.snapshots as u128;
-            summary.capture_us += u128::from(layout.capture_us);
-            summary.projection_us += u128::from(layout.projection_us);
-            summary.reused += layout.reused as u128;
-            summary.files += layout.files as u128;
-            summary.bytes += u128::from(layout.bytes);
             summary.installed += totals.installed;
             summary.misses += totals.misses;
         }
@@ -588,12 +623,21 @@ impl Report {
                 v.runs, seconds(v.setup_us), v.snapshots, v.installed, v.misses
             )
             .unwrap();
+            if v.entry_us > 0 || v.cleanup_runs > 0 {
+                writeln!(out, "Namespace entry and Cargo startup {:.3}s, cleanup {:.3}s across {} completed launches",
+                    seconds(v.entry_us), seconds(v.cleanup_us), v.cleanup_runs).unwrap();
+            }
             if let Some(s) = &v.seeds {
                 writeln!(out, "Private seeds · {} captures in {:.3}s, {} first edits in {:.3}s plus {:.3}s restore (cold reference {:.3}s), {} downstream rebuilds in {:.3}s",
                     s.captures,seconds(s.capture_us),s.edits,seconds(s.edit_us),seconds(s.restore_us),
                     seconds(s.cold_reference_us),s.downstream_rebuilds,seconds(s.downstream_us)).unwrap();
             }
             let work = &v.work;
+            if work.missing_projections != 0 || work.verified_files != 0 || work.filled_by_peer != 0
+            {
+                writeln!(out, "Retained views · {} missing, {} filled concurrently, {} files verified on reuse",
+                    work.missing_projections, work.filled_by_peer, work.verified_files).unwrap();
+            }
             if work.streamed_files != 0 || work.kernel_files != 0 {
                 writeln!(out, "Created files · {} streamed ({} bytes), {} kernel copies ({} bytes), {} repaired trees",
                     work.streamed_files, work.streamed_bytes, work.kernel_files, work.kernel_bytes, work.repaired).unwrap();
@@ -659,6 +703,19 @@ impl Report {
                 row.name
             )
             .unwrap();
+        }
+        if let Some(layout) = &self.virtual_paths
+            && matches!(format, CacheFormat::Misses)
+            && !layout.affected.is_empty()
+        {
+            writeln!(out, "\nVirtual path jobs by reason, package and mode").unwrap();
+            for (reason, packages) in &layout.affected {
+                for (package, modes) in packages {
+                    for (mode, count) in modes {
+                        writeln!(out, "{count:8}  {reason}  {package}  {mode}").unwrap();
+                    }
+                }
+            }
         }
         if !self.withheld.is_empty() {
             if self

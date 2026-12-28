@@ -134,6 +134,10 @@ pub(crate) struct VirtualPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_policy: Option<HostPolicy>,
     setup_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch: Option<crate::shared_storage::layout_history::Launch>,
+    #[serde(skip)]
+    entry_us: u64,
     #[serde(default)]
     preparation: Preparation,
     #[serde(default)]
@@ -213,6 +217,8 @@ impl VirtualPaths {
             }),
             work: self.preparation.work,
             setup_us: self.setup_us,
+            entry_us: self.entry_us,
+            lifecycle_file: self.launch.as_ref().map(|l| l.file.clone()),
             session_reused: self.session_reused,
             snapshots: self.snapshots().count(),
             capture_us: self.preparation.capture_us,

@@ -74,6 +74,9 @@ pub(crate) struct SnapshotWork {
     pub streamed_bytes: u64,
     pub kernel_files: u64,
     pub kernel_bytes: u64,
+    pub verified_files: u64,
+    pub filled_by_peer: u64,
+    pub missing_projections: u64,
     pub repaired: u64,
     pub private: u64,
     pub tmpfs: u64,
@@ -94,6 +97,11 @@ impl std::ops::AddAssign for SnapshotWork {
         self.streamed_bytes = self.streamed_bytes.saturating_add(other.streamed_bytes);
         self.kernel_files = self.kernel_files.saturating_add(other.kernel_files);
         self.kernel_bytes = self.kernel_bytes.saturating_add(other.kernel_bytes);
+        self.verified_files = self.verified_files.saturating_add(other.verified_files);
+        self.filled_by_peer = self.filled_by_peer.saturating_add(other.filled_by_peer);
+        self.missing_projections = self
+            .missing_projections
+            .saturating_add(other.missing_projections);
         self.repaired = self.repaired.saturating_add(other.repaired);
         self.private = self.private.saturating_add(other.private);
         self.tmpfs = self.tmpfs.saturating_add(other.tmpfs);
@@ -116,6 +124,9 @@ pub(crate) struct LayoutStats {
     pub work: SnapshotWork,
     pub mode: Option<LayoutMode>,
     pub setup_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle_file: Option<String>,
+    pub entry_us: u64,
     pub session_reused: bool,
     pub snapshots: usize,
     pub capture_us: u64,
@@ -371,16 +382,22 @@ impl<W: Write> Write for Limited<W> {
 }
 
 pub(crate) fn timestamp(name: &str) -> Option<i64> {
-    let (ms, random) = name.strip_suffix(".jsonl")?.split_once('-')?;
+    record_timestamp(name.strip_suffix(".jsonl")?)
+}
+
+pub(super) fn record_timestamp(name: &str) -> Option<i64> {
+    let (ms, random) = name.split_once('-')?;
     (random.len() == 6 && random.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(())?;
     ms.parse().ok()
 }
 
-fn prune(dir: &Path, now: i64, settings: &Settings) -> CargoResult<()> {
+pub(super) fn prune(dir: &Path, now: i64, settings: &Settings) -> CargoResult<()> {
     let cutoff = now - i64::from(settings.days) * 86_400_000;
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)?.flatten() {
-        if let Some(time) = timestamp(&entry.file_name().to_string_lossy())
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some(time) = timestamp(&name).or_else(|| super::layout_history::timestamp(&name))
             && entry.file_type().is_ok_and(|ty| ty.is_file())
         {
             files.push((time, entry.path()));

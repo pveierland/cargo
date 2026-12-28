@@ -96,7 +96,12 @@ fn acquire(
         );
     }
     let lock = parent.join(format!(".{id}.lock"));
-    let finish = |reader, manifest: Manifest, reused, work| {
+    let finish = |reader, manifest: Manifest, reused, mut work: super::SnapshotWork| {
+        if reused {
+            work.verified_files += manifest.files.len() as u64;
+        } else if work.repaired == 0 {
+            work.missing_projections += 1;
+        }
         store.touch_index(LookupKey::from_hash(hash));
         Ok(Projection {
             _reader: reader,
@@ -120,7 +125,11 @@ fn acquire(
     let _installer = locking::lock(&gate, flock::lock_exclusive)?;
     let reader = locking::lock(&lock, flock::lock_shared)?;
     if let Some(manifest) = verified(dest, hash) {
-        return finish(reader, manifest, true, Default::default());
+        let work = super::SnapshotWork {
+            filled_by_peer: 1,
+            ..Default::default()
+        };
+        return finish(reader, manifest, true, work);
     }
     drop(reader);
     let writer =

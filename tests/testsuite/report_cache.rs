@@ -232,11 +232,37 @@ fn virtual_paths_count_only_the_selected_layouts() {
     assert!(layouts["capture_us"].as_u64().unwrap() > 0);
     assert!(layouts["projection_us"].as_u64().unwrap() > 0);
     assert!(layouts["setup_us"].as_u64().unwrap() > 0);
+    assert!(layouts["entry_us"].as_u64().unwrap() > 0);
+    assert_eq!(layouts["cleanup_runs"], 2);
+    assert!(layouts["cleanup_us"].as_u64().unwrap() > 0);
+    assert!(
+        layouts["affected"]["bypass/cache-disabled"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|label| label.starts_with("package-"))
+    );
+    assert!(!layouts.to_string().contains(".vfs"));
     assert!(!summary.to_string().contains("private-tree"));
     p.cargo("report cache -Zbuild-analysis")
         .masquerade_as_nightly_cargo(&["build-analysis"])
         .with_stdout_contains("Virtual paths · runs 2, host setup [..]s, input snapshots 1, [..]")
+        .with_stdout_contains(
+            "Namespace entry and Cargo startup [..]s, cleanup [..]s across 2 completed launches",
+        )
         .run();
+    let history = paths::log_dir().join("cache");
+    let timings = fs::read_dir(&history)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "vfs"))
+        .collect::<Vec<_>>();
+    assert_eq!(timings.len(), 2);
+    fs::remove_file(&timings[0]).unwrap();
+    fs::write(&timings[1], [0]).unwrap();
+    let damaged = report(&p, &["--redact"]);
+    assert_eq!(damaged["totals"]["runs"], 3);
+    assert_eq!(damaged["virtual_paths"]["cleanup_runs"], 0);
 }
 
 #[cargo_test]

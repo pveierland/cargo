@@ -14,7 +14,7 @@ use anyhow::{Context as _, ensure};
 use cargo_util::paths;
 
 use super::{Role, VirtualPaths, VirtualSession, inputs};
-use crate::shared_storage::{folders, snapshot, tier};
+use crate::shared_storage::{folders, layout_history, snapshot, tier};
 use crate::workspace::Workspace;
 use crate::{CargoResult, GlobalContext};
 
@@ -106,6 +106,11 @@ impl GlobalContext {
                     adopted.setup_us = 0;
                     adopted.preparation = Default::default();
                     adopted.session_reused = true;
+                    adopted.launch = None;
+                } else if let Some(launch) = &adopted.launch {
+                    adopted.entry_us = layout_history::monotonic_us()
+                        .and_then(|now| now.checked_sub(launch.start_us))
+                        .unwrap_or(0);
                 }
                 tracing::debug!(
                     in_session,
@@ -240,6 +245,10 @@ impl GlobalContext {
         };
         let cwd = host(original_cwd);
         layout.setup_us = start.elapsed().as_micros() as u64;
+        let history = layout_history::Supervisor::start(self, command).map(|(handle, launch)| {
+            layout.launch = Some(launch);
+            handle
+        });
         let status = layout
             .launch(self, &cwd, dir, pin_rustup, private.as_deref(), program)
             .context(
@@ -248,9 +257,13 @@ impl GlobalContext {
         let cleanup = Instant::now();
         drop(leases);
         drop(stage);
+        let elapsed = cleanup.elapsed();
+        if let Some(history) = history {
+            history.finish(elapsed);
+        }
         tracing::debug!(
             setup_us = layout.setup_us,
-            cleanup_us = cleanup.elapsed().as_micros(),
+            cleanup_us = elapsed.as_micros(),
             "virtual layout lifecycle"
         );
         std::process::exit(

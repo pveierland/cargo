@@ -2866,6 +2866,18 @@ host preparation time before Bubblewrap, capture and projection times,
 reused views, file counts and logical bytes. The JSON report also shows
 layout modes, streamed and kernel-assisted copies, repairs, staging choices,
 provider requests, batches, time and bytes during input preparation.
+The `affected` field groups misses and bypasses by reason, package and
+compilation mode. Redaction applies to package names. The miss report
+includes the same breakdown. A source mismatch identifies the affected
+job and input category. It does not identify a particular file.
+
+Entry time includes mount planning, Bubblewrap and the second Cargo
+startup through layout adoption. Cleanup measures the supervisor dropping
+leases and staging directories after the process exits. The supervisor
+records this in an eight-byte `.vfs` file under the same cache log limits.
+Only completed measurements contribute to `cleanup_runs`. An incomplete
+or missing timing file leaves the other measurements available.
+
 A kernel-assisted copy need not share physical blocks. Standalone snapshot
 transfers and the initial graph lookup are outside this per-build history.
 

@@ -316,6 +316,8 @@ impl VirtualPaths {
             restricted: options.restricted,
             host_policy: super::HostPolicy::from_options(options)?,
             setup_us: 0,
+            launch: None,
+            entry_us: 0,
             session_reused: false,
             preparation: Default::default(),
             options_hash: crate::util::short_hash(options),
