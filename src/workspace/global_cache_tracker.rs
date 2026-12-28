@@ -703,11 +703,11 @@ impl GlobalCacheTracker {
             .context("failed to sync tracking database")?
         }
         if let Some(max_age) = gc_opts.max_index_age {
-            let max_age = now - max_age.as_secs();
+            let max_age = now.saturating_sub(max_age.as_secs());
             Self::get_registry_index_to_clean(&tx, max_age, &base, &mut delete_paths)?;
         }
         if let Some(max_age) = gc_opts.max_src_age {
-            let max_age = now - max_age.as_secs();
+            let max_age = now.saturating_sub(max_age.as_secs());
             Self::get_registry_items_to_clean_age(
                 &tx,
                 max_age,
@@ -717,7 +717,7 @@ impl GlobalCacheTracker {
             )?;
         }
         if let Some(max_age) = gc_opts.max_crate_age {
-            let max_age = now - max_age.as_secs();
+            let max_age = now.saturating_sub(max_age.as_secs());
             Self::get_registry_items_to_clean_age(
                 &tx,
                 max_age,
@@ -727,11 +727,11 @@ impl GlobalCacheTracker {
             )?;
         }
         if let Some(max_age) = gc_opts.max_git_db_age {
-            let max_age = now - max_age.as_secs();
+            let max_age = now.saturating_sub(max_age.as_secs());
             Self::get_git_db_items_to_clean(&tx, max_age, &base, &mut delete_paths)?;
         }
         if let Some(max_age) = gc_opts.max_git_co_age {
-            let max_age = now - max_age.as_secs();
+            let max_age = now.saturating_sub(max_age.as_secs());
             Self::get_git_co_items_to_clean(&tx, max_age, &base.git_co, &mut delete_paths)?;
         }
         // Size collection must happen after date collection so that dates
@@ -1666,7 +1666,7 @@ macro_rules! insert_or_update_parent {
             let id = if let Some(row) = rows.next()? {
                 let id: ParentId = row.get_unwrap(0);
                 let timestamp: Timestamp = row.get_unwrap(1);
-                if timestamp < new_timestamp - UPDATE_RESOLUTION {
+                if timestamp < new_timestamp.saturating_sub(UPDATE_RESOLUTION) {
                     update_stmt.execute(params![new_timestamp, id])?;
                 }
                 id
@@ -1972,7 +1972,7 @@ impl DeferredGlobalLastUse {
                 registry_crate.crate_filename,
                 registry_crate.size,
                 timestamp,
-                timestamp - UPDATE_RESOLUTION
+                timestamp.saturating_sub(UPDATE_RESOLUTION)
             ])?;
         }
         Ok(())
@@ -1997,7 +1997,7 @@ impl DeferredGlobalLastUse {
                 registry_src.package_dir,
                 registry_src.size,
                 timestamp,
-                timestamp - UPDATE_RESOLUTION
+                timestamp.saturating_sub(UPDATE_RESOLUTION)
             ])?;
         }
 
@@ -2021,7 +2021,7 @@ impl DeferredGlobalLastUse {
                 git_checkout.short_name,
                 git_checkout.size,
                 timestamp,
-                timestamp - UPDATE_RESOLUTION
+                timestamp.saturating_sub(UPDATE_RESOLUTION)
             ])?;
         }
 
@@ -2077,7 +2077,7 @@ impl DeferredGlobalLastUse {
         };
         let id: ParentId = row.get_unwrap(0);
         let timestamp: Timestamp = row.get_unwrap(1);
-        if timestamp < new_timestamp - UPDATE_RESOLUTION {
+        if timestamp < new_timestamp.saturating_sub(UPDATE_RESOLUTION) {
             let mut update_stmt =
                 conn.prepare_cached("UPDATE build_cache_dir SET timestamp = ?1 WHERE id = ?2")?;
             update_stmt.execute(params![new_timestamp, id])?;

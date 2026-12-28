@@ -2666,3 +2666,28 @@ fn resilient_to_unexpected_files() {
 "#]])
         .run();
 }
+
+#[cargo_test]
+fn tracks_usage_before_the_first_update_interval() {
+    // Machines without a real-time clock can boot at the Unix epoch.
+    let p = basic_foo_bar_project();
+    for timestamp in ["0", "1"] {
+        p.cargo("check")
+            .env("__CARGO_TEST_LAST_USE_NOW", timestamp)
+            .run();
+    }
+
+    p.cargo("clean gc -Zgc")
+        .masquerade_as_nightly_cargo(&["gc"])
+        .env("__CARGO_TEST_LAST_USE_NOW", "2")
+        .arg("--max-index-age=1 day")
+        .arg("--max-src-age=1 day")
+        .arg("--max-crate-age=1 day")
+        .arg("--max-git-db-age=1 day")
+        .arg("--max-git-co-age=1 day")
+        .arg("--max-build-age=1 day")
+        .run();
+    assert_eq!(get_registry_names("cache"), ["bar-1.0.0.crate"]);
+    assert_eq!(get_registry_names("src"), ["bar-1.0.0"]);
+    assert!(p.build_dir().is_dir());
+}
