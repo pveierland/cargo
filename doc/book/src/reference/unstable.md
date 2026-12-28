@@ -2913,9 +2913,8 @@ and compiler sysroot. A changed external snapshot or new dependency root
 requires restarting a live session. A frozen session deliberately keeps its
 captured inputs. Independent nested workspaces can still use their own
 targets. For a live session started in the source tree, Cargo can launch the
-requested program directly through Bubblewrap. Sessions with external
-inputs, snapshots, restrictions or a saved layout go through Cargo inside
-the namespace first.
+requested program directly through Bubblewrap. Snapshots, restrictions or
+a saved layout go through Cargo inside the namespace first.
 
 With `private-budget`, Cargo can prepare the Rust library input list once
 for an explicit session. The evidence lives beside the private source on

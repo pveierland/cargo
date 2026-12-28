@@ -139,7 +139,7 @@ impl GlobalContext {
                     == crate::shared_storage::user_root(self).join("out")
             {
                 if in_session {
-                    existing.check_session(self, &ws, &physical)?;
+                    existing.check_session(self, &physical)?;
                 }
                 let mut adopted = parent.unwrap();
                 if in_session {
@@ -208,7 +208,8 @@ impl GlobalContext {
         let toolchain_start = Instant::now();
         // A portable bundle checks the actual invocation, independently of
         // any cached rustc probe in a pre-existing target directory.
-        let rustc = self.load_global_rustc(options.bundle_id.is_none().then_some(&ws))?;
+        let rustc =
+            self.load_global_rustc_for_build_dir(options.bundle_id.is_none().then_some(&build))?;
         let mut cmd = rustc.process();
         crate::compiler::apply_env_config(self, &mut cmd)?;
         cmd.arg("--print=sysroot");
@@ -328,7 +329,6 @@ impl GlobalContext {
                 if parent.is_none()
                     && !layout.restricted
                     && layout.snapshots().next().is_none()
-                    && layout.find(Role::Input).is_none()
                     && self
                         .cwd()
                         .starts_with(layout.find(Role::Source).unwrap().source()) =>
@@ -695,13 +695,10 @@ impl VirtualPaths {
         overlap && !self.excluded_output(path, input)
     }
 
-    fn check_session(
-        &self,
-        gctx: &GlobalContext,
-        ws: &Workspace<'_>,
-        manifest: &Path,
-    ) -> CargoResult<()> {
-        let rustc = gctx.load_global_rustc(Some(ws))?;
+    fn check_session(&self, gctx: &GlobalContext, manifest: &Path) -> CargoResult<()> {
+        // ws.build_dir() before adoption may point inside a read-only
+        // source snapshot. Use the validated writable mount instead.
+        let rustc = gctx.load_global_rustc_for_build_dir(Some(self.build()))?;
         let mut cmd = rustc.process();
         crate::compiler::apply_env_config(gctx, &mut cmd)?;
         cmd.arg("--print=sysroot");

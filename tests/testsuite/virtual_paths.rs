@@ -3901,6 +3901,29 @@ fn nested_fixture_under_excluded_target_obeys_the_command_filter() {
 }
 
 #[cargo_test]
+fn frozen_session_caches_compiler_probes_in_the_build_mount() {
+    if !supported() {
+        return;
+    }
+    let p = project().file("src/lib.rs", "").build();
+    virtual_cargo(&p, "vfs --session --config virtual-paths.snapshot=true")
+        .env("CARGO_CACHE_RUSTC_INFO", "1")
+        .args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#"
+            "$CARGO" vfs >/dev/null
+            test -s /cargo/build/.rustc_info.json
+            CARGO_LOG=cargo::util::rustc=debug "$CARGO" vfs >/dev/null
+        "#,
+        ])
+        .with_stderr_contains("[..]rustc info cache hit[..]")
+        .with_stderr_does_not_contain("[..]rustc info cache miss[..]")
+        .run();
+}
+
+#[cargo_test]
 fn physical_path_package_ids_select_virtual_workspace_members() {
     if !supported() {
         return;
