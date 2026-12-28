@@ -1,34 +1,76 @@
-//! Local receipts for silent checks of a closed library graph.
+//! Local receipts for quiet checks of a closed library graph.
 //! A receipt is never imported, published, or inferred from existing products.
 //! Ineligible commands take the usual Cargo path, including run/test/bench.
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, IsTerminal as _, Read as _, Seek as _};
-use std::os::unix::fs::MetadataExt as _;
+use std::io::{self, IsTerminal as _, Read as _, Seek as _, Write as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use cargo_util::paths;
 
-use super::{LibraryInputs, launch};
+use super::{
+    launch,
+    selection::{self, Dependencies},
+};
 use crate::shared_storage::{locking, snapshot, user_root};
 use crate::{CargoResult, GlobalContext};
 
 #[derive(Clone, Copy)]
-pub(super) enum Scope<'a> {
-    Package,
-    Workspace { source_id: &'a str },
+pub(super) struct Scope<'a> {
+    args: &'a [OsString],
+    workspace: &'a Path,
+    json: bool,
+    private: Option<u64>,
+    profile: &'static str,
+    library_only: bool,
 }
 
 impl<'a> Scope<'a> {
-    pub(super) fn from_args(args: &[OsString], source_id: &'a str) -> Option<Self> {
-        if args == ["--lib", "--quiet", "--frozen"] {
-            Some(Self::Package)
-        } else if args == ["--workspace", "--lib", "--quiet", "--frozen"] {
-            Some(Self::Workspace { source_id })
-        } else {
-            None
+    pub(super) fn from_args(
+        args: &'a [OsString],
+        private: Option<u64>,
+        workspace: &'a Path,
+    ) -> Option<Self> {
+        // This is an allowlist, not a command normalizer. Cargo must still
+        // accept the exact argument vector before we can remember it.
+        let (mut quiet, mut json, mut library_only) = (false, false, false);
+        let mut profile = "debug";
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            match arg.to_str()? {
+                "--lib" => library_only = true,
+                "--quiet" | "-q" => quiet = true,
+                "--offline" | "--frozen" => {}
+                "--message-format=json" => json = true,
+                "--message-format" if rest.next()? == "json" => json = true,
+                "--release" | "-r" => profile = "release",
+                "--all-features" | "--no-default-features" | "--workspace" => {}
+                "-p" | "--package" | "--exclude" | "-F" | "--features" => {
+                    let value = rest.next()?.to_str()?;
+                    if value.is_empty()
+                        || value.starts_with('-')
+                        || !value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-.,/ ".contains(&b))
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
         }
+        quiet.then_some(Self {
+            args,
+            workspace,
+            json,
+            private,
+            profile,
+            library_only,
+        })
     }
 }
 
@@ -50,7 +92,8 @@ fn absent(path: &Path) -> bool {
 
 fn small(path: &Path) -> Option<Vec<u8>> {
     let meta = path.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > 1024 * 1024 {
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() > 1024 * 1024
+    {
         return None;
     }
     let mut bytes = Vec::new();
@@ -60,26 +103,6 @@ fn small(path: &Path) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() as u64 == meta.len()).then_some(bytes)
-}
-
-fn isolated(source: &Path) -> Option<()> {
-    let manifest = small(&source.join("Cargo.toml"))?;
-    let manifest = std::str::from_utf8(&manifest)
-        .ok()?
-        .parse::<toml::Table>()
-        .ok()?;
-    let package = manifest.get("package")?.as_table()?;
-    if manifest.len() != 2
-        || !manifest.get("workspace")?.as_table()?.is_empty()
-        || !package
-            .keys()
-            .all(|key| matches!(key.as_str(), "name" | "version" | "edition"))
-        || !absent(&source.join("build.rs"))
-        || LibraryInputs::frozen(source).is_none()
-    {
-        return None;
-    }
-    Some(())
 }
 
 // Include absent config probes. Decline even a well-formed config instead
@@ -114,25 +137,13 @@ impl<'a> Check<'a> {
         root: &'a Path,
         scope: Scope<'a>,
     ) -> Option<Self> {
-        let domain = match scope {
-            Scope::Package => {
-                isolated(source)?;
-                "cargo.virtual-check.v1"
-            }
-            Scope::Workspace { source_id } => {
-                // Verify the restricted dependency closure against the
-                // actual manifest, including when the graph came from a peer.
-                let files = super::selection::workspace_files(source)?;
-                snapshot::check_selected_files(gctx, source_id, &files).ok()?;
-                "cargo.virtual-check.workspace.v1"
-            }
-        };
         if io::stdout().is_terminal()
             || io::stderr().is_terminal()
             || std::env::split_paths(gctx.get_env_os("PATH")?).any(|dir| !dir.is_absolute())
             || !absent(root)
             || !unconfigured(gctx.cargo_home().as_path_unlocked())
-            || !source
+            || !scope
+                .workspace
                 .ancestors()
                 .all(|dir| unconfigured(&dir.join(".cargo")))
             || !target.is_absolute()
@@ -141,8 +152,21 @@ impl<'a> Check<'a> {
         {
             return None;
         }
-        let mut h = blake3::Hasher::new_derive_key(domain);
-        h.update(graph.as_bytes());
+        let mut h = blake3::Hasher::new_derive_key("cargo.virtual-check.v2");
+        field(&mut h, graph.as_ref());
+        field(
+            &mut h,
+            OsStr::new(if scope.private.is_some() {
+                "private"
+            } else {
+                "cached"
+            }),
+        );
+        h.update(&scope.private.unwrap_or_default().to_le_bytes());
+        for arg in scope.args {
+            field(&mut h, arg);
+        }
+        field(&mut h, OsStr::new(""));
         for path in [gctx.cwd(), source, target, root] {
             field(&mut h, path.as_os_str());
         }
@@ -198,7 +222,7 @@ impl<'a> Check<'a> {
         }
         // Bound retention to one replaceable, local record per output path.
         let record = user_root(gctx).join(snapshot::CHECKS).join(
-            blake3::hash(target.as_os_str().as_encoded_bytes())
+            blake3::hash(target.join(scope.profile).as_os_str().as_encoded_bytes())
                 .to_hex()
                 .as_str(),
         );
@@ -214,85 +238,277 @@ impl<'a> Check<'a> {
         })
     }
 
-    fn receipt(&self) -> Option<String> {
-        // Do not let a broad target turn a no-op into a multi-GiB scan.
-        // Coordinate with Cargo's build writers. Plain checks do not request an artifact directory.
-        if self.target.canonicalize().ok()? != self.target {
-            return None;
+    // A sealed graph has already been verified by materialize_cached and
+    // stays leased through replay. Check language and dependency closure
+    // before issuing evidence, never infer eligibility from the graph ID.
+    fn resolution(&self) -> Option<Dependencies> {
+        let (files, mut dependencies) = selection::workspace(self.scope.workspace)?;
+        // Without --lib, check also selects any auto-discovered binaries.
+        if !self.scope.library_only {
+            for manifest in files.keys().filter(|p| p.ends_with("Cargo.toml")) {
+                let dir = self.scope.workspace.join(manifest.parent()?);
+                if !absent(&dir.join("src/main.rs")) || !absent(&dir.join("src/bin")) {
+                    return None;
+                }
+            }
         }
-        let debug = self.target.join("debug");
-        if !debug.symlink_metadata().ok()?.is_dir() {
+        // A literal -p selects the transitive closure, not all members.
+        // Keep the overestimate for implicit/default members and --exclude.
+        let args = self.scope.args;
+        if !args.iter().any(|a| a == "--workspace") {
+            let mut pending: Vec<_> = args
+                .windows(2)
+                .filter(|w| w[0] == "-p" || w[0] == "--package")
+                .map(|w| w[1].to_str())
+                .collect::<Option<_>>()?;
+            if !pending.is_empty() {
+                let mut reachable = BTreeSet::new();
+                while let Some(name) = pending.pop() {
+                    if reachable.insert(name.to_owned()) {
+                        pending.extend(dependencies.get(name)?.iter().map(String::as_str));
+                    }
+                }
+                dependencies.retain(|name, _| reachable.contains(name));
+            }
+        }
+        Some(dependencies)
+    }
+
+    fn products(&self, selected: Option<&Receipt>) -> Option<Products> {
+        let profile = self.target.join(self.scope.profile);
+        if profile.canonicalize().ok()? != profile {
             return None;
         }
         let mut locks = Vec::new();
         for name in [".cargo-build-lock", ".cargo-lock"] {
-            let path = debug.join(name);
+            let path = profile.join(name);
             if !path.symlink_metadata().ok()?.is_file() {
                 return None;
             }
             locks.push(locking::try_lock_exclusive(&path).ok()??);
         }
-        let mut left = 32_u64 << 20;
-        let mut product = false;
-        let mut stamp = blake3::Hasher::new();
-        for (n, entry) in walkdir::WalkDir::new(self.target)
-            .sort_by_file_name()
-            .into_iter()
-            .enumerate()
-        {
-            let entry = entry.ok()?;
-            let meta = entry.metadata().ok()?;
-            if n >= 1024 || !(meta.is_dir() || (meta.is_file() && meta.nlink() == 1)) {
-                return None;
-            }
-            left = left.checked_sub(meta.len())?;
-            if meta.is_file()
-                && meta.len() > 0
-                && entry.path().extension() == Some(OsStr::new("rmeta"))
-            {
-                product = true;
-            }
-            field(&mut stamp, entry.path().as_os_str());
-            stamp.update(&meta.mtime().to_le_bytes());
-            stamp.update(&meta.mtime_nsec().to_le_bytes());
-        }
-        if !product {
-            return None;
-        }
-        let products = snapshot::describe(self.target, &[]).ok()?;
-        Some(format!("v1 {} {} {}", self.key, stamp.finalize(), products))
+        Products::observe(&profile, selected)
     }
 
-    pub(super) fn hit(&self) -> bool {
-        let Some(prior) = small(&self.record) else {
-            return false;
+    fn index(&self) -> Option<Index> {
+        let bytes = small(&self.record)?;
+        let (digest, payload) = bytes.split_at_checked(32)?;
+        if blake3::hash(payload).as_bytes() != digest {
+            return None;
+        }
+        let prior: Index = serde_json::from_slice(payload).ok()?;
+        (prior.version == 2 && prior.commands.len() <= 8).then_some(prior)
+    }
+
+    // Supervisors for the same profile must observe consecutive transitions.
+    // Keep this separate from Cargo's own locks, which the child acquires.
+    fn lock(&self) -> Option<locking::StorageLock> {
+        let dir = self.record.parent()?;
+        fs::create_dir_all(dir).ok()?;
+        if !dir.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        locking::lock(
+            &self.record.with_extension("lock"),
+            crate::util::flock::lock_exclusive,
+        )
+        .ok()
+    }
+
+    fn hit(&self) -> CargoResult<bool> {
+        let Some(index) = self.index() else {
+            return Ok(false);
         };
-        let hit = self
-            .receipt()
-            .is_some_and(|receipt| receipt.as_bytes() == prior);
-        tracing::debug!(hit, "checked virtual command receipt");
-        hit
+        let receipt = index.commands.iter().find(|r| r.matches(self.key));
+        if let Some(receipt) = receipt
+            && !receipt.units.is_empty()
+            && self
+                .products(Some(receipt))
+                .is_some_and(|p| p.units == receipt.units)
+        {
+            tracing::debug!(
+                hit = true,
+                units = receipt.units.len(),
+                "checked virtual command receipt"
+            );
+            io::stdout().write_all(receipt.messages.as_bytes())?;
+            io::stderr().write_all(receipt.diagnostics.as_bytes())?;
+            return Ok(true);
+        }
+        tracing::debug!(hit = false, "checked virtual command receipt");
+        Ok(false)
+    }
+
+    // Retain Cargo's exact serialization and paths. The trailing fresh
+    // field is the one deliberate change relative to the cold transcript.
+    // Reject any new or execution-specific message kind.
+    fn messages(&self, stdout: &mut fs::File, units: &BTreeMap<PathBuf, String>) -> Option<String> {
+        if !self.scope.json {
+            return Some(String::new());
+        }
+        let build = self.target.join(self.scope.profile).join("build");
+        let mut text = String::new();
+        stdout.rewind().ok()?;
+        stdout.read_to_string(&mut text).ok()?;
+        let mut replay = String::new();
+        let mut artifact = false;
+        let mut finished = false;
+        for line in text.lines() {
+            if finished {
+                return None;
+            }
+            let msg: serde_json::Value = serde_json::from_str(line).ok()?;
+            let reason = msg.get("reason")?.as_str()?;
+            if reason == "build-finished" {
+                finished = msg.get("success")?.as_bool()?;
+                if !finished {
+                    return None;
+                }
+                replay.push_str(line);
+            } else {
+                for name in [
+                    msg["manifest_path"].as_str()?,
+                    msg["target"]["src_path"].as_str()?,
+                ] {
+                    if !Path::new(name).starts_with(self.scope.workspace) {
+                        return None;
+                    }
+                }
+                match reason {
+                    "compiler-message" => replay.push_str(line),
+                    "compiler-artifact" => {
+                        let files = msg["filenames"].as_array()?;
+                        if files.is_empty() || !msg.get("executable")?.is_null() {
+                            return None;
+                        }
+                        for file in files {
+                            let path = Path::new(file.as_str()?);
+                            let dir = path.strip_prefix(&build).ok()?.parent()?;
+                            if !dir.ends_with("out")
+                                || !units.contains_key(dir.parent()?)
+                                || !path.is_file()
+                            {
+                                return None;
+                            }
+                        }
+                        artifact = true;
+                        if msg.get("fresh")?.as_bool()? {
+                            replay.push_str(line);
+                        } else {
+                            replay.push_str(line.strip_suffix(r#""fresh":false}"#)?);
+                            replay.push_str(r#""fresh":true}"#);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            replay.push('\n');
+        }
+        (finished && artifact).then_some(replay)
+    }
+
+    fn receipt(
+        &self,
+        mut products: Products,
+        dependencies: Dependencies,
+        diagnostics: String,
+        stdout: &mut fs::File,
+    ) -> Option<Receipt> {
+        products.units.retain(|unit, _| {
+            unit.parent()
+                .and_then(Path::to_str)
+                .is_some_and(|name| dependencies.contains_key(name))
+        });
+        if !products.product || products.units.is_empty() {
+            return None;
+        }
+        let mut receipt = Receipt {
+            binding: String::new(),
+            dependencies,
+            messages: self.messages(stdout, &products.units)?,
+            units: products.units,
+            diagnostics,
+        };
+        receipt.binding = receipt.binding(self.key)?;
+        Some(receipt)
+    }
+
+    fn save(&self, mut index: Index, receipt: Option<Receipt>) -> Option<bool> {
+        let recorded = receipt.is_some_and(|receipt| index.insert(receipt));
+        let payload = loop {
+            let payload = serde_json::to_vec(&index).ok()?;
+            if payload.len() + 32 <= 1024 * 1024 {
+                break payload;
+            }
+            index.commands.pop()?;
+        };
+        let mut bytes = blake3::hash(&payload).as_bytes().to_vec();
+        bytes.extend_from_slice(&payload);
+        // Diagnostics can contain source excerpts. Keep mode 0600 on
+        // replacement and never follow a symlink at the receipt path.
+        let dir = self.record.parent()?;
+        fs::create_dir_all(dir).ok()?;
+        if !dir.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
+        tmp.write_all(&bytes).ok()?;
+        tmp.persist(&self.record).ok()?;
+        Some(recorded)
     }
 
     pub(super) fn run(&self, cmd: &mut Command, source_id: &str) -> CargoResult<ExitStatus> {
-        // Only certify a real cold compilation. An existing target may
-        // itself have been populated using incomplete freshness evidence.
-        if !absent(self.target) && !fs::read_dir(self.target).is_ok_and(|mut d| d.next().is_none())
-        {
+        let Some(guard) = self.lock() else {
             return launch::supervise(cmd);
+        };
+        if self.hit()? {
+            return Ok(ExitStatus::from_raw(0));
         }
+        // A changed command or source must go through Cargo, which can
+        // retain individual fresh units. Only extend a generation whose
+        // entire previous profile still matches local evidence.
+        let Some(dependencies) = self.resolution() else {
+            // Arbitrary builds may invoke Cargo recursively.
+            drop(guard);
+            return launch::supervise(cmd);
+        };
+        let profile = self.target.join(self.scope.profile);
+        let mut index =
+            if absent(&profile) || fs::read_dir(&profile).is_ok_and(|mut d| d.next().is_none()) {
+                Index {
+                    version: 2,
+                    generation: blake3::hash(&[]).to_hex().to_string(),
+                    commands: Vec::new(),
+                }
+            } else if let Some(prior) = self.index() {
+                prior
+            } else {
+                return launch::supervise(cmd);
+            };
+        let Ok(channel) = tempfile::Builder::new()
+            .prefix("cargo-check-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+        else {
+            return launch::supervise(cmd);
+        };
         let (Ok(mut stdout), Ok(mut stderr)) = (tempfile::tempfile(), tempfile::tempfile()) else {
             return launch::supervise(cmd);
         };
-        cmd.stdout(stdout.try_clone()?).stderr(stderr.try_clone()?);
+        cmd.env(CHANNEL, channel.path())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?);
         let status = launch::supervise(cmd)?;
         stdout.rewind()?;
         stderr.rewind()?;
         let out = io::copy(&mut stdout, &mut io::stdout())?;
         let err = io::copy(&mut stderr, &mut io::stderr())?;
-        if status.success()
-            && out == 0
-            && err == 0
+        // Require evidence on both sides of Cargo's *actual* build lock.
+        // Acquiring our own lock only after the child exits cannot establish
+        // which build produced the files we now see.
+        if let Some(bytes) = small(&channel.path().join("generation"))
+            && let Ok(transition) = serde_json::from_slice::<Transition>(&bytes)
+            && transition.before == index.generation
             && snapshot::describe(self.source, &[]).is_ok_and(|id| id == source_id)
             && Self::plan(
                 self.gctx,
@@ -302,14 +518,367 @@ impl<'a> Check<'a> {
                 self.root,
                 self.scope,
             )
-            .is_some_and(|after| after.key == self.key)
-            && let Some(receipt) = self.receipt()
-            && let Some(dir) = self.record.parent()
-            && fs::create_dir_all(dir).is_ok()
-            && paths::write_atomic(&self.record, receipt).is_ok()
+            .is_some_and(|current| current.key == self.key)
+            && let Some(products) = self.products(None)
+            && products.generation == transition.after
         {
-            tracing::debug!("recorded virtual command receipt");
+            index.generation = transition.after;
+            index.commands.retain(|r| !r.matches(self.key));
+            let mut diagnostics = String::new();
+            let receipt = if status.success()
+                && (out == 0 || (self.scope.json && out <= 512 * 1024))
+                && err <= 256 * 1024
+                && stderr.rewind().is_ok()
+                && stderr.read_to_string(&mut diagnostics).is_ok()
+                && (diagnostics.is_empty() || diagnostics.starts_with("warning: "))
+            {
+                self.receipt(products, dependencies, diagnostics, &mut stdout)
+            } else {
+                // Compilation errors and uncached output can change state.
+                // Preserve continuity, never certify those invocations.
+                None
+            };
+            if self.save(index, receipt) == Some(true) {
+                tracing::debug!("recorded virtual command receipt");
+            }
         }
         Ok(status)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    version: u8,
+    generation: String,
+    commands: Vec<Receipt>,
+}
+
+impl Index {
+    fn insert(&mut self, receipt: Receipt) -> bool {
+        // JSON escaping can expand a bounded diagnostic beyond the entire
+        // budget. Don't evict any earlier records for an entry we can't save.
+        let previous = std::mem::replace(&mut self.commands, vec![receipt]);
+        if !serde_json::to_vec(self).is_ok_and(|payload| payload.len() + 32 <= 1024 * 1024) {
+            self.commands = previous;
+            return false;
+        }
+        self.commands.extend(previous.into_iter().take(7));
+        true
+    }
+}
+
+struct Products {
+    product: bool,
+    generation: String,
+    units: BTreeMap<PathBuf, String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    binding: String,
+    dependencies: Dependencies,
+    units: BTreeMap<PathBuf, String>,
+    diagnostics: String,
+    messages: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transition {
+    before: String,
+    after: String,
+}
+
+const CHANNEL: &str = "__CARGO_VIRTUAL_CHECK_GENERATION";
+
+impl GlobalContext {
+    /// Called exclusively inside BuildRunner's exclusive layout guard.
+    /// The supervising process supplies a fresh private directory outside
+    /// the target. Neither streams nor child-supplied paths enter the key.
+    pub(crate) fn check_generation(&self, build: &Path) -> Option<impl FnOnce() + use<>> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        self.virtual_paths.as_ref()?;
+        let dir = Path::new(self.get_env_os(CHANNEL)?);
+        if !dir.is_absolute()
+            || !dir.file_name()?.to_str()?.starts_with("cargo-check-")
+            || dir.symlink_metadata().ok()?.mode() & 0o777 != 0o700
+            || dir.canonicalize().ok()? != dir
+        {
+            return None;
+        }
+        let mut evidence = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("generation"))
+            .ok()?;
+        let profile = build.parent()?.to_owned();
+        let before = Products::observe(&profile, None)?.generation;
+        Some(move || {
+            if let Some(after) = Products::observe(&profile, None) {
+                let _ = serde_json::to_writer(
+                    &mut evidence,
+                    &Transition {
+                        before,
+                        after: after.generation,
+                    },
+                );
+            }
+        })
+    }
+}
+
+impl Products {
+    // Hash paths relative to the profile so the child in the namespace and
+    // parent on the host can compare the same locked files.
+    fn observe(profile: &Path, selected: Option<&Receipt>) -> Option<Self> {
+        let build = profile.join("build");
+        let root = if selected.is_some() {
+            build.as_path()
+        } else {
+            profile
+        };
+        if !root.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        let mut links = BTreeMap::new();
+        let mut left = 128_u64 << 20;
+        let mut product = false;
+        let mut stamp = blake3::Hasher::new();
+        let mut units = BTreeMap::<PathBuf, blake3::Hasher>::new();
+        for (n, entry) in walkdir::WalkDir::new(root)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| {
+                selected.is_none_or(|receipt| match e.depth() {
+                    1 => e
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| receipt.dependencies.contains_key(name)),
+                    2 => e
+                        .path()
+                        .strip_prefix(root)
+                        .is_ok_and(|unit| receipt.units.contains_key(unit)),
+                    _ => true,
+                })
+            })
+            .enumerate()
+        {
+            let entry = entry.ok()?;
+            if entry.depth() == 0
+                || (selected.is_none()
+                    && entry.depth() == 1
+                    && matches!(
+                        entry.file_name().to_str(),
+                        Some(".cargo-build-lock" | ".cargo-lock")
+                    ))
+            {
+                continue;
+            }
+            let meta = entry.metadata().ok()?;
+            if n >= 8192 || !(meta.is_dir() || meta.is_file()) {
+                return None;
+            }
+            let path = entry.path();
+            let mut member = blake3::Hasher::new();
+            field(&mut member, path.strip_prefix(profile).ok()?.as_os_str());
+            member.update(&meta.mode().to_le_bytes());
+            member.update(&meta.mtime().to_le_bytes());
+            member.update(&meta.mtime_nsec().to_le_bytes());
+            member.update(&meta.len().to_le_bytes());
+            if meta.is_file() {
+                if meta.nlink() > 1 {
+                    let remaining = links
+                        .entry((meta.dev(), meta.ino()))
+                        .or_insert(meta.nlink());
+                    *remaining = remaining.checked_sub(1)?;
+                }
+                left = left.checked_sub(meta.len())?;
+                let mut reader = fs::File::open(path).ok()?.take(meta.len() + 1);
+                member.update_reader(&mut reader).ok()?;
+                if reader.limit() != 1 {
+                    return None;
+                }
+            }
+            let digest = member.finalize();
+            stamp.update(digest.as_bytes());
+            if let Ok(relative) = path.strip_prefix(&build)
+                && relative.components().count() >= 2
+            {
+                let unit = relative.components().take(2).collect::<PathBuf>();
+                units.entry(unit).or_default().update(digest.as_bytes());
+                product |= meta.is_file()
+                    && meta.len() > 0
+                    && path.extension() == Some(OsStr::new("rmeta"))
+                    && path.parent()?.ends_with("out");
+            }
+        }
+        // Incremental rustc hard-links out/*.rmeta to metadata.rmeta.
+        // On a hit account for those aliases by inode, without reading
+        // incremental payloads. Never accept an unaccounted external link.
+        if selected.is_some() && links.values().any(|n| *n != 0) {
+            let incremental = profile.join("incremental");
+            if !incremental.symlink_metadata().ok()?.is_dir() {
+                return None;
+            }
+            for (n, entry) in walkdir::WalkDir::new(incremental).into_iter().enumerate() {
+                if n >= 8192 {
+                    return None;
+                }
+                let entry = entry.ok()?;
+                if entry.file_type().is_file() {
+                    let meta = entry.metadata().ok()?;
+                    if let Some(remaining) = links.get_mut(&(meta.dev(), meta.ino())) {
+                        *remaining = remaining.checked_sub(1)?;
+                    }
+                }
+            }
+        }
+        if links.values().any(|n| *n != 0) {
+            return None;
+        }
+        (product || selected.is_none()).then(|| Products {
+            product,
+            generation: stamp.finalize().to_hex().to_string(),
+            units: units
+                .into_iter()
+                .map(|(unit, h)| (unit, h.finalize().to_hex().to_string()))
+                .collect(),
+        })
+    }
+}
+
+impl Receipt {
+    // Bind the graph, unit observations and both streams to this exact
+    // invocation. The outer checksum alone cannot prevent swapping a
+    // diagnostic stream or a smaller dependency set between valid entries.
+    // Like the rest of Cargo home, the local writer must still be trusted.
+    fn binding(&self, key: blake3::Hash) -> Option<String> {
+        let payload = serde_json::to_vec(&(
+            key.as_bytes(),
+            &self.dependencies,
+            &self.units,
+            &self.diagnostics,
+            &self.messages,
+        ))
+        .ok()?;
+        Some(blake3::hash(&payload).to_hex().to_string())
+    }
+
+    fn matches(&self, key: blake3::Hash) -> bool {
+        self.binding(key).is_some_and(|id| id == self.binding)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_observation_detects_replacement_and_external_hard_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("debug");
+        let out = profile.join("build/base/123/out");
+        let session = profile.join("incremental/base/session");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        let product = out.join("libbase.rmeta");
+        fs::write(&product, "one").unwrap();
+        fs::hard_link(&product, session.join("metadata.rmeta")).unwrap();
+        let child = Products::observe(&profile, None).unwrap();
+        let receipt = Receipt {
+            binding: String::new(),
+            dependencies: Dependencies::from([("base".into(), BTreeSet::new())]),
+            units: child.units,
+            diagnostics: String::new(),
+            messages: String::new(),
+        };
+        assert_eq!(
+            Products::observe(&profile, Some(&receipt)).unwrap().units,
+            receipt.units
+        );
+        let external = tmp.path().join("alias");
+        fs::hard_link(&product, &external).unwrap();
+        assert!(Products::observe(&profile, None).is_none());
+        assert!(Products::observe(&profile, Some(&receipt)).is_none());
+        fs::remove_file(external).unwrap();
+
+        // A different writer can finish between the compile attempt and
+        // parent observation, even with the same layout and timestamps.
+        let stamp = product.metadata().unwrap().modified().unwrap();
+        fs::write(&product, "two").unwrap();
+        fs::File::open(product)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let parent = Products::observe(&profile, None).unwrap();
+        assert_ne!(parent.generation, child.generation);
+        assert_ne!(parent.units, receipt.units);
+    }
+
+    #[test]
+    fn oversized_escaped_messages_do_not_evict_receipts() {
+        let entry = |messages: String| Receipt {
+            binding: String::new(),
+            dependencies: Dependencies::new(),
+            units: BTreeMap::new(),
+            diagnostics: String::new(),
+            messages,
+        };
+        let mut index = Index {
+            version: 2,
+            generation: String::new(),
+            commands: vec![entry("keep".into())],
+        };
+        assert!(!index.insert(entry("\\".repeat(512 * 1024))));
+        assert_eq!(index.commands.len(), 1);
+        assert_eq!(index.commands[0].messages, "keep");
+    }
+
+    #[test]
+    fn proof_binds_both_streams_dependencies_and_products() {
+        let key = blake3::hash(b"check app");
+        let mut receipt = Receipt {
+            binding: String::new(),
+            dependencies: Dependencies::from([("app".into(), BTreeSet::from(["base".into()]))]),
+            units: BTreeMap::from([(PathBuf::from("base/123"), "product".into())]),
+            diagnostics: "warning: unused".into(),
+            messages: "artifact".into(),
+        };
+        receipt.binding = receipt.binding(key).unwrap();
+        assert!(receipt.matches(key));
+        assert!(!receipt.matches(blake3::hash(b"check base")));
+        for name in ["dependencies", "units", "diagnostics", "messages"] {
+            let mut forged = serde_json::to_value(&receipt).unwrap();
+            forged[name] = if forged[name].is_object() {
+                serde_json::json!({})
+            } else {
+                serde_json::json!("changed")
+            };
+            let forged: Receipt = serde_json::from_value(forged).unwrap();
+            assert!(!forged.matches(key), "{name}");
+        }
+    }
+
+    #[test]
+    fn quiet_check_does_not_accept_arbitrary_cargo_options() {
+        for flags in [
+            "-p app --lib",
+            "-q --bins",
+            "-q --all-targets",
+            "-q --message-format json-render-diagnostics",
+            "-q -F --config",
+            "-q --config build.target=custom",
+            "-q --target-dir elsewhere",
+            "-q --package *",
+        ] {
+            let args = flags
+                .split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            assert!(Scope::from_args(&args, None, Path::new("/src")).is_none());
+        }
     }
 }

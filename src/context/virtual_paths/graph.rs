@@ -415,19 +415,14 @@ impl GlobalContext {
         }
         let private = self.get::<Option<u64>>(["virtual-paths", "private-budget"])?;
         let proof = (reuse_check
-            && private.is_none()
             && command == "check"
             && graph.relative.is_none()
-            && graph.workspace.is_none()
             && graph.siblings.is_empty())
-        .then(|| super::proof::Scope::from_args(args, &graph.source))
+        .then(|| super::proof::Scope::from_args(args, private, &workspace))
         .flatten()
         .and_then(|scope| {
             super::proof::Check::plan(self, id, &source, &target, &graph.root, scope)
         });
-        if proof.as_ref().is_some_and(|proof| proof.hit()) {
-            return Ok(());
-        }
         let mut cargo = Command::new(std::env::current_exe()?);
         cargo.current_dir(&workspace).env("PWD", &workspace);
         // Do not promote workspace aliases or relative CLI configuration

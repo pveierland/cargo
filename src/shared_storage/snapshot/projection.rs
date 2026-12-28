@@ -166,12 +166,20 @@ pub(in crate::shared_storage) fn collect(
         check_directory(&checks)?;
         for entry in fs::read_dir(checks)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file()
-                || !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|id| ContentHash::from_hex(id).is_ok())
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            // A receipt supervisor keeps the source projection pinned.
+            // Exclusive collection therefore has no active profile waiters.
+            if let Some(id) = name.strip_suffix(".lock")
+                && ContentHash::from_hex(id).is_ok()
             {
+                remove.push(entry.path());
+                continue;
+            }
+            if ContentHash::from_hex(name).is_err() {
                 continue;
             }
             let meta = entry.metadata()?;
@@ -259,16 +267,20 @@ mod tests {
         let views = root(&layout);
         let id = ContentHash::of_bytes(b"a").to_string();
         let record = checks.join(&id);
+        let lock = record.with_extension("lock");
         let stage = views.join(format!(".snapshot-{id}-xQu3OP"));
         fs::create_dir(&checks)?;
         fs::write(&record, "receipt")?;
+        fs::write(&lock, "")?;
+        fs::write(checks.join("other.lock"), "")?;
         fs::create_dir_all(&stage)?;
         fs::create_dir(views.join(format!(".rejected-{id}-xQu3OP")))?;
         fs::create_dir(views.join(".snapshot-xQu3OP"))?;
         std::os::unix::fs::symlink(&checks, views.join(format!(".snapshot-{id}-zzzzzz")))?;
         let mut remove = Vec::new();
         collect(&layout, &BTreeSet::new(), Some(0), None, &mut remove)?;
-        assert_eq!(remove, [record, stage]);
+        remove.sort();
+        assert_eq!(remove, [record, lock, stage]);
         Ok(())
     }
 }

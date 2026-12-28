@@ -332,6 +332,15 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     ) -> CargoResult<BuildAttemptOutcome<'a, 'gctx>> {
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
+        #[cfg(target_os = "linux")]
+        let check_generation = {
+            let layout = self.files().layout(CompileKind::Host).build_dir();
+            if matches!(layout.access(), BuildDirAccess::Exclusive { .. }) {
+                self.bcx.gctx.check_generation(layout.build())
+            } else {
+                None
+            }
+        };
         let prefetch = self
             .unit_cache
             .clone()
@@ -391,7 +400,12 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         }
 
         // Now that we've figured out everything that we're going to do, do it!
-        if let Some(reason) = queue.execute(&mut self)? {
+        let result = queue.execute(&mut self);
+        #[cfg(target_os = "linux")]
+        if let Some(finish) = check_generation {
+            finish();
+        }
+        if let Some(reason) = result? {
             return Ok(self.retry(reason));
         }
 

@@ -2624,7 +2624,10 @@ For publication, supply `--expect` with the reviewed snapshot or graph ID.
 Cargo checks the selected files against the captured objects and repeats
 module discovery before publication. The workspace needs a regular lockfile,
 a `[workspace]` table, and at most 64 packages in the root or literal child
-directories. Selection follows ordinary file and inline modules and checks both
+directories. Use simple package metadata and direct path dependencies
+between listed members. Features can enable optional local dependencies.
+Cargo includes every potential dependency, even with its feature disabled.
+Selection follows ordinary file and inline modules and checks both
 file names at every external module declaration. It also accepts literal
 `#[path = "platform/unix.rs"]` overrides directly before file modules at the
 top level of a source file. The selection is limited to 1,024 files.
@@ -2816,30 +2819,50 @@ Use `-Zroot-dir` with explicit selections to narrow those roots. Host
 commands, credential files and SDK paths are unnecessary for interpreting
 the graph. Workspace manifests and source files retain their original text.
 
-#### Reusing a silent check
+#### Reusing a quiet check
 
-For a repeated, silent host library check, the following opt-in can use a
-local receipt to avoid launching another compiler namespace.
+On Linux, a repeated host library check can use a local receipt to skip
+the compiler namespace, dependency resolution and scheduling.
 
 ```sh
 cargo vfs -Zvirtual-paths --replay "$graph" --reuse-check -- check --lib --quiet --frozen
-cargo vfs -Zvirtual-paths --replay "$graph" --reuse-check -- check --workspace --lib --quiet --frozen
+cargo vfs -Zvirtual-paths --replay "$graph" --reuse-check -- check -q -p app -F full
+cargo vfs -Zvirtual-paths --replay "$graph" --reuse-check -- check -q --workspace --lib --release --message-format=json
 ```
 
-The first successful check must start with an empty or absent target,
-emit no output, and run with nonterminal stdout and stderr. Use the exact
-argument order above. The first form accepts one dependency-free package with
-an empty `[workspace]` and a simple library with optional plain file modules.
-The second accepts a workspace of plain libraries with local dependencies.
-Its source snapshot must contain exactly the files selected by
-`--library-inputs`. The two commands have separate receipts.
-Both require immutable Nix host tools and exclude scripts, arbitrary macros, wrappers
-and Cargo configuration.
-Cargo verifies the graph, full environment digest, tool identities, target
-membership, timestamps and content. The target limit is 1,024 entries
-and 32 MiB. Receipts live under `checks-v1` in local storage. A missing or
-invalid receipt falls back to Cargo. A nonempty target cannot issue a new
-receipt. Other commands always execute normally.
+Use a locked workspace of plain libraries with local path dependencies
+as described under `--library-inputs`. Full source snapshots can also
+qualify. Omit `--lib` only when there are no binary targets. Replay always
+uses `--locked`. The exact arguments, including package and feature flags,
+the graph, physical paths, private mount budget, full environment digest
+and tool identities must match. Receipts require nonterminal output,
+immutable Nix host tools and no scripts, wrappers or Cargo configuration.
+Additional input mounts and portable bundles use normal Cargo.
+
+Start with an empty or absent target profile. Cargo stores up to eight successful
+commands per profile under `checks-v1` in local storage, up to 1 MiB total.
+Like the rest of Cargo home, this storage must be trusted. Receipts can
+contain source paths and excerpts from warnings. Cargo replays bounded
+warnings and quiet JSON compiler messages, marks verified JSON artifacts
+fresh, and preserves their original paths. Unexpected messages or oversized
+output prevent recording.
+
+A hit verifies the leased source and checks membership, timestamps, modes
+and contents within the selected packages' build units, including transitive
+dependencies. Other profiles and additional units need no validation on a
+hit. Cargo checks incremental file identities when accounting for hard
+links to rustc metadata. A changed command or graph still runs Cargo.
+Before issuing a new receipt, Cargo checks the profile before and after
+compilation under the build lock, then compares the result with the
+supervisor’s observation. This includes incremental state and is limited
+to 8,192 entries and 128 MiB. Receipt-enabled checks on the same profile
+serialize these updates. A failed check can update the profile digest but
+never adds a receipt. An interrupted build or a profile change made outside
+receipt replay can break this history. Existing receipts with verified
+products can still hit. To record new ones, use a clean profile or a new
+target directory. Missing or invalid evidence falls back to Cargo. This
+does not repair arbitrary output corruption. Programs, tests and
+benchmarks always execute normally.
 
 ### Running programs and finding source
 

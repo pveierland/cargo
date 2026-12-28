@@ -103,7 +103,17 @@ fn manifest(root: &Path, package: &Path, files: &mut Files) -> Option<toml::Tabl
     std::str::from_utf8(&bytes).ok()?.parse().ok()
 }
 
-pub(super) fn workspace_files(root: &Path) -> Option<Files> {
+fn workspace_files(root: &Path) -> Option<Files> {
+    workspace(root).map(|(files, _)| files)
+}
+
+/// All possible edges, including optional dependencies. The manifest and
+/// lockfile bytes in the sealed source bind the feature definitions.
+pub(super) type Dependencies = BTreeMap<String, BTreeSet<String>>;
+
+pub(super) fn workspace(root: &Path) -> Option<(Files, Dependencies)> {
+    let mut names = BTreeMap::new();
+    let mut edges = BTreeMap::new();
     let mut files = Files::new();
     record(root, Path::new("Cargo.lock"), &mut files)?;
     let mut top = manifest(root, Path::new(""), &mut files)?;
@@ -146,6 +156,11 @@ pub(super) fn workspace_files(root: &Path) -> Option<Files> {
             manifest(root, member, &mut files)?
         };
         let metadata = table.remove("package")?;
+        let name = metadata.get("name")?.as_str()?.to_owned();
+        names.insert(member.as_path(), name.clone());
+        if edges.insert(name.clone(), BTreeSet::new()).is_some() {
+            return None;
+        }
         if metadata.as_table()?.keys().any(|key| {
             !matches!(
                 key.as_str(),
@@ -153,6 +168,15 @@ pub(super) fn workspace_files(root: &Path) -> Option<Files> {
             )
         }) {
             return None;
+        }
+        // Feature selection can only remove edges from this closure.
+        // Include optional members even when defaults disable them.
+        if let Some(features) = table.remove("features") {
+            for feature in features.as_table()?.values() {
+                if !feature.as_array()?.iter().all(toml::Value::is_str) {
+                    return None;
+                }
+            }
         }
         if let Some(deps) = table.remove("dependencies") {
             for dep in deps.as_table()?.values() {
@@ -166,9 +190,22 @@ pub(super) fn workspace_files(root: &Path) -> Option<Files> {
                 } else {
                     Path::new("..").join(target)
                 };
-                if dep.len() != 1 || !members.contains(target) || path != direct {
+                if dep.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "path"
+                            | "optional"
+                            | "default-features"
+                            | "features"
+                            | "package"
+                            | "version"
+                    )
+                }) || !members.contains(target)
+                    || path != direct
+                {
                     return None;
                 }
+                edges.get_mut(&name)?.insert(target.to_owned());
             }
         }
         if !table.is_empty() {
@@ -186,5 +223,15 @@ pub(super) fn workspace_files(root: &Path) -> Option<Files> {
             return None;
         }
     }
-    Some(files)
+    let dependencies = edges
+        .into_iter()
+        .map(|(name, paths)| {
+            let deps = paths
+                .iter()
+                .map(|p| names.get(p.as_path()).cloned())
+                .collect::<Option<_>>()?;
+            Some((name, deps))
+        })
+        .collect::<Option<_>>()?;
+    Some((files, dependencies))
 }

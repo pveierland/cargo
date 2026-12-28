@@ -211,6 +211,8 @@ mod virtual_invalidation;
 #[cfg(target_os = "linux")]
 mod virtual_paths;
 #[cfg(target_os = "linux")]
+mod virtual_receipts;
+#[cfg(target_os = "linux")]
 mod virtual_runtime;
 #[cfg(target_os = "linux")]
 mod virtual_seeds;
