@@ -760,7 +760,7 @@ impl Product {
 
 pub(crate) struct Recipe {
     unit: UnitIndex,
-    isolated: Option<crate::context::LibraryInputs>,
+    isolated: Option<Arc<crate::context::LibraryInputs>>,
     excluded: Vec<PathBuf>,
     product: Product,
     linker: options::LinkerSelection,

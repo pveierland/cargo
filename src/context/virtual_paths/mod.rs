@@ -156,6 +156,8 @@ pub(crate) struct VirtualPaths {
     bundle: Option<String>,
     #[serde(skip)]
     host_locations: std::sync::OnceLock<Vec<PathBuf>>,
+    #[serde(skip)]
+    libraries: library::PrivateLibraries,
 }
 
 fn translate(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
@@ -311,48 +313,6 @@ impl VirtualPaths {
                     .as_deref()
                     .map(|id| (self.path(Role::Toolchain), id)),
             )
-    }
-
-    /// Narrow only pure checks. For live inputs still require a single file
-    /// and let the shared cache validate the complete mutable package.
-    pub(crate) fn isolated_check(
-        &self,
-        runner: &crate::compiler::BuildRunner<'_, '_>,
-        unit: &crate::compiler::Unit,
-    ) -> Option<LibraryInputs> {
-        use crate::compiler::{CompileKind, CompileMode};
-
-        let bcx = runner.bcx;
-        if self.bundle.is_some()
-            || self.snapshots().next().is_none()
-            || !matches!(unit.mode, CompileMode::Check { test: false })
-            || !matches!(unit.kind, CompileKind::Host)
-            || !unit.target.is_lib()
-            || unit.target.proc_macro()
-            || !bcx.ws.is_member(&unit.pkg)
-            || !runner.unit_deps(unit).is_empty()
-            || !unit.rustflags.is_empty()
-            || !unit.profile.rustflags.is_empty()
-            || bcx.extra_args_for(unit).is_some()
-            || bcx.rustc().wrapper.is_some()
-            || bcx.rustc().workspace_wrapper.is_some()
-            || bcx.build_config.primary_unit_rustc.is_some()
-            || unit.profile.codegen_backend.is_some()
-            || unit.is_std
-            || unit.artifact.is_true()
-        {
-            return None;
-        }
-        let path = unit.target.src_path().path()?;
-        if !path.starts_with(self.source()) {
-            return None;
-        }
-        let root = unit.pkg.root();
-        if path == root.join("src/lib.rs") && self.find(Role::Source)?.snapshot.is_some() {
-            LibraryInputs::frozen(root)
-        } else {
-            LibraryInputs::single(root, path)
-        }
     }
 
     /// Keep an explicit sysroot supplied by the user (for example an SDK).

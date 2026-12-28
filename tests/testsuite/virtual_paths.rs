@@ -3071,6 +3071,48 @@ fn library_workspace() -> Project {
 }
 
 #[cargo_test]
+fn frozen_library_dependencies_keep_their_own_freshness_evidence() {
+    if !supported() {
+        return;
+    }
+    let p = library_workspace();
+    let check = |private: bool| {
+        let mut cmd = virtual_cargo(&p, "check --workspace --lib -v --frozen -Zbuild-cache");
+        cmd.env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=debug,cargo::context::virtual_paths::library=trace")
+            .args(&["--config", "virtual-paths.snapshot=true"]);
+        if private {
+            cmd.args(&["--config", "virtual-paths.private-budget=8388608"]);
+        }
+        cmd
+    };
+    check(false).run();
+    p.change_file("app/private", "outside the graph");
+    check(false)
+        .with_stderr_contains("[FRESH] base [..]")
+        .with_stderr_contains("[FRESH] app [..]")
+        .run();
+    p.cargo("clean").run();
+    p.change_file("base/src/unrelated.rs", "unused");
+    check(true)
+        .with_stderr_contains("[..]reused private library inputs[..]")
+        .with_stderr_contains("[..]compiler_hits=2 compiler_misses=0[..]")
+        .run();
+    p.change_file("base/src/sub.rs", "pub const X:u16=1;");
+    check(true)
+        .with_status(101)
+        .with_stderr_contains("[..]mismatched types[..]")
+        .run();
+    p.change_file("base/src/sub.rs", "pub const X:u8=1;");
+    check(false).run();
+    p.change_file("base/src/sub/mod.rs", "pub const X:u8=2;");
+    check(false)
+        .with_status(101)
+        .with_stderr_contains("[..]file for module [..] found at both [..]")
+        .run();
+}
+
+#[cargo_test]
 fn workspace_receipt_checks_local_dependencies_and_the_command_scope() {
     if !supported() {
         return;

@@ -2964,11 +2964,14 @@ The inspector bounds the table and decompression work. Malformed or
 unsupported compressed ELF inputs can prevent sharing. This check cannot
 detect arbitrary encodings or reconstruct paths assembled at runtime.
 
-For a conservative subset of dependency-free library checks Cargo keys
+For a conservative subset of host library checks Cargo keys
 freshness on the source files. For frozen libraries with a conventional
 `src/lib.rs`, Cargo follows plain `mod name;` declarations, checks both
 `name.rs` and `name/mod.rs` and includes the package manifest. It limits this
-shortcut to 1,024 files and 1 MiB combined. Unloaded source files do not
+shortcut to 64 workspace library units, 1,024 files across the reachable
+graph and 1 MiB per package. Each unit tracks its own source files and
+the dependency edges. A private tmpfs view can share file observations
+within the same Cargo process. Unloaded source files do not
 invalidate these checks. Attributes, macros, inline modules, links on a
 probed path, wrappers and other uncertain inputs retain broad invalidation.
 

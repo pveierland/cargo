@@ -1,18 +1,22 @@
-//! A deliberately small source language for dependency-free library checks.
+//! A deliberately small source language for plain Rust library checks.
 //! Recognize an overestimate of external modules. Never discard strings or
 //! comments: guessing their boundaries could hide a real declaration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
+use std::sync::{Arc, Mutex};
+
+use super::{Role, VirtualPaths};
+use crate::compiler::{BuildRunner, CompileKind, CompileMode, Unit};
 use crate::shared_storage::keys::ContentHash;
 
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_FILES: usize = 1024;
 
-#[derive(Hash)]
+#[derive(Debug, Hash)]
 pub(crate) struct LibraryInputs {
     pub(crate) files: BTreeMap<PathBuf, ContentHash>,
     pub(crate) frozen: bool,
@@ -123,6 +127,94 @@ impl LibraryInputs {
             files,
             frozen: true,
         })
+    }
+}
+
+/// Process-local evidence for the private, read-only tmpfs source mount.
+/// Never populate this from a live or retained host directory. Even when
+/// reused here, publication and restore still revalidate the observed files.
+#[derive(Debug, Default)]
+pub(super) struct PrivateLibraries(Mutex<BTreeMap<PathBuf, Arc<LibraryInputs>>>);
+
+impl VirtualPaths {
+    fn library(&self, root: &Path) -> Option<Arc<LibraryInputs>> {
+        if self.preparation.work.private == 0 {
+            return LibraryInputs::frozen(root).map(Arc::new);
+        }
+        if let Some(inputs) = self.libraries.0.lock().unwrap().get(root) {
+            tracing::trace!("reused private library inputs");
+            return Some(inputs.clone());
+        }
+        let inputs = Arc::new(LibraryInputs::frozen(root)?);
+        let mut cached = self.libraries.0.lock().unwrap();
+        if cached.len() < 64 {
+            cached.insert(root.to_owned(), inputs.clone());
+        }
+        Some(inputs)
+    }
+
+    /// Check every producer, including transitive edges. Each unit has its
+    /// own source fingerprint. Cargo tracks the edges locally and the shared
+    /// request hashes dependency metadata, so an unrelated edit need not
+    /// enter any of these keys. Never narrow an unknown part of this graph.
+    pub(crate) fn isolated_check(
+        &self,
+        runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+    ) -> Option<Arc<LibraryInputs>> {
+        let bcx = runner.bcx;
+        if self.bundle.is_some()
+            || self.snapshots().next().is_none()
+            || bcx.rustc().wrapper.is_some()
+            || bcx.rustc().workspace_wrapper.is_some()
+            || bcx.build_config.primary_unit_rustc.is_some()
+        {
+            return None;
+        }
+        let frozen = self.find(Role::Source)?.snapshot.is_some();
+        let mut work = vec![unit];
+        let mut seen = BTreeSet::from([bcx.unit_to_index[unit]]);
+        let mut result = None;
+        let mut left = MAX_FILES;
+        while let Some(current) = work.pop() {
+            let path = current.target.src_path().path()?;
+            if !matches!(current.mode, CompileMode::Check { test: false })
+                || !matches!(current.kind, CompileKind::Host)
+                || !current.target.is_lib()
+                || current.target.proc_macro()
+                || !bcx.ws.is_member(&current.pkg)
+                || !current.rustflags.is_empty()
+                || !current.profile.rustflags.is_empty()
+                || bcx.extra_args_for(current).is_some()
+                || current.profile.codegen_backend.is_some()
+                || current.is_std
+                || current.artifact.is_true()
+                || !path.starts_with(self.source())
+            {
+                return None;
+            }
+            let root = current.pkg.root();
+            if !frozen || path != root.join("src/lib.rs") {
+                // Existing live shortcut is restricted to one standalone
+                // file. The shared cache still scans the whole package.
+                if seen.len() == 1 && runner.unit_deps(current).is_empty() {
+                    return LibraryInputs::single(root, path).map(Arc::new);
+                }
+                return None;
+            }
+            let inputs = self.library(root)?;
+            left = left.checked_sub(inputs.files.len())?;
+            result.get_or_insert(inputs);
+            for dep in runner.unit_deps(current) {
+                if seen.insert(bcx.unit_to_index[&dep.unit]) {
+                    if seen.len() > 64 {
+                        return None;
+                    }
+                    work.push(&dep.unit);
+                }
+            }
+        }
+        result
     }
 }
 

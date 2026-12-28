@@ -342,6 +342,7 @@ impl VirtualPaths {
             options_hash: crate::util::short_hash(options),
             bundle: options.bundle_id.clone(),
             host_locations: Default::default(),
+            libraries: Default::default(),
         })
     }
 
