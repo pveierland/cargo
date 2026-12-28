@@ -138,7 +138,9 @@ impl GlobalContext {
             None => None,
         };
         let toolchain_start = Instant::now();
-        let rustc = self.load_global_rustc(Some(&ws))?;
+        // A portable bundle checks the actual invocation, independently of
+        // any cached rustc probe in a pre-existing target directory.
+        let rustc = self.load_global_rustc(options.bundle_id.is_none().then_some(&ws))?;
         let mut cmd = rustc.process();
         crate::compiler::apply_env_config(self, &mut cmd)?;
         cmd.arg("--print=sysroot");
@@ -152,6 +154,15 @@ impl GlobalContext {
         // launched from a logical path will no longer match that directory.
         let pin_rustup =
             self.get_env_os("RUSTUP_TOOLCHAIN").is_none() && is_rustup_proxy(&rustc.path);
+        if let Some(expected) = &options.bundle_id {
+            super::bundle::verify_tools(
+                self,
+                &rustc,
+                &toolchain,
+                expected,
+                options.bundle_sdk.as_deref().unwrap(),
+            )?;
+        }
         drop(rustc);
         let toolchain_us = toolchain_start.elapsed().as_micros();
 

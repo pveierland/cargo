@@ -631,11 +631,40 @@ impl<'gctx> RegistrySource<'gctx> {
         unpack_dir: &Path,
         include: &dyn Fn(&Path) -> bool,
     ) -> CargoResult<PathBuf> {
+        self.unpack_package_checked(pkg, unpack_dir, include, None)
+    }
+
+    pub(crate) fn unpack_package_checked(
+        &self,
+        pkg: &PackageId,
+        unpack_dir: &Path,
+        include: &dyn Fn(&Path) -> bool,
+        expected: Option<&str>,
+    ) -> CargoResult<PathBuf> {
         let path = self.ops.cache_path().join(pkg.tarball_name());
         let path = self.ops.assert_index_locked(&path);
         let dst = unpack_dir.join(format!("{}-{}", pkg.name(), pkg.version()));
         let tarball =
             File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        // Verify exactly the bytes being re-exported, including warm
+        // .crate cache hits. Do not reopen the original after validation.
+        let tarball = if let Some(expected) = expected {
+            use std::io::Seek as _;
+            let mut private = tempfile::tempfile()?;
+            io::copy(&mut &tarball, &mut private)?;
+            private.rewind()?;
+            let actual = cargo_util::Sha256::new()
+                .update_file(&private)?
+                .finish_hex();
+            anyhow::ensure!(
+                actual == expected,
+                "bundled archive checksum mismatch for {pkg}"
+            );
+            private.rewind()?;
+            private
+        } else {
+            tarball
+        };
         unpack(self.gctx, &tarball, &dst, include)?;
         update_mtime_for_generated_files(&dst);
         Ok(dst)

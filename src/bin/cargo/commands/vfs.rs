@@ -16,10 +16,36 @@ pub fn cli() -> Command {
             .conflicts_with_all(["capture", "materialize", "map", "program", "replay"]),
         )
         .arg(
+            flag(
+                "bundle",
+                "Pin host tools and bundle locked registry and Git sources",
+            )
+            .requires_all(["export", "include"]),
+        )
+        .group(clap::ArgGroup::new("bundle-action").args(["bundle", "replay"]))
+        .arg(
+            opt(
+                "sdk",
+                "Check a local tool or SDK by content without uploading it",
+            )
+            .value_name("NAME=PATH")
+            .action(clap::ArgAction::Append)
+            .requires("bundle-action"),
+        )
+        .arg(
             opt("replay", "Run a Cargo command from a verified source graph")
                 .value_name("ID")
                 .requires("program")
                 .conflicts_with_all(["require-layout", "manifest-path"]),
+        )
+        .arg(
+            opt(
+                "vendor-from",
+                "Seed a bundled dependency tree from a matching local directory",
+            )
+            .value_name("PATH")
+            .value_parser(value_parser!(PathBuf))
+            .requires("replay"),
         )
         .arg(
             flag(
@@ -252,6 +278,12 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
         .flatten()
         .cloned()
         .collect::<Vec<_>>();
+    let sdks = args
+        .get_many::<String>("sdk")
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
     let expected = args.get_one::<String>("expect").map(String::as_str);
     let from = args.get_one::<String>("changes-from").map(String::as_str);
     if let Some(id) = args.get_one::<String>("derive") {
@@ -285,6 +317,7 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             args.flag("publish"),
             expected,
             &include,
+            args.flag("bundle").then_some(&sdks),
         )?;
         cargo::drop_println!(gctx, "{id}");
     } else if let Some(path) = args.get_one::<PathBuf>("capture") {
@@ -311,7 +344,13 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             .cloned()
             .collect::<Vec<_>>();
         if let Some(id) = args.get_one::<String>("replay") {
-            return Ok(gctx.replay_virtual_graph(id, &program, args.flag("reuse-check"))?);
+            return Ok(gctx.replay_virtual_graph(
+                id,
+                &program,
+                args.flag("reuse-check"),
+                &sdks,
+                args.get_one::<PathBuf>("vendor-from").map(PathBuf::as_path),
+            )?);
         }
         let expected = args
             .get_one::<PathBuf>("require-layout")

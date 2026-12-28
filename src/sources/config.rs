@@ -125,6 +125,28 @@ impl<'gctx> SourceConfigMap<'gctx> {
     pub fn load(&self, id: SourceId) -> CargoResult<Box<dyn Source + 'gctx>> {
         debug!("loading: {}", id);
 
+        // A frozen portable graph replaces all remote sources with its
+        // verified read-only vendor tree. The graph cannot supply a source
+        // configuration, URL, credentials or executable.
+        #[cfg(target_os = "linux")]
+        if (id.is_git() || id.is_remote_registry())
+            && let Some(directory) = self
+                .gctx
+                .virtual_paths
+                .as_ref()
+                .and_then(|layout| layout.bundled_vendor())
+        {
+            anyhow::ensure!(
+                !id.is_git() || id.has_precise(),
+                "bundled Git dependency requires a locked revision"
+            );
+            let vendor = SourceId::for_directory(&directory)?.with_precise_from(id);
+            return Ok(Box::new(ReplacedSource::new(
+                id,
+                vendor,
+                vendor.load(self.gctx)?,
+            )));
+        }
         let Some(mut name) = self.id2name.get(&id) else {
             return self.load_overlaid(id);
         };

@@ -813,6 +813,24 @@ pub(crate) fn read_file(gctx: &GlobalContext, id: &str, limit: u64) -> CargoResu
     })
 }
 
+/// Review the authenticated member names without requesting file contents.
+pub(crate) fn check_paths(
+    gctx: &GlobalContext,
+    id: &str,
+    mut check: impl FnMut(&Path, bool) -> CargoResult<()>,
+) -> CargoResult<()> {
+    with_snapshot(gctx, ContentHash::from_hex(id)?, |_, manifest, _, _| {
+        let tree = manifest.validate()?;
+        for path in tree.directories.keys() {
+            check(path, true)?;
+        }
+        for path in tree.files.keys().chain(tree.links.keys()) {
+            check(path, false)?;
+        }
+        Ok(())
+    })
+}
+
 fn with_snapshot<T>(
     gctx: &GlobalContext,
     id: ContentHash,

@@ -5,6 +5,8 @@
 #[cfg(target_os = "linux")]
 mod artifact;
 #[cfg(target_os = "linux")]
+mod bundle;
+#[cfg(target_os = "linux")]
 mod graph;
 #[cfg(target_os = "linux")]
 mod inputs;
@@ -133,6 +135,8 @@ pub(crate) struct VirtualPaths {
     #[serde(default)]
     session_reused: bool,
     options_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle: Option<String>,
     #[serde(skip)]
     host_locations: std::sync::OnceLock<Vec<PathBuf>>,
 }
@@ -282,6 +286,11 @@ impl VirtualPaths {
         self.entries
             .iter()
             .filter_map(|m| Some((m.logical.as_path(), m.snapshot.as_deref()?)))
+            .chain(
+                self.bundle
+                    .as_deref()
+                    .map(|id| (self.path(Role::Toolchain), id)),
+            )
     }
 
     /// Narrow only pure checks. For live inputs still require a single file
@@ -294,7 +303,8 @@ impl VirtualPaths {
         use crate::compiler::{CompileKind, CompileMode};
 
         let bcx = runner.bcx;
-        if self.snapshots().next().is_none()
+        if self.bundle.is_some()
+            || self.snapshots().next().is_none()
             || !matches!(unit.mode, CompileMode::Check { test: false })
             || !matches!(unit.kind, CompileKind::Host)
             || !unit.target.is_lib()

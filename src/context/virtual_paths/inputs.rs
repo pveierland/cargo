@@ -25,6 +25,8 @@ pub(super) struct Options {
     workers: Option<u32>,
     memory_budget: u64,
     source_id: Option<String>,
+    pub bundle_id: Option<String>,
+    pub bundle_sdk: Option<String>,
     pub discover: Option<bool>,
     inputs: BTreeMap<String, PathBuf>,
     live: BTreeMap<String, PathBuf>,
@@ -48,6 +50,17 @@ impl Options {
                 "private snapshots cannot use ephemeral staging or a separate memory budget"
             );
             options.snapshot = true;
+        }
+        if options.bundle_id.is_some() || options.bundle_sdk.is_some() {
+            ensure!(
+                options.source_id.is_some()
+                    && options.snapshots.contains_key(super::bundle::VENDOR)
+                    && options.bundle_id.is_some()
+                    && options.bundle_sdk.is_some()
+                    && gctx.locked_flag().is_some()
+                    && gctx.offline_flag().is_some(),
+                "virtual source bundles require frozen snapshot replay"
+            );
         }
         if options.source_id.is_some() {
             // Graph replay supplies pins in place of the producer's local
@@ -306,6 +319,7 @@ impl VirtualPaths {
             session_reused: false,
             preparation: Default::default(),
             options_hash: crate::util::short_hash(options),
+            bundle: options.bundle_id.clone(),
             host_locations: Default::default(),
         })
     }

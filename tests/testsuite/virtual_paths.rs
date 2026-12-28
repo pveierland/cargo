@@ -2691,3 +2691,318 @@ fn paged_directory_snapshots_survive_edits_gc_and_sparse_provider_reads() {
         .with_stderr_contains("[..]directory objects require a directory[..]")
         .run();
 }
+
+#[cargo_test]
+fn bundle_replays_locked_registry_and_git_without_the_checkout_or_package_cache() {
+    if !supported() {
+        return;
+    }
+    use cargo_test_support::git;
+    let dep = git::new("upstream", |p| {
+        p.file(
+            "Cargo.toml",
+            "[package]\nname='fromgit'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file("src/lib.rs", "pub const DATA: u32 = 20;")
+    });
+    Package::new("fromregistry", "1.2.3")
+        .file("src/lib.rs", "pub const DATA: u32 = 22;")
+        .publish();
+    let p = project()
+        .no_manifest()
+        .file(
+            "app/Cargo.toml",
+            &format!(
+                r#"
+            [package]
+            name = "app"
+            version = "1.0.0"
+            edition = "2024"
+            [workspace]
+            [dependencies]
+            fromregistry = "1"
+            fromgit = {{ git = "{}" }}
+        "#,
+                dep.url()
+            ),
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() {{ println!("{}", fromgit::DATA + fromregistry::DATA); }}"#,
+        )
+        .file("app/.env", "must not be published")
+        .file("sdk one/header", "header")
+        .file("sdk two/header", "header")
+        .build();
+    let source = p.root().join("app");
+    let provider = p.root().join("provider");
+    p.cargo("generate-lockfile").cwd(&source).run();
+    let export = || {
+        let mut cmd = virtual_cargo(
+            &p,
+            "vfs --export --bundle --locked --include Cargo.toml --include Cargo.lock --include src",
+        );
+        cmd.cwd(&source)
+            .env("CARGO_STORAGE_DIR", &provider)
+            .args(&["--sdk", "headers=../sdk one"]);
+        cmd
+    };
+    let exported = export().exec_with_output().unwrap();
+    let id = std::str::from_utf8(&exported.stdout).unwrap().trim();
+    assert!(!provider.exists());
+    let inspected = virtual_cargo(&p, "vfs")
+        .args(&["--inspect-graph", id])
+        .exec_with_output()
+        .unwrap();
+    let graph: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(graph["version"], 3);
+    let lock = &graph["bundle"]["lock"]["packages"];
+    assert_eq!(
+        lock["fromregistry-1.2.3"]["registry"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(lock["fromgit-1.0.0"]["git"].as_str().unwrap().len(), 40);
+    assert!(!graph.to_string().contains("file://"));
+    assert!(!graph.to_string().contains("sdk one"));
+    assert!(!graph.to_string().contains(&p.root().display().to_string()));
+    let vendor = graph["bundle"]["vendor"].as_str().unwrap();
+    virtual_cargo(&p, "vfs")
+        .args(&["--materialize", vendor, "--output", "seed"])
+        .run();
+    let checkout = cargo_test_support::paths::cargo_home().join("git/checkouts");
+    let cached = glob::glob(checkout.join("*/*/src/lib.rs").to_str().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mtime = cached.metadata().unwrap().modified().unwrap();
+    let original = std::fs::read_to_string(&cached).unwrap();
+    std::fs::write(&cached, original.replace("20", "21")).unwrap();
+    std::fs::File::open(&cached)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    export()
+        .args(&["--publish", "--expect", id])
+        .with_status(101)
+        .with_stderr_contains("[..]bundled Git input differs from its locked revision[..]")
+        .run();
+    assert!(!provider.exists());
+    std::fs::write(&cached, original).unwrap();
+    let confirmed = export()
+        .args(&["--publish", "--expect", id])
+        .exec_with_output()
+        .unwrap();
+    assert_eq!(confirmed.stdout, exported.stdout);
+    std::fs::remove_dir_all(&source).unwrap();
+    std::fs::remove_dir_all(dep.root()).unwrap();
+    let home = p.root().join("cold");
+    let replay = || {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.env("CARGO_HOME", &home)
+            .env("CARGO_STORAGE_DIR", &provider)
+            .args(&["--replay", id, "--sdk", "headers=sdk two", "--", "run"]);
+        cmd
+    };
+    replay().with_stdout_data("42\n").run();
+    assert!(!home.join("registry/cache").exists());
+    assert!(!home.join("git/db").exists());
+    // Fetch only the graph and main source into another empty home.
+    let second = p.root().join("second");
+    for (digest, output) in [
+        (id, "graph"),
+        (graph["source"].as_str().unwrap(), "src-seed"),
+    ] {
+        virtual_cargo(&p, "vfs")
+            .env("CARGO_HOME", &second)
+            .env("CARGO_STORAGE_DIR", &provider)
+            .args(&["--materialize", digest, "--output", output])
+            .run();
+    }
+    std::fs::rename(&provider, p.root().join("unavailable")).unwrap();
+    let local = |path: &str| {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.env("CARGO_HOME", &second).args(&[
+            "--target-dir",
+            "second-target",
+            "--replay",
+            id,
+            "--sdk",
+            "headers=sdk two",
+            "--vendor-from",
+            path,
+            "--",
+            "run",
+        ]);
+        cmd
+    };
+    local("src-seed")
+        .with_status(101)
+        .with_stderr_contains("[..]local vendor tree differs[..]")
+        .run();
+    local("seed").with_stdout_data("42\n").run();
+    replay().with_stdout_data("42\n").run();
+    replay()
+        .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "changed")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]portable graph compiler, wrapper, sysroot or native tools differ[..]",
+        )
+        .run();
+    let file = p.root().join("sdk two/header");
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    std::fs::write(&file, "edited").unwrap();
+    std::fs::File::open(&file)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    replay()
+        .with_status(101)
+        .with_stderr_contains("[..]portable graph SDK inputs differ[..]")
+        .run();
+}
+
+#[cargo_test]
+fn bundle_requires_explicit_review_and_rejects_ignored_or_private_members() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("src/secret", "ignored")
+        .file(".gitignore", "src/secret\n")
+        .file(".cargo/config.toml", "[env]\nPRIVATE='secret'")
+        .file(".env", "private")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let provider = p.root().join("provider");
+    let export = || {
+        let mut cmd = virtual_cargo(
+            &p,
+            "vfs --export --bundle --include Cargo.toml --include Cargo.lock --include src/lib.rs",
+        );
+        cmd.env("CARGO_STORAGE_DIR", &provider);
+        cmd
+    };
+    export()
+        .with_status(101)
+        .with_stderr_contains("[..]bundle export requires --locked[..]")
+        .run();
+    export()
+        .args(&["--locked", "--publish"])
+        .with_status(101)
+        .with_stderr_contains("[..]requires --expect[..]")
+        .run();
+    for (name, error) in [
+        ("src/secret", "refusing ignored"),
+        (".env", "refusing private"),
+        (".cargo/config.toml", "refusing private"),
+    ] {
+        export()
+            .args(&["--locked", "--include", name])
+            .with_status(101)
+            .with_stderr_contains(&format!("[..]{error}[..]"))
+            .run();
+    }
+    export().arg("--locked").run();
+    assert!(!provider.exists());
+}
+
+#[cargo_test]
+fn bundle_checks_a_warm_registry_archive_before_unpacking() {
+    if !supported() {
+        return;
+    }
+    Package::new("fromregistry", "1.0.0").publish();
+    let p = project()
+        .file("Cargo.toml", "[package]\nname='test'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nfromregistry='1'")
+        .file("src/lib.rs", "")
+        .build();
+    p.cargo("fetch").run();
+    let cache = cargo_test_support::paths::cargo_home().join("registry/cache");
+    let archive = std::fs::read_dir(cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("fromregistry-1.0.0.crate");
+    let mut data = std::fs::read(&archive).unwrap();
+    data.push(0);
+    std::fs::write(&archive, data).unwrap();
+    virtual_cargo(
+        &p,
+        "vfs --export --bundle --frozen --include Cargo.toml --include Cargo.lock --include src",
+    )
+    .with_status(101)
+    .with_stderr_contains("[..]bundled archive checksum mismatch[..]")
+    .run();
+}
+
+#[cargo_test]
+fn bundle_checks_the_effective_wrapper_and_keys_builds_on_sdk_content() {
+    use std::os::unix::fs::PermissionsExt;
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .no_manifest()
+        .file(
+            "workspace/Cargo.toml",
+            "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file(
+            "workspace/src/main.rs",
+            r#"fn main(){ println!("{}", env!("VALUE")); }"#,
+        )
+        .file(
+            "workspace/build.rs",
+            r#"fn main(){
+            println!("cargo::rerun-if-changed=build.rs");
+            let input = std::env::var_os("SDK_HEADER").unwrap();
+            println!("cargo::rustc-env=VALUE={}", std::fs::read_to_string(input).unwrap());
+        }"#,
+        )
+        .file("wrapper", "#!/bin/sh\nexec \"$@\"\n#1\n")
+        .file("header", "one")
+        .build();
+    let wrapper = p.root().join("wrapper");
+    let header = p.root().join("header");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.cargo("generate-lockfile").cwd("workspace").run();
+    let export = || {
+        let out = virtual_cargo(&p, "vfs --export --bundle --locked --include workspace -Zroot-dir=.. --sdk header=../header")
+            .cwd("workspace")
+            .env("RUSTC_WRAPPER", &wrapper)
+            .exec_with_output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let replay = |id: &str| {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.env("RUSTC_WRAPPER", &wrapper)
+            .env("SDK_HEADER", &header)
+            .args(&["--replay", id, "--sdk", "header=header", "--", "run"]);
+        cmd
+    };
+    let first = export();
+    replay(&first).with_stdout_data("one\n").run();
+    std::fs::write(&header, "two").unwrap();
+    let second = export();
+    assert_ne!(first, second);
+    replay(&second).with_stdout_data("two\n").run();
+    let time = wrapper.metadata().unwrap().modified().unwrap();
+    std::fs::write(&wrapper, "#!/bin/sh\nexec \"$@\"\n#2\n").unwrap();
+    std::fs::File::open(&wrapper)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    replay(&second)
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]portable graph compiler, wrapper, sysroot or native tools differ[..]",
+        )
+        .run();
+}

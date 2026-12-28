@@ -2649,6 +2649,77 @@ and executes requested programs. Supply any compiler, target and registry
 configuration needed on the new machine. Build only graphs you trust, since
 they can contain workspace configuration and executable build scripts.
 
+#### Bundling registry and Git sources
+
+For a locked workspace that must replay offline in an empty Cargo home,
+add `--bundle`. Select the source files explicitly and review all captured
+snapshots, including the vendor tree, before publishing.
+
+```sh
+cargo generate-lockfile
+bundle() {
+    cargo vfs -Zvirtual-paths --export --bundle --locked \
+        --include Cargo.toml --include Cargo.lock --include src \
+        --sdk headers="$SDKROOT/include" "$@"
+}
+graph=$(bundle)
+cargo vfs -Zvirtual-paths --inspect-graph "$graph"
+# Review each source, sibling and vendor ID with --inspect ID.
+bundle --expect "$graph" --publish
+
+# In an empty directory on a compatible machine
+cargo vfs -Zvirtual-paths --replay "$graph" \
+    --sdk headers="$SDKROOT/include" -- run
+```
+
+The optional, repeatable `--sdk NAME=PATH` checks a file or directory
+on both machines. Supply the same names and contents at replay time.
+Cargo hashes these inputs locally, including modes, using the snapshot
+rules. It neither uploads them nor sets compiler search paths. Set any
+required environment variables or linker options on the receiving host.
+
+The version 3 graph adds the lockfile digest, registry checksums, Git
+revisions, vendor snapshot ID and host requirements. Cargo uses the
+workspace's source configuration while resolving the locked dependencies.
+It rechecks registry archives and selected Git files and applies Cargo's
+normal vendoring rules, including Git manifest normalization. The vendor
+tree contains the dependencies of the full lockfile. The snapshot size
+limits apply to this tree too. Avoid duplicate name/version pairs from
+different sources, Git symlinks and submodules, and replacements that do
+not provide archives or locked Git checkouts.
+
+Replay uses the verified directory at `/cargo/dependencies/cargo-vendor`
+in place of registry and Git sources, even with a warm package cache.
+Cargo enforces locked, offline resolution. This still permits fetching
+missing snapshot data from the configured provider. Named alternative
+registries can require a local registry definition. To avoid transferring
+the vendor tree, use `--vendor-from PATH` with an exact local copy, for
+example a matching directory produced by `cargo vendor --versioned-dirs`.
+Cargo rejects a mismatched tree and reuses verified local projections on
+subsequent commands.
+
+The launcher verifies the effective Rust compiler and wrappers, verbose
+compiler version, sysroot, rustdoc, host cc and ld, and any configured
+`storage.build-cache-host-link-id`. It uses immutable Nix store identities
+for trusted sysroots and otherwise requires a closed sysroot tree.
+The host and SDK digests enter freshness checks and build-cache requests.
+Supply other relevant tools, custom sysroots and system inputs explicitly
+with `--sdk`. Cargo cannot infer the full environment, wrapper behavior or
+implicit native search paths. Build only trusted graphs.
+
+Publication requires `--expect`. Keep `-Zsource-cache` disabled for bundle
+exports, since it has an independent upload path.
+Bundle export rejects common private
+names, including `.cargo` and `.env`, and selected paths ignored by
+`.gitignore` files within the captured checkout. This check does not
+cover every ignore source or detect secrets in source text, URL paths
+or lockfiles. Check the selection carefully, especially complete siblings.
+Use `-Zroot-dir` with explicit selections to narrow those roots. Host
+commands, credential files and SDK paths are unnecessary for interpreting
+the graph. Workspace manifests and source files retain their original text.
+
+#### Reusing a silent check
+
 For a repeated, silent host library check, the following opt-in can use a
 local receipt to avoid launching another compiler namespace.
 

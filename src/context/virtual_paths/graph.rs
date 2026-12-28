@@ -11,7 +11,7 @@ use std::process::Command;
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{Role, VirtualPaths, inputs};
+use super::{Role, VirtualPaths, bundle, inputs};
 use crate::shared_storage::snapshot;
 use crate::workspace::Workspace;
 use crate::{CargoResult, GlobalContext};
@@ -25,20 +25,39 @@ struct Graph {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<PathBuf>,
     siblings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle: Option<bundle::Bundle>,
 }
 
 impl Graph {
     fn load(gctx: &GlobalContext, id: &str) -> CargoResult<Self> {
-        let graph: Self = serde_json::from_slice(&snapshot::read_file(gctx, id, 256 * 1024)?)?;
+        let bytes = snapshot::read_file(gctx, id, 256 * 1024)?;
+        let graph: Self = serde_json::from_slice(&bytes)?;
         graph.validate()?;
+        if graph.bundle.is_some() {
+            ensure!(
+                serde_json::to_vec(&graph)? == bytes,
+                "noncanonical portable source graph"
+            );
+        }
         Ok(graph)
     }
 
     fn validate(&self) -> CargoResult<()> {
         ensure!(
-            matches!((self.version, &self.workspace), (1, None) | (2, Some(_))),
+            matches!(
+                (self.version, &self.workspace, &self.bundle),
+                (1, None, None) | (2, Some(_), None) | (3, _, Some(_))
+            ),
             "unsupported virtual source graph version"
         );
+        if let Some(bundle) = &self.bundle {
+            bundle.validate()?;
+            ensure!(
+                !self.siblings.contains_key(bundle::VENDOR),
+                "reserved portable graph vendor name"
+            );
+        }
         if let Some(path) = &self.workspace {
             ensure!(
                 path.file_name().is_some()
@@ -76,7 +95,22 @@ impl GlobalContext {
         publish: bool,
         expected: Option<&str>,
         include: &[PathBuf],
+        bundle: Option<&[String]>,
     ) -> CargoResult<String> {
+        if bundle.is_some() {
+            ensure!(
+                !self.cli_unstable().source_cache,
+                "bundle export requires disabling separate -Zsource-cache publication"
+            );
+            ensure!(
+                self.locked_flag().is_some() && !include.is_empty(),
+                "bundle export requires --locked and --include"
+            );
+            ensure!(
+                !publish || expected.is_some(),
+                "publishing a source bundle requires --expect with a reviewed graph ID"
+            );
+        }
         let ws = Workspace::new(manifest, self)?;
         let options = inputs::Options::load(self)?;
         let mut layout = VirtualPaths::new(&options)?;
@@ -107,7 +141,14 @@ impl GlobalContext {
             );
         }
         let mut graph = Graph {
-            version: if workspace.is_some() { 2 } else { 1 },
+            version: if bundle.is_some() {
+                3
+            } else if workspace.is_some() {
+                2
+            } else {
+                1
+            },
+            bundle: None,
             workspace,
             root: layout.root.clone(),
             source: String::new(),
@@ -154,6 +195,12 @@ impl GlobalContext {
                 captured.push((&m.host, skip, selected, id.clone()));
                 id
             };
+            if bundle.is_some() {
+                if let Some(name) = m.origin().file_name() {
+                    bundle::check_name(Path::new(name))?;
+                }
+                bundle::review(self, &id, m.snapshot.is_none().then_some(m.host.as_path()))?;
+            }
             if m.role == Role::Source {
                 graph.source = id;
             } else {
@@ -163,9 +210,14 @@ impl GlobalContext {
                 );
             }
         }
+        if let Some(sdks) = bundle {
+            graph.bundle = Some(bundle::Bundle::capture(&ws, sdks, temp.path())?);
+        }
         graph.validate()?;
         let file = temp.path().join("graph.json");
-        fs::write(&file, serde_json::to_vec(&graph)?)?;
+        let bytes = serde_json::to_vec(&graph)?;
+        ensure!(bytes.len() <= 256 * 1024, "oversized virtual source graph");
+        fs::write(&file, bytes)?;
         let graph_id = snapshot::capture(self, &file, &[], false)?;
         snapshot::check_expected(&graph_id, expected)?;
 
@@ -178,6 +230,9 @@ impl GlobalContext {
                 "virtual input {} changed during graph export",
                 path.display()
             );
+        }
+        if let Some(bundle) = &graph.bundle {
+            bundle.check_source(ws.root())?;
         }
         if publish {
             for input in &layout.entries {
@@ -197,6 +252,7 @@ impl GlobalContext {
                     .siblings
                     .values()
                     .chain([&graph.source])
+                    .chain(graph.bundle.iter().map(|bundle| &bundle.vendor))
                     .map(String::as_str),
             )?;
             snapshot::publish_set(self, [graph_id.as_str()])?;
@@ -211,6 +267,8 @@ impl GlobalContext {
         id: &str,
         args: &[OsString],
         reuse_check: bool,
+        sdks: &[String],
+        vendor_from: Option<&Path>,
     ) -> CargoResult<()> {
         let (command, args) = args.split_first().context("missing replay command")?;
         ensure!(
@@ -230,7 +288,34 @@ impl GlobalContext {
             ),
             "expected a Cargo build, check, test, bench, run, doc, rustc, rustdoc or vfs command"
         );
-        let graph = Graph::load(self, id)?;
+        let mut graph = Graph::load(self, id)?;
+        ensure!(
+            sdks.is_empty() || graph.bundle.is_some(),
+            "--sdk requires a bundled source graph"
+        );
+        let requirements = graph
+            .bundle
+            .as_ref()
+            .map(|bundle| bundle.requirements(self, sdks))
+            .transpose()?;
+        // A local vendor tree can replace the entire transfer. Verify it
+        // before any insertion and hold its independent projection for the
+        // whole replay, even when the caller deletes the original directory.
+        let _vendor_lease = if let Some(from) = vendor_from {
+            let bundle = graph
+                .bundle
+                .as_ref()
+                .context("--vendor-from requires a bundled source graph")?;
+            let path = self.cwd().join(from);
+            ensure!(
+                snapshot::describe(&path, &[])? == bundle.vendor,
+                "local vendor tree differs from portable graph"
+            );
+            let dest = snapshot::projection_path(self, &bundle.vendor);
+            Some(snapshot::project(self, &bundle.vendor, &dest, &path, &[])?)
+        } else {
+            None
+        };
         let target = self
             .target_dir()?
             .map(|p| p.into_path_unlocked())
@@ -245,6 +330,15 @@ impl GlobalContext {
             workspace.join("Cargo.toml").symlink_metadata()?.is_file(),
             "missing source manifest"
         );
+        if let Some(bundle) = &graph.bundle {
+            // Reject executable Cargo configuration before starting Cargo
+            // in the newly materialized source directory.
+            bundle::review(self, &graph.source, None)?;
+            bundle.check_source(&workspace)?;
+            graph
+                .siblings
+                .insert(bundle::VENDOR.to_owned(), bundle.vendor.clone());
+        }
         let private = self.get::<Option<u64>>(["virtual-paths", "private-budget"])?;
         let proof = (reuse_check
             && private.is_none()
@@ -261,7 +355,7 @@ impl GlobalContext {
         cargo.current_dir(&workspace).env("PWD", &workspace);
         // Do not promote workspace aliases or relative CLI configuration
         // from the exporting invocation to trusted flags in a new checkout.
-        if self.offline_flag().is_some() {
+        if self.offline_flag().is_some() || graph.bundle.is_some() {
             cargo.arg("--offline");
         }
         cargo
@@ -272,6 +366,13 @@ impl GlobalContext {
             .arg(format!("virtual-paths.root='{}'", graph.root.display()))
             .arg("--config")
             .arg(format!("virtual-paths.source-id='{}'", graph.source));
+        if let Some((identity, sdk)) = requirements {
+            cargo
+                .arg("--config")
+                .arg(format!("virtual-paths.bundle-id='{identity}'"))
+                .arg("--config")
+                .arg(format!("virtual-paths.bundle-sdk='{sdk}'"));
+        }
         if let Some(limit) = private {
             cargo
                 .arg("--config")

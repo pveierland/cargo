@@ -38,6 +38,8 @@ pub use self::cargo_update::UpdateOptions;
 pub use self::cargo_update::generate_lockfile;
 pub use self::cargo_update::print_lockfile_changes;
 pub use self::cargo_update::update_lockfile;
+#[cfg(target_os = "linux")]
+pub(crate) use self::cargo_vendor::vendor_for_bundle;
 pub use self::cargo_vendor::{VendorOptions, vendor};
 pub use self::common_for_install_and_uninstall::{InstallTracker, resolve_root};
 pub use self::lockfile::{load_pkg_lockfile, resolve_to_string, write_pkg_lockfile};

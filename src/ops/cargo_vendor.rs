@@ -41,7 +41,7 @@ pub fn vendor(ws: &Workspace<'_>, opts: &VendorOptions<'_>) -> CargoResult<()> {
     }
     let workspaces = extra_workspaces.iter().chain(Some(ws)).collect::<Vec<_>>();
     let _lock = gctx.acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;
-    let vendor_config = sync(gctx, &workspaces, opts).context("failed to sync")?;
+    let vendor_config = sync(gctx, &workspaces, opts, false).context("failed to sync")?;
 
     if gctx.shell().verbosity() != Verbosity::Quiet {
         if vendor_config.source.is_empty() {
@@ -117,10 +117,29 @@ impl SourceReplacementCache<'_> {
     }
 }
 
+/// Materialize only locked package sources in a new private directory.
+/// Discard the host configuration printed by the standalone vendor command.
+#[cfg(target_os = "linux")]
+pub(crate) fn vendor_for_bundle(ws: &Workspace<'_>, destination: &Path) -> CargoResult<()> {
+    let opts = VendorOptions {
+        no_delete: true,
+        versioned_dirs: true,
+        destination,
+        extra: Vec::new(),
+        respect_source_config: true,
+    };
+    let _lock = ws
+        .gctx()
+        .acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;
+    sync(ws.gctx(), &[ws], &opts, true)?;
+    Ok(())
+}
+
 fn sync(
     gctx: &GlobalContext,
     workspaces: &[&Workspace<'_>],
     opts: &VendorOptions<'_>,
+    bundle: bool,
 ) -> CargoResult<VendorConfig> {
     let dry_run = false;
     let vendor_dir = try_canonicalize(opts.destination);
@@ -279,7 +298,17 @@ fn sync(
                 Ok::<_, anyhow::Error>(())
             };
             if dir_has_version_suffix {
-                registry.unpack_package_in(id, &vendor_dir, &vendor_this)?;
+                let expected = if bundle {
+                    Some(
+                        checksums
+                            .get(id)
+                            .and_then(|c| c.as_ref()?.as_deref())
+                            .context("bundled registry package has no locked checksum")?,
+                    )
+                } else {
+                    None
+                };
+                registry.unpack_package_checked(id, &vendor_dir, &vendor_this, expected)?;
                 compute_file_cksums(&dst)?;
             } else {
                 // Due to the extra sanity check in registry unpack
@@ -332,6 +361,9 @@ fn sync(
                 .into_iter()
                 .map(|p| p.into_path_buf())
                 .collect::<Vec<_>>();
+            if bundle {
+                verify_git_package(pkg, src, &paths)?;
+            }
             cp_sources(pkg, src, &paths, &dst, &mut file_cksums, &mut tmp_buf, gctx)
                 .with_context(|| format!("failed to copy vendored sources for {id}"))?;
         }
@@ -422,6 +454,40 @@ fn sync(
     }
 
     Ok(VendorConfig { source: config })
+}
+
+/// A cached Git checkout can have the correct HEAD but modified files.
+/// Check the intended payloads against the locked commit, including the
+/// original manifest before Cargo normalizes it. Do not follow symlinks or
+/// import untracked files, even if the package's include list names them.
+fn verify_git_package(pkg: &Package, src: &Path, paths: &[PathBuf]) -> CargoResult<()> {
+    use git2::{ObjectType, Oid, Repository};
+    let revision = pkg
+        .package_id()
+        .source_id()
+        .precise_git_fragment()
+        .context("bundle requires registry archives or locked Git checkouts")?;
+    let repo = Repository::discover(src)?;
+    let root = repo.workdir().context("expected a Git checkout")?;
+    let commit = repo.find_commit(Oid::from_str(revision)?)?;
+    let tree = commit.tree()?;
+    for path in paths {
+        if !vendor_this(path.strip_prefix(src)?) {
+            continue;
+        }
+        let entry = tree
+            .get_path(path.strip_prefix(root)?)
+            .context("untracked or unsupported Git input in source bundle")?;
+        anyhow::ensure!(
+            matches!(entry.filemode_raw(), 0o100644 | 0o100755)
+                && path.symlink_metadata()?.is_file()
+                && path.canonicalize()? == *path
+                && Oid::hash_file(ObjectType::Blob, path)? == entry.id(),
+            "bundled Git input differs from its locked revision: {}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn cp_sources(
