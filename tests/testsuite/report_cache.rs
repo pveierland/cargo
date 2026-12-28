@@ -337,3 +337,45 @@ fn offline_report_embeds_only_the_selected_redacted_summary() {
     let embedded: Value = serde_json::from_str(data).unwrap();
     assert_eq!(embedded, report(&p, &args[2..]));
 }
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn virtual_paths_report_only_proven_local_source_differences() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    let p = project()
+        .at("private-checkout")
+        .file("src/lib.rs", "pub mod private_module;")
+        .file("src/private_module.rs", "pub const N:u32=1;")
+        .build();
+    let check = |target: &str| {
+        p.cargo("check --lib -Zvirtual-paths -Zbuild-cache -Zbuild-analysis --config storage.history=true")
+            .masquerade_as_nightly_cargo(&["build-analysis", "build-cache", "virtual-paths"])
+            .env("CARGO_INCREMENTAL", "0")
+            .arg("--target-dir")
+            .arg(paths::root().join(target))
+            .run();
+    };
+    check("one");
+    p.change_file("src/private_module.rs", "pub const N:u32=2;");
+    check("two");
+    let summary = report(&p, &[]);
+    let layout = &summary["virtual_paths"];
+    assert_eq!(
+        layout["changed_sources"]["foo@0.0.1"]["src/private_module.rs"], 1,
+        "{layout}"
+    );
+    assert!(!layout.to_string().contains("private-checkout"));
+    let redacted = report(&p, &["--redact"]);
+    assert!(!redacted.to_string().contains("private_module"));
+    assert!(
+        redacted["virtual_paths"]["changed_sources"]
+            .to_string()
+            .contains("input-")
+    );
+    p.cargo("report cache -Zbuild-analysis --misses")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .with_stdout_contains("[..]foo@0.0.1  src/private_module.rs")
+        .run();
+}

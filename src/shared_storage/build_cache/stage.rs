@@ -54,8 +54,9 @@ impl Request {
         &self,
         cmd: &ProcessBuilder,
         dep_info: &Path,
+        measurement: Option<&report::Measurement>,
     ) -> CargoResult<Restore<Staged>> {
-        let Matched { entry, manifest } = match self.lookup(cmd) {
+        let Matched { entry, manifest } = match self.lookup(cmd, measurement) {
             Ok(manifest) => manifest,
             Err(reason) => return Ok(Restore::Miss(reason)),
         };

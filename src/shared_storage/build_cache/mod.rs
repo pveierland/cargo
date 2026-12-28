@@ -1662,7 +1662,37 @@ impl Request {
             )
     }
 
-    fn lookup(&self, cmd: &ProcessBuilder) -> Result<Matched, Miss> {
+    /// Report one demonstrably different compiler input in the compared
+    /// candidate. A path must come from the local package map. Never open
+    /// a pathname from the store or assume a missing name proves deletion.
+    fn changed_source(&self, request: ContentHash, entry: ContentHash) -> Option<String> {
+        let LoadedManifest::Found(_pin, manifest) =
+            self.recipe.cache.store.load_manifest::<Manifest>(entry)
+        else {
+            return None;
+        };
+        if manifest.request != request {
+            return None;
+        }
+        manifest.inputs.iter().find_map(|input| {
+            let (RootedPath::Pkg(bytes), InputDigest::Blake3(previous)) =
+                (&input.path, &input.digest)
+            else {
+                return None;
+            };
+            let relative = paths::bytes2path(bytes).ok()?;
+            let (local, current) = self.sources.files.get_key_value(&relative)?;
+            let name = local.to_str()?;
+            (current != previous && name.len() <= 1024 && !name.contains(char::is_control))
+                .then(|| name.to_owned())
+        })
+    }
+
+    fn lookup(
+        &self,
+        cmd: &ProcessBuilder,
+        measurement: Option<&report::Measurement>,
+    ) -> Result<Matched, Miss> {
         let mut reason = Miss::EmptyIndex;
         let mut compare = None;
         let store = &self.recipe.cache.store;
@@ -1679,7 +1709,7 @@ impl Request {
             if candidate.request != Some(digest) {
                 if matches!(reason, Miss::EmptyIndex) {
                     reason = Miss::RequestMismatch;
-                    compare = candidate.request;
+                    compare = candidate.request.map(|request| (request, candidate.entry));
                 }
                 continue;
             }
@@ -1713,9 +1743,15 @@ impl Request {
         }
         // Defer diagnostic I/O until all candidates have been tried.
         if matches!(reason, Miss::RequestMismatch)
-            && let Some(request) = compare
+            && let Some((request, entry)) = compare
             && let Some(detail) = self.components.mismatch(store, request)
         {
+            if matches!(detail, Miss::SourceMismatch)
+                && self.recipe.cache.virtual_paths.is_some()
+                && let Some(measurement) = measurement
+            {
+                measurement.source_difference(|| self.changed_source(request, entry));
+            }
             reason = detail;
         }
         tracing::trace!(key = %self.recipe.key, ?reason, "build cache miss");

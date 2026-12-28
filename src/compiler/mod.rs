@@ -773,7 +773,8 @@ fn rustc(
                 .measurement
                 .as_ref()
                 .map(|r| timer(&r.timings.restore_us));
-            let staged = restorable.stage(&rustc, &rustc_dep_info_loc);
+            let staged =
+                restorable.stage(&rustc, &rustc_dep_info_loc, state.measurement.as_deref());
             let miss = match staged {
                 Ok(Restore::Staged(staged))
                     if restorable.verify(&rustc, package_id, &staged)

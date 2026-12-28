@@ -282,6 +282,7 @@ mod tests {
             decision: Decision::Miss(Miss::NoMatch),
             publication: Some(PublicationStatus::Local),
             withheld: None,
+            changed_source: None,
             entry: Some(ContentHash::of_bytes(b"entry")),
             restored_bytes: 0,
             success: true,

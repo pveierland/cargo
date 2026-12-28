@@ -43,6 +43,8 @@ pub(crate) struct UnitRecord {
     pub publication: Option<PublicationStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld: Option<Withheld>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_source: Option<String>,
     pub entry: Option<ContentHash>,
     pub restored_bytes: u64,
     pub success: bool,

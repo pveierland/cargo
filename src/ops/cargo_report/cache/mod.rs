@@ -273,6 +273,8 @@ struct VirtualPathsSummary {
     cleanup_runs: usize,
     /// Reason, package and compilation mode. No paths or input IDs.
     affected: BTreeMap<String, BTreeMap<String, BTreeMap<String, usize>>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    changed_sources: BTreeMap<String, BTreeMap<String, usize>>,
     snapshots: u128,
     capture_us: u128,
     projection_us: u128,
@@ -441,6 +443,17 @@ impl Aggregate {
             if let Some(reason) = reason {
                 if run.virtual_paths.is_some() {
                     let package = self.label(&opts.labels, "package", &unit.package);
+                    if let Some(source) = &unit.changed_source {
+                        let label = self.label(&opts.labels, "input", source);
+                        *self
+                            .virtual_paths
+                            .get_or_insert_default()
+                            .changed_sources
+                            .entry(package.clone())
+                            .or_default()
+                            .entry(label)
+                            .or_default() += 1;
+                    }
                     *self
                         .virtual_paths
                         .get_or_insert_default()
@@ -713,6 +726,18 @@ impl Report {
                 for (package, modes) in packages {
                     for (mode, count) in modes {
                         writeln!(out, "{count:8}  {reason}  {package}  {mode}").unwrap();
+                    }
+                }
+            }
+            if !layout.changed_sources.is_empty() {
+                writeln!(
+                    out,
+                    "\nChanged compiler inputs compared with cached candidates"
+                )
+                .unwrap();
+                for (package, sources) in &layout.changed_sources {
+                    for (source, count) in sources {
+                        writeln!(out, "{count:8}  {package}  {source}").unwrap();
                     }
                 }
             }

@@ -155,6 +155,7 @@ pub(crate) struct Measurement {
     pub(crate) timings: Timings,
     pub(crate) publication: Cell<Option<PublicationStatus>>,
     withheld: Cell<Option<Withheld>>,
+    changed_source: Cell<Option<String>>,
 }
 
 impl Measurement {
@@ -211,7 +212,14 @@ impl Measurement {
             timings: Timings::default(),
             publication: Cell::new(None),
             withheld: Cell::new(None),
+            changed_source: Cell::new(None),
         }))
+    }
+
+    pub(super) fn source_difference(&self, compare: impl FnOnce() -> Option<String>) {
+        if self.observer.is_some() {
+            self.changed_source.set(compare());
+        }
     }
 
     pub(crate) fn withhold(&self, withheld: Withheld) {
@@ -249,6 +257,7 @@ impl Measurement {
                 decision,
                 publication: self.publication.get(),
                 withheld: self.withheld.take(),
+                changed_source: self.changed_source.take(),
                 entry: self.entry.get(),
                 restored_bytes: self.restored_bytes.get(),
                 success,

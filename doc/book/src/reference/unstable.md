@@ -2944,8 +2944,12 @@ layout modes, streamed and kernel-assisted copies, repairs, staging choices,
 provider requests, batches, time and bytes during input preparation.
 The `affected` field groups misses and bypasses by reason, package and
 compilation mode. Redaction applies to package names. The miss report
-includes the same breakdown. A source mismatch identifies the affected
-job and input category. It does not identify a particular file.
+includes the same breakdown. For a source mismatch with a locally available
+comparison manifest, history may record one differing package-relative
+compiler input per job. The JSON field `changed_sources` groups these by
+package and filename. `--redact` replaces both with labels. A missing
+manifest, a removed file, or a changed file outside the recorded inputs can
+leave just the category. This comparison cannot establish the only cause.
 
 Entry time includes mount planning, Bubblewrap and the second Cargo
 startup through layout adoption. Cleanup measures the supervisor dropping
