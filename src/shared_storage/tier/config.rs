@@ -61,6 +61,8 @@ pub(crate) struct EnvironmentSelection {
     pub(crate) script_path: OsString,
     /// What scripts see in addition to `pass`.
     pub(crate) script_pass: Vec<EnvironmentPattern>,
+    /// Request normal, observable system calls from native build tools.
+    pub(crate) script_disable_io_uring: bool,
 }
 
 /// The name of a variable, or the start of several names.
@@ -122,11 +124,24 @@ pub(crate) fn environment_selection(
     let script_programs = path("script-path")?;
     let variables = pass("pass")?;
     let script_variables = pass("script-pass")?;
+    let disable =
+        gctx.get::<Option<Value<bool>>>(["storage", TABLE, "script-disable-io-uring"].as_slice())?;
+    if let Some(value) = &disable {
+        ensure!(
+            trusted(gctx, &value.definition),
+            "storage.{TABLE}.script-disable-io-uring must be configured by the user"
+        );
+        ensure!(
+            !value.val || cfg!(all(target_os = "linux", target_arch = "x86_64")),
+            "storage.{TABLE}.script-disable-io-uring requires x86-64 Linux"
+        );
+    }
     let Some(programs) = programs else {
         for (key, is_set) in [
             ("pass", variables.is_some()),
             ("script-path", script_programs.is_some()),
             ("script-pass", script_variables.is_some()),
+            ("script-disable-io-uring", disable.is_some()),
         ] {
             ensure!(!is_set, "storage.{TABLE}.{key} needs a `path` for programs");
         }
@@ -147,6 +162,7 @@ pub(crate) fn environment_selection(
         pass: variables.unwrap_or_default(),
         script_path,
         script_pass: script_variables.unwrap_or_default(),
+        script_disable_io_uring: disable.is_some_and(|value| value.val),
     }))
 }
 

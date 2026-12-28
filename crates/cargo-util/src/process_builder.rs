@@ -74,6 +74,8 @@ pub struct ProcessBuilder {
     stderr: Option<Stdio>,
     /// See [`ProcessBuilder::record_accesses`].
     accesses: Option<AccessRecorder>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    disable_io_uring: bool,
 }
 
 impl fmt::Display for ProcessBuilder {
@@ -121,6 +123,8 @@ impl ProcessBuilder {
             stdout: None,
             stderr: None,
             accesses: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            disable_io_uring: false,
         }
     }
 
@@ -299,6 +303,14 @@ impl ProcessBuilder {
     /// Other methods ignore the recorder.
     pub fn record_accesses(&mut self, recorder: &AccessRecorder) -> &mut Self {
         self.accesses = Some(recorder.clone());
+        self
+    }
+
+    /// Make native `io_uring_setup` calls return `ENOSYS` in the command and
+    /// its descendants. Fail to start the command if the filter cannot be set.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn disable_io_uring(&mut self) -> &mut Self {
+        self.disable_io_uring = true;
         self
     }
 
@@ -634,6 +646,10 @@ impl ProcessBuilder {
         }
         if let Some(ref c) = self.jobserver {
             c.configure(&mut command);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if self.disable_io_uring {
+            crate::accesses::disable_io_uring(&mut command);
         }
         command
     }

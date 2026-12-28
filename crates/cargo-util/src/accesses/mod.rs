@@ -15,6 +15,9 @@ use std::time::Duration;
 #[path = "linux.rs"]
 mod imp;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use imp::disable_io_uring;
+
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 #[path = "unsupported.rs"]
 mod imp;
@@ -72,6 +75,8 @@ pub enum Unavailable {
     Unsupported,
     /// A request could not be decoded.
     Undecodable,
+    /// A ring can open files without making observable system calls.
+    IoUring,
     /// A descendant was still running after the command exited.
     Outlived,
 }

@@ -87,6 +87,7 @@ impl Recipe {
         }
         key.str_field("version", &bcx.rustc().verbose_version);
         key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
+        surroundings.hash_locations(&mut key);
         if let Some(layout) = &surroundings.cache.virtual_paths {
             for (path, id) in layout.snapshots() {
                 key.field("snapshot", path.as_os_str().as_encoded_bytes());
@@ -97,6 +98,7 @@ impl Recipe {
         // The files and the environment of a result contain this location.
         key.field("folders", folders.root().as_os_str().as_encoded_bytes());
         surroundings.cache.environment.hash_kind(&mut key);
+        surroundings.cache.environment.hash_script_policy(&mut key);
         Some(Self {
             surroundings,
             key: key.finish_key(),

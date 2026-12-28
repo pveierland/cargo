@@ -165,7 +165,8 @@ pub(super) fn attach(
         command.pre_exec(move || {
             // The command must also run where observation is not possible. The
             // supervisor reports that when the socket closes without a message.
-            if let Some(listener) = install(&filter) {
+            let flags = libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | WAIT_KILLABLE;
+            if let Ok(listener) = install(&filter, flags) {
                 send_listener(&theirs, listener);
                 libc::close(listener);
             }
@@ -173,6 +174,27 @@ pub(super) fn attach(
         });
     }
     Some(observation)
+}
+
+/// Make tools with a synchronous fallback use observable system calls. This
+/// separate, opt-in filter must also apply when recording is unavailable.
+pub(crate) fn disable_io_uring(command: &mut Command) {
+    let load = |offset| statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, offset);
+    let filter = [
+        load(std::mem::offset_of!(libc::seccomp_data, arch) as u32),
+        jump(libc::BPF_JEQ, NATIVE_ARCH, 0, 3),
+        load(std::mem::offset_of!(libc::seccomp_data, nr) as u32),
+        jump(libc::BPF_JEQ, libc::SYS_io_uring_setup as u32, 0, 1),
+        statement(
+            libc::BPF_RET | libc::BPF_K,
+            libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+        ),
+        statement(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW),
+    ];
+    // SAFETY: install uses only system calls and stack storage after fork.
+    unsafe {
+        command.pre_exec(move || install(&filter, 0).map(|_| ()));
+    }
 }
 
 /// Suspend the observed calls and allow every other call of the native ABI.
@@ -224,7 +246,7 @@ fn jump(test: c_uint, operand: u32, matched: u8, otherwise: u8) -> libc::sock_fi
 }
 
 /// Runs in the child after fork.
-fn install(filter: &[libc::sock_filter]) -> Option<RawFd> {
+fn install(filter: &[libc::sock_filter], flags: c_ulong) -> io::Result<RawFd> {
     let program = libc::sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_ptr().cast_mut(),
@@ -233,16 +255,20 @@ fn install(filter: &[libc::sock_filter]) -> Option<RawFd> {
     let listener = unsafe {
         // Without privileges, a filter requires that no later exec gains any.
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         libc::syscall(
             libc::SYS_seccomp,
             libc::SECCOMP_SET_MODE_FILTER,
-            libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | WAIT_KILLABLE,
+            flags,
             &raw const program,
         )
     };
-    RawFd::try_from(listener).ok().filter(|fd| *fd >= 0)
+    if listener < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // A listener descriptor, or zero if NEW_LISTENER was not requested.
+    Ok(listener as RawFd)
 }
 
 /// Runs in the child after fork.
@@ -400,7 +426,17 @@ impl Supervisor {
         match (decoded, &mut self.accesses) {
             (Some(decoded), Ok(accesses)) => accesses.extend(decoded),
             (_, Err(_)) => {}
-            (None, accesses) => *accesses = Err(Unavailable::Undecodable),
+            (None, accesses) => {
+                let call = &request.data;
+                *accesses = Err(
+                    if call.arch == NATIVE_ARCH && c_long::from(call.nr) == libc::SYS_io_uring_setup
+                    {
+                        Unavailable::IoUring
+                    } else {
+                        Unavailable::Undecodable
+                    },
+                );
+            }
         }
     }
 
@@ -873,6 +909,57 @@ mod tests {
             AccessRecorder::new().finish(),
             Observation::Unavailable(Unavailable::NotRun)
         );
+    }
+
+    #[test]
+    fn a_ring_ends_observation() {
+        let listener = UnixStream::pair().unwrap().0.into();
+        let mut supervisor = Supervisor::new(listener, Delegates::default());
+        // SAFETY: all members are integers.
+        let mut request: libc::seccomp_notif = unsafe { zeroed() };
+        request.data.arch = NATIVE_ARCH;
+        request.data.nr = libc::SYS_io_uring_setup as c_int;
+        supervisor.record(&request);
+        assert_eq!(supervisor.accesses, Err(Unavailable::IoUring));
+    }
+
+    #[test]
+    fn synchronous_fallback_is_observed() {
+        const CHILD: &str = "CARGO_UTIL_TEST_DISABLE_IO_URING";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: no ring is requested. The kernel rejects a null
+            // parameter block even if the filter is missing.
+            let result =
+                unsafe { libc::syscall(libc::SYS_io_uring_setup, 0_u32, std::ptr::null::<u8>()) };
+            assert_eq!(result, -1);
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENOSYS)
+            );
+            fs::File::open("/dev/null").unwrap();
+            return;
+        }
+        let recorder = AccessRecorder::new();
+        let mut command = ProcessBuilder::new(std::env::current_exe().unwrap());
+        command
+            .arg("--exact")
+            .arg("accesses::imp::tests::synchronous_fallback_is_observed")
+            .env(CHILD, "1")
+            .disable_io_uring()
+            .record_accesses(&recorder);
+        let output = command
+            .exec_with_streaming(&mut |_| Ok(()), &mut |_| Ok(()), true, false)
+            .1
+            .unwrap();
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("1 passed")
+        );
+        assert!(matches!(
+            recorder.finish(),
+            Observation::Complete(files) if files.contains(&Access::Open("/dev/null".into()))
+        ));
     }
 
     /// Only one listener can exist in a process tree. The inner command has

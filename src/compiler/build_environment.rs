@@ -52,6 +52,7 @@ pub(crate) struct Closed {
     compiler: Selected,
     workspace_wrapper: Selected,
     build_script: Selected,
+    script_disable_io_uring: bool,
     requested: Mutex<Requested>,
 }
 
@@ -97,6 +98,10 @@ impl BuildEnvironment {
         matches!(self, Self::Closed(_))
     }
 
+    pub(crate) fn script_disable_io_uring(&self) -> bool {
+        matches!(self, Self::Closed(closed) if closed.script_disable_io_uring)
+    }
+
     /// The variables that a process can inherit.
     pub(crate) fn variables(&self, recipient: Recipient) -> &Arc<Env> {
         match self {
@@ -120,6 +125,10 @@ impl BuildEnvironment {
     pub(crate) fn apply(&self, cmd: &mut ProcessBuilder, recipient: Recipient) {
         if let Self::Closed(closed) = self {
             cmd.inherit_only(&closed.selected(recipient).variables);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if recipient == Recipient::BuildScript && closed.script_disable_io_uring {
+                cmd.disable_io_uring();
+            }
         }
     }
 
@@ -260,6 +269,7 @@ impl Closed {
             build_script: select(&selection.script_path, &|name| {
                 is_visible(name) || (selection.script_pass.iter()).any(|p| p.matches(name))
             }),
+            script_disable_io_uring: selection.script_disable_io_uring,
             requested: Mutex::default(),
             user,
         }

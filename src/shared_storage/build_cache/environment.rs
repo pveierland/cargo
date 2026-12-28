@@ -76,6 +76,12 @@ impl BuildEnvironment {
         }
     }
 
+    pub(super) fn hash_script_policy(&self, hash: &mut KeyHasher) {
+        if self.script_disable_io_uring() {
+            hash.str_field("io_uring_setup", "ENOSYS");
+        }
+    }
+
     /// Return the inherited variables with values that can matter to a
     /// program.
     pub(super) fn relevant(&self, recipient: Recipient) -> impl Iterator<Item = &str> {
@@ -114,6 +120,9 @@ impl BuildEnvironment {
                 (name, value)
             })
             .collect();
+        if recipient == Recipient::BuildScript && self.script_disable_io_uring() {
+            return Some(hash_u64(("io_uring_setup=ENOSYS", variables)));
+        }
         Some(hash_u64(variables))
     }
 }

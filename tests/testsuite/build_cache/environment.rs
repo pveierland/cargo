@@ -418,6 +418,23 @@ fn changed_selection_for_scripts() {
     assert_member(&p, 0);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cargo_test]
+fn changed_script_io_policy() {
+    let p = script_worktree("member", "let value = 1;");
+    let key = "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_SCRIPT_DISABLE_IO_URING";
+    closed(&p, "build", "").with_stderr_contains(RUN).run();
+    closed(&p, "build", "")
+        .env(key, "true")
+        .with_stderr_contains("[DIRTY] member v0.1.0 ([ROOT]/member): the config settings changed")
+        .with_stderr_contains(RUN)
+        .run();
+    closed(&p, "build", "")
+        .env(key, "true")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+}
+
 /// The same applies to compilations with macros or a linker, but not to others.
 #[cargo_test]
 fn changed_selection_for_compilers() {
@@ -702,6 +719,16 @@ fn invalid_settings() {
         .with_status(101)
         .with_stderr_contains(
             "[ERROR] storage.build-cache-environment.path must be configured by the user",
+        )
+        .run();
+    p.change_file(
+        ".cargo/config.toml",
+        "[storage.build-cache-environment]\nscript-disable-io-uring = true",
+    );
+    closed(&p, "build", "")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-environment.script-disable-io-uring must be configured by the user",
         )
         .run();
     p.change_file(".cargo/config.toml", "");

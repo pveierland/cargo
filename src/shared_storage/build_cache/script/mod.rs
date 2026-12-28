@@ -97,6 +97,7 @@ impl Recipe {
             return None;
         }
         let mut key = KeyHasher::new(WORKSPACE_SCRIPT_DOMAIN);
+        cache.environment.hash_script_policy(&mut key);
         if let Some(layout) = &cache.virtual_paths {
             for (path, id) in layout.snapshots() {
                 key.field("snapshot", path.as_os_str().as_encoded_bytes());

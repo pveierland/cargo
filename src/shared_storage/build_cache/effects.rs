@@ -99,6 +99,10 @@ impl Private {
     }
 }
 
+fn temporary_name(out: &Path) -> String {
+    format!("cargo-script-{}", crate::util::short_hash(&out))
+}
+
 /// What a run read from an input.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Aspect {
@@ -137,7 +141,7 @@ impl Surroundings {
             // Each invocation owns its temporary mount. Concurrent scripts
             // have distinct OUT_DIRs, and a retained or busy directory must
             // never be inherited as an input of the next run.
-            let name = format!("cargo-script-{}", crate::util::short_hash(&out));
+            let name = temporary_name(out);
             tempfile::Builder::new()
                 .prefix(&name)
                 .rand_bytes(0)
@@ -174,6 +178,25 @@ impl Surroundings {
         [self.build.as_path(), &self.workspace]
             .into_iter()
             .chain(package)
+    }
+
+    /// Bind ancestor searches to their original starting points. With these
+    /// names fixed, the same absolute lookup (including absence) can be
+    /// compared in another mount namespace. Physical roots can still move.
+    fn fixed_locations(&self) -> bool {
+        self.cache.virtual_paths.as_ref().is_some_and(|layout| {
+            layout.mapped_source(&self.workspace)
+                && layout.mapped_source(&self.package)
+                && self.build == layout.build()
+        })
+    }
+
+    pub(super) fn hash_locations(&self, key: &mut KeyHasher) {
+        if self.fixed_locations() {
+            for location in [&self.package, &self.workspace, &self.build] {
+                key.field("logical-root", location.as_os_str().as_encoded_bytes());
+            }
+        }
     }
 
     /// Replace the locations that differ between worktrees.
@@ -309,6 +332,7 @@ impl Surroundings {
             used.insert((path, aspect));
         }
         let mut inputs = BTreeMap::new();
+        let fixed = self.fixed_locations();
         for (path, aspect) in &used {
             let location = Location::of(path);
             if is_device(path)
@@ -320,7 +344,9 @@ impl Surroundings {
             {
                 continue;
             }
-            if let Some(name) = self.search_above(path, &used) {
+            if (!fixed || *aspect == Aspect::Names)
+                && let Some(name) = self.search_above(path, &used)
+            {
                 return Err(UncoveredInput::Search(name));
             }
             if *aspect == Aspect::Contents && is_native_code(path) {
@@ -567,6 +593,14 @@ impl Watch<'_> {
         // is bound to the unit and observed reads are still verified. Keep
         // checking the host spelling, temporary paths and OUT_DIR.
         let layout = self.surroundings.cache.virtual_paths.as_deref();
+        // Configure logs can contain the temporary directory. Only its
+        // deterministic logical spelling follows OUT_DIR into a permanent
+        // folder. A random fallback, host spelling or external symlink must
+        // still keep the run local.
+        let fixed_temporary = self.surroundings.fixed_locations()
+            && layout.is_some_and(|layout| {
+                self.temporary.path() == layout.temporary().join(temporary_name(&self.out))
+            });
         let physical = layout
             .into_iter()
             .flat_map(|p| p.host_locations().iter().map(PathBuf::as_path));
@@ -586,7 +620,9 @@ impl Watch<'_> {
             for (pattern, path) in &patterns {
                 for position in pattern.find_iter(bytes) {
                     // `OUT_DIR` is inside of other locations.
-                    if !out.iter().any(|out| bytes[position..].starts_with(out)) {
+                    if !(fixed_temporary && *path == self.temporary.path())
+                        && !out.iter().any(|out| bytes[position..].starts_with(out))
+                    {
                         return Err(UncoveredInput::Location(path.to_path_buf()));
                     }
                     placement = Placement::Fixed;
