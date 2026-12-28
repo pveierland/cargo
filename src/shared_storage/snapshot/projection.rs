@@ -26,6 +26,7 @@ pub(crate) struct Projection {
     _store: store::EntryPin,
     _reader: locking::StorageLock,
     pub(crate) reused: bool,
+    pub(crate) work: super::SnapshotWork,
     pub(crate) files: usize,
     pub(crate) bytes: u64,
 }
@@ -91,12 +92,13 @@ fn acquire(
         );
     }
     let lock = parent.join(format!(".{id}.lock"));
-    let finish = |reader, manifest: Manifest, reused| {
+    let finish = |reader, manifest: Manifest, reused, work| {
         store.touch_index(LookupKey::from_hash(hash));
         Ok(Projection {
             _reader: reader,
             _store: store.pin.clone(),
             reused,
+            work,
             files: manifest.files.len(),
             bytes: size(&manifest),
         })
@@ -106,7 +108,7 @@ fn acquire(
         let _check = locking::lock(&gate, flock::lock_shared)?;
         let reader = locking::lock(&lock, flock::lock_shared)?;
         if let Some(manifest) = verified(dest, hash) {
-            return finish(reader, manifest, true);
+            return finish(reader, manifest, true, Default::default());
         }
     }
     // Serialize only misses. Never queue a writer behind a build that
@@ -114,7 +116,7 @@ fn acquire(
     let _installer = locking::lock(&gate, flock::lock_exclusive)?;
     let reader = locking::lock(&lock, flock::lock_shared)?;
     if let Some(manifest) = verified(dest, hash) {
-        return finish(reader, manifest, true);
+        return finish(reader, manifest, true, Default::default());
     }
     drop(reader);
     let writer =
@@ -130,10 +132,10 @@ fn acquire(
             "virtual snapshot source changed during capture"
         );
     }
-    let manifest = restore(gctx, hash, dest, installation, None)?;
+    let (manifest, work) = restore(gctx, hash, dest, installation, None)?;
     // The installer gate spans the (potentially non-atomic) downgrade.
     flock::lock_shared(writer.file())?;
-    finish(writer, manifest, false)
+    finish(writer, manifest, false, work)
 }
 
 /// Called only under the exclusive store lock. Prefer keeping the ordinary
@@ -143,8 +145,37 @@ pub(in crate::shared_storage) fn collect(
     layout: &SharedStorageLayout,
     live: &BTreeSet<Record>,
     mut remaining: Option<u64>,
+    cutoff: Option<u128>,
     remove: &mut Vec<PathBuf>,
 ) -> CargoResult<()> {
+    let checks = layout.root.join(super::CHECKS);
+    if checks.try_exists()? {
+        check_directory(&checks)?;
+        for entry in fs::read_dir(checks)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file()
+                || !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|id| ContentHash::from_hex(id).is_ok())
+            {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            let created = meta
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            if cutoff.is_some_and(|t| created <= t)
+                || remaining.is_some_and(|budget| budget < meta.len())
+            {
+                remove.push(entry.path());
+            } else if let Some(budget) = remaining.as_mut() {
+                *budget -= meta.len();
+            }
+        }
+    }
     let root = layout.root.join(DIRECTORY);
     if !root.try_exists()? {
         return Ok(());
@@ -154,6 +185,20 @@ pub(in crate::shared_storage) fn collect(
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
+        // Installation holds the store pin. Under exclusive GC these
+        // unpublished stages can only be leftovers of interrupted fills.
+        // Never touch a repair quarantine or an arbitrary output parent.
+        if let Some((id, suffix)) = name
+            .strip_prefix(".snapshot-")
+            .and_then(|s| s.split_once('-'))
+            && ContentHash::from_hex(id).is_ok()
+            && suffix.len() == 6
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            && entry.file_type()?.is_dir()
+        {
+            remove.push(entry.path());
+            continue;
+        }
         if let Some(stem) = name.strip_prefix('.')
             && let Some(id) = stem
                 .strip_suffix(".lock")
@@ -187,4 +232,30 @@ pub(in crate::shared_storage) fn collect(
 
 pub(in crate::shared_storage) fn root(layout: &SharedStorageLayout) -> PathBuf {
     layout.root.join(DIRECTORY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_abandoned_fills_but_leave_quarantines_and_unknown_entries() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let layout = SharedStorageLayout::new(tmp.path());
+        let checks = tmp.path().join(super::super::CHECKS);
+        let views = root(&layout);
+        let id = ContentHash::of_bytes(b"a").to_string();
+        let record = checks.join(&id);
+        let stage = views.join(format!(".snapshot-{id}-xQu3OP"));
+        fs::create_dir(&checks)?;
+        fs::write(&record, "receipt")?;
+        fs::create_dir_all(&stage)?;
+        fs::create_dir(views.join(format!(".rejected-{id}-xQu3OP")))?;
+        fs::create_dir(views.join(".snapshot-xQu3OP"))?;
+        std::os::unix::fs::symlink(&checks, views.join(format!(".snapshot-{id}-zzzzzz")))?;
+        let mut remove = Vec::new();
+        collect(&layout, &BTreeSet::new(), Some(0), None, &mut remove)?;
+        assert_eq!(remove, [record, stage]);
+        Ok(())
+    }
 }

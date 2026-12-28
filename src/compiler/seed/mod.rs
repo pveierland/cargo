@@ -5,7 +5,11 @@
 //! across checkouts. Per-record locks protect copies outside the store lock.
 //! Providers never see these files. Only rustc decides whether to use them.
 
+mod history;
 mod store;
+
+pub(super) use history::Downstream;
+use history::History;
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +27,7 @@ use tracing::debug;
 use super::layout::BuildDirAccess;
 use super::{BuildRunner, CompileMode, Unit};
 use crate::CargoResult;
+use crate::shared_storage::analysis::{self, Event, SeedObservation};
 use crate::shared_storage::keys::ContentHash;
 use crate::shared_storage::locking;
 use store::Record;
@@ -30,52 +35,73 @@ use store::Record;
 const MIN_COMPILE: Duration = Duration::from_millis(100);
 const SESSION: &str = "incremental";
 
+fn directory(runner: &BuildRunner<'_, '_>) -> PathBuf {
+    runner
+        .bcx
+        .gctx
+        .cargo_home()
+        .as_path_unlocked()
+        .join(".virtual-check-seeds-v1")
+}
+
+fn eligible(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    matches!(unit.mode, CompileMode::Check { test: false })
+        && unit.profile.incremental
+        && unit.is_local()
+        && runner.bcx.ws.is_member(&unit.pkg)
+        && unit.target.is_lib()
+        && !unit.target.proc_macro()
+}
+
 pub(super) fn leaves(runner: &BuildRunner<'_, '_>) -> HashSet<Unit> {
     let bcx = runner.bcx;
-    if runner.unit_cache.is_none()
-        || bcx
-            .gctx
-            .virtual_paths
-            .as_ref()
-            .and_then(|p| p.seed_budget())
-            .is_none()
-        || bcx.build_config.export_dir.is_some()
-    {
+    let Some(budget) = bcx
+        .gctx
+        .virtual_paths
+        .as_ref()
+        .and_then(|p| p.seed_budget())
+    else {
+        return HashSet::default();
+    };
+    if runner.unit_cache.is_none() || bcx.build_config.export_dir.is_some() {
         return HashSet::default();
     }
     let mut leaves: HashSet<_> = bcx
         .roots
         .iter()
-        .filter(|unit| {
-            matches!(unit.mode, CompileMode::Check { test: false })
-                && unit.profile.incremental
-                && unit.is_local()
-                && bcx.ws.is_member(&unit.pkg)
-                && unit.target.is_lib()
-                && !unit.target.proc_macro()
-        })
+        .filter(|unit| eligible(runner, unit))
         .cloned()
         .collect();
     // A requested workspace root can also be another root's dependency.
     for dep in bcx.unit_graph.values().flatten() {
         leaves.remove(&dep.unit);
     }
+    // Decide before metadata and incremental paths are chosen. Suppressed
+    // leaves use the ordinary identity, never an existing private session.
+    if !leaves.is_empty() && budget >= history::BYTES * 2 {
+        let history = History::read(&directory(runner));
+        let checkout = history::checkout(runner);
+        leaves.retain(|unit| history.admit(history::family(runner, unit), checkout));
+    }
     leaves
 }
 
 pub(super) struct Plan {
+    observer: Option<analysis::Sink>,
     live: PathBuf,
     marker: PathBuf,
     store: PathBuf,
     budget: u64,
     locked: bool,
+    family: u64,
+    checkout: Option<u64>,
 }
 
 pub(super) struct Seed {
     plan: Plan,
     context: ContentHash,
     previous: Option<ContentHash>,
-    cloned: bool,
+    cloned: Option<(u64, u64)>,
 }
 
 impl Plan {
@@ -85,11 +111,11 @@ impl Plan {
         let gctx = runner.bcx.gctx;
         Some(Self {
             live,
+            observer: gctx.cache_observer().cloned(),
             marker: files.fingerprint_file_path(unit, "seed-"),
-            store: gctx
-                .cargo_home()
-                .as_path_unlocked()
-                .join(".virtual-check-seeds-v1"),
+            store: directory(runner),
+            family: history::family(runner, unit),
+            checkout: history::checkout(runner),
             budget: gctx.virtual_paths.as_ref()?.seed_budget()?,
             locked: !matches!(
                 files.layout(unit.kind).build_dir().access(),
@@ -116,7 +142,7 @@ impl Plan {
             plan: self,
             context: context?,
             previous,
-            cloned: false,
+            cloned: None,
         })
     }
 }
@@ -159,7 +185,7 @@ impl Seed {
             return false;
         };
         let started = Instant::now();
-        let restore = || -> CargoResult<()> {
+        let restore = || -> CargoResult<(u64, u64)> {
             let key = self.key(entry);
             let pin = plan.pin(key)?;
             let source = pin.path.join(SESSION);
@@ -179,6 +205,7 @@ impl Seed {
             fs::rename(staged.path(), &plan.live)?;
             // Once installed, accounting failures cannot make this session
             // eligible for publication.
+            let cold_us = pin.record.compile_us;
             pin.finish(plan, Some(started.elapsed()));
             debug!(
                 %key,
@@ -190,11 +217,11 @@ impl Seed {
                 elapsed_us = started.elapsed().as_micros(),
                 "cloned private incremental seed"
             );
-            Ok(())
+            Ok((cold_us, started.elapsed().as_micros() as u64))
         };
         match restore() {
-            Ok(()) => {
-                self.cloned = true;
+            Ok(costs) => {
+                self.cloned = Some(costs);
                 true
             }
             Err(error) => {
@@ -204,10 +231,30 @@ impl Seed {
         }
     }
 
+    pub(super) fn succeeded(&self, elapsed: Duration) {
+        let Some((cold_us, restore_us)) = self.cloned else {
+            return;
+        };
+        if let Some(sink) = &self.plan.observer {
+            sink.send(Event::Seed {
+                observation: SeedObservation::Edited {
+                    cold_us,
+                    restore_us,
+                    edit_us: analysis::micros(elapsed),
+                },
+            });
+        }
+        if self.plan.budget >= history::BYTES * 2
+            && let Err(error) = History::edited(&self.plan, cold_us, restore_us, elapsed)
+        {
+            debug!(%error, "skipping incremental seed edit feedback");
+        }
+    }
+
     /// Leave the next retry cold if a compiler failed while using a newly
     /// installed copy. Always preserve the diagnostic and exit status.
     pub(super) fn failed(&self) {
-        if self.cloned
+        if self.cloned.is_some()
             && let Err(error) = fs::remove_dir_all(&self.plan.live)
         {
             debug!(%error, "could not discard failed incremental seed");
@@ -232,6 +279,14 @@ impl Seed {
             fs::create_dir(&target)?;
             let copy = session.copy(&plan.live, &target)?;
             reservation.publish(plan, copy.digest, started.elapsed())?;
+            if let Some(sink) = &plan.observer {
+                sink.send(Event::Seed {
+                    observation: SeedObservation::Captured {
+                        bytes: session.bytes,
+                        capture_us: analysis::micros(started.elapsed()),
+                    },
+                });
+            }
             debug!(
                 %key,
                 bytes = session.bytes,

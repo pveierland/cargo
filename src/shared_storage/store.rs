@@ -468,6 +468,9 @@ pub(crate) struct Store {
     pub(crate) layout: SharedStorageLayout,
     pub(super) pin: EntryPin,
     health: Recorder,
+    #[cfg(target_os = "linux")]
+    objects: Option<File>,
+    copies: Copies,
 }
 
 impl Store {
@@ -494,7 +497,19 @@ impl Store {
             paths::create_dir_all(dir)?;
             check_directory(dir)?;
         }
+        #[cfg(target_os = "linux")]
+        let objects = {
+            use std::os::unix::fs::OpenOptionsExt;
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&layout.objects)
+                .ok()
+        };
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            objects,
+            copies: Copies::default(),
             layout,
             pin,
             health: health.clone(),
@@ -525,11 +540,35 @@ impl Store {
     }
 
     pub(crate) fn object_present(&self, hash: ContentHash) -> bool {
+        self.open_object(hash)
+            .and_then(|(file, size)| {
+                let mut hasher = blake3::Hasher::new();
+                hasher
+                    .update_reader(file.take(size.saturating_add(1)))
+                    .inspect_err(|err| self.object_read_error(err))?;
+                if hasher.count() != size {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(ContentHash::from_blake3(hasher.finalize()))
+            })
+            .is_ok_and(|actual| self.matches_object(hash, actual))
+    }
+
+    fn open_object(&self, hash: ContentHash) -> io::Result<(File, u64)> {
+        #[cfg(target_os = "linux")]
+        if let Some(objects) = &self.objects
+            && let Some(result) = open_pinned(objects, hash)
+        {
+            return result.inspect_err(|err| self.object_read_error(err));
+        }
         let path = self.layout.object_path(hash);
         check_partition(&path)
-            .and_then(|()| file_hash(&path))
+            .and_then(|()| open_regular(&path))
+            .and_then(|file| {
+                let len = file.metadata()?.len();
+                Ok((file, len))
+            })
             .inspect_err(|err| self.object_read_error(err))
-            .is_ok_and(|actual| self.matches_object(hash, actual))
     }
 
     fn object_read_error(&self, err: &io::Error) {
@@ -556,12 +595,20 @@ impl Store {
         let mode = None;
         self.insert_object(hash, || {
             let mut staged = self.stage()?;
-            let mut source = open_regular(src)?.take(metadata.len().saturating_add(1));
+            // These files may have just been written. A kernel copy can
+            // force writeback before sharing blocks. Stream them into our
+            // private file and retain insert_object's verification on disk.
+            let copied = stream_file(
+                open_regular(src)?,
+                metadata.len(),
+                staged.as_file_mut(),
+                "capture",
+            )?;
             ensure!(
-                io::copy(&mut source, &mut staged)? == metadata.len(),
+                copied.count() == metadata.len()
+                    && ContentHash::from_blake3(copied.finalize()) == hash,
                 "storage source changed"
             );
-            ensure!(file_hash(staged.path())? == hash, "storage source changed");
             Ok(staged)
         })?;
         Ok(StoredObject {
@@ -609,7 +656,7 @@ impl Store {
     #[cfg(target_os = "linux")]
     pub(super) fn stream_object(&self, source: File, size: u64) -> CargoResult<ContentHash> {
         let mut staged = self.stage()?;
-        let hash = copy_and_hash(source.take(size + 1), &mut staged, &mut [0; 64 * 1024])?;
+        let hash = stream_file(source, size, staged.as_file_mut(), "capture")?;
         ensure!(hash.count() == size, "virtual snapshot source changed");
         let hash = ContentHash::from_blake3(hash.finalize());
         self.insert_object(hash, || Ok(staged))?;
@@ -637,12 +684,11 @@ impl Store {
     pub(crate) fn materialize_object(&self, file: &StoredFile, dst: &Path) -> CargoResult<u64> {
         let parent = dst.parent().unwrap();
         paths::create_dir_all(parent)?;
-        let src = self.layout.object_path(file.hash);
-        let source = check_partition(&src)
-            .and_then(|()| open_regular(&src))
-            .inspect_err(|err| self.object_read_error(err))?;
+        let (source, len) = self.open_object(file.hash)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        let hasher = materialize_and_hash(source, tmp.as_file_mut())
+        let (hasher, _) = self
+            .copies
+            .materialize_and_hash(source, len, tmp.as_file_mut())
             .inspect_err(|_| self.health.record(|h| h.read_failures += 1))?;
         ensure!(
             self.matches_object(file.hash, ContentHash::from_blake3(hasher.finalize())),
@@ -667,38 +713,47 @@ impl Store {
     /// renamed as a unit. Avoid a second temporary and rename per member.
     /// Unlike materialize_object, a failed member may leave an invalid file
     /// behind, so the caller must discard the whole staging directory.
+    /// Return the verified length and whether a kernel clone or range copy
+    /// succeeded. Range copies need not share physical blocks.
     #[cfg(target_os = "linux")]
     pub(super) fn populate_member(
         &self,
         file: &StoredFile,
         dst: &Path,
         modified: std::time::SystemTime,
-    ) -> CargoResult<u64> {
-        use std::os::unix::fs::PermissionsExt as _;
+    ) -> CargoResult<(u64, bool)> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-        let path = self.layout.object_path(file.hash);
-        let source = check_partition(&path)
-            .and_then(|()| open_regular(&path))
-            .inspect_err(|err| self.object_read_error(err))?;
-        let mut output = File::create_new(dst)?;
-        let hash = materialize_and_hash(source, &mut output)
-            .inspect_err(|_| self.health.record(|h| h.read_failures += 1))?;
-        let len = hash.count();
-        ensure!(
-            self.matches_object(file.hash, ContentHash::from_blake3(hash.finalize())),
-            "invalid stored object"
-        );
         let mode = file
             .mode
             .filter(|m| *m <= 0o777)
             .ok_or_else(|| anyhow::anyhow!("invalid stored mode"))?;
+        let (source, len) = self.open_object(file.hash)?;
+        let mut output = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(dst)?;
+        let (hash, kernel_copy) = self
+            .copies
+            .materialize_and_hash(source, len, &mut output)
+            .inspect_err(|_| self.health.record(|h| h.read_failures += 1))?;
+        ensure!(
+            self.matches_object(file.hash, ContentHash::from_blake3(hash.finalize())),
+            "invalid stored object"
+        );
         output.set_modified(modified)?;
-        output.set_permissions(fs::Permissions::from_mode(mode))?;
+        // Respect the exact snapshot mode even when a umask or an
+        // inherited ACL filtered it at creation.
+        if output.metadata()?.permissions().mode() & 0o7777 != mode {
+            output.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         drop(output);
         if mode & 0o111 != 0 {
             locking::ensure_no_writers(&File::open(dst)?)?;
         }
-        Ok(len)
+        Ok((len, kernel_copy))
     }
 
     pub(crate) fn write_manifest<T: Serialize>(
@@ -894,6 +949,51 @@ impl Store {
     }
 }
 
+/// Resolve both components under the directory held for this store's GC
+/// pin. O_PATH lets us check the inode before opening a possible device.
+/// Reopen that exact inode, even if a writer replaces its name. Use the
+/// portable checked path when openat2 or procfs is unavailable.
+#[cfg(target_os = "linux")]
+fn open_pinned(objects: &File, hash: ContentHash) -> Option<io::Result<(File, u64)>> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let hex = hash.to_hex();
+    let (prefix, name) = hex.as_str().split_at(2);
+    let path = std::ffi::CString::new(format!("{prefix}/{name}")).unwrap();
+    // SAFETY: open_how is a plain integer structure. Unused fields must
+    // be zero. The path, options and directory are live for the syscall.
+    let fd = unsafe {
+        let mut how: libc::open_how = std::mem::zeroed();
+        how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        libc::syscall(
+            libc::SYS_openat2,
+            objects.as_raw_fd(),
+            path.as_ptr(),
+            &how,
+            std::mem::size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOSYS | libc::EPERM | libc::EINVAL) => None,
+            _ => Some(Err(error)),
+        };
+    }
+    // SAFETY: a successful openat2 returns a new owned descriptor.
+    let pin = unsafe { File::from_raw_fd(fd as _) };
+    let meta = match pin.metadata() {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Some(Err(io::ErrorKind::InvalidData.into())),
+        Err(error) => return Some(Err(error)),
+    };
+    match File::open(format!("/proc/self/fd/{}", pin.as_raw_fd())) {
+        Ok(file) => Some(Ok((file, meta.len()))),
+        Err(_) => None,
+    }
+}
+
 fn create_partition(path: &Path) -> io::Result<()> {
     let partition = path.parent().unwrap();
     check_directory(partition.parent().unwrap())?;
@@ -915,38 +1015,180 @@ fn install(staged: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
     }
 }
 
-/// Keep both descriptors open throughout. A clone is an independent
-/// snapshot, so verify the destination even if the source still looks valid.
-fn materialize_and_hash(source: File, destination: &mut File) -> io::Result<blake3::Hasher> {
-    let mut buffer = [0; 64 * 1024];
+/// Hints affect only how to copy. Mount IDs can be reused, so always
+/// verify the independent file and limit hints to the store's lifetime.
+#[derive(Default, Debug)]
+struct Copies {
     #[cfg(target_os = "linux")]
-    {
-        use std::io::Seek;
-
-        let len = source.metadata()?.len();
-        if len >= 128 * 1024 {
-            let result = clone_contents(&source, destination, len);
-            destination.rewind()?;
-            match result {
-                Ok(()) => {
-                    tracing::trace!("verifying cloned storage object");
-                    return copy_and_hash(destination, io::sink(), &mut buffer);
-                }
-                Err(error) => tracing::trace!(%error, "cannot clone storage object"),
-            }
-            // A failed clone can have copied a prefix. Start the streaming
-            // fallback at the beginning of the source and with an empty file
-            // even on partially supported mounts.
-            (&source).rewind()?;
-            destination.set_len(0)?;
-        }
-    }
-    copy_and_hash(source, destination, &mut buffer)
+    hints: std::sync::Mutex<BTreeMap<(u64, u64), Method>>,
 }
 
-/// Let the file system share the blocks of both files.
 #[cfg(target_os = "linux")]
-fn clone_contents(source: &File, destination: &File, len: u64) -> io::Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Method {
+    Clone,
+    Range,
+    Stream,
+}
+
+impl Copies {
+    fn materialize_and_hash(
+        &self,
+        source: File,
+        len: u64,
+        destination: &mut File,
+    ) -> io::Result<(blake3::Hasher, bool)> {
+        #[cfg(target_os = "linux")]
+        let cloned = len >= 128 * 1024 && self.clone_contents(&source, destination, len)?;
+        #[cfg(not(target_os = "linux"))]
+        let cloned = false;
+        let hash = if cloned {
+            // Hash the actual private copy. A build can still have a
+            // writable hard link to the source.
+            copy_and_hash(
+                destination.take(len.saturating_add(1)),
+                io::sink(),
+                &mut [0; 64 * 1024],
+            )?
+        } else {
+            stream_file(source, len, destination, "restore")?
+        };
+        if hash.count() != len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "storage object size changed",
+            ));
+        }
+        Ok((hash, cloned))
+    }
+
+    /// ZFS datasets in the same pool can share blocks via copy_file_range
+    /// despite EXDEV from FICLONE. Only remember capability errors.
+    #[cfg(target_os = "linux")]
+    fn clone_contents(
+        &self,
+        mut source: &File,
+        mut destination: &File,
+        len: u64,
+    ) -> io::Result<bool> {
+        use std::io::Seek;
+
+        let pair = mount_id(source).zip(mount_id(destination));
+        let mut method = pair
+            .and_then(|key| self.hints.lock().unwrap().get(&key).copied())
+            .unwrap_or(Method::Clone);
+        loop {
+            let start = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
+            let result = match method {
+                Method::Clone => reflink(source, destination),
+                Method::Range => copy_range(source, destination, len),
+                Method::Stream => return Ok(false),
+            };
+            if let Some(start) = start {
+                tracing::trace!(
+                    ?pair,
+                    ?method,
+                    len,
+                    ?result,
+                    us = start.elapsed().as_micros(),
+                    "copying storage object"
+                );
+            }
+            destination.rewind()?;
+            let Err(error) = result else {
+                return Ok(true);
+            };
+            // Failed attempts can advance both offsets and leave a prefix
+            // behind, including on errors other than EXDEV.
+            source.rewind()?;
+            destination.set_len(0)?;
+            method = match error.raw_os_error() {
+                Some(libc::EXDEV) if method == Method::Clone => Method::Range,
+                Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOTTY | libc::ENOSYS) => {
+                    Method::Stream
+                }
+                _ => return Ok(false),
+            };
+            if let Some(key) = pair {
+                let mut hints = self.hints.lock().unwrap();
+                if hints.len() < 16 || hints.contains_key(&key) {
+                    hints.insert(key, method);
+                }
+            }
+        }
+    }
+}
+
+/// Stop after one extra byte, so growth can be detected without chasing a
+/// moving EOF. The caller checks both the copied length and the digest.
+fn stream_file(
+    source: File,
+    len: u64,
+    destination: &mut File,
+    _operation: &'static str,
+) -> io::Result<blake3::Hasher> {
+    #[cfg(target_os = "linux")]
+    let trace = tracing::enabled!(tracing::Level::TRACE).then(|| {
+        let pair = mount_id(&source).zip(mount_id(destination));
+        (pair, std::time::Instant::now())
+    });
+    let result = copy_and_hash(
+        source.take(len.saturating_add(1)),
+        destination,
+        &mut [0; 64 * 1024],
+    );
+    #[cfg(target_os = "linux")]
+    if let Some((pair, start)) = trace {
+        tracing::trace!(
+            ?pair,
+            operation = _operation,
+            len,
+            written = ?result.as_ref().map(|hash| hash.count()),
+            us = start.elapsed().as_micros(),
+            "streaming storage object"
+        );
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn mount_id(file: &File) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+
+    #[cfg(target_env = "gnu")]
+    {
+        let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+        // SAFETY: AT_EMPTY_PATH selects the open descriptor. On success
+        // statx initializes the output, including the mask of valid fields.
+        let stat = unsafe {
+            if libc::syscall(
+                libc::SYS_statx,
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                libc::STATX_MNT_ID,
+                stat.as_mut_ptr(),
+            ) != 0
+            {
+                return None;
+            }
+            stat.assume_init()
+        };
+        (stat.stx_mask & libc::STATX_MNT_ID != 0).then_some(stat.stx_mnt_id)
+    }
+    #[cfg(not(target_env = "gnu"))]
+    {
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
+        info.lines()
+            .find_map(|line| line.strip_prefix("mnt_id:"))?
+            .trim()
+            .parse()
+            .ok()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reflink(source: &File, destination: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
     // SAFETY: FICLONE takes the source descriptor by value. Both
@@ -955,13 +1197,7 @@ fn clone_contents(source: &File, destination: &File, len: u64) -> io::Result<()>
     if result == 0 {
         return Ok(());
     }
-    let error = io::Error::last_os_error();
-    // The datasets of a ZFS pool are separate file systems for FICLONE, but
-    // copy_file_range can still share their blocks.
-    if error.raw_os_error() == Some(libc::EXDEV) {
-        return copy_range(source, destination, len);
-    }
-    Err(error)
+    Err(io::Error::last_os_error())
 }
 
 /// Copy the first `len` bytes in the kernel. This fails with `EXDEV` for two
@@ -1058,11 +1294,55 @@ mod tests {
             let path = dir.path().join("source");
             fs::write(&path, &bytes).unwrap();
             let mut destination = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-            let hash = materialize_and_hash(File::open(&path).unwrap(), destination.as_file_mut())
+            let (hash, kernel_copy) = Copies::default()
+                .materialize_and_hash(
+                    File::open(&path).unwrap(),
+                    len as u64,
+                    destination.as_file_mut(),
+                )
                 .unwrap();
             assert_eq!(hash.finalize(), blake3::hash(&bytes));
+            if len < 128 * 1024 {
+                assert!(!kernel_copy);
+            }
             assert_eq!(fs::read(destination.path()).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn restore_rejects_growth_and_short_reads() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source");
+        fs::write(&path, b"abc")?;
+        for len in [2, 4] {
+            let mut output = tempfile::tempfile_in(dir.path())?;
+            let result =
+                Copies::default().materialize_and_hash(File::open(&path)?, len, &mut output);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn incomplete_range_restarts_stream_at_zero() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source");
+        let bytes = vec![9; 128 * 1024];
+        fs::write(&path, &bytes)?;
+        let source = File::open(&path)?;
+        let mut output = tempfile::tempfile_in(dir.path())?;
+        let Some(pair) = mount_id(&source).zip(mount_id(&output)) else {
+            return Ok(());
+        };
+        let copies = Copies::default();
+        copies.hints.lock().unwrap().insert(pair, Method::Range);
+        // Request one byte too many. Even after an incomplete kernel
+        // copy the fallback writes exactly one copy before rejecting it.
+        let result = copies.materialize_and_hash(source, bytes.len() as u64 + 1, &mut output);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(output.metadata()?.len(), bytes.len() as u64);
+        Ok(())
     }
 
     fn candidate(condition: u8, output: u8) -> Candidate {
@@ -1190,6 +1470,36 @@ mod tests {
         let other = dir.path().join("other");
         assert!(store.materialize_object(&object.file, &other).is_err());
         assert!(!other.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_members_keep_exact_modes_and_never_replace_names() -> CargoResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path())?;
+        let hash = ContentHash::of_bytes(b"member");
+        store.store_buffer(hash, b"member")?;
+        for mode in [0o400, 0o644, 0o777] {
+            let file = StoredFile {
+                hash,
+                mode: Some(mode),
+            };
+            let dst = root.path().join(mode.to_string());
+            assert_eq!(
+                store.populate_member(&file, &dst, std::time::UNIX_EPOCH)?,
+                (6, false)
+            );
+            assert_eq!(dst.metadata()?.permissions().mode() & 0o7777, mode);
+            assert!(
+                store
+                    .populate_member(&file, &dst, std::time::UNIX_EPOCH)
+                    .is_err()
+            );
+            assert_eq!(fs::read(dst)?, b"member");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1465,6 +1775,29 @@ mod tests {
 mod link_tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn object_reads_refuse_links_in_both_components() -> CargoResult<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path())?;
+        let hash = ContentHash::of_bytes(b"payload");
+        let path = store.layout.object_path(hash);
+        let partition = path.parent().unwrap();
+        let foreign = root.path().join("foreign");
+        fs::create_dir(&foreign)?;
+        let object = foreign.join(path.file_name().unwrap());
+        fs::write(&object, b"payload")?;
+        symlink(&foreign, partition)?;
+        assert!(!store.object_present(hash));
+        fs::remove_file(partition)?;
+        fs::create_dir(partition)?;
+        symlink(&object, &path)?;
+        assert!(!store.object_present(hash));
+        fs::remove_file(&path)?;
+        fs::rename(object, &path)?;
+        assert!(store.object_present(hash));
+        Ok(())
+    }
 
     #[test]
     fn publication_leaves_obstructions_alone() {

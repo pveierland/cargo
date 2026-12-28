@@ -1386,6 +1386,7 @@ fn narrow_checks_keep_implicit_module_and_macro_reads() {
     p.change_file("data", "two");
     check()
         .with_stderr_contains("[FRESH] simple v1.0.0 [..]")
+        .with_stderr_contains("[FRESH] modules v1.0.0 [..]")
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name included [..]")
         .run();
     p.change_file(
@@ -1397,6 +1398,12 @@ fn narrow_checks_keep_implicit_module_and_macro_reads() {
         .with_stderr_contains("[ERROR] attribute or macro")
         .run();
     p.change_file("simple/src/lib.rs", "pub const X: u8 = 1;");
+    p.change_file("modules/src/nested/mod.rs", "pub const Y:u8=2;");
+    check()
+        .with_status(101)
+        .with_stderr_contains("[..]file for module [..] found at both [..]")
+        .run();
+    std::fs::remove_file(p.root().join("modules/src/nested/mod.rs")).unwrap();
     p.change_file(
         "modules/src/nested.rs",
         "compile_error!(\"module dependency\");",
@@ -1509,14 +1516,45 @@ fn exported_common_root_preserves_relative_source_relationships() {
         .file(
             "root/dir/app/src/main.rs",
             r#"fn main(){
+            assert!(!std::path::Path::new("../../other/private").exists());
+            assert!(!std::path::Path::new("../../unrelated").exists());
             println!("{} {}",env!("CARGO_MANIFEST_DIR"),include_str!("../../../other/value"));
         }"#,
         )
         .file("root/other/value", "selected")
+        .file("root/other/private", "omit me")
+        .file("root/unrelated", "omit me")
         .build();
     let path = p.root().join("root/dir/app");
     p.cargo("generate-lockfile").cwd(&path).run();
+    let select = ["--include", "dir/app", "--include", "other/value"];
+    let preview = virtual_cargo(&p, "vfs --preview root")
+        .args(&select)
+        .exec_with_output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert!(json["paths"].get(hex::encode("other/private")).is_none());
+    assert!(json["paths"].get(hex::encode("unrelated")).is_none());
+    for bad in ["../outside", "dir//app", "/tmp"] {
+        virtual_cargo(&p, "vfs --preview root")
+            .args(&["--include", bad])
+            .with_status(101)
+            .with_stderr_contains("[..]tree path[..]")
+            .run();
+    }
+    virtual_cargo(&p, "vfs --preview root")
+        .args(&select)
+        .args(&["--include", "dir"])
+        .with_status(101)
+        .with_stderr_contains("[..]overlapping virtual snapshot selections[..]")
+        .run();
+    virtual_cargo(&p, "vfs --export -Zroot-dir=../.. --include other/value")
+        .cwd(&path)
+        .with_status(101)
+        .with_stderr_contains("[..]cannot exclude required file[..]")
+        .run();
     let output = virtual_cargo(&p, "vfs --export -Zroot-dir=../..")
+        .args(&select)
         .cwd(&path)
         .exec_with_output()
         .unwrap();
@@ -1769,4 +1807,382 @@ fn graph_publication_waits_for_the_entire_reviewed_input_set() {
         .arg(&dest)
         .run();
     assert_eq!(std::fs::read(&dest).unwrap(), b"one");
+}
+
+#[cargo_test]
+fn derive_snapshots_from_verified_generations_and_compare_live_edits() {
+    use std::os::unix::fs::symlink;
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("tree/dir/value", "old")
+        .file("tree/other/file", "same")
+        .file("tree/gone", "bye")
+        .file("patch", "new")
+        .build();
+    symlink("dir/value", p.root().join("tree/pointer")).unwrap();
+    let output = |args: &[&str]| {
+        let out = virtual_cargo(&p, "vfs")
+            .args(args)
+            .exec_with_output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let baseline = output(&["--capture", "tree"]);
+    let patch = output(&["--capture", "patch"]);
+    let change = format!("dir/value={patch}");
+    let insert = format!("added={patch}");
+    let next = output(&[
+        "--derive", &baseline, "--put", &change, "--put", &insert, "--remove", "gone",
+    ]);
+    assert_ne!(next, baseline);
+    let read = |args: &[&str]| serde_json::from_str::<serde_json::Value>(&output(args)).unwrap();
+    let previous = read(&["--inspect", &baseline]);
+    let updated = read(&["--inspect", &next, "--changes-from", &baseline]);
+    assert_eq!(updated["changes"]["modified"][0], hex::encode("dir/value"));
+    assert_eq!(updated["changes"]["removed"][0], hex::encode("gone"));
+    assert_eq!(updated["changes"]["added"][0], hex::encode("added"));
+    assert_eq!(updated["changes"]["added_bytes"], 3);
+    assert_eq!(
+        previous["directory_ids"][hex::encode("other")],
+        updated["directory_ids"][hex::encode("other")]
+    );
+    let value = p.root().join("tree/dir/value");
+    let old_time = value.metadata().unwrap().modified().unwrap();
+    std::fs::hard_link(&value, p.root().join("alias")).unwrap();
+    std::fs::write(p.root().join("alias"), "new").unwrap();
+    std::fs::File::open(&value)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    std::fs::remove_file(p.root().join("tree/gone")).unwrap();
+    std::fs::copy(p.root().join("patch"), p.root().join("tree/added")).unwrap();
+    assert_eq!(
+        read(&["--preview", "tree", "--changes-from", &baseline]),
+        updated
+    );
+    assert_eq!(output(&["--capture", "tree"]), next);
+    for (id, dest, want) in [(&baseline, "before", "old"), (&next, "after", "new")] {
+        virtual_cargo(&p, "vfs")
+            .args(&["--materialize", id, "--output", dest])
+            .run();
+        assert_eq!(p.read_file(&format!("{dest}/pointer")), want);
+    }
+    for (name, error) in [
+        ("../file", "invalid tree path"),
+        ("dir", "overlapping updates"),
+        ("dir/value", "duplicate virtual snapshot update"),
+        ("missing", "missing virtual snapshot member"),
+    ] {
+        virtual_cargo(&p, "vfs")
+            .args(&["--derive", &baseline, "--put", &change, "--remove", name])
+            .with_status(101)
+            .with_stderr_contains(&format!("[..]{error}[..]"))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn check_receipt_requires_a_silent_command_and_unchanged_products() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='proof'\nversion='1.0.0'\nedition='2024'\n[workspace]",
+        )
+        .file("src/lib.rs", "pub fn value()->u8{1}")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let home = p.root().parent().unwrap().join("receipt-home");
+    let graph = virtual_cargo(&p, "vfs --export")
+        .env("CARGO_HOME", &home)
+        .exec_with_output()
+        .unwrap();
+    let id = std::str::from_utf8(&graph.stdout).unwrap().trim();
+    let check = || {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.env("CARGO_HOME", &home)
+            .env("CARGO_LOG", "cargo::context::virtual_paths::proof=debug")
+            .args(&[
+                "--replay",
+                id,
+                "--reuse-check",
+                "--",
+                "check",
+                "--lib",
+                "--quiet",
+                "--frozen",
+            ]);
+        cmd
+    };
+    let first = check().exec_with_output().unwrap();
+    let recorded = String::from_utf8(first.stderr)
+        .unwrap()
+        .contains("recorded virtual command receipt");
+    let again = check().exec_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8(again.stderr)
+            .unwrap()
+            .contains("hit=true"),
+        recorded
+    );
+    // Toolchains outside immutable roots always use normal Cargo.
+    let changed = check()
+        .env("NEW_PROOF_INPUT", "different")
+        .exec_with_output()
+        .unwrap();
+    assert!(
+        !String::from_utf8(changed.stderr)
+            .unwrap()
+            .contains("hit=true")
+    );
+    let product = walkdir::WalkDir::new(p.root().join("target"))
+        .into_iter()
+        .map(Result::unwrap)
+        .find(|entry| entry.path().extension().is_some_and(|ext| ext == "rmeta"))
+        .unwrap()
+        .into_path();
+    let time = product.metadata().unwrap().modified().unwrap();
+    let old = std::fs::read(&product).unwrap();
+    let mut corrupt = old.clone();
+    corrupt[0] ^= 1;
+    std::fs::write(&product, &corrupt).unwrap();
+    std::fs::File::open(&product)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let changed = check().exec_with_output().unwrap();
+    assert!(
+        !String::from_utf8(changed.stderr)
+            .unwrap()
+            .contains("hit=true")
+    );
+    std::fs::remove_file(&product).unwrap();
+    check().run();
+    assert_eq!(std::fs::read(&product).unwrap(), old);
+    std::fs::write(home.join("config.toml"), "[invalid").unwrap();
+    check()
+        .with_status(101)
+        .with_stderr_contains("[..]could not parse TOML configuration[..]")
+        .run();
+}
+
+#[cargo_test]
+fn private_snapshots_have_no_writable_backing_in_the_host_checkout() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "pub fn f() {}")
+        .file("data", "original")
+        .file("external/file", "outside")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let command = |size| {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.arg("--config")
+            .arg(format!("virtual-paths.private-budget={size}"))
+            .args(&["--config", "virtual-paths.inputs.extra='external'"]);
+        cmd
+    };
+    let result = command(1048576).exec_with_output().unwrap();
+    let plan: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let mut private = 0;
+    for entry in plan["entries"].as_array().unwrap() {
+        if let Some(name) = entry["backing"].as_str() {
+            assert!(!Path::new(name).exists());
+            private += 1;
+        }
+    }
+    assert_eq!(private, 2);
+    command(1048576)
+        .env("HOST", p.root())
+        .args(&[
+            "--session",
+            "--",
+            "sh",
+            "-ec",
+            r#"
+        test -z "$__CARGO_VIRTUAL_PRIVATE"
+        echo edited >"$HOST/data"
+        echo changed >"$HOST/external/file"
+        test "$(cat data)" = original
+        test "$(cat /cargo/dependencies/extra/file)" = outside
+        if touch data 2>/dev/null; then exit 1; fi
+        "$CARGO" check --lib --frozen
+    "#,
+        ])
+        .run();
+    assert_eq!(p.read_file("data"), "edited\n");
+    command(4096)
+        .with_status(101)
+        .with_stderr_contains("[..]failed to populate private snapshot[..]")
+        .run();
+    command(1048576)
+        .args(&["--config", "virtual-paths.live.extra='external'"])
+        .with_status(101)
+        .with_stderr_contains("[..]private snapshots cannot use live external inputs[..]")
+        .run();
+}
+
+#[cargo_test]
+fn launch_by_artifact_map_after_removing_the_exporting_checkout() {
+    if !supported() {
+        return;
+    }
+    let p = project().no_manifest()
+        .file("app/Cargo.toml","[package]\nname='saved'\nversion='1.0.0'\nedition='2024'\n[workspace]")
+        .file("app/data","portable")
+        .file("app/src/main.rs",r#"fn main(){
+            println!("{}",std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"),"/data")).unwrap());
+        }"#).build();
+    let root = p.root().join("app");
+    p.cargo("generate-lockfile").cwd(&root).run();
+    let out = virtual_cargo(&p, "vfs --export")
+        .cwd(&root)
+        .exec_with_output()
+        .unwrap();
+    let id = std::str::from_utf8(&out.stdout).unwrap().trim();
+    let replay = || {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.args(&["--replay", id, "--"]);
+        cmd
+    };
+    replay().arg("build").run();
+    let artifact = "/cargo/build/debug/saved";
+    let metadata = replay()
+        .args(&["vfs", "--map", "json", "--artifact", artifact])
+        .exec_with_output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    assert_eq!(json["version"], 1);
+    assert_eq!(json["identity"]["executable"], artifact);
+    assert_eq!(json["identity"]["digest"].as_str().unwrap().len(), 64);
+    let map = p.root().join("saved map.json");
+    std::fs::write(&map, &metadata.stdout).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    let run = || {
+        let mut cmd = replay();
+        cmd.args(&["vfs", "--require-map"])
+            .arg(&map)
+            .args(&["--", artifact]);
+        cmd
+    };
+    run().with_stdout_data("portable\n").run();
+    let binary = p.root().join("target/debug/saved");
+    let mut data = std::fs::read(&binary).unwrap();
+    data.push(0);
+    std::fs::write(binary, data).unwrap();
+    run()
+        .with_status(101)
+        .with_stderr_contains("[..]virtual artifact or input identity changed[..]")
+        .run();
+}
+
+#[cargo_test]
+fn restricted_host_inputs_are_explicit_and_read_only() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .at("source")
+        .file("src/lib.rs", "pub fn f() {}")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let outside = p.root().parent().unwrap().to_owned();
+    let visible = outside.join("declared");
+    let hidden = outside.join("hidden");
+    std::fs::write(&visible, "selected").unwrap();
+    std::fs::write(&hidden, "outside").unwrap();
+    // A container's loader and the test runner may be installed in /usr
+    // or the Nix store. Pass only roots actually present on this system.
+    let mut roots = ["/nix/store", "/usr", "/bin", "/lib", "/lib64"]
+        .into_iter()
+        .filter(|s| Path::new(s).exists())
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>();
+    roots.push(format!("'{}'", visible.display()));
+    let command = || {
+        let mut cmd = virtual_cargo(&p, "vfs --frozen");
+        cmd.env("HIDDEN_TOKEN", "should-not-leak")
+            .env("INPUT", "expected")
+            .env("CARGO_TARGET_DIR", outside.join("outputs"))
+            .args(&[
+                "--config",
+                "virtual-paths.restricted=true",
+                "--config",
+                "virtual-paths.pass-env=['INPUT','__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS']",
+                "--config",
+            ])
+            .arg(format!("virtual-paths.host-inputs=[{}]", roots.join(",")));
+        cmd
+    };
+    command()
+        .args(&[
+            "--",
+            "/bin/sh",
+            "-ec",
+            r#"
+        test "$INPUT" = expected
+        test -z "$HIDDEN_TOKEN"
+        test -f "$1" && test ! -e "$2"
+        if (echo modified > "$1") 2>/dev/null; then exit 1; fi
+        test ! -e /sys/kernel
+        echo isolated
+    "#,
+            "sh",
+        ])
+        .arg(&visible)
+        .arg(&hidden)
+        .with_stdout_data("isolated\n")
+        .run();
+    virtual_cargo(&p, "vfs --config virtual-paths.host-inputs=[]")
+        .with_status(101)
+        .with_stderr_contains("[..]requires restricted=true[..]")
+        .run();
+    virtual_cargo(&p, "vfs --frozen --config virtual-paths.restricted=true")
+        .args(&["--config", "virtual-paths.host-inputs=['/']"])
+        .with_status(101)
+        .with_stderr_contains("[..]invalid restricted host input[..]")
+        .run();
+}
+
+#[cargo_test]
+fn parallel_snapshot_members_are_verified_before_installation() {
+    if !supported() {
+        return;
+    }
+    let p = project().file("src/lib.rs", "").build();
+    std::fs::create_dir(p.root().join("tree")).unwrap();
+    for n in 0..64 {
+        std::fs::write(p.root().join(format!("tree/{n}")), vec![n as u8; 4096]).unwrap();
+    }
+    let id = virtual_cargo(&p, "vfs --capture tree")
+        .exec_with_output()
+        .unwrap();
+    let materialize = |count| {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.arg("--config")
+            .arg(format!("virtual-paths.workers={count}"))
+            .arg("--materialize")
+            .arg(std::str::from_utf8(&id.stdout).unwrap().trim())
+            .args(&["--output", "restored"]);
+        cmd
+    };
+    materialize(5)
+        .with_status(101)
+        .with_stderr_contains("[..]workers must be between 1 and 4[..]")
+        .run();
+    assert!(!p.root().join("restored").exists());
+    materialize(4).run();
+    for n in 0..64 {
+        assert_eq!(
+            std::fs::read(p.root().join(format!("restored/{n}"))).unwrap(),
+            vec![n as u8; 4096]
+        );
+    }
 }

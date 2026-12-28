@@ -116,6 +116,85 @@ fn reuse_after_provider_restart() {
     assert_eq!(server.count("Put"), puts);
 }
 
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn snapshot_pack_selection_failure_and_resume() {
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let repo = paths::root().join("shared");
+    let server = Server::start(&socket, &repo);
+    let p = project().file("src/lib.rs", "").build();
+    let src = p.root().join("data");
+    fs::create_dir(&src).unwrap();
+    // Two packed groups separated by the 256-member v1 limit.
+    let bytes = |i: u32| i.to_le_bytes();
+    for i in 0..260 {
+        fs::write(src.join(format!("{i:03}")), bytes(i)).unwrap();
+    }
+    let invoke = |args| {
+        let mut cmd = p.cargo(args);
+        cmd.arg("-Zvirtual-paths")
+            .masquerade_as_nightly_cargo(&["virtual-paths"])
+            .env("CARGO_STORAGE_ENDPOINT", &socket);
+        cmd
+    };
+    let output = invoke("vfs --capture data --publish")
+        .exec_with_output()
+        .unwrap();
+    let id = std::str::from_utf8(&output.stdout).unwrap().trim();
+    src.rm_rf();
+    evict();
+    let restore = |out| {
+        let mut cmd = invoke("vfs");
+        cmd.arg("--materialize").arg(id).arg("--output").arg(out);
+        cmd
+    };
+    let gets = server.count("Get");
+    restore("file").args(&["--subtree", "003"]).run();
+    assert_eq!(fs::read(p.root().join("file")).unwrap(), bytes(3));
+    // Index, catalog, snapshot manifest and exactly one data pack.
+    assert_eq!(server.count("Get") - gets, 4);
+    let first = blake3::hash(&(0..256).flat_map(bytes).collect::<Vec<_>>());
+    let first_path = repo.join("object").join(first.to_hex().as_str());
+    let pack = fs::read(&first_path).unwrap();
+    fs::remove_file(&first_path).unwrap();
+    let member = bytes(4);
+    fs::write(
+        repo.join("object")
+            .join(blake3::hash(&member).to_hex().as_str()),
+        member,
+    )
+    .unwrap();
+    let gets = server.count("Get");
+    restore("loose").args(&["--subtree", "004"]).run();
+    assert_eq!(fs::read(p.root().join("loose")).unwrap(), member);
+    // The previous selection did not admit this sibling. Probe the
+    // missing pack only once, then use the loose copy of this slice.
+    assert_eq!(server.count("Get") - gets, 4);
+    fs::write(first_path, pack).unwrap();
+    server.fault(Fault::CorruptObject(first));
+    restore("bad")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] invalid virtual snapshot pack size")
+        .run();
+    assert!(!p.root().join("bad").exists());
+    drop(server);
+    let server = Server::start(&socket, &repo);
+    server.fault(Fault::Disconnect);
+    restore("good").run();
+    for i in 0..260 {
+        assert_eq!(
+            fs::read(p.root().join(format!("good/{i:03}"))).unwrap(),
+            bytes(i)
+        );
+    }
+    let gets = server.count("Get");
+    restore("warm").run();
+    assert_eq!(server.count("Get"), gets);
+}
+
 #[cargo_test]
 fn transient_upload_failure_recovers_in_one_command() {
     library();

@@ -96,6 +96,34 @@ fn verify_existing_file_even_if_it_won_a_race() {
     assert_eq!(fs::read(&dest).unwrap(), b"corrupt");
 }
 
+#[cfg(unix)]
+#[test]
+fn streamed_installs_reject_linked_or_replaced_files() -> CargoResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let blob = Blob::Object(ContentHash::of_bytes(b"expected"));
+    for replace in [false, true] {
+        let root = tmp.path().join(replace.to_string());
+        let dest = root.join("object");
+        let result = install(blob, &dest, |file| {
+            file.write_all(b"expected")?;
+            let staging = fs::read_dir(&root)?.next().unwrap()?.path();
+            if replace {
+                fs::rename(&staging, root.join("other"))?;
+                fs::write(staging, b"replaced")?;
+            } else {
+                fs::hard_link(staging, root.join("linked"))?;
+            }
+            Ok(Fetch::Verified(8))
+        });
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "storage staging file changed"
+        );
+        assert!(!dest.exists());
+    }
+    Ok(())
+}
+
 #[test]
 fn unknown_index_versions_survive_mixed_clients() {
     let tmp = tempfile::tempdir().unwrap();

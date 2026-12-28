@@ -295,7 +295,7 @@ fn garbage(
         }
     }
     #[cfg(target_os = "linux")]
-    snapshot::collect_projections(layout, &live, limit.map(|_| remaining), &mut remove)?;
+    snapshot::collect_projections(layout, &live, limit.map(|_| remaining), cutoff, &mut remove)?;
     if has_outbox {
         tier::collect_obsolete_intents(layout, &retained_indexes, &mut remove)?;
     }

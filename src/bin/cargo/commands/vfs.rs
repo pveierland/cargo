@@ -21,6 +21,13 @@ pub fn cli() -> Command {
                 .requires("program")
                 .conflicts_with_all(["require-layout", "manifest-path"]),
         )
+        .arg(
+            flag(
+                "reuse-check",
+                "Reuse a verified silent, dependency-free library check when possible",
+            )
+            .requires("replay"),
+        )
         .group(clap::ArgGroup::new("source").args(["capture", "export"]))
         .arg(
             opt(
@@ -46,6 +53,57 @@ pub fn cli() -> Command {
                 "map",
                 "manifest-path",
             ]),
+        )
+        .group(clap::ArgGroup::new("review").args(["preview", "inspect"]))
+        .arg(
+            opt(
+                "changes-from",
+                "Compare the reviewed tree with a baseline snapshot",
+            )
+            .value_name("ID")
+            .requires("review"),
+        )
+        .arg(
+            opt(
+                "derive",
+                "Apply disjoint updates to a directory snapshot and print the new ID",
+            )
+            .value_name("ID")
+            .conflicts_with_all([
+                "source",
+                "review",
+                "inspect-graph",
+                "materialize",
+                "replay",
+                "program",
+                "map",
+                "manifest-path",
+            ]),
+        )
+        .arg(
+            opt("put", "Replace a file or subtree with an existing snapshot")
+                .value_name("PATH=ID")
+                .action(clap::ArgAction::Append)
+                .value_parser(value_parser!(OsString))
+                .requires("derive"),
+        )
+        .arg(
+            opt("remove", "Omit a file or subtree from the new generation")
+                .value_name("PATH")
+                .action(clap::ArgAction::Append)
+                .value_parser(value_parser!(PathBuf))
+                .requires("derive"),
+        )
+        .group(clap::ArgGroup::new("selectable").args(["preview", "capture", "export"]))
+        .arg(
+            opt(
+                "include",
+                "Capture this relative file or subtree and its ancestors",
+            )
+            .value_name("PATH")
+            .value_parser(value_parser!(PathBuf))
+            .action(clap::ArgAction::Append)
+            .requires("selectable"),
         )
         .arg_target_dir()
         .arg(
@@ -141,6 +199,25 @@ pub fn cli() -> Command {
                 .conflicts_with_all(["capture", "materialize", "program"]),
         )
         .arg(
+            opt(
+                "artifact",
+                "Bind the JSON map to a frozen layout and native executable",
+            )
+            .value_name("PATH")
+            .requires("map")
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+            opt(
+                "require-map",
+                "Check a saved artifact map before running this executable",
+            )
+            .value_name("FILE")
+            .requires("program")
+            .value_parser(value_parser!(PathBuf))
+            .conflicts_with_all(["replay", "writable", "session"]),
+        )
+        .arg(
             opt("require-layout", "Check the saved layout before launching")
                 .value_name("FILE")
                 .value_parser(value_parser!(PathBuf))
@@ -161,23 +238,54 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
     if !gctx.cli_unstable().virtual_paths {
         return Err(anyhow::anyhow!("cargo vfs requires -Zvirtual-paths").into());
     }
+    let include = args
+        .get_many::<PathBuf>("include")
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
     let expected = args.get_one::<String>("expect").map(String::as_str);
-    if let Some(id) = args.get_one::<String>("inspect-graph") {
+    let from = args.get_one::<String>("changes-from").map(String::as_str);
+    if let Some(id) = args.get_one::<String>("derive") {
+        let put = args
+            .get_many::<OsString>("put")
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        let remove = args
+            .get_many::<PathBuf>("remove")
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        let updated = gctx.derive_virtual_input(id, &put, &remove)?;
+        cargo::drop_println!(gctx, "{updated}");
+    } else if let Some(id) = args.get_one::<String>("inspect-graph") {
         let info = gctx.inspect_virtual_graph(id)?;
         cargo::drop_println!(gctx, "{info}");
     } else if let Some(path) = args.get_one::<PathBuf>("preview") {
-        let info = gctx.preview_virtual_input(path)?;
+        let info = gctx.preview_virtual_input(path, &include, from)?;
         cargo::drop_println!(gctx, "{info}");
     } else if let Some(id) = args.get_one::<String>("inspect") {
-        let info = gctx.inspect_virtual_input(id)?;
+        let info = gctx.inspect_virtual_input(id, from)?;
         cargo::drop_println!(gctx, "{info}");
     } else if args.flag("export") {
-        let id =
-            gctx.export_virtual_graph(&args.root_manifest(gctx)?, args.flag("publish"), expected)?;
+        let id = gctx.export_virtual_graph(
+            &args.root_manifest(gctx)?,
+            args.flag("publish"),
+            expected,
+            &include,
+        )?;
         cargo::drop_println!(gctx, "{id}");
     } else if let Some(path) = args.get_one::<PathBuf>("capture") {
-        let id =
-            gctx.capture_virtual_input(path, args.flag("publish"), args.flag("stream"), expected)?;
+        let id = gctx.capture_virtual_input(
+            path,
+            args.flag("publish"),
+            args.flag("stream"),
+            expected,
+            &include,
+        )?;
         cargo::drop_println!(gctx, "{id}");
     } else if let Some(id) = args.get_one::<String>("materialize") {
         gctx.restore_virtual_input(
@@ -193,12 +301,20 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             .cloned()
             .collect::<Vec<_>>();
         if let Some(id) = args.get_one::<String>("replay") {
-            return Ok(gctx.replay_virtual_graph(id, &program)?);
+            return Ok(gctx.replay_virtual_graph(id, &program, args.flag("reuse-check"))?);
         }
         let expected = args
             .get_one::<PathBuf>("require-layout")
             .map(PathBuf::as_path);
         if let Some(tool) = args.get_one::<String>("map") {
+            if let Some(path) = args.get_one::<PathBuf>("artifact") {
+                if tool != "json" {
+                    return Err(anyhow::anyhow!("--artifact requires --map json").into());
+                }
+                let map = gctx.virtual_artifact_map(path)?;
+                cargo::drop_println!(gctx, "{map}");
+                return Ok(());
+            }
             if tool == "json" {
                 let map = gctx.virtual_source_mappings()?.collect::<Vec<_>>();
                 cargo::drop_println!(
@@ -246,6 +362,7 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             gctx.use_virtual_layout(
                 &program,
                 expected,
+                args.get_one::<PathBuf>("require-map").map(PathBuf::as_path),
                 args.flag("session"),
                 args.flag("writable"),
             )?;

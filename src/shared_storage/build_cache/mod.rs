@@ -659,7 +659,7 @@ impl Product {
 
 pub(crate) struct Recipe {
     unit: UnitIndex,
-    isolated: Option<(PathBuf, ContentHash)>,
+    isolated: Option<BTreeMap<PathBuf, ContentHash>>,
     excluded: Vec<PathBuf>,
     product: Product,
     linker: options::LinkerSelection,
@@ -885,17 +885,19 @@ impl Recipe {
             hash.field("output", name.as_os_str().as_encoded_bytes());
         }
         let sources = package_snapshot(&self.package, &self.excluded, self.checkout.as_deref())?;
-        if let Some((path, digest)) = &self.isolated {
-            // Bind the proof to the bytes in this request, including for
-            // a live workspace with immutable external inputs.
-            if sources.files.get(path) != Some(digest) {
-                return None;
+        if let Some(observed) = &self.isolated {
+            // Match observed modules to the regular request snapshot.
+            // A competing module name also enters the full file set below.
+            for (path, digest) in observed {
+                if sources.files.get(path) != Some(digest) || sources.links.contains_key(path) {
+                    return None;
+                }
+                hash.hash_field(
+                    "virtual-library-source-v2",
+                    path.as_os_str().as_encoded_bytes(),
+                    *digest,
+                );
             }
-            hash.hash_field(
-                "virtual-single-source-v1",
-                path.as_os_str().as_encoded_bytes(),
-                *digest,
-            );
         } else if let Some(layout) = &self.cache.virtual_paths {
             for (path, digest) in layout.snapshots() {
                 hash.field("snapshot", path.as_os_str().as_encoded_bytes());

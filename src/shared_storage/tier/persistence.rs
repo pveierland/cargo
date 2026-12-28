@@ -23,13 +23,13 @@ use itertools::Itertools;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use super::directory::Directory;
 use super::{Blob, Fetch, Payload, Publication, Root};
 use super::{
     Candidate, ContentHash, Index, LookupKey, MAX_CANDIDATES, MAX_INDEX, SharedStorageLayout, Tier,
-    decode_index, fetch, publish,
+    decode_index, fetch_shared, publish,
 };
+#[cfg(test)]
+use super::{directory::Directory, fetch};
 use crate::shared_storage::store::Store;
 use crate::shared_storage::{locking, read_limited};
 use crate::util::flock;
@@ -1353,6 +1353,7 @@ impl ReadConcurrency {
 }
 
 struct Lookups<'a> {
+    downloads: super::Downloads,
     consumers: &'a Consumers,
     store: &'a Store,
     interested: &'a (dyn Fn(LookupKey, &Candidate) -> bool + Sync),
@@ -1389,7 +1390,13 @@ impl Lookups<'_> {
             };
             transfer.totals.started += 1;
             tracing::trace!(%key, "storage lookup started");
-            match fetch(&mut transfer, self.store, key, self.interested) {
+            match fetch_shared(
+                &self.downloads,
+                &mut transfer,
+                self.store,
+                key,
+                self.interested,
+            ) {
                 _ if budget.retired() => {
                     totals.retired += 1;
                 }
@@ -1583,6 +1590,7 @@ impl Worker {
                     self.totals.finish_reads(background.take());
                     self.totals.offered += keys.len();
                     let batch = Lookups {
+                        downloads: Default::default(),
                         consumers: &consumers,
                         store: &self.store,
                         budget: Budget::Fetch {
@@ -1615,6 +1623,7 @@ impl Worker {
                             .name("cargo-storage-prefetch".into())
                             .spawn(move || {
                                 let batch = Lookups {
+                                    downloads: Default::default(),
                                     consumers: &consumers,
                                     store: &store,
                                     budget: Budget::Fetch {
@@ -2036,6 +2045,7 @@ mod tests {
             )?;
         }
         let batch = Lookups {
+            downloads: Default::default(),
             consumers: &Consumers::default(),
             store: &store,
             interested: &|_, _| true,
@@ -2077,6 +2087,7 @@ mod tests {
             }
         }
         let batch = Lookups {
+            downloads: Default::default(),
             store: &store,
             interested: &|_, _| true,
             consumers: &consumers,
@@ -2098,6 +2109,44 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_keys_fetch_each_shared_blob_once() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = Store::open(&tmp.path().join("source"))?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let mut tier = Directory::new(&tmp.path().join("remote"));
+        let item = candidate(&source, &[17; 128 << 10]);
+        let keys = (0..MAX_READERS)
+            .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
+            .collect::<Vec<_>>();
+        for &key in &keys {
+            publish(&mut tier, &source.layout, key, item.clone())?;
+        }
+        let batch = Lookups {
+            downloads: Default::default(),
+            consumers: &Consumers::default(),
+            store: &store,
+            interested: &|_, _| true,
+            budget: Budget::Fetch {
+                until: None,
+                users: None,
+                cancelled: &OnceLock::new(),
+            },
+        };
+        let mut totals = Totals::default();
+        batch.background(
+            &mut tier,
+            &Mutex::new(Schedule::new(keys.into_iter())),
+            MAX_READERS,
+            MAX_READERS,
+            &mut totals,
+        );
+        assert_eq!(totals.prefetched, MAX_READERS);
+        assert_eq!(totals.blob_reads, 2, "one manifest and one object");
+        assert!(batch.downloads.active.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_readers_claim_each_key_once() -> CargoResult<()> {
         let tmp = tempfile::tempdir()?;
         let store = Store::open(&tmp.path().join("local"))?;
@@ -2106,6 +2155,7 @@ mod tests {
             .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
             .collect();
         let batch = Lookups {
+            downloads: Default::default(),
             consumers: &Consumers::default(),
             store: &store,
             interested: &|_, _| true,

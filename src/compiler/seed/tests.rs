@@ -73,10 +73,13 @@ mod store {
 
     fn plan(root: &Path, budget: u64) -> Plan {
         Plan {
+            observer: None,
             store: root.join("store"),
             live: root.join("live"),
             marker: root.join("marker"),
             locked: true,
+            family: 1,
+            checkout: Some(1),
             budget,
         }
     }

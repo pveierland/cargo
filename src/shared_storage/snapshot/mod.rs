@@ -17,13 +17,15 @@ use cargo_util::paths;
 use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 
+use super::analysis::SnapshotWork;
 use super::keys::{ContentHash, LookupKey};
 use super::store::{self, Candidate, Index, LoadedManifest, Store, StoredFile};
-use super::tier::{self, Blob, Persistence};
+use super::tier::{self, Persistence};
 use super::tree::{self, MAX_BYTES, MAX_ENTRIES};
 use super::{folders, open_regular};
 use crate::{CargoResult, GlobalContext};
 
+pub(crate) const CHECKS: &str = "checks-v1";
 const MAX_DEPTH: usize = 128;
 const SNAPSHOT_TIME: i64 = 1;
 // Linux follows at most 40 symbolic links while resolving a single path.
@@ -142,6 +144,16 @@ pub(crate) fn capture_with_options(
     excluded: &[PathBuf],
     stream: bool,
 ) -> CargoResult<Captured> {
+    capture_selected(gctx, source, excluded, stream, &[])
+}
+
+pub(crate) fn capture_selected(
+    gctx: &GlobalContext,
+    source: &Path,
+    excluded: &[PathBuf],
+    stream: bool,
+    include: &[PathBuf],
+) -> CargoResult<Captured> {
     let store = gctx
         .shared_store()
         .context("virtual snapshot storage unavailable")?;
@@ -150,8 +162,13 @@ pub(crate) fn capture_with_options(
         .chain([&store.layout.root])
         .filter_map(|p| p.strip_prefix(source).ok())
         .collect();
-    let manifest = Capture::read(Operation::Store { store, stream }, source, excluded)
-        .with_context(|| format!("failed to snapshot `{}`", source.display()))?;
+    let manifest = Capture::selected(
+        Operation::Store { store, stream },
+        source,
+        excluded,
+        include,
+    )
+    .with_context(|| format!("failed to snapshot `{}`", source.display()))?;
     let (id, _pin) = store.write_manifest(&manifest)?;
     register(store, id)?;
     Ok(Captured {
@@ -175,17 +192,26 @@ enum Operation<'a> {
 /// Compute an ordinary manifest ID without inserting or trusting any
 /// blobs. A warm projection can be checked directly against this ID.
 pub(crate) fn describe(source: &Path, excluded: &[PathBuf]) -> CargoResult<String> {
+    describe_selected(source, excluded, &[])
+}
+
+pub(crate) fn describe_selected(
+    source: &Path,
+    excluded: &[PathBuf],
+    include: &[PathBuf],
+) -> CargoResult<String> {
     let excluded = excluded
         .iter()
         .filter_map(|p| p.strip_prefix(source).ok())
         .collect();
-    let manifest = Capture::read(Operation::Describe, source, excluded)?;
+    let manifest = Capture::selected(Operation::Describe, source, excluded, include)?;
     Ok(manifest.id()?.to_string())
 }
 
 struct Capture<'a> {
     operation: Operation<'a>,
     excluded: BTreeSet<&'a Path>,
+    branches: BTreeMap<&'a Path, BTreeSet<&'a std::ffi::OsStr>>,
     manifest: Manifest,
     bytes_left: u64,
     names_left: usize,
@@ -197,7 +223,45 @@ impl<'a> Capture<'a> {
         source: &Path,
         excluded: BTreeSet<&'a Path>,
     ) -> CargoResult<Manifest> {
+        Self::selected(operation, source, excluded, &[])
+    }
+
+    fn selected(
+        operation: Operation<'a>,
+        source: &Path,
+        excluded: BTreeSet<&'a Path>,
+        include: &'a [PathBuf],
+    ) -> CargoResult<Manifest> {
+        // Descend directly through the named ancestors. Do not enumerate
+        // or open undeclared siblings of a common workspace root.
+        ensure!(
+            include.len() <= 1024,
+            "too many virtual snapshot selections"
+        );
+        let mut branches = BTreeMap::<_, BTreeSet<_>>::new();
+        for path in include {
+            ensure!(
+                tree::decode(&tree::encode(path)?)?.as_os_str() == path.as_os_str()
+                    && path.components().count() <= MAX_DEPTH,
+                "invalid virtual snapshot selection"
+            );
+            for node in path.ancestors() {
+                if let Some(parent) = node.parent() {
+                    branches
+                        .entry(parent)
+                        .or_default()
+                        .insert(node.file_name().unwrap());
+                }
+            }
+        }
+        ensure!(
+            !include
+                .iter()
+                .any(|path| branches.contains_key(path.as_path())),
+            "overlapping virtual snapshot selections"
+        );
         let mut capture = Self {
+            branches,
             operation,
             excluded,
             manifest: Manifest::default(),
@@ -205,7 +269,16 @@ impl<'a> Capture<'a> {
             names_left: store::MAX_MANIFEST as usize,
         };
         capture.visit(source, Path::new(""), 0)?;
-        capture.manifest.validate()?;
+        let tree = capture.manifest.validate()?;
+        for path in include {
+            ensure!(
+                tree.directories.contains_key(path)
+                    || tree.files.contains_key(path)
+                    || tree.links.contains_key(path),
+                "excluded or unreachable virtual snapshot selection {}",
+                path.display()
+            );
+        }
         Ok(capture.manifest)
     }
 
@@ -249,11 +322,20 @@ impl<'a> Capture<'a> {
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
                 .open(path)?;
-            for child in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
-                let child = child?;
-                let member = relative.join(child.file_name());
-                self.visit(&child.path(), &member, depth + 1)
-                    .with_context(|| format!("failed to capture `{}`", member.display()))?;
+            let base = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            let visit = |this: &mut Self, name: &std::ffi::OsStr| {
+                let member = relative.join(name);
+                this.visit(&base.join(name), &member, depth + 1)
+                    .with_context(|| format!("failed to capture `{}`", member.display()))
+            };
+            if let Some(children) = self.branches.remove(relative) {
+                for name in children {
+                    visit(self, name)?;
+                }
+            } else {
+                for child in fs::read_dir(&base)? {
+                    visit(self, &child?.file_name())?;
+                }
             }
         } else if meta.is_file() {
             self.file(path, name, &meta)?;
@@ -482,9 +564,10 @@ impl Tree<'_> {
 
     fn populate(
         &self,
+        gctx: &GlobalContext,
         store: &Store,
         root: &Path,
-        mut require: impl FnMut(Blob) -> CargoResult<u64>,
+        work: &mut SnapshotWork,
     ) -> CargoResult<()> {
         let time = FileTime::from_unix_time(SNAPSHOT_TIME, 0);
         // Parents precede children. Never traverse a restored link while
@@ -492,25 +575,7 @@ impl Tree<'_> {
         for path in self.directories.keys() {
             fs::create_dir(root.join(path))?;
         }
-        for (path, &(file, size)) in &self.files {
-            let dst = if path.as_os_str().is_empty() {
-                root.to_owned()
-            } else {
-                root.join(path)
-            };
-            ensure!(
-                require(Blob::Object(file.hash))? == size,
-                "invalid virtual snapshot object size"
-            );
-            ensure!(
-                store.populate_member(
-                    file,
-                    &dst,
-                    UNIX_EPOCH + Duration::from_secs(SNAPSHOT_TIME as u64)
-                )? == size,
-                "virtual snapshot object changed"
-            );
-        }
+        *work += self.populate_files(gctx, store, root)?;
         for (path, target) in &self.links {
             let dst = root.join(path);
             symlink(target, &dst)?;
@@ -523,11 +588,119 @@ impl Tree<'_> {
         }
         Ok(())
     }
+    /// A new tree has no aliases or links during this phase. Each worker
+    /// owns a disjoint set of final names. Join even on failure before
+    /// creating links, applying directory modes, or removing the stage.
+    fn populate_files(
+        &self,
+        gctx: &GlobalContext,
+        store: &Store,
+        root: &Path,
+    ) -> CargoResult<SnapshotWork> {
+        use crate::context::JobsConfig;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        let workers = gctx
+            .get::<Option<u32>>(["virtual-paths", "workers"])?
+            .unwrap_or(1);
+        ensure!(
+            (1..=4).contains(&workers),
+            "virtual-paths.workers must be between 1 and 4"
+        );
+        let populate = |path: &Path,
+                        file: &StoredFile,
+                        size: u64,
+                        work: &mut SnapshotWork|
+         -> CargoResult<()> {
+            let dst = if path.as_os_str().is_empty() {
+                root.to_owned()
+            } else {
+                root.join(path)
+            };
+            let (written, kernel) = store.populate_member(
+                file,
+                &dst,
+                UNIX_EPOCH + Duration::from_secs(SNAPSHOT_TIME as u64),
+            )?;
+            ensure!(written == size, "virtual snapshot object changed");
+            if kernel {
+                work.kernel_files += 1;
+                work.kernel_bytes += size;
+            } else {
+                work.streamed_files += 1;
+                work.streamed_bytes += size;
+            }
+            Ok(())
+        };
+        if workers == 1 || self.files.len() < 2 {
+            let mut work = SnapshotWork::default();
+            for (path, &(file, size)) in &self.files {
+                populate(path, file, size, &mut work)?;
+            }
+            return Ok(work);
+        }
+        let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+        let jobs = match &gctx.build_config()?.jobs {
+            Some(JobsConfig::Integer(n)) if *n < 0 => cpus.saturating_add_signed(*n as isize),
+            Some(JobsConfig::Integer(n)) => *n as usize,
+            _ => cpus,
+        };
+        let count = (workers as usize)
+            .min(self.files.len())
+            .min(cpus)
+            .min(jobs)
+            .max(1);
+        let queue = std::sync::Mutex::new(self.files.iter());
+        let cancelled = AtomicBool::new(false);
+        let drain = || -> CargoResult<SnapshotWork> {
+            let mut work = SnapshotWork::default();
+            while !cancelled.load(Ordering::Relaxed) {
+                let Some((path, &(file, size))) = queue.lock().unwrap().next() else {
+                    break;
+                };
+                populate(path, file, size, &mut work)
+                    .inspect_err(|_| cancelled.store(true, Ordering::Relaxed))?;
+            }
+            Ok(work)
+        };
+        thread::scope(|scope| {
+            let mut helpers = Vec::new();
+            for _ in 1..count {
+                // Never wait for a token while another Cargo holds a lease.
+                let token = if let Some(client) = gctx.jobserver_from_env() {
+                    let Ok(Some(token)) = client.try_acquire() else {
+                        break;
+                    };
+                    Some(token)
+                } else {
+                    None
+                };
+                let Ok(worker) = thread::Builder::new().spawn_scoped(scope, drain) else {
+                    break;
+                };
+                helpers.push((token, worker));
+            }
+            tracing::debug!(
+                workers = helpers.len() + 1,
+                files = self.files.len(),
+                "populating virtual snapshot"
+            );
+            let mut work = drain()?;
+            for (_token, worker) in helpers {
+                work += worker.join().unwrap()?;
+            }
+            Ok(work)
+        })
+    }
 }
 
 /// Install an independent copy at an absent file or empty private directory.
 /// Only the final rename makes it visible. The caller mounts it read-only.
-pub(crate) fn materialize(gctx: &GlobalContext, id: &str, dest: &Path) -> CargoResult<()> {
+pub(crate) fn materialize(
+    gctx: &GlobalContext,
+    id: &str,
+    dest: &Path,
+) -> CargoResult<SnapshotWork> {
     let id = ContentHash::from_hex(id).context("invalid virtual snapshot ID")?;
     let installation = match dest.symlink_metadata() {
         Ok(meta) => {
@@ -540,7 +713,7 @@ pub(crate) fn materialize(gctx: &GlobalContext, id: &str, dest: &Path) -> CargoR
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Installation::New,
         Err(error) => return Err(error.into()),
     };
-    restore(gctx, id, dest, installation, None).map(drop)
+    restore(gctx, id, dest, installation, None).map(|(_, work)| work)
 }
 
 pub(crate) fn materialize_subtree(
@@ -553,6 +726,8 @@ pub(crate) fn materialize_subtree(
     restore(gctx, id, dest, Installation::New, Some(prefix)).map(drop)
 }
 
+mod changes;
+pub(crate) use changes::derive;
 mod selection;
 pub(crate) use selection::{inspect, preview};
 mod projection;
@@ -576,10 +751,7 @@ pub(crate) fn read_file(gctx: &GlobalContext, id: &str, limit: u64) -> CargoResu
             .get(Path::new(""))
             .context("expected a file snapshot")?;
         ensure!(*size <= limit, "oversized virtual snapshot file");
-        ensure!(
-            require(Blob::Object(file.hash))? == *size,
-            "invalid snapshot size"
-        );
+        require.prepare(&manifest, &manifest.sizes)?;
         let data = store
             .read_object(file.hash, *size)
             .context("invalid snapshot object")?;
@@ -595,7 +767,7 @@ fn with_snapshot<T>(
     consume: impl FnOnce(
         &Store,
         Manifest,
-        &mut dyn FnMut(Blob) -> CargoResult<u64>,
+        &mut tier::SnapshotReader<'_>,
         &dyn Fn() -> CargoResult<()>,
     ) -> CargoResult<T>,
 ) -> CargoResult<T> {
@@ -609,8 +781,7 @@ fn with_snapshot<T>(
         current == Index::default() || current == expected,
         "conflicting virtual snapshot index for {id}"
     );
-    let mut require = tier::snapshot_reader(gctx, store, key, &expected);
-    require(Blob::Manifest(id))?;
+    let mut require = tier::snapshot_reader(gctx, store, key, &expected)?;
     let manifest = match store.load_manifest::<Manifest>(id) {
         LoadedManifest::Found(_, manifest) => manifest,
         LoadedManifest::Unavailable(error) => return Err(error.into()),
@@ -638,13 +809,11 @@ fn restore(
     dest: &Path,
     installation: Installation,
     prefix: Option<&Path>,
-) -> CargoResult<Manifest> {
+) -> CargoResult<(Manifest, SnapshotWork)> {
     with_snapshot(gctx, id, |store, manifest, require, remember| {
-        let manifest = match prefix {
-            Some(prefix) => manifest.select(prefix)?,
-            None => manifest,
-        };
-        let tree = manifest.validate()?;
+        let selected = prefix.map(|prefix| manifest.select(prefix)).transpose()?;
+        let view = selected.as_ref().unwrap_or(&manifest);
+        let tree = view.validate()?;
         ensure!(
             !matches!(installation, Installation::EmptyDirectory) || !tree.directories.is_empty(),
             "virtual snapshot file requires an absent destination"
@@ -652,21 +821,28 @@ fn restore(
         let parent = dest
             .parent()
             .context("missing virtual snapshot destination parent")?;
+        let stage_prefix = if matches!(installation, Installation::Repair) {
+            ".rejected-".to_owned()
+        } else if parent == projection_root(&store.layout) {
+            format!(".snapshot-{id}-")
+        } else {
+            ".snapshot-".to_owned()
+        };
         let stage = tempfile::Builder::new()
-            .prefix(if matches!(installation, Installation::Repair) {
-                ".rejected-"
-            } else {
-                ".snapshot-"
-            })
+            .prefix(&stage_prefix)
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(parent)?;
         let root = stage.path().join(id.to_string());
-        let install = || -> CargoResult<()> {
-            tree.populate(store, &root, require)?;
+        // Transport offsets are derived from the complete, authenticated
+        // manifest. Only ask for members of the validated selection.
+        let mut work = require.prepare(&manifest, &view.sizes)?;
+        let mut repaired_dir = None;
+        let mut install = || -> CargoResult<()> {
+            tree.populate(gctx, store, &root, &mut work)?;
             if prefix.is_some() {
                 // Do not claim a complete parent when only selected
                 // objects are present locally.
-                let (child, _pin) = store.write_manifest(&manifest)?;
+                let (child, _pin) = store.write_manifest(view)?;
                 register(store, child)?;
             } else {
                 remember()?;
@@ -676,7 +852,17 @@ fn restore(
                     tempfile::TempPath::try_from_path(&root)?.persist_noclobber(dest)?
                 }
                 Installation::EmptyDirectory => fs::rename(&root, dest)?,
-                Installation::Repair => exchange(&root, dest)?,
+                Installation::Repair => {
+                    if !tree.directories.is_empty() {
+                        repaired_dir = Some(
+                            File::options()
+                                .read(true)
+                                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                                .open(&root)?,
+                        );
+                    }
+                    exchange(&root, dest)?;
+                }
             }
             Ok(())
         };
@@ -686,13 +872,20 @@ fn restore(
         if matches!(installation, Installation::Repair) {
             // Never traverse a damaged tree for cleanup. It could contain
             // unrelated data, or still be mounted by a concurrent build.
+            work.repaired += 1;
             let _ = stage.keep();
+            // XFS can update the moved directory's mtime on an exchange
+            // across parents. Touch only the descriptor we just installed,
+            // after permanently releasing the old tree from cleanup.
+            if let Some(dir) = repaired_dir {
+                dir.set_modified(UNIX_EPOCH + Duration::from_secs(SNAPSHOT_TIME as u64))?;
+            }
             gctx.shell().warn(format!(
                 "repaired virtual snapshot {id}, retained changed input at `{}`",
                 root.display()
             ))?;
         }
-        Ok(manifest)
+        Ok((selected.unwrap_or(manifest), work))
     })
 }
 
@@ -912,6 +1105,8 @@ mod tests {
         let repaired = dest.metadata()?.ino();
         assert_ne!(old, repaired);
         assert_eq!(fs::read(dest.join("link"))?, b"valid");
+        assert_eq!(dest.metadata()?.mtime(), SNAPSHOT_TIME);
+        assert!(materialize_cached(&gctx, &id, &dest)?.reused);
         let rejected = cache
             .read_dir()?
             .filter_map(Result::ok)

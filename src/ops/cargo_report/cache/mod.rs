@@ -76,6 +76,7 @@ struct Run {
     project: Option<String>,
     worktree: Option<String>,
     virtual_paths: Option<analysis::LayoutStats>,
+    seeds: Vec<analysis::SeedObservation>,
     jobs: u32,
     graphs: usize,
     machine: String,
@@ -148,6 +149,7 @@ impl Run {
                 Event::Edges { unit, dependencies } => {
                     run.edges.insert(unit, dependencies);
                 }
+                Event::Seed { observation } => run.seeds.push(observation),
                 Event::Unit(unit) => run.units.push(*unit),
                 Event::Imported { entry } => {
                     run.imports.insert(entry);
@@ -210,9 +212,53 @@ struct WithheldRow {
     jobs: usize,
 }
 
+#[derive(Default, Serialize)]
+struct SeedTotals {
+    captures: usize,
+    captured_bytes: u128,
+    capture_us: u128,
+    edits: usize,
+    cold_reference_us: u128,
+    restore_us: u128,
+    edit_us: u128,
+    downstream_rebuilds: usize,
+    downstream_us: u128,
+}
+
+impl SeedTotals {
+    fn record(&mut self, event: analysis::SeedObservation) {
+        use analysis::SeedObservation::*;
+        match event {
+            Captured { bytes, capture_us } => {
+                self.captures += 1;
+                self.captured_bytes += u128::from(bytes);
+                self.capture_us += u128::from(capture_us);
+            }
+            Edited {
+                cold_us,
+                restore_us,
+                edit_us,
+            } => {
+                self.edits += 1;
+                self.cold_reference_us += u128::from(cold_us);
+                self.restore_us += u128::from(restore_us);
+                self.edit_us += u128::from(edit_us);
+            }
+            Downstream { recompile_us } => {
+                self.downstream_rebuilds += 1;
+                self.downstream_us += u128::from(recompile_us);
+            }
+        }
+    }
+}
+
 /// Setup runs before cache history starts. Keep it separate from elapsed_us.
 #[derive(Default, Serialize)]
 struct VirtualPathsSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seeds: Option<SeedTotals>,
+    modes: BTreeMap<analysis::LayoutMode, usize>,
+    work: analysis::SnapshotWork,
     runs: usize,
     session_runs: usize,
     setup_us: u128,
@@ -410,6 +456,13 @@ impl Aggregate {
         if let Some(layout) = run.virtual_paths {
             let summary = self.virtual_paths.get_or_insert_default();
             summary.runs += 1;
+            if let Some(mode) = layout.mode {
+                *summary.modes.entry(mode).or_default() += 1;
+            }
+            summary.work += layout.work;
+            for observation in run.seeds {
+                summary.seeds.get_or_insert_default().record(observation);
+            }
             summary.setup_us += u128::from(layout.setup_us);
             summary.session_runs += usize::from(layout.session_reused);
             summary.snapshots += layout.snapshots as u128;
@@ -535,6 +588,20 @@ impl Report {
                 v.runs, seconds(v.setup_us), v.snapshots, v.installed, v.misses
             )
             .unwrap();
+            if let Some(s) = &v.seeds {
+                writeln!(out, "Private seeds · {} captures in {:.3}s, {} first edits in {:.3}s plus {:.3}s restore (cold reference {:.3}s), {} downstream rebuilds in {:.3}s",
+                    s.captures,seconds(s.capture_us),s.edits,seconds(s.edit_us),seconds(s.restore_us),
+                    seconds(s.cold_reference_us),s.downstream_rebuilds,seconds(s.downstream_us)).unwrap();
+            }
+            let work = &v.work;
+            if work.streamed_files != 0 || work.kernel_files != 0 {
+                writeln!(out, "Created files · {} streamed ({} bytes), {} kernel copies ({} bytes), {} repaired trees",
+                    work.streamed_files, work.streamed_bytes, work.kernel_files, work.kernel_bytes, work.repaired).unwrap();
+            }
+            if work.provider_requests != 0 {
+                writeln!(out, "Snapshot transfers · {} requests, {} batches in {:.3}s, {} useful bytes of {} received",
+                    work.provider_requests, work.provider_batches, seconds(work.provider_us.into()), work.useful_bytes, work.received_bytes).unwrap();
+            }
             if v.session_runs != 0 {
                 writeln!(
                     out,

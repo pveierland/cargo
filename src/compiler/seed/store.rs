@@ -10,7 +10,7 @@ use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use super::{Origin, Plan, SESSION, Session, exclusive, read_small, regular};
+use super::{Origin, Plan, SESSION, Session, exclusive, history, read_small, regular};
 use crate::CargoResult;
 use crate::shared_storage::keys::ContentHash;
 use crate::shared_storage::locking::{self, StorageLock};
@@ -23,13 +23,13 @@ const RECORD: &str = "seed.json";
 // Older binaries remove .pending-* under the store lock. Use a different
 // prefix for reservations that outlive that lock.
 const RESERVED: &str = ".reserved-";
-const UPDATE: &str = ".record-";
+pub(super) const UPDATE: &str = ".record-";
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Record {
     key: ContentHash,
     bytes: u64,
-    compile_us: u64,
+    pub(super) compile_us: u64,
     #[serde(default)]
     capture_us: u64,
     #[serde(default)]
@@ -103,7 +103,7 @@ impl Reservation {
         digest: ContentHash,
         elapsed: Duration,
     ) -> CargoResult<()> {
-        let _guard = plan.lock_store()?;
+        let _guard = lock_store(&plan.store)?;
         let file = self.writer.file();
         ensure!(locking::is_current(file, &self.staged.path().join(RECORD))?);
         self.record.digest = digest;
@@ -111,6 +111,9 @@ impl Reservation {
         self.record.write(file)?;
         let destination = plan.store.join(self.record.key.to_string());
         fs::rename(self.staged.path(), destination)?;
+        if plan.budget >= history::BYTES * 2 {
+            history::History::captured(&plan.store, plan.family, self.record.capture_us);
+        }
         Ok(())
     }
 }
@@ -142,7 +145,7 @@ impl Pin {
     }
 
     fn update(mut self, plan: &Plan, restored: Option<Duration>) -> CargoResult<()> {
-        let _guard = plan.lock_store()?;
+        let _guard = lock_store(&plan.store)?;
         let path = self.path.join(RECORD);
         ensure!(locking::is_current(self.reader.file(), &path)?);
         drop(self.reader);
@@ -161,30 +164,35 @@ impl Pin {
     }
 }
 
-impl Plan {
-    fn lock_store(&self) -> CargoResult<StorageLock> {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.recursive(true).create(&self.store)?;
-        let meta = self.store.symlink_metadata()?;
-        ensure!(meta.is_dir());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                meta.permissions().mode() & 0o077 == 0,
-                "non-private incremental seed store"
-            );
-        }
-        exclusive(&self.store.join(".lock"))
+pub(super) fn lock_store(store: &Path) -> CargoResult<StorageLock> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    builder.recursive(true).create(store)?;
+    check_private(store)?;
+    exclusive(&store.join(".lock"))
+}
 
+pub(super) fn check_private(store: &Path) -> CargoResult<()> {
+    let meta = store.symlink_metadata()?;
+    ensure!(meta.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "non-private incremental seed store"
+        );
+    }
+    Ok(())
+}
+
+impl Plan {
     pub(super) fn reserve(&self, record: Record) -> CargoResult<Reservation> {
-        let _guard = self.lock_store()?;
+        let _guard = lock_store(&self.store)?;
         self.collect(Some(record))?;
         let staged = tempfile::Builder::new()
             .prefix(RESERVED)
@@ -199,7 +207,7 @@ impl Plan {
     }
 
     pub(super) fn pin(&self, key: ContentHash) -> CargoResult<Pin> {
-        let _guard = self.lock_store()?;
+        let _guard = lock_store(&self.store)?;
         self.collect(None)?;
         let path = self.store.join(key.to_string());
         ensure!(
@@ -230,7 +238,12 @@ impl Plan {
     fn collect(&self, pending: Option<Record>) -> CargoResult<()> {
         let started = Instant::now();
         let mut entries = Vec::new();
-        let mut remaining = self.budget;
+        let mut remaining = if self.budget >= history::BYTES * 2 {
+            self.budget - history::BYTES
+        } else {
+            history::History::remove(&self.store)?;
+            self.budget
+        };
         let mut slots = MAX_ENTRIES;
         let mut duplicate = false;
         let mut evicted = 0;

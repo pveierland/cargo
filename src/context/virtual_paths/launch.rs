@@ -19,6 +19,7 @@ use crate::workspace::Workspace;
 use crate::{CargoResult, GlobalContext};
 
 const PREFIX: &str = "__CARGO_VIRTUAL_ROOT";
+const PRIVATE: &str = "__CARGO_VIRTUAL_PRIVATE";
 const SESSION: &str = "__CARGO_VIRTUAL_SESSION";
 const DESCRIPTOR: &str = ".layout.json";
 
@@ -132,6 +133,10 @@ impl GlobalContext {
                 ),
             }
         }
+        let private = match options.private_budget {
+            Some(limit) => Some(self.private_mount(limit)?),
+            None => None,
+        };
         let toolchain_start = Instant::now();
         let rustc = self.load_global_rustc(Some(&ws))?;
         let mut cmd = rustc.process();
@@ -194,7 +199,7 @@ impl GlobalContext {
         };
         let members_us = discovery_start.elapsed().as_micros();
         let input_start = Instant::now();
-        let leases = layout.prepare_inputs(&ws, &options, dir)?;
+        let leases = layout.prepare_inputs(&ws, &options, dir, private.as_deref())?;
         tracing::debug!(
             toolchain_us,
             provider_us,
@@ -207,9 +212,11 @@ impl GlobalContext {
         drop(ws);
         let cwd = host(original_cwd);
         layout.setup_us = start.elapsed().as_micros() as u64;
-        let status = layout.launch(self, &cwd, dir, pin_rustup).context(
-            "failed to enter -Zvirtual-paths (requires bubblewrap and Linux user namespaces)",
-        )?;
+        let status = layout
+            .launch(self, &cwd, dir, pin_rustup, private.as_deref())
+            .context(
+                "failed to enter -Zvirtual-paths (requires bubblewrap and Linux user namespaces)",
+            )?;
         let cleanup = Instant::now();
         drop(leases);
         drop(stage);
@@ -225,6 +232,65 @@ impl GlobalContext {
         )
     }
 
+    /// Populate snapshots only after entering an anonymous, size-limited
+    /// tmpfs. The host sees an empty mount point. The second namespace
+    /// mounts the whole volume read-only before any build program runs.
+    fn private_mount(&self, limit: u64) -> CargoResult<PathBuf> {
+        if let Some(root) = self.get_env_os(PRIVATE) {
+            let root = Path::new(root);
+            use std::os::unix::fs::MetadataExt as _;
+            let parent = root.parent().context("missing private mount parent")?;
+            let meta = root.symlink_metadata()?;
+            ensure!(
+                root.is_absolute()
+                    && root.canonicalize()? == root
+                    && meta.is_dir()
+                    && meta.dev() != parent.metadata()?.dev()
+                    && meta.mode() & 0o777 == 0o700
+                    && root.read_dir()?.next().is_none(),
+                "expected an empty private virtual mount"
+            );
+            return Ok(root.to_owned());
+        }
+        let mount = tempfile::Builder::new()
+            .prefix("cargo-vfs-private-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let mut cmd = Command::new(option_env!("CFG_BWRAP").unwrap_or("bwrap"));
+        cmd.args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--die-with-parent",
+            "--dev-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--perms",
+            "0700",
+            "--size",
+        ])
+        .arg(limit.to_string())
+        .arg("--tmpfs")
+        .arg(mount.path())
+        .arg("--setenv")
+        .arg(PRIVATE)
+        .arg(mount.path())
+        .arg("--")
+        .arg(env::current_exe()?)
+        .args(env::args_os().skip(1));
+        if let Some(client) = self.jobserver_from_env() {
+            client.configure(&mut cmd);
+        }
+        let status = supervise(&mut cmd)?;
+        drop(mount);
+        std::process::exit(
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
+        )
+    }
+
     /// Explicitly capture a file or directory. Ordinary builds never request
     /// publication of source trees or newly discovered external inputs.
     pub fn capture_virtual_input(
@@ -233,10 +299,16 @@ impl GlobalContext {
         publish: bool,
         stream: bool,
         expected: Option<&str>,
+        include: &[PathBuf],
     ) -> CargoResult<String> {
         let path = paths::normalize_path(&self.cwd().join(path));
-        let tree =
-            snapshot::capture_with_options(self, &path, &inputs::excluded(self, &path), stream)?;
+        let tree = snapshot::capture_selected(
+            self,
+            &path,
+            &inputs::excluded(self, &path),
+            stream,
+            include,
+        )?;
         snapshot::check_expected(&tree.id, expected)?;
         if publish {
             snapshot::publish_set(self, [tree.id.as_str()])?;
@@ -245,14 +317,29 @@ impl GlobalContext {
     }
 
     /// Show exactly the input an explicit capture would publish.
-    pub fn preview_virtual_input(&self, path: &Path) -> CargoResult<String> {
+    pub fn preview_virtual_input(
+        &self,
+        path: &Path,
+        include: &[PathBuf],
+        from: Option<&str>,
+    ) -> CargoResult<String> {
         let path = paths::normalize_path(&self.cwd().join(path));
-        snapshot::preview(&path, &inputs::excluded(self, &path))
+        snapshot::preview(self, &path, &inputs::excluded(self, &path), include, from)
     }
 
     /// Read a snapshot's metadata without fetching its file contents.
-    pub fn inspect_virtual_input(&self, id: &str) -> CargoResult<String> {
-        snapshot::inspect(self, id)
+    pub fn inspect_virtual_input(&self, id: &str, from: Option<&str>) -> CargoResult<String> {
+        snapshot::inspect(self, id, from)
+    }
+
+    /// Apply an explicit set of disjoint updates to an immutable baseline.
+    pub fn derive_virtual_input(
+        &self,
+        from: &str,
+        put: &[OsString],
+        remove: &[PathBuf],
+    ) -> CargoResult<String> {
+        snapshot::derive(self, from, put, remove)
     }
 
     /// Restore by manifest digest, without requiring a Cargo workspace.
@@ -270,7 +357,7 @@ impl GlobalContext {
         if let Some(prefix) = subtree {
             snapshot::materialize_subtree(self, id, &path, prefix)
         } else {
-            snapshot::materialize(self, id, &path)
+            snapshot::materialize(self, id, &path).map(drop)
         }
     }
 
@@ -288,6 +375,7 @@ impl GlobalContext {
         &self,
         args: &[OsString],
         expected: Option<&Path>,
+        artifact_map: Option<&Path>,
         session: bool,
         writable: bool,
     ) -> CargoResult<()> {
@@ -303,6 +391,7 @@ impl GlobalContext {
             ensure!(
                 saved.root == layout.root
                     && saved.restricted == layout.restricted
+                    && saved.host_policy == layout.host_policy
                     && saved.mounts().eq(layout.mounts())
                     && saved.snapshots().eq(layout.snapshots()),
                 "the virtual layout or its immutable inputs have changed"
@@ -310,7 +399,13 @@ impl GlobalContext {
         }
         if let Some((program, rest)) = args.split_first() {
             let cwd = self.workspace_path(self.cwd());
-            let mut cmd = if writable {
+            let _verified;
+            let mut cmd = if let Some(map) = artifact_map {
+                let (cmd, file) =
+                    layout.checked_program(Path::new(program), &self.cwd().join(map))?;
+                _verified = file;
+                cmd
+            } else if writable {
                 ensure!(
                     layout
                         .find(Role::Source)
@@ -377,9 +472,8 @@ pub(super) struct Stage(pub(super) tempfile::TempDir);
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        // Most stages have ordinary writable directories. Only traverse
-        // them again if an input or build tool left read-only members.
-        if fs::remove_dir_all(self.0.path()).is_ok() {
+        // Fall back to TempDir cleanup if the one-pass traversal fails.
+        if folders::remove(self.0.path()).is_ok() {
             self.0.disable_cleanup(true);
         } else {
             let _ = folders::unseal(self.0.path());
@@ -435,39 +529,50 @@ impl VirtualPaths {
         cwd: &Path,
         dir: &Path,
         pin_rustup: bool,
+        private: Option<&Path>,
     ) -> CargoResult<std::process::ExitStatus> {
         let start = Instant::now();
         let mut cmd = Command::new(option_env!("CFG_BWRAP").unwrap_or("bwrap"));
-        cmd.env_remove(SESSION)
-            .args(["--unshare-user", "--unshare-pid", "--die-with-parent"]);
+        cmd.env_remove(SESSION).env_remove(PRIVATE).args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--die-with-parent",
+        ]);
         if self.restricted {
             cmd.arg("--unshare-net");
         }
-        // Binding / directly would require creating the mount point on the
-        // host. Keep root symlinks, devices and submounts including Nix.
-        for entry in fs::read_dir("/")? {
-            let entry = entry?;
-            let path = entry.path();
-            if path == self.root {
-                continue;
-            }
-            if path == Path::new("/proc") {
-                cmd.arg("--proc").arg(&path);
-            } else if entry.file_type()?.is_symlink() {
-                cmd.arg("--symlink").arg(fs::read_link(&path)?).arg(path);
-            } else {
-                let bind = if self.restricted && path != Path::new("/dev") {
-                    "--ro-bind"
+        if let Some(policy) = &self.host_policy {
+            policy.configure(gctx, self, &mut cmd)?;
+        } else {
+            // Binding / directly would require creating the mount point on the
+            // host. Keep root symlinks, devices and submounts including Nix.
+            for entry in fs::read_dir("/")? {
+                let entry = entry?;
+                let path = entry.path();
+                if path == self.root {
+                    continue;
+                }
+                if path == Path::new("/proc") {
+                    cmd.arg("--proc").arg(&path);
+                } else if entry.file_type()?.is_symlink() {
+                    cmd.arg("--symlink").arg(fs::read_link(&path)?).arg(path);
                 } else {
-                    "--dev-bind"
-                };
-                cmd.arg(bind).arg(&path).arg(path);
+                    let bind = if self.restricted && path != Path::new("/dev") {
+                        "--ro-bind"
+                    } else {
+                        "--dev-bind"
+                    };
+                    cmd.arg(bind).arg(&path).arg(path);
+                }
             }
         }
         if self.restricted {
             let home = gctx.cargo_home();
             let home = home.as_path_unlocked();
             cmd.arg("--bind").arg(home).arg(home);
+        }
+        if let Some(private) = private {
+            cmd.arg("--ro-bind").arg(private).arg(private);
         }
         cmd.arg("--dir").arg(&self.root);
         let mut aliases = Vec::new();
@@ -479,7 +584,12 @@ impl VirtualPaths {
                         cmd.arg("--bind").arg(&m.host).arg(&m.host);
                     }
                 }
-                Role::Git | Role::Generated | Role::Temporary => paths::create_dir_all(&m.host)?,
+                Role::Git | Role::Generated | Role::Temporary => {
+                    paths::create_dir_all(&m.host)?;
+                    if self.host_policy.is_some() && m.role == Role::Temporary {
+                        cmd.arg("--bind").arg(&m.host).arg(&m.host);
+                    }
+                }
                 Role::Input => {
                     // Preserve direct sibling paths used by include!, native
                     // compilers and scripts without exposing the parent tree.
@@ -497,8 +607,15 @@ impl VirtualPaths {
                 }
                 _ => {}
             }
-            if m.snapshot.is_some() {
+            if let Some(id) = &m.snapshot {
                 cmd.arg("--ro-bind").arg(m.source()).arg(m.source());
+                if self.host_policy.is_some() && m.host != m.source()
+                    || private.is_some()
+                        && m.backing.is_some()
+                        && (m.origin.is_some() || m.host == snapshot::projection_path(gctx, id))
+                {
+                    cmd.arg("--ro-bind").arg(m.source()).arg(&m.host);
+                }
             }
             let bind = if m.snapshot.is_some() || matches!(m.role, Role::Toolchain | Role::Input) {
                 "--ro-bind"

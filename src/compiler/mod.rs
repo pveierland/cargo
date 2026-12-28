@@ -668,6 +668,7 @@ fn rustc(
         Err(Bypass::AuxiliaryOutput)
     };
     let seed = seed::Plan::new(build_runner, unit);
+    let downstream = seed::Downstream::new(build_runner, unit);
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
     let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
     let package_name = unit.pkg.name();
@@ -859,7 +860,7 @@ fn rustc(
             .measurement
             .as_ref()
             .map(|r| timer(&r.timings.command_us));
-        let started = seed.as_ref().map(|_| std::time::Instant::now());
+        let started = (seed.is_some() || downstream.is_some()).then(std::time::Instant::now);
         let (stats, result) = exec.exec(
             &command_line,
             package_id,
@@ -879,9 +880,8 @@ fn rustc(
             },
             capture_rusage || state.measurement.is_some(),
         );
-        let seed = seed
-            .zip(started)
-            .map(|(seed, start)| (seed, start.elapsed()));
+        let elapsed = started.map(|start| start.elapsed());
+        let seed = seed.zip(elapsed);
         drop(command);
         let result = result
             .map_err(|e| {
@@ -922,6 +922,12 @@ fn rustc(
             }
 
             return Err(e);
+        }
+
+        if let Some((seed, elapsed)) = &seed {
+            seed.succeeded(*elapsed);
+        } else if let Some((downstream, elapsed)) = downstream.zip(elapsed) {
+            downstream.succeeded(elapsed);
         }
 
         // Exec should never return with success *and* generate an error.

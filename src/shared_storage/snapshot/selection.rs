@@ -43,7 +43,7 @@ impl Manifest {
         Ok(selected)
     }
 
-    fn describe(&self) -> CargoResult<String> {
+    fn describe(&self, gctx: &GlobalContext, from: Option<&str>) -> CargoResult<String> {
         let tree = self.validate()?;
         let directories = tree.directory_index()?;
         let bytes: u64 = tree.files.values().map(|(_, size)| size).sum();
@@ -57,7 +57,7 @@ impl Manifest {
             .chain(tree.links.keys())
             .map(|path| Ok((tree::encode(path)?, path.to_str())))
             .collect::<CargoResult<BTreeMap<_, _>>>()?;
-        let json = serde_json::json!({
+        let mut json = serde_json::json!({
             "paths": paths,
             "snapshot": self.id()?,
             "bytes": bytes,
@@ -65,6 +65,9 @@ impl Manifest {
             "directory_ids": directories,
             "manifest": self,
         });
+        if let Some(id) = from {
+            json["changes"] = serde_json::to_value(self.changes(gctx, id)?)?;
+        }
         Ok(serde_json::to_string_pretty(&json)?)
     }
 }
@@ -114,16 +117,31 @@ impl Tree<'_> {
 }
 
 /// Inspect metadata without requesting a single file object.
-pub(crate) fn inspect(gctx: &GlobalContext, id: &str) -> CargoResult<String> {
+pub(crate) fn inspect(gctx: &GlobalContext, id: &str, from: Option<&str>) -> CargoResult<String> {
     let id = ContentHash::from_hex(id).context("invalid virtual snapshot ID")?;
-    with_snapshot(gctx, id, |_, manifest, _, _| manifest.describe())
+    with_snapshot(gctx, id, |_, manifest, _, _| manifest.describe(gctx, from))
 }
 
-/// A preview has no storage side effects.
-pub(crate) fn preview(source: &Path, excluded: &[PathBuf]) -> CargoResult<String> {
+/// A preview never registers the mutable tree.
+pub(crate) fn preview(
+    gctx: &GlobalContext,
+    source: &Path,
+    excluded: &[PathBuf],
+    include: &[PathBuf],
+    from: Option<&str>,
+) -> CargoResult<String> {
     let excluded: BTreeSet<_> = excluded
         .iter()
         .filter_map(|p| p.strip_prefix(source).ok())
         .collect();
-    Capture::read(Operation::Describe, source, excluded)?.describe()
+    let current = Capture::selected(Operation::Describe, source, excluded.clone(), include)?;
+    let description = current.describe(gctx, from)?;
+    if from.is_some() {
+        ensure!(
+            Capture::selected(Operation::Describe, source, excluded, include)?.id()?
+                == current.id()?,
+            "virtual snapshot source changed during comparison"
+        );
+    }
+    Ok(description)
 }

@@ -154,8 +154,10 @@ impl Folders {
             filetime::set_symlink_file_times(entry.path(), time, time)?;
             if !entry.path_is_symlink() {
                 let mut permissions = entry.metadata()?.permissions();
-                permissions.set_readonly(true);
-                fs::set_permissions(entry.path(), permissions)?;
+                if !permissions.readonly() {
+                    permissions.set_readonly(true);
+                    fs::set_permissions(entry.path(), permissions)?;
+                }
             }
         }
         Ok(())
@@ -255,6 +257,9 @@ fn make_writable(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let mode = path.symlink_metadata()?.permissions().mode();
+    if mode & 0o700 == 0o700 {
+        return Ok(());
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))
 }
 
@@ -269,12 +274,64 @@ fn make_writable(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, permissions)
 }
 
-fn remove(path: &Path) -> CargoResult<()> {
-    if path.symlink_metadata().is_err() {
-        return Ok(());
+/// Discard a private tree or a folder under its exclusive lock. Never
+/// follow a link in place of the root, or chmod files with other links.
+pub(crate) fn remove(path: &Path) -> CargoResult<()> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(meta) if meta.is_symlink() => return Ok(fs::remove_file(path)?),
+        Ok(_) => {}
+    }
+    #[cfg(target_os = "linux")]
+    if Path::new("/proc/self/fd").is_dir() {
+        return Ok(remove_private_tree(path)?);
     }
     unseal(path)?;
     paths::remove_dir_all(path)
+}
+
+/// Unseal and delete in one pass. Pin each parent until its children have
+/// gone. O_PATH works even for a directory created without read permission.
+/// Use a stack so that deeply nested build output cannot exhaust the stack
+/// of the compiler thread.
+#[cfg(target_os = "linux")]
+fn remove_private_tree(root: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let open = |path: PathBuf| -> io::Result<_> {
+        let dir = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)?;
+        let pinned = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let mode = dir.metadata()?.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(&pinned, fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        Ok((dir, fs::read_dir(pinned)?, path))
+    };
+    let mut parents = vec![open(root.to_owned())?];
+    while let Some((dir, children, path)) = parents.last_mut() {
+        let Some(child) = children.next() else {
+            fs::remove_dir(path)?;
+            parents.pop();
+            continue;
+        };
+        let child = child?;
+        if child.file_type()?.is_dir() {
+            parents.push(open(child.path())?);
+        } else {
+            let name = std::ffi::CString::new(child.file_name().as_encoded_bytes())?;
+            // SAFETY: the directory stays open, name is NUL terminated
+            // and unlinkat without flags cannot follow the final link.
+            if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn children(directory: &Path) -> CargoResult<Vec<PathBuf>> {
@@ -318,6 +375,35 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discard_unseals_only_directories_in_the_private_tree() -> CargoResult<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir()?;
+        let outside = temp.path().join("outside");
+        let keep = outside.join("keep");
+        fs::create_dir(&outside)?;
+        fs::write(&keep, b"keep")?;
+        fs::set_permissions(&keep, fs::Permissions::from_mode(0o400))?;
+        let root = temp.path().join("staging");
+        let inner = root.join("inner");
+        fs::create_dir_all(&inner)?;
+        symlink(&outside, inner.join("alias"))?;
+        fs::hard_link(&keep, inner.join("hard"))?;
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o000))?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555))?;
+        remove(&root)?;
+        assert!(!root.try_exists()?);
+        symlink(&outside, &root)?;
+        remove(&root)?;
+        assert!(!root.try_exists()?);
+        remove(&root)?;
+        assert_eq!(fs::read(&keep)?, b"keep");
+        assert_eq!(keep.metadata()?.permissions().mode() & 0o777, 0o400);
+        Ok(())
     }
 
     #[test]

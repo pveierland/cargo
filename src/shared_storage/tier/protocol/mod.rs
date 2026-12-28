@@ -198,18 +198,19 @@ impl Session {
 }
 
 #[cfg(test)]
+pub(super) fn capabilities() -> Capabilities {
+    Capabilities {
+        service: SERVICE.into(),
+        repository: "example".into(),
+        max_message_bytes: 4096,
+        max_token_bytes: 32,
+        access: Access::ReadWrite.into(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn capabilities() -> Capabilities {
-        Capabilities {
-            service: SERVICE.into(),
-            repository: "example".into(),
-            max_message_bytes: 4096,
-            max_token_bytes: 32,
-            access: Access::ReadWrite.into(),
-        }
-    }
 
     #[test]
     fn unary_messages() {

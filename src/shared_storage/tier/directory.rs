@@ -137,6 +137,29 @@ impl Tier for Directory {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn get_ranges(
+        &mut self,
+        blob: Blob,
+        size: u64,
+        ranges: &[std::ops::Range<usize>],
+        _staging: &Path,
+    ) -> CargoResult<Option<super::packs::Ranges>> {
+        let path = blob.path(&self.layout);
+        let file = match super::regular_file(&path, size) {
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            other => other?,
+        };
+        let received = ranges.iter().map(|range| range.len() as u64).sum();
+        super::packs::read_ranges(&file, size, ranges, received).map(Some)
+    }
+
     fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
         self.staging()?;
         super::install(blob, &blob.path(&self.layout), |dest| match source {

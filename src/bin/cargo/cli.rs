@@ -104,6 +104,7 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
                 && (subcommand_args.contains_id("source")
                     || subcommand_args.contains_id("preview")
                     || subcommand_args.contains_id("inspect")
+                    || subcommand_args.contains_id("derive")
                     || subcommand_args.contains_id("inspect-graph")
                     || subcommand_args.contains_id("materialize")
                     || subcommand_args.contains_id("replay")))

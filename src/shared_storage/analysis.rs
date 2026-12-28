@@ -60,10 +60,61 @@ pub(crate) struct UnitRecord {
     pub cpu_system_us: Option<u64>,
 }
 
+/// Work performed while preparing inputs, without names, IDs, or host paths.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SnapshotWork {
+    pub provider_requests: u64,
+    pub provider_batches: u64,
+    pub provider_us: u64,
+    pub received_bytes: u64,
+    pub staged_bytes: u64,
+    pub useful_bytes: u64,
+    pub streamed_files: u64,
+    pub streamed_bytes: u64,
+    pub kernel_files: u64,
+    pub kernel_bytes: u64,
+    pub repaired: u64,
+    pub private: u64,
+    pub tmpfs: u64,
+    pub disk: u64,
+}
+
+impl std::ops::AddAssign for SnapshotWork {
+    fn add_assign(&mut self, other: Self) {
+        self.provider_requests = self
+            .provider_requests
+            .saturating_add(other.provider_requests);
+        self.provider_batches = self.provider_batches.saturating_add(other.provider_batches);
+        self.provider_us = self.provider_us.saturating_add(other.provider_us);
+        self.received_bytes = self.received_bytes.saturating_add(other.received_bytes);
+        self.staged_bytes = self.staged_bytes.saturating_add(other.staged_bytes);
+        self.useful_bytes = self.useful_bytes.saturating_add(other.useful_bytes);
+        self.streamed_files = self.streamed_files.saturating_add(other.streamed_files);
+        self.streamed_bytes = self.streamed_bytes.saturating_add(other.streamed_bytes);
+        self.kernel_files = self.kernel_files.saturating_add(other.kernel_files);
+        self.kernel_bytes = self.kernel_bytes.saturating_add(other.kernel_bytes);
+        self.repaired = self.repaired.saturating_add(other.repaired);
+        self.private = self.private.saturating_add(other.private);
+        self.tmpfs = self.tmpfs.saturating_add(other.tmpfs);
+        self.disk = self.disk.saturating_add(other.disk);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum LayoutMode {
+    Live,
+    Snapshot,
+    Restricted,
+}
+
 /// Keep the locations and content identifiers of mounted inputs private.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct LayoutStats {
+    pub work: SnapshotWork,
+    pub mode: Option<LayoutMode>,
     pub setup_us: u64,
     pub session_reused: bool,
     pub snapshots: usize,
@@ -72,6 +123,23 @@ pub(crate) struct LayoutStats {
     pub reused: usize,
     pub files: usize,
     pub bytes: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SeedObservation {
+    Captured {
+        bytes: u64,
+        capture_us: u64,
+    },
+    Edited {
+        cold_us: u64,
+        restore_us: u64,
+        edit_us: u64,
+    },
+    Downstream {
+        recompile_us: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,6 +165,9 @@ pub(crate) enum Event {
         dependencies: Vec<Dependency>,
     },
     Unit(Box<UnitRecord>),
+    Seed {
+        observation: SeedObservation,
+    },
     Imported {
         entry: ContentHash,
     },

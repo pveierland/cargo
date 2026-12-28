@@ -17,8 +17,12 @@ pub(super) struct Options {
     pub commands: Option<Vec<String>>,
     pub seed_budget: Option<u64>,
     pub restricted: bool,
+    pub host_inputs: Option<Vec<PathBuf>>,
+    pub pass_env: Vec<String>,
     pub snapshot: bool,
     pub ephemeral: bool,
+    pub private_budget: Option<u64>,
+    workers: Option<u32>,
     memory_budget: u64,
     source_id: Option<String>,
     pub discover: Option<bool>,
@@ -34,6 +38,17 @@ impl Options {
         let mut options = gctx
             .get::<Option<Self>>(["virtual-paths"])?
             .unwrap_or_default();
+        if let Some(limit) = options.private_budget {
+            ensure!(
+                limit >= 4096 && limit <= i64::MAX as u64,
+                "virtual-paths.private-budget requires a positive tmpfs size of at least 4096 bytes"
+            );
+            ensure!(
+                !options.ephemeral && options.memory_budget == 0,
+                "private snapshots cannot use ephemeral staging or a separate memory budget"
+            );
+            options.snapshot = true;
+        }
         if options.source_id.is_some() {
             // Graph replay supplies pins in place of the producer's local
             // paths, including those in a captured .cargo/config.toml.
@@ -48,6 +63,10 @@ impl Options {
         ensure!(
             !options.restricted || options.live.is_empty(),
             "restricted virtual builds cannot use live external inputs"
+        );
+        ensure!(
+            options.private_budget.is_none() || options.live.is_empty(),
+            "private snapshots cannot use live external inputs"
         );
         for item in &options.exclude {
             ensure!(
@@ -68,6 +87,126 @@ impl Options {
 pub(super) struct Leases {
     projections: Vec<snapshot::Projection>,
     stages: Vec<super::launch::Stage>,
+}
+
+mod memory {
+    //! Conservative headroom for optional tmpfs staging. An unknown or
+    //! inaccessible limit makes the input ineligible for this optimization.
+
+    use std::fs;
+    use std::path::{Component, Path};
+
+    pub(super) fn available() -> Option<u64> {
+        let info = fs::read_to_string("/proc/meminfo").ok()?;
+        let host = host_available(&info)?;
+        let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
+        let group = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+        // With a hybrid hierarchy the memory controller may be on v1.
+        if groups.lines().any(|line| {
+            line.split(':')
+                .nth(1)
+                .is_some_and(|controllers| controllers.split(',').any(|name| name == "memory"))
+        }) {
+            return None;
+        }
+        headroom(host, Path::new("/sys/fs/cgroup"), Path::new(group))
+    }
+
+    fn host_available(info: &str) -> Option<u64> {
+        let value = info
+            .lines()
+            .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+        value
+            .trim()
+            .strip_suffix("kB")?
+            .trim()
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024)
+    }
+
+    /// The kernel charges each ancestor. Throttling starts at memory.high,
+    /// which can be below the hard limit. Include charged file cache in usage
+    /// even if some of it could be reclaimed.
+    fn headroom(mut free: u64, root: &Path, group: &Path) -> Option<u64> {
+        if !group
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return None;
+        }
+        for ancestor in group.ancestors() {
+            let dir = root.join(ancestor);
+            let usage = match fs::read_to_string(dir.join("memory.current")) {
+                Ok(value) => value.trim().parse::<u64>().ok()?,
+                // The global hierarchy root has no memory limit. A namespaced
+                // root can still have one, so try reading it above first.
+                Err(error)
+                    if ancestor.as_os_str().is_empty()
+                        && error.kind() == std::io::ErrorKind::NotFound
+                        && root.join("cgroup.controllers").is_file() =>
+                {
+                    break;
+                }
+                Err(_) => return None,
+            };
+            for name in ["memory.high", "memory.max"] {
+                let value = fs::read_to_string(dir.join(name)).ok()?;
+                if value.trim() != "max" {
+                    let limit = value.trim().parse::<u64>().ok()?;
+                    free = free.min(limit.saturating_sub(usage));
+                }
+            }
+        }
+        Some(free)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn host_limit_requires_available_bytes() {
+            assert_eq!(
+                host_available("MemFree: 10 kB\nMemAvailable:  12 kB\n"),
+                Some(12288)
+            );
+            assert_eq!(host_available("MemFree: 123 kB"), None);
+            assert_eq!(host_available("MemAvailable: 123"), None);
+            assert_eq!(
+                host_available("MemAvailable: 18446744073709551615 kB"),
+                None
+            );
+        }
+
+        #[test]
+        fn tightest_visible_limit_including_ancestors() -> std::io::Result<()> {
+            let root = tempfile::tempdir()?;
+            let root = root.path();
+            let parent = root.join("parent");
+            let leaf = Path::new("parent/leaf");
+            let dir = root.join(leaf);
+            fs::create_dir_all(&dir)?;
+            fs::write(root.join("cgroup.controllers"), "memory")?;
+            for path in [&dir, &parent] {
+                fs::write(path.join("memory.high"), "max\n")?;
+                fs::write(path.join("memory.max"), "max\n")?;
+                fs::write(path.join("memory.current"), "40\n")?;
+            }
+            assert_eq!(headroom(100, root, leaf), Some(100));
+            fs::write(dir.join("memory.max"), "115")?;
+            assert_eq!(headroom(100, root, leaf), Some(75));
+            fs::write(parent.join("memory.high"), "100")?;
+            assert_eq!(headroom(100, root, leaf), Some(60));
+            fs::write(parent.join("memory.current"), "105")?;
+            assert_eq!(headroom(100, root, leaf), Some(0));
+            fs::write(parent.join("memory.current"), "invalid")?;
+            assert_eq!(headroom(100, root, leaf), None);
+            assert_eq!(headroom(100, root, Path::new("..")), None);
+            assert_eq!(headroom(100, root, Path::new("missing")), None);
+            Ok(())
+        }
+    }
 }
 
 /// Charge the entire tree, allowing for a partial page and metadata per
@@ -102,12 +241,22 @@ fn memory_stage(tree: &snapshot::Captured, budget: u64) -> Option<(super::launch
         return None;
     }
     let pages = (mount.f_frsize as u64).max(4096);
+    let entries = (tree.entries as u64).checked_add(2)?;
     let cost = tree
         .bytes
-        .checked_add((tree.entries as u64 + 2).checked_mul(pages + 4096)?)?;
+        .checked_add(entries.checked_mul(pages.checked_add(4096)?)?)?;
     let free = (mount.f_bavail as u64).saturating_mul(mount.f_frsize as u64);
-    (cost <= budget && cost <= free / 2 && (mount.f_favail as u64) / 2 > tree.entries as u64)
-        .then_some((super::launch::Stage(dir), cost))
+    if cost > budget || cost > free / 2 || entries > (mount.f_favail as u64) / 2 {
+        return None;
+    }
+    // A tmpfs mount may be sized for the entire machine even in a small
+    // container. Check again for each input after charging earlier stages.
+    let available = memory::available()?;
+    if cost > available / 2 {
+        tracing::debug!(cost, available, "insufficient memory for virtual input");
+        return None;
+    }
+    Some((super::launch::Stage(dir), cost))
 }
 
 pub(super) fn valid_name(name: &str) -> bool {
@@ -152,6 +301,7 @@ impl VirtualPaths {
             entries: Vec::new(),
             seed_budget: options.seed_budget.filter(|n| *n > 0),
             restricted: options.restricted,
+            host_policy: super::HostPolicy::from_options(options)?,
             setup_us: 0,
             session_reused: false,
             preparation: Default::default(),
@@ -177,6 +327,7 @@ impl VirtualPaths {
         ws: &Workspace<'_>,
         options: &Options,
         staging: &Path,
+        private: Option<&Path>,
     ) -> CargoResult<Leases> {
         let mut leases = Leases::default();
         let mut budget = options.memory_budget;
@@ -206,6 +357,7 @@ impl VirtualPaths {
             }
             skip.extend(outputs.iter().cloned());
             skip.push(staging.to_owned());
+            skip.extend(private.map(Path::to_owned));
             let replay = m.role == Role::Source && options.source_id.is_some();
             let current = if replay {
                 options.source_id.as_ref()
@@ -217,7 +369,7 @@ impl VirtualPaths {
                 Some(id) => id.clone(),
                 None => {
                     let start = std::time::Instant::now();
-                    let id = if options.ephemeral {
+                    let id = if options.ephemeral || private.is_some() {
                         snapshot::capture_with_options(gctx, &m.host, &skip, false).map(|tree| {
                             let id = tree.id.clone();
                             captured = Some(tree);
@@ -232,12 +384,38 @@ impl VirtualPaths {
                 }
             };
             let start = std::time::Instant::now();
-            if let Some(tree) = captured {
+            if let Some(root) = private {
+                let dest = root.join(format!("tree-{i}"));
+                let (files, bytes) = if let Some(tree) = captured {
+                    (tree.files, tree.bytes)
+                } else {
+                    // Keep the host destination available to editors. The
+                    // build itself only sees the namespace-private copy.
+                    let expected = snapshot::projection_path(gctx, &id);
+                    ensure!(
+                        m.host == expected,
+                        "replayed source differs from its snapshot"
+                    );
+                    let host = snapshot::materialize_cached(gctx, &id, &expected)?;
+                    self.preparation.work += host.work;
+                    let counts = (host.files, host.bytes);
+                    leases.projections.push(host);
+                    counts
+                };
+                self.preparation.work.private += 1;
+                self.preparation.work += snapshot::materialize(gctx, &id, &dest).context(
+                    "failed to populate private snapshot, check virtual-paths.private-budget",
+                )?;
+                self.preparation.files += files;
+                self.preparation.bytes += bytes;
+                m.backing = Some(dest);
+            } else if let Some(tree) = captured {
                 self.preparation.files += tree.files;
                 self.preparation.bytes += tree.bytes;
                 let memory = memory_stage(&tree, budget).and_then(|(stage, cost)| {
                     let dest = stage.0.path().join("input");
-                    snapshot::materialize(gctx, &id, &dest).ok()?;
+                    self.preparation.work += snapshot::materialize(gctx, &id, &dest).ok()?;
+                    self.preparation.work.tmpfs += 1;
                     Some((stage, cost, dest))
                 });
                 if let Some((stage, cost, dest)) = memory {
@@ -247,7 +425,8 @@ impl VirtualPaths {
                     m.backing = Some(dest);
                 } else {
                     let dest = staging.join(format!("tree-{i}"));
-                    snapshot::materialize(gctx, &id, &dest)?;
+                    self.preparation.work += snapshot::materialize(gctx, &id, &dest)?;
+                    self.preparation.work.disk += 1;
                     m.backing = Some(dest);
                 }
             } else {
@@ -262,6 +441,7 @@ impl VirtualPaths {
                 } else {
                     snapshot::project(gctx, &id, &dest, &m.host, &skip)?
                 };
+                self.preparation.work += projection.work;
                 self.preparation.reused += usize::from(projection.reused);
                 self.preparation.files += projection.files;
                 self.preparation.bytes += projection.bytes;

@@ -3,11 +3,17 @@
 //! Translate only typed paths, never text inside arguments or user data.
 
 #[cfg(target_os = "linux")]
+mod artifact;
+#[cfg(target_os = "linux")]
 mod graph;
 #[cfg(target_os = "linux")]
 mod inputs;
 #[cfg(target_os = "linux")]
 mod launch;
+#[cfg(target_os = "linux")]
+mod proof;
+#[cfg(target_os = "linux")]
+mod restricted;
 
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
@@ -90,11 +96,18 @@ impl Mount {
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Preparation {
+    pub(crate) work: crate::shared_storage::analysis::SnapshotWork,
     pub(crate) capture_us: u64,
     pub(crate) projection_us: u64,
     pub(crate) reused: usize,
     pub(crate) files: usize,
     pub(crate) bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct HostPolicy {
+    inputs: Vec<PathBuf>,
+    pass_env: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +116,8 @@ pub(crate) struct VirtualPaths {
     entries: Vec<Mount>,
     seed_budget: Option<u64>,
     restricted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_policy: Option<HostPolicy>,
     setup_us: u64,
     #[serde(default)]
     preparation: Preparation,
@@ -167,7 +182,19 @@ impl VirtualPaths {
     }
 
     pub(crate) fn stats(&self) -> crate::shared_storage::analysis::LayoutStats {
+        use crate::shared_storage::analysis::LayoutMode;
         crate::shared_storage::analysis::LayoutStats {
+            mode: Some(if self.restricted {
+                LayoutMode::Restricted
+            } else if self
+                .find(Role::Source)
+                .is_some_and(|m| m.snapshot.is_some())
+            {
+                LayoutMode::Snapshot
+            } else {
+                LayoutMode::Live
+            }),
+            work: self.preparation.work,
             setup_us: self.setup_us,
             session_reused: self.session_reused,
             snapshots: self.snapshots().count(),
@@ -229,6 +256,9 @@ impl VirtualPaths {
         "cargo-virtual-paths-v2".hash(h);
         self.root.hash(h);
         self.restricted.hash(h);
+        if let Some(policy) = &self.host_policy {
+            policy.hash(h);
+        }
         for m in &self.entries {
             m.logical.hash(h);
             m.snapshot.is_some().hash(h);
@@ -245,16 +275,15 @@ impl VirtualPaths {
             .filter_map(|m| Some((m.logical.as_path(), m.snapshot.as_deref()?)))
     }
 
-    /// A dependency-free, single-source check has no implicit path reads if
-    /// it cannot load modules, expand macros or process attributes. Use a
-    /// deliberately conservative byte test (including comments and strings).
-    /// Any ambiguity, other compiler, build script, flag or source kind
-    /// keeps the full set of snapshot identities.
+    /// Without macros, attributes, scripts, or dependencies, an ordinary
+    /// library can only discover Rust modules under its source directory.
+    /// Cover the complete directory, including newly appearing alternatives
+    /// to previously resolved modules. Any ambiguity keeps the broad key.
     pub(crate) fn isolated_check(
         &self,
         runner: &crate::compiler::BuildRunner<'_, '_>,
         unit: &crate::compiler::Unit,
-    ) -> Option<(PathBuf, crate::shared_storage::keys::ContentHash)> {
+    ) -> Option<std::collections::BTreeMap<PathBuf, crate::shared_storage::keys::ContentHash>> {
         use crate::compiler::{CompileKind, CompileMode};
         use crate::shared_storage::keys::ContentHash;
         use std::io::Read as _;
@@ -286,20 +315,55 @@ impl VirtualPaths {
         {
             return None;
         }
-        const LIMIT: usize = 1024 * 1024;
-        let mut source = Vec::new();
-        std::fs::File::open(path)
-            .ok()?
-            .take(LIMIT as u64 + 1)
-            .read_to_end(&mut source)
-            .ok()?;
-        if source.len() > LIMIT
-            || memchr::memchr2(b'!', b'#', &source).is_some()
-            || memchr::memmem::find(&source, b"mod").is_some()
-        {
-            return None;
+        let mut left = 1024 * 1024;
+        let mut sources = std::collections::BTreeMap::new();
+        let mut observe = |file: &Path| -> Option<bool> {
+            let mut bytes = Vec::new();
+            std::fs::File::open(file)
+                .ok()?
+                .take(left + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            left = left.checked_sub(bytes.len() as u64)?;
+            if memchr::memchr2(b'!', b'#', &bytes).is_some() {
+                return None;
+            }
+            sources.insert(
+                file.strip_prefix(unit.pkg.root()).ok()?.to_owned(),
+                ContentHash::of_bytes(&bytes),
+            );
+            Some(memchr::memmem::find(&bytes, b"mod").is_some())
+        };
+        if observe(path)? {
+            // Preserve the single-file path for live workspaces. For a
+            // module closure require the frozen source and standard root.
+            if relative != Path::new("src/lib.rs") || self.find(Role::Source)?.snapshot.is_none() {
+                return None;
+            }
+            for (n, entry) in walkdir::WalkDir::new(path.parent()?)
+                .follow_root_links(false)
+                .into_iter()
+                .enumerate()
+            {
+                let entry = entry.ok()?;
+                if n >= 1024 || !(entry.file_type().is_file() || entry.file_type().is_dir()) {
+                    return None;
+                }
+                if entry.path() != path && entry.path().extension().is_some_and(|ext| ext == "rs") {
+                    if !entry.file_type().is_file() {
+                        return None;
+                    }
+                    observe(entry.path())?;
+                }
+            }
         }
-        Some((relative.to_owned(), ContentHash::of_bytes(&source)))
+        Some(sources)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn isolated_source(source: &[u8]) -> bool {
+        memchr::memchr2(b'!', b'#', source).is_none()
+            && memchr::memmem::find(source, b"mod").is_none()
     }
 
     /// Keep an explicit sysroot supplied by the user (for example an SDK).

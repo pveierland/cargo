@@ -8,7 +8,7 @@ pub(super) use launch::{check_existing, prepare};
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -77,6 +77,9 @@ fn exchange(
         if let Err(err) = transfer.perform() {
             if err.is_operation_timedout() {
                 return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            }
+            if err.is_partial_file() {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
             }
             if err.is_got_nothing() || err.is_recv_error() || err.is_send_error() {
                 return Err(io::Error::from(io::ErrorKind::ConnectionReset).into());
@@ -245,7 +248,7 @@ impl Client {
             Reply::Present { size, token } => {
                 let meta = path.symlink_metadata()?;
                 ensure!(
-                    meta.is_file() && meta.len() == size,
+                    meta.is_file() && meta.len() == size && meta.nlink() == 1,
                     "invalid staged storage item"
                 );
                 ensure!(
@@ -341,7 +344,7 @@ impl Tier for Client {
             Some(download.size),
             deadline,
         )?;
-        Ok(Fetch::Present)
+        Ok(Fetch::Verified(download.size))
     }
 
     #[cfg(target_os = "linux")]
@@ -360,6 +363,27 @@ impl Tier for Client {
         ensure!(bytes.len() as u64 == download.size, "storage item changed");
         remaining(deadline)?;
         Ok(Some(bytes))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn get_ranges(
+        &mut self,
+        blob: Blob,
+        size: u64,
+        ranges: &[std::ops::Range<usize>],
+        _staging: &Path,
+    ) -> CargoResult<Option<super::packs::Ranges>> {
+        // A v1 service stages the whole pack. Only copy the requested
+        // ranges into Cargo, and account for the full provider transfer.
+        let deadline = Instant::now() + self.timeout;
+        let Some(download) = self.get_item(blob.into(), deadline)? else {
+            return Ok(None);
+        };
+        ensure!(download.size == size, "invalid virtual snapshot pack size");
+        let file = super::regular_file(&download.dir.path().join(FILE), size)?;
+        let data = super::packs::read_ranges(&file, size, ranges, size)?;
+        remaining(deadline)?;
+        Ok(Some(data))
     }
 
     fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
@@ -428,6 +452,81 @@ impl Tier for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_get_and_fork_both_recheck_the_original_repository() -> CargoResult<()> {
+        use prost::Message as _;
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir()?;
+        let endpoint = tmp.path().join("socket");
+        let staging = tmp.path().join("staging");
+        fs::create_dir(&staging)?;
+        let listener = UnixListener::bind(&endpoint)?;
+        listener.set_nonblocking(true)?;
+        let timeout = Duration::from_secs(5);
+        let mut client = Client::new(endpoint, staging.clone(), None, timeout);
+
+        // Keep the response framing independent of the real provider.
+        // A partial result must invalidate the connection and its session.
+        let respond = |method: &str, bytes: &[u8], omitted: usize| -> CargoResult<()> {
+            let deadline = Instant::now() + timeout;
+            let mut peer = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        remaining(deadline)?;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            };
+            peer.set_read_timeout(Some(timeout))?;
+            let mut reader = BufReader::new(&peer);
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            assert!(line.contains(&format!("/{method} HTTP/1.1")));
+            let mut len = None;
+            loop {
+                line.clear();
+                ensure!(reader.read_line(&mut line)? > 0, "truncated request");
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = Some(value.trim().parse::<usize>()?);
+                }
+            }
+            reader.read_exact(&mut vec![0; len.unwrap()])?;
+            write!(
+                peer,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/proto\r\nContent-Length: {}\r\n\r\n",
+                bytes.len() + omitted
+            )?;
+            peer.write_all(bytes)?;
+            Ok(())
+        };
+        std::thread::scope(|scope| -> CargoResult<()> {
+            let server = scope.spawn(|| -> CargoResult<()> {
+                let mut caps = protocol::capabilities();
+                respond("GetCapabilities", &caps.encode_to_vec(), 0)?;
+                respond("Get", &[8], 1)?;
+                caps.repository = "replacement".into();
+                respond("GetCapabilities", &caps.encode_to_vec(), 0)?;
+                respond("GetCapabilities", &caps.encode_to_vec(), 0)
+            });
+            let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+            let error = client.read(key).err().unwrap();
+            assert_eq!(error.to_string(), "storage repository changed");
+            let mut fork = client.fork().unwrap();
+            let error = fork.repository().unwrap_err();
+            assert_eq!(error.to_string(), "storage repository changed");
+            server.join().unwrap()
+        })?;
+        assert_eq!(fs::read_dir(staging)?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn staging_stream_checks_size_digest_deadline_and_file_type() -> CargoResult<()> {

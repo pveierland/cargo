@@ -1,0 +1,383 @@
+//! Local admission feedback. A sample can change whether a future check is
+//! a private leaf, never which session or result is compatible with a request.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::ensure;
+use serde::{Deserialize, Serialize};
+use tracing::debug;
+
+use super::{BuildRunner, Unit, eligible, read_small, regular, store};
+use crate::CargoResult;
+use crate::util::hash_u64;
+
+const FILE: &str = "usage.json";
+pub(super) const BYTES: u64 = 16 * 1024;
+const MAX_SAMPLES: usize = 64;
+const WINDOW: u64 = 24 * 60 * 60;
+const FOLLOW_UP: u64 = 10 * 60;
+
+/// The same library may later be a dependency, with different metadata,
+/// arguments and fingerprints. Correlate only costs across those identities.
+pub(super) fn family(runner: &BuildRunner<'_, '_>, unit: &Unit) -> u64 {
+    hash_u64((
+        unit.pkg
+            .package_id()
+            .stable_hash(runner.bcx.ws.root(), false),
+        unit.target.name(),
+        unit.kind.fingerprint_hash(),
+        &unit.profile,
+        &unit.features,
+        &unit.rustflags,
+        &runner.bcx.rustc().verbose_version,
+    ))
+}
+
+pub(super) fn checkout(runner: &BuildRunner<'_, '_>) -> Option<u64> {
+    // Virtual paths look identical across checkouts. The directory backing
+    // them, shared by the leaf and its ordinary build, is local to one build.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let build = runner.bcx.ws.build_dir();
+        let path = build.as_path_unlocked();
+        let meta = path.metadata().ok()?;
+        Some(hash_u64((
+            meta.dev(),
+            meta.ino(),
+            runner.bcx.gctx.host_path(path),
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = runner;
+        None
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Serialize, Deserialize)]
+enum Cost {
+    Capture {
+        capture_us: u64,
+    },
+    Edit {
+        checkout: Option<u64>,
+        cold_us: u64,
+        restore_us: u64,
+        edit_us: u64,
+        downstream_us: Option<u64>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sample {
+    family: u64,
+    time: u64,
+    cost: Cost,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct History(Vec<Sample>);
+
+impl History {
+    pub(super) fn read(store: &Path) -> Self {
+        let read = || -> CargoResult<Self> {
+            store::check_private(store)?;
+            let (file, _) = regular(&store.join(FILE))?;
+            let mut history: Self = serde_json::from_slice(&read_small(&file, BYTES)?)?;
+            ensure!(history.0.len() <= MAX_SAMPLES);
+            let now = now();
+            history.0.retain(|s| s.time <= now && now - s.time < WINDOW);
+            Ok(history)
+        };
+        read().unwrap_or_default()
+    }
+
+    /// Under the store lock. The atomic replace lets planning read one
+    /// bounded file without probing all the generation directories.
+    fn save(&self, store: &Path) -> CargoResult<()> {
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(bytes.len() as u64 <= BYTES);
+        let mut file = tempfile::Builder::new()
+            .prefix(store::UPDATE)
+            .tempfile_in(store)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.persist(store.join(FILE))?;
+        Ok(())
+    }
+
+    pub(super) fn remove(store: &Path) -> CargoResult<()> {
+        let path = store.join(FILE);
+        if path.symlink_metadata().is_ok() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, family: u64, cost: Cost) {
+        if self.0.len() == MAX_SAMPLES {
+            self.0.remove(0);
+        }
+        self.0.push(Sample {
+            family,
+            time: now(),
+            cost,
+        });
+    }
+
+    pub(super) fn captured(store: &Path, family: u64, capture_us: u64) {
+        let mut history = Self::read(store);
+        history.append(family, Cost::Capture { capture_us });
+        if let Err(error) = history.save(store) {
+            debug!(%error, "skipping incremental seed capture feedback");
+        }
+    }
+
+    pub(super) fn edited(
+        plan: &super::Plan,
+        cold_us: u64,
+        restore_us: u64,
+        elapsed: Duration,
+    ) -> CargoResult<()> {
+        let _guard = store::lock_store(&plan.store)?;
+        let mut history = Self::read(&plan.store);
+        let edit_us = elapsed.as_micros().try_into()?;
+        history.append(
+            plan.family,
+            Cost::Edit {
+                checkout: plan.checkout,
+                cold_us,
+                restore_us,
+                edit_us,
+                downstream_us: None,
+            },
+        );
+        history.save(&plan.store)?;
+        debug!(
+            cold_us,
+            restore_us, edit_us, "measured first incremental seed edit"
+        );
+        Ok(())
+    }
+
+    /// Use the producer command as a proxy for the cost of a cold edit.
+    /// A single noisy edit cannot suppress a leaf. Give unused producers
+    /// four chances, then let old samples expire before trying again.
+    pub(super) fn admit(&self, family: u64, current: Option<u64>) -> bool {
+        let (mut captures, mut edits) = (0, 0);
+        let mut savings = 0i128;
+        for sample in self.0.iter().filter(|s| s.family == family) {
+            match sample.cost {
+                Cost::Capture { capture_us } => {
+                    captures += 1;
+                    savings -= i128::from(capture_us);
+                }
+                Cost::Edit {
+                    cold_us,
+                    restore_us,
+                    edit_us,
+                    downstream_us,
+                    checkout,
+                } => {
+                    // Preserve warm private sessions and their revert hits.
+                    // Apply the decision to new checkouts only.
+                    if current.is_some() && checkout == current {
+                        return true;
+                    }
+                    captures = 0;
+                    edits += 1;
+                    savings += i128::from(cold_us)
+                        - i128::from(restore_us)
+                        - i128::from(edit_us)
+                        - i128::from(downstream_us.unwrap_or_default());
+                }
+            }
+        }
+        if captures >= 4 || (edits >= 2 && savings <= 0) {
+            debug!(captures, edits, savings_us = %savings, "skipping unprofitable incremental seed");
+            return false;
+        }
+        true
+    }
+}
+
+/// Measure the extra compilation of the library when subsequently requested
+/// by a consumer. Hits return before rustc runs and incur no compiler charge.
+pub(in crate::compiler) struct Downstream {
+    observer: Option<super::analysis::Sink>,
+    store: PathBuf,
+    family: u64,
+    checkout: u64,
+}
+
+impl Downstream {
+    pub(in crate::compiler) fn new(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
+        let bcx = runner.bcx;
+        let budget = bcx.gctx.virtual_paths.as_ref()?.seed_budget()?;
+        if budget < BYTES * 2
+            || runner.unit_cache.is_none()
+            || runner.files().leaf_incremental_dir(unit).is_some()
+            || !eligible(runner, unit)
+            || (bcx.roots.contains(unit)
+                && !bcx.unit_graph.values().flatten().any(|d| d.unit == *unit))
+        {
+            return None;
+        }
+        let store = super::directory(runner);
+        if !store.join(FILE).is_file() {
+            return None;
+        }
+        Some(Self {
+            store,
+            observer: bcx.gctx.cache_observer().cloned(),
+            family: family(runner, unit),
+            checkout: checkout(runner)?,
+        })
+    }
+
+    fn charge(&self, history: &mut History, elapsed: Duration) -> CargoResult<()> {
+        let now = now();
+        for sample in history.0.iter_mut().rev() {
+            if sample.family == self.family
+                && now.saturating_sub(sample.time) < FOLLOW_UP
+                && let Cost::Edit {
+                    checkout,
+                    downstream_us,
+                    ..
+                } = &mut sample.cost
+                && *checkout == Some(self.checkout)
+            {
+                if downstream_us.is_none() {
+                    let us = elapsed.as_micros().try_into()?;
+                    *downstream_us = Some(us);
+                    history.save(&self.store)?;
+                    if let Some(sink) = &self.observer {
+                        sink.send(super::Event::Seed {
+                            observation: super::SeedObservation::Downstream { recompile_us: us },
+                        });
+                    }
+                    debug!(
+                        downstream_us = us,
+                        "measured downstream incremental seed rebuild"
+                    );
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::compiler) fn succeeded(&self, elapsed: Duration) {
+        let update = || -> CargoResult<()> {
+            let _guard = store::lock_store(&self.store)?;
+            self.charge(&mut History::read(&self.store), elapsed)
+        };
+        if let Err(error) = update() {
+            debug!(%error, "skipping downstream incremental seed feedback");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit(checkout: u64) -> Cost {
+        Cost::Edit {
+            checkout: Some(checkout),
+            cold_us: 100_000,
+            restore_us: 10_000,
+            edit_us: 50_000,
+            downstream_us: None,
+        }
+    }
+
+    #[test]
+    fn capture_cost_and_unused_producers_can_suppress_admission() {
+        let mut history = History::default();
+        for _ in 0..4 {
+            assert!(history.admit(1, None));
+            history.append(1, Cost::Capture { capture_us: 25_000 });
+        }
+        assert!(!history.admit(1, None));
+        assert!(history.admit(2, None));
+        history.append(1, edit(10));
+        assert!(history.admit(1, None));
+        history.append(1, edit(11));
+        // Two edits save 80 ms but the four captures cost 100 ms.
+        assert!(!history.admit(1, None));
+        assert!(history.admit(1, Some(10)));
+        history.append(1, edit(12));
+        assert!(history.admit(1, None));
+    }
+
+    #[test]
+    fn charge_only_one_recent_rebuild_in_the_same_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = History::default();
+        let tracker = Downstream {
+            observer: None,
+            store: dir.path().to_owned(),
+            family: 1,
+            checkout: 10,
+        };
+        history.append(1, edit(10));
+        history.0[0].time -= FOLLOW_UP;
+        history.append(2, edit(10));
+        history.append(1, edit(11));
+        tracker
+            .charge(&mut history, Duration::from_secs(1))
+            .unwrap();
+        assert!(history.admit(1, None));
+        history.append(1, edit(10));
+        tracker
+            .charge(&mut history, Duration::from_millis(50))
+            .unwrap();
+        tracker
+            .charge(&mut history, Duration::from_secs(1))
+            .unwrap();
+        assert!(history.admit(1, None));
+        history.append(1, edit(10));
+        tracker
+            .charge(&mut history, Duration::from_secs(1))
+            .unwrap();
+        assert!(!history.admit(1, None));
+        assert!(history.admit(1, Some(10)));
+    }
+
+    #[test]
+    fn bound_and_expire_feedback_and_ignore_bad_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let _lock = store::lock_store(&root).unwrap();
+        let mut history = History::default();
+        for _ in 0..=MAX_SAMPLES {
+            history.append(
+                u64::MAX,
+                Cost::Edit {
+                    checkout: Some(u64::MAX),
+                    cold_us: u64::MAX,
+                    restore_us: u64::MAX,
+                    edit_us: u64::MAX,
+                    downstream_us: Some(u64::MAX),
+                },
+            );
+        }
+        history.save(&root).unwrap();
+        assert_eq!(History::read(&root).0.len(), MAX_SAMPLES);
+        history.0[0].time -= WINDOW;
+        history.save(&root).unwrap();
+        assert_eq!(History::read(&root).0.len(), MAX_SAMPLES - 1);
+        fs::write(root.join(FILE), vec![0; BYTES as usize + 1]).unwrap();
+        assert!(History::read(&root).0.is_empty());
+    }
+}

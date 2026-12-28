@@ -1,6 +1,6 @@
 //! A portable set of content pins for a workspace and its sibling inputs.
 //! No command lines, host prefixes, writable paths or build results are
-//! serialized. Replay still runs Cargo's own resolver and freshness checks.
+//! serialized. A local check receipt is independent of the portable graph.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -75,6 +75,7 @@ impl GlobalContext {
         manifest: &Path,
         publish: bool,
         expected: Option<&str>,
+        include: &[PathBuf],
     ) -> CargoResult<String> {
         let ws = Workspace::new(manifest, self)?;
         let options = inputs::Options::load(self)?;
@@ -138,14 +139,19 @@ impl GlobalContext {
                         .filter(|p| p.starts_with(&source))
                     {
                         ensure!(
-                            !skip.iter().any(|ignored| path.starts_with(ignored)),
+                            !skip.iter().any(|ignored| path.starts_with(ignored))
+                                && (include.is_empty()
+                                    || include
+                                        .iter()
+                                        .any(|part| path.starts_with(source.join(part)))),
                             "source graph cannot exclude required file `{}`",
                             path.display()
                         );
                     }
                 }
-                let id = snapshot::capture(self, &m.host, &skip, false)?;
-                captured.push((&m.host, skip, id.clone()));
+                let selected = if m.role == Role::Source { include } else { &[] };
+                let id = snapshot::capture_selected(self, &m.host, &skip, false, selected)?.id;
+                captured.push((&m.host, skip, selected, id.clone()));
                 id
             };
             if m.role == Role::Source {
@@ -166,9 +172,9 @@ impl GlobalContext {
         // A later root may have changed an earlier one. Recheck across
         // the entire input set, including names, modes and link targets.
         // This detects observed drift, not an atomic host snapshot.
-        for (path, excluded, id) in captured {
+        for (path, excluded, selected, id) in captured {
             ensure!(
-                snapshot::describe(path, &excluded)? == id,
+                snapshot::describe_selected(path, &excluded, selected)? == id,
                 "virtual input {} changed during graph export",
                 path.display()
             );
@@ -200,14 +206,29 @@ impl GlobalContext {
 
     /// Reconstruct a pinned workspace on a machine with no original checkout.
     /// The user supplies the Cargo command. A manifest cannot supply one.
-    pub fn replay_virtual_graph(&self, id: &str, args: &[OsString]) -> CargoResult<()> {
+    pub fn replay_virtual_graph(
+        &self,
+        id: &str,
+        args: &[OsString],
+        reuse_check: bool,
+    ) -> CargoResult<()> {
         let (command, args) = args.split_first().context("missing replay command")?;
         ensure!(
             matches!(
                 command.to_str(),
-                Some("build" | "check" | "test" | "bench" | "run" | "doc" | "rustc" | "rustdoc")
+                Some(
+                    "build"
+                        | "check"
+                        | "test"
+                        | "bench"
+                        | "run"
+                        | "doc"
+                        | "rustc"
+                        | "rustdoc"
+                        | "vfs"
+                )
             ),
-            "expected a Cargo build, check, test, bench, run, doc, rustc or rustdoc command"
+            "expected a Cargo build, check, test, bench, run, doc, rustc, rustdoc or vfs command"
         );
         let graph = Graph::load(self, id)?;
         let target = self
@@ -224,6 +245,18 @@ impl GlobalContext {
             workspace.join("Cargo.toml").symlink_metadata()?.is_file(),
             "missing source manifest"
         );
+        let private = self.get::<Option<u64>>(["virtual-paths", "private-budget"])?;
+        let proof = (reuse_check
+            && private.is_none()
+            && command == "check"
+            && args == ["--lib", "--quiet", "--frozen"]
+            && graph.workspace.is_none()
+            && graph.siblings.is_empty())
+        .then(|| super::proof::Check::plan(self, id, &source, &target, &graph.root))
+        .flatten();
+        if proof.as_ref().is_some_and(|proof| proof.hit()) {
+            return Ok(());
+        }
         let mut cargo = Command::new(std::env::current_exe()?);
         cargo.current_dir(&workspace).env("PWD", &workspace);
         // Do not promote workspace aliases or relative CLI configuration
@@ -239,6 +272,11 @@ impl GlobalContext {
             .arg(format!("virtual-paths.root='{}'", graph.root.display()))
             .arg("--config")
             .arg(format!("virtual-paths.source-id='{}'", graph.source));
+        if let Some(limit) = private {
+            cargo
+                .arg("--config")
+                .arg(format!("virtual-paths.private-budget={limit}"));
+        }
         if graph.workspace.is_some() {
             cargo.arg(format!(
                 "-Zroot-dir={}",
@@ -255,7 +293,11 @@ impl GlobalContext {
         }
         // exec would drop the projection's close-on-exec locks before
         // the launcher could acquire its own, racing storage collection.
-        let status = super::launch::supervise(cargo.args(args))?;
+        cargo.args(args);
+        let status = match proof {
+            Some(proof) => proof.run(&mut cargo, &graph.source)?,
+            None => super::launch::supervise(&mut cargo)?,
+        };
         std::process::exit(
             status
                 .code()

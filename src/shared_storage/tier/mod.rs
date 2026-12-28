@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 
 #[cfg(target_os = "linux")]
 use anyhow::Context as _;
@@ -87,6 +88,10 @@ enum Publication {
 #[derive(Debug, PartialEq, Eq)]
 enum Fetch {
     Present,
+    /// A trusted Cargo writer already checked the digest of these bytes
+    /// while writing them into the caller's fresh private file.
+    #[cfg(unix)]
+    Verified(u64),
     Missing,
 }
 
@@ -156,6 +161,23 @@ trait Tier: Send {
         }
         Ok(Some(super::read_limited(file.path(), limit)?))
     }
+    /// Read a subset of a pack into private memory. Providers without
+    /// positional I/O fall back to staging the complete object first.
+    #[cfg(target_os = "linux")]
+    fn get_ranges(
+        &mut self,
+        blob: Blob,
+        size: u64,
+        ranges: &[std::ops::Range<usize>],
+        staging: &Path,
+    ) -> CargoResult<Option<packs::Ranges>> {
+        let mut file = NamedTempFile::new_in(staging)?;
+        if self.get(blob, file.as_file_mut())? == Fetch::Missing {
+            return Ok(None);
+        }
+        packs::read_ranges(file.as_file(), size, ranges, size).map(Some)
+    }
+
     fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()>;
     fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>>;
     fn replace(
@@ -246,37 +268,88 @@ fn configured_tier(
 /// Open one read-only session on the first missing blob. The caller validates
 /// the manifest before asking for any objects, and verifies local bytes on use.
 #[cfg(target_os = "linux")]
+pub(super) struct SnapshotReader<'a> {
+    gctx: &'a GlobalContext,
+    store: &'a Store,
+    key: LookupKey,
+    expected: &'a Index,
+    remote: Option<packs::Reader>,
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn snapshot_reader<'a>(
     gctx: &'a GlobalContext,
     store: &'a Store,
     key: LookupKey,
     expected: &'a Index,
-) -> impl FnMut(Blob) -> CargoResult<u64> + 'a {
-    let mut reader = None;
-    move |blob| {
-        let dest = blob.path(&store.layout);
-        let metadata = || {
-            super::check_partition(&dest)?;
-            dest.symlink_metadata()
-        };
-        let meta = match metadata() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if reader.is_none() {
-                    let (_, tier) = configured_tier(gctx, store)?.context(
-                        "virtual snapshot missing locally and no storage provider enabled",
-                    )?;
-                    reader = Some(packs::Reader::open(tier, &store.layout, key, expected)?);
-                }
-                reader.as_mut().unwrap().require(&store.layout, blob)?;
-                metadata()?
-            }
+) -> CargoResult<SnapshotReader<'a>> {
+    let mut reader = SnapshotReader {
+        gctx,
+        store,
+        key,
+        expected,
+        remote: None,
+    };
+    let [candidate] = expected.candidates.as_slice() else {
+        anyhow::bail!("invalid virtual snapshot request");
+    };
+    let blob = Blob::Manifest(candidate.entry);
+    if reader.local_size(blob)?.is_none() {
+        reader.provider()?.manifest(&store.layout)?;
+    }
+    Ok(reader)
+}
+
+#[cfg(target_os = "linux")]
+impl SnapshotReader<'_> {
+    fn local_size(&self, blob: Blob) -> CargoResult<Option<u64>> {
+        let dest = blob.path(&self.store.layout);
+        let meta = match super::check_partition(&dest).and_then(|()| dest.symlink_metadata()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
         ensure!(
             meta.is_file() && meta.len() <= blob.limit(),
             "invalid virtual snapshot member"
         );
-        Ok(meta.len())
+        Ok(Some(meta.len()))
+    }
+
+    fn provider(&mut self) -> CargoResult<&mut packs::Reader> {
+        if self.remote.is_none() {
+            let (_, tier) = configured_tier(self.gctx, self.store)?
+                .context("virtual snapshot missing locally and no storage provider enabled")?;
+            self.remote = Some(packs::Reader::open(
+                tier,
+                &self.store.layout,
+                self.key,
+                self.expected,
+            )?);
+        }
+        Ok(self.remote.as_mut().unwrap())
+    }
+
+    /// Check each distinct selected object once. A local hit is only a
+    /// reason to skip the transfer. Population still verifies the bytes.
+    pub(super) fn prepare(
+        &mut self,
+        manifest: &super::snapshot::Manifest,
+        selected: &BTreeMap<ContentHash, u64>,
+    ) -> CargoResult<super::analysis::SnapshotWork> {
+        let mut missing = BTreeSet::new();
+        for (&hash, &size) in selected {
+            match self.local_size(Blob::Object(hash))? {
+                Some(len) => ensure!(len == size, "invalid virtual snapshot object size"),
+                None => {
+                    missing.insert(hash);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let local = &self.store.layout;
+            return self.provider()?.fetch(local, manifest, &missing);
+        }
+        Ok(Default::default())
     }
 }
 
@@ -315,11 +388,27 @@ fn install(
     paths::create_dir_all(parent)?;
     super::check_partition(dest)?;
     let mut staged = NamedTempFile::new_in(parent)?;
-    if write(staged.as_file_mut())? == Fetch::Missing {
-        return Ok(Fetch::Missing);
+    match write(staged.as_file_mut())? {
+        Fetch::Missing => return Ok(Fetch::Missing),
+        Fetch::Present => verify(blob, staged.path())?,
+        #[cfg(unix)]
+        Fetch::Verified(size) => {
+            use std::os::unix::fs::MetadataExt as _;
+            // This optimization applies only to the Cargo-owned file we
+            // opened here. Never adopt an inode from the provider.
+            let ours = staged.as_file().metadata()?;
+            let named = staged.path().symlink_metadata()?;
+            ensure!(
+                named.is_file()
+                    && named.nlink() == 1
+                    && named.len() == size
+                    && size <= blob.limit()
+                    && (named.dev(), named.ino()) == (ours.dev(), ours.ino()),
+                "storage staging file changed"
+            );
+        }
     }
     let staged = staged.into_temp_path();
-    verify(blob, &staged)?;
     match staged.persist_noclobber(dest) {
         Ok(()) => {}
         Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => verify(blob, dest)?,
@@ -526,9 +615,62 @@ struct Lookup {
     incomplete: usize,
 }
 
+/// Entries exist only during an installation, so the set cannot grow
+/// beyond the number of active readers. Hold no map lock over provider I/O.
+#[derive(Default)]
+struct Downloads {
+    active: Mutex<BTreeSet<Blob>>,
+    changed: Condvar,
+}
+
+struct Download<'a>(&'a Downloads, Blob);
+
+impl Drop for Download<'_> {
+    fn drop(&mut self) {
+        self.0.active.lock().unwrap().remove(&self.1);
+        self.0.changed.notify_all();
+    }
+}
+
+impl Downloads {
+    fn install(
+        &self,
+        tier: &mut dyn Tier,
+        local: &SharedStorageLayout,
+        blob: Blob,
+    ) -> CargoResult<Fetch> {
+        let mut active = self.active.lock().unwrap();
+        while !active.insert(blob) {
+            // Cancellation and consumer retirement do not send a wakeup.
+            tier.check_read()?;
+            (active, _) = self
+                .changed
+                .wait_timeout(active, std::time::Duration::from_millis(5))
+                .unwrap();
+        }
+        drop(active);
+        let _claim = Download(self, blob);
+        tier.check_read()?;
+        // Recheck the winner's bytes after waiting. A failed transfer is
+        // never cached as an acknowledgement.
+        install(blob, &blob.path(local), |out| tier.get(blob, out))
+    }
+}
+
+#[cfg(test)]
+fn fetch(
+    tier: &mut dyn Tier,
+    store: &Store,
+    key: LookupKey,
+    interested: impl Fn(LookupKey, &Candidate) -> bool,
+) -> CargoResult<Lookup> {
+    fetch_shared(&Downloads::default(), tier, store, key, interested)
+}
+
 /// Make immutable data available first. The caller can then merge the
 /// returned candidates under its short local lock without any provider I/O.
-fn fetch(
+fn fetch_shared(
+    downloads: &Downloads,
     tier: &mut dyn Tier,
     store: &Store,
     key: LookupKey,
@@ -562,10 +704,7 @@ fn fetch(
             continue;
         }
         let manifest = Blob::Manifest(candidate.entry);
-        if install(manifest, &manifest.path(local), |out| {
-            tier.get(manifest, out)
-        })? == Fetch::Missing
-        {
+        if downloads.install(tier, local, manifest)? == Fetch::Missing {
             fetched.incomplete += 1;
             continue;
         }
@@ -586,9 +725,7 @@ fn fetch(
             continue;
         }
         for hash in members(local, candidate.entry)? {
-            tier.check_read()?;
-            let blob = Blob::Object(hash);
-            if install(blob, &blob.path(local), |out| tier.get(blob, out))? == Fetch::Missing {
+            if downloads.install(tier, local, Blob::Object(hash))? == Fetch::Missing {
                 fetched.incomplete += 1;
                 continue 'candidate;
             }

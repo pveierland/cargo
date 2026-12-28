@@ -221,6 +221,11 @@ fn virtual_paths_count_only_the_selected_layouts() {
     assert_eq!(layouts["runs"], 2);
     assert_eq!(layouts["session_runs"], 0);
     assert_eq!(layouts["snapshots"], 1);
+    assert_eq!(layouts["modes"]["live"], 1);
+    assert_eq!(layouts["modes"]["snapshot"], 1);
+    assert_eq!(layouts["work"]["provider_requests"], 0);
+    assert_eq!(layouts["work"]["streamed_files"], layouts["files"]);
+    assert_eq!(layouts["work"]["streamed_bytes"], layouts["bytes"]);
     assert_eq!(layouts["reused"], 0);
     assert!(layouts["files"].as_u64().unwrap() >= 2);
     assert!(layouts["bytes"].as_u64().unwrap() > 0);

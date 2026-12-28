@@ -11,7 +11,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
@@ -65,14 +66,7 @@ struct Batch {
 
 /// Batch distinct objects in first pathname order. Large objects keep their
 /// ordinary digest and can be streamed without buffering the entire object.
-fn plan(local: &SharedStorageLayout, id: ContentHash) -> CargoResult<Vec<Batch>> {
-    let bytes = read_manifest(&local.manifest_path(id), id)?;
-    let manifest: Manifest = decode_manifest(&bytes)?;
-    ensure!(
-        manifest.id()? == id,
-        "noncanonical virtual snapshot manifest"
-    );
-    manifest.validate()?;
+fn plan(manifest: &Manifest) -> Vec<Batch> {
     let mut seen = BTreeSet::new();
     let mut batches = Vec::new();
     let mut next = Batch::default();
@@ -98,7 +92,7 @@ fn plan(local: &SharedStorageLayout, id: ContentHash) -> CargoResult<Vec<Batch>>
     if !next.members.is_empty() {
         batches.push(next);
     }
-    Ok(batches)
+    batches
 }
 
 fn put_batch(
@@ -140,7 +134,14 @@ pub(super) fn publish(
     local: &SharedStorageLayout,
     id: ContentHash,
 ) -> CargoResult<bool> {
-    let batches = plan(local, id)?;
+    let bytes = read_manifest(&local.manifest_path(id), id)?;
+    let manifest: Manifest = decode_manifest(&bytes)?;
+    ensure!(
+        manifest.id()? == id,
+        "noncanonical virtual snapshot manifest"
+    );
+    manifest.validate()?;
+    let batches = plan(&manifest);
     let packed: usize = batches
         .iter()
         .filter(|b| b.members.len() > 1)
@@ -194,16 +195,10 @@ fn get_bytes(
     Ok(Some(bytes))
 }
 
-struct Pack {
-    hash: ContentHash,
-    batch: Batch,
-}
-
 pub(super) struct Reader {
     tier: Box<dyn Tier>,
     id: ContentHash,
     catalog: Option<Catalog>,
-    packs: BTreeMap<ContentHash, Arc<Pack>>,
 }
 
 impl Reader {
@@ -250,75 +245,316 @@ impl Reader {
                 "unexpected virtual snapshot index"
             );
         }
-        Ok(Self {
-            tier,
-            id,
-            catalog,
-            packs: BTreeMap::new(),
-        })
+        Ok(Self { tier, id, catalog })
     }
 
-    /// Called only after the snapshot client has checked its manifest. A
-    /// fully warm receiver needs neither a provider session nor this map.
-    fn prepare(&mut self, local: &SharedStorageLayout, catalog: Catalog) -> CargoResult<()> {
-        let batches = plan(local, self.id)?;
-        ensure!(
-            batches.len() + 1 == catalog.files.len(),
-            "invalid virtual snapshot batch count"
-        );
-        for (i, batch) in batches.into_iter().enumerate() {
-            let item = catalog
-                .files
-                .get(&i.to_string())
-                .context("missing virtual snapshot batch")?;
-            ensure!(item.mode.is_none(), "invalid virtual snapshot batch mode");
-            if let [(hash, _)] = batch.members.as_slice() {
-                ensure!(*hash == item.hash, "invalid virtual snapshot batch digest");
-                continue;
-            }
-            let pack = Arc::new(Pack {
-                hash: item.hash,
-                batch,
-            });
-            for &(hash, _) in &pack.batch.members {
-                self.packs.insert(hash, pack.clone());
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn require(&mut self, local: &SharedStorageLayout, blob: Blob) -> CargoResult<()> {
-        if let Blob::Manifest(id) = blob
-            && self.catalog.is_some()
+    pub(super) fn manifest(&mut self, local: &SharedStorageLayout) -> CargoResult<()> {
+        let id = self.id;
+        let blob = Blob::Manifest(id);
+        if self.catalog.is_some()
             && let Some(bytes) = get_bytes(&mut *self.tier, local, Blob::Object(id), MAX_MANIFEST)?
         {
             install_bytes(local, blob, &bytes)?;
             return Ok(());
         }
-        if let Blob::Object(hash) = blob {
-            if let Some(catalog) = self.catalog.take() {
-                self.prepare(local, catalog)?;
-            }
-            if let Some(pack) = self.packs.get(&hash).cloned() {
-                let batch = &pack.batch;
-                let data = get_bytes(&mut *self.tier, local, Blob::Object(pack.hash), batch.size)?;
-                for &(member, _) in &batch.members {
-                    self.packs.remove(&member);
-                }
-                if let Some(bytes) = data {
-                    return batch.unpack(local, &bytes);
-                }
-                // A loose copy can survive eviction of a batch. Do not
-                // repeatedly ask for the same missing pack.
-            }
-        }
+        // A loose manifest may survive eviction of its packed copy.
         ensure!(
             install(blob, &blob.path(local), |out| self.tier.get(blob, out))? == Fetch::Present,
-            "virtual snapshot is missing member {}",
-            blob.hash()
+            "virtual snapshot is missing member {id}"
         );
         Ok(())
     }
+
+    /// The caller has validated the complete manifest and the selection.
+    /// Derive all offsets from the former, independent of local hits.
+    pub(super) fn fetch(
+        &mut self,
+        local: &SharedStorageLayout,
+        manifest: &Manifest,
+        missing: &BTreeSet<ContentHash>,
+    ) -> CargoResult<crate::shared_storage::analysis::SnapshotWork> {
+        let requests = match &self.catalog {
+            Some(catalog) => catalog.requests(manifest, missing)?,
+            None => missing
+                .iter()
+                .map(|&hash| Request::Loose(hash, manifest.sizes[&hash]))
+                .collect(),
+        };
+        let started = std::time::Instant::now();
+        let stats = transfer(&mut *self.tier, local, &requests)?;
+        tracing::debug!(
+            id = %self.id,
+            missing = missing.len(),
+            batches = stats.batches,
+            requests = stats.requests,
+            received = stats.received,
+            copied = stats.copied,
+            written = stats.written,
+            unused = stats.received - stats.written,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "fetched virtual snapshot objects"
+        );
+        Ok(crate::shared_storage::analysis::SnapshotWork {
+            provider_requests: stats.requests as u64,
+            provider_batches: stats.batches as u64,
+            provider_us: started.elapsed().as_micros() as u64,
+            received_bytes: stats.received,
+            staged_bytes: stats.copied,
+            useful_bytes: stats.written,
+            ..Default::default()
+        })
+    }
+}
+
+enum Request {
+    Loose(ContentHash, u64),
+    Packed {
+        hash: ContentHash,
+        size: u64,
+        members: Vec<(ContentHash, u64)>,
+        ranges: Vec<Range<usize>>,
+    },
+}
+
+impl Catalog {
+    fn requests(
+        &self,
+        manifest: &Manifest,
+        missing: &BTreeSet<ContentHash>,
+    ) -> CargoResult<Vec<Request>> {
+        let batches = plan(manifest);
+        ensure!(
+            batches.len() + 1 == self.files.len(),
+            "invalid virtual snapshot batch count"
+        );
+        let mut requests = Vec::new();
+        for (i, batch) in batches.into_iter().enumerate() {
+            let item = self
+                .files
+                .get(&i.to_string())
+                .context("missing virtual snapshot batch")?;
+            ensure!(item.mode.is_none(), "invalid virtual snapshot batch mode");
+            if let [(hash, size)] = batch.members.as_slice() {
+                ensure!(*hash == item.hash, "invalid virtual snapshot batch digest");
+                if missing.contains(hash) {
+                    requests.push(Request::Loose(*hash, *size));
+                }
+                continue;
+            }
+            let mut offset = 0;
+            let mut ranges: Vec<Range<usize>> = Vec::new();
+            let mut members = Vec::new();
+            for (hash, size) in batch.members {
+                let start = offset;
+                offset += size as usize;
+                if !missing.contains(&hash) {
+                    continue;
+                }
+                members.push((hash, size));
+                if let Some(last) = ranges.last_mut()
+                    && last.end == start
+                {
+                    last.end = offset;
+                } else {
+                    ranges.push(start..offset);
+                }
+            }
+            if !members.is_empty() {
+                requests.push(Request::Packed {
+                    hash: item.hash,
+                    size: batch.size,
+                    members,
+                    ranges,
+                });
+            }
+        }
+        Ok(requests)
+    }
+}
+
+/// The provider may have staged more bytes than the consumer copied.
+pub(super) struct Ranges {
+    bytes: Vec<u8>,
+    received: u64,
+}
+
+pub(super) fn read_ranges(
+    file: &std::fs::File,
+    size: u64,
+    ranges: &[Range<usize>],
+    received: u64,
+) -> CargoResult<Ranges> {
+    use std::os::unix::fs::FileExt as _;
+    ensure!(
+        size <= MAX_BYTES && file.metadata()?.len() == size,
+        "invalid virtual snapshot pack size"
+    );
+    let mut bytes = Vec::new();
+    for range in ranges {
+        let start = bytes.len();
+        ensure!(
+            range.end as u64 <= size && start + range.len() <= size as usize,
+            "invalid virtual snapshot range"
+        );
+        bytes.resize(start + range.len(), 0);
+        file.read_exact_at(&mut bytes[start..], range.start as u64)?;
+    }
+    Ok(Ranges { bytes, received })
+}
+
+#[derive(Default)]
+struct Stats {
+    batches: usize,
+    requests: usize,
+    received: u64,
+    copied: u64,
+    written: u64,
+}
+
+/// Claim a request only after finishing the last installation. Each of
+/// the two sessions has at most one pack or bounded stream in flight.
+/// An error stops new work. Join both workers before releasing the store.
+fn transfer(
+    tier: &mut dyn Tier,
+    local: &SharedStorageLayout,
+    requests: &[Request],
+) -> CargoResult<Stats> {
+    let next = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let run = |tier: &mut dyn Tier| -> CargoResult<Stats> {
+        let mut stats = Stats::default();
+        while !cancelled.load(Ordering::Relaxed) {
+            let Some(request) = requests.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            if let Err(err) = request.fetch(tier, local, &cancelled, &mut stats) {
+                cancelled.store(true, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
+        Ok(stats)
+    };
+    std::thread::scope(|scope| {
+        let worker = (requests.len() > 1)
+            .then(|| tier.fork())
+            .flatten()
+            .and_then(|mut reader| {
+                let run = &run;
+                std::thread::Builder::new()
+                    .name("cargo-snapshot-reader".into())
+                    .spawn_scoped(scope, move || run(&mut *reader))
+                    .ok()
+            });
+        let mut stats = run(tier)?;
+        if let Some(worker) = worker {
+            let other = worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("snapshot reader panicked"))??;
+            stats.batches += other.batches;
+            stats.requests += other.requests;
+            stats.received += other.received;
+            stats.copied += other.copied;
+            stats.written += other.written;
+        }
+        Ok(stats)
+    })
+}
+
+impl Request {
+    fn fetch(
+        &self,
+        tier: &mut dyn Tier,
+        local: &SharedStorageLayout,
+        cancelled: &AtomicBool,
+        stats: &mut Stats,
+    ) -> CargoResult<()> {
+        tier.check_read()?;
+        let (hash, size, members, ranges) = match self {
+            Self::Loose(hash, size) => return loose(tier, local, *hash, *size, stats),
+            Self::Packed {
+                hash,
+                size,
+                members,
+                ranges,
+            } => (hash, size, members, ranges),
+        };
+        let blob = Blob::Object(*hash);
+        stats.requests += 1;
+        stats.batches += 1;
+        let data = if matches!(ranges.as_slice(), [range] if range.start == 0 && range.end == *size as usize)
+        {
+            get_bytes(tier, local, blob, *size)?.map(|bytes| Ranges {
+                bytes,
+                received: *size,
+            })
+        } else {
+            tier.get_ranges(blob, *size, ranges, &local.staging)?
+        };
+        let Some(data) = data else {
+            // An evicted batch may still have loose copies. Only probe
+            // selected misses and never retry the same pack per member.
+            for &(hash, size) in members {
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                tier.check_read()?;
+                loose(tier, local, hash, size, stats)?;
+            }
+            return Ok(());
+        };
+        stats.received += data.received;
+        stats.copied += data.bytes.len() as u64;
+        let mut bytes = data.bytes.as_slice();
+        for &(hash, size) in members {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let (member, rest) = bytes
+                .split_at_checked(size as usize)
+                .context("invalid virtual snapshot pack size")?;
+            // The catalog is outside the snapshot identity. Authenticate
+            // every selected slice against the original manifest.
+            ensure!(
+                ContentHash::of_bytes(member) == hash,
+                "invalid virtual snapshot member {hash}"
+            );
+            if install_bytes(local, Blob::Object(hash), member)? {
+                stats.written += size;
+            }
+            bytes = rest;
+        }
+        ensure!(bytes.is_empty(), "invalid virtual snapshot pack size");
+        Ok(())
+    }
+}
+
+fn loose(
+    tier: &mut dyn Tier,
+    local: &SharedStorageLayout,
+    hash: ContentHash,
+    size: u64,
+    stats: &mut Stats,
+) -> CargoResult<()> {
+    let blob = Blob::Object(hash);
+    let result = install(blob, &blob.path(local), |out| {
+        stats.requests += 1;
+        let result = tier.get(blob, out)?;
+        if result != Fetch::Missing {
+            ensure!(
+                out.metadata()?.len() == size,
+                "invalid virtual snapshot object size"
+            );
+            stats.received += size;
+            stats.copied += size;
+            stats.written += size;
+        }
+        Ok(result)
+    })?;
+    ensure!(
+        result == Fetch::Present,
+        "virtual snapshot is missing member {hash}"
+    );
+    Ok(())
 }
 
 fn install_bytes(local: &SharedStorageLayout, blob: Blob, bytes: &[u8]) -> CargoResult<bool> {
@@ -326,41 +562,9 @@ fn install_bytes(local: &SharedStorageLayout, blob: Blob, bytes: &[u8]) -> Cargo
     install(blob, &blob.path(local), |out| {
         out.write_all(bytes)?;
         written = true;
-        Ok(Fetch::Present)
+        Ok(Fetch::Verified(bytes.len() as u64))
     })?;
     Ok(written)
-}
-
-impl Batch {
-    fn unpack(&self, local: &SharedStorageLayout, bytes: &[u8]) -> CargoResult<()> {
-        ensure!(
-            bytes.len() as u64 == self.size,
-            "invalid virtual snapshot pack size"
-        );
-        let mut offset = 0;
-        let mut written = 0;
-        for &(hash, size) in &self.members {
-            let end = offset + size as usize;
-            let member = &bytes[offset..end];
-            // The catalog is outside the snapshot identity. Check each
-            // slice against its independently authenticated digest.
-            ensure!(
-                ContentHash::of_bytes(member) == hash,
-                "invalid virtual snapshot member {hash}"
-            );
-            if install_bytes(local, Blob::Object(hash), member)? {
-                written += size;
-            }
-            offset = end;
-        }
-        tracing::debug!(
-            members = self.members.len(),
-            received = self.size,
-            written,
-            "unpacked virtual snapshot batch"
-        );
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -421,6 +625,128 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         );
         Ok(catalog)
+    }
+
+    #[test]
+    fn selected_ranges_coalesce_without_installing_other_members() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let provider = root.join("remote");
+        let producer = context(&root.join("producer"), &provider)?;
+        let src = root.join("src");
+        fs::create_dir(&src)?;
+        let data = b"abcdefgh";
+        for (i, byte) in data.iter().enumerate() {
+            fs::write(src.join(i.to_string()), [*byte])?;
+        }
+        let id = snapshot::capture(&producer, &src, &[], true)?;
+        let hash = ContentHash::from_hex(&id)?;
+        let remote = SharedStorageLayout::new(&provider.join("cargo/v1"));
+        let catalog = catalog(&remote, hash)?;
+        let pack = remote.object_path(catalog.files["0"].hash);
+        assert_eq!(fs::read(&pack)?, data);
+        let manifest: Manifest = decode_manifest(&fs::read(remote.object_path(hash))?)?;
+        let missing = [b"b", b"c", b"f"]
+            .map(|bytes| ContentHash::of_bytes(bytes))
+            .into_iter()
+            .collect();
+        let requests = catalog.requests(&manifest, &missing)?;
+        let [Request::Packed { ranges, .. }] = requests.as_slice() else {
+            panic!("expected one pack")
+        };
+        assert_eq!(ranges, &[1..3, 5..6]);
+        let consumer = context(&root.join("consumer"), &provider)?;
+        let local = &consumer.shared_store().unwrap().layout;
+        let mut tier = Directory::new(&remote.root);
+        let stats = transfer(&mut tier, local, &requests)?;
+        assert_eq!(
+            (stats.requests, stats.batches, stats.received, stats.written),
+            (1, 1, 3, 3)
+        );
+        for byte in data {
+            let hash = ContentHash::of_bytes(&[*byte]);
+            assert_eq!(local.object_path(hash).exists(), missing.contains(&hash));
+        }
+
+        // A malicious replacement of the selected slice has the right
+        // length but cannot pass the independently authenticated digest.
+        fs::write(&pack, b"abcdXfgh")?;
+        let dst = root.join("dst");
+        let err = snapshot::materialize_subtree(&consumer, &id, &dst, Path::new("4")).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid virtual snapshot member"));
+        assert!(!dst.exists());
+        assert!(!local.object_path(ContentHash::of_bytes(b"e")).exists());
+        assert!(!local.index_entry(LookupKey::from_hash(hash)).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_reads_stop_claiming_work_on_failure() -> CargoResult<()> {
+        use std::fs::File;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        struct Reader {
+            calls: Arc<AtomicUsize>,
+            notify: mpsc::Sender<()>,
+            wait: Arc<Mutex<mpsc::Receiver<()>>>,
+        }
+        impl Tier for Reader {
+            fn fork(&self) -> Option<Box<dyn Tier>> {
+                Some(Box::new(Self {
+                    calls: self.calls.clone(),
+                    notify: self.notify.clone(),
+                    wait: self.wait.clone(),
+                }))
+            }
+            fn get(&mut self, _: Blob, _: &mut File) -> CargoResult<Fetch> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.wait
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))?;
+                } else {
+                    self.notify.send(())?;
+                }
+                anyhow::bail!("service interrupted")
+            }
+            fn repository(&mut self) -> CargoResult<Option<ContentHash>> {
+                unreachable!()
+            }
+            fn put(&mut self, _: Blob, _: Payload<'_>) -> CargoResult<()> {
+                unreachable!()
+            }
+            fn read(&mut self, _: LookupKey) -> CargoResult<Option<super::super::Root>> {
+                unreachable!()
+            }
+            fn replace(
+                &mut self,
+                _: LookupKey,
+                _: Option<&str>,
+                _: &[u8],
+            ) -> CargoResult<Publication> {
+                unreachable!()
+            }
+        }
+        let tmp = tempfile::tempdir()?;
+        let (notify, wait) = mpsc::channel();
+        let mut reader = Reader {
+            calls: Arc::default(),
+            notify,
+            wait: Arc::new(Mutex::new(wait)),
+        };
+        let requests = (0..10)
+            .map(|n| Request::Loose(ContentHash::of_bytes(&[n]), 1))
+            .collect::<Vec<_>>();
+        let local = SharedStorageLayout::new(tmp.path());
+        let error = transfer(&mut reader, &local, &requests).err().unwrap();
+        assert_eq!(error.to_string(), "service interrupted");
+        assert_eq!(reader.calls.load(Ordering::Relaxed), 2);
+        assert!(
+            fs::read_dir(&local.objects)?
+                .all(|e| fs::read_dir(e.unwrap().path()).unwrap().next().is_none())
+        );
+        Ok(())
     }
 
     #[test]

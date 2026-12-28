@@ -83,8 +83,14 @@ fn first_edit_and_following_session_stay_private() {
     if !supported() {
         return;
     }
+    let history = |p: &Project| {
+        let mut cmd = check(p, BUDGET);
+        cmd.masquerade_as_nightly_cargo(&["virtual-paths", "build-cache", "build-analysis"])
+            .args(&["-Zbuild-analysis", "--config", "storage.history=true"]);
+        cmd
+    };
     let producer = checkout("producer");
-    check(&producer, BUDGET)
+    history(&producer)
         .arg("--lib")
         .with_stderr_contains(PRODUCED)
         .run();
@@ -98,9 +104,10 @@ fn first_edit_and_following_session_stay_private() {
     let original = fs::read(&frozen).unwrap();
     let consumer = restored("consumer");
     consumer.change_file("src/lib.rs", EDIT);
-    check(&consumer, BUDGET)
+    history(&consumer)
         .arg("--lib")
         .with_stderr_contains(CLONED)
+        .with_stderr_contains("[..]measured first incremental seed edit[..]")
         .with_stderr_contains(COMPILED)
         .with_stderr_does_not_contain(PRODUCED)
         .run();
@@ -124,10 +131,30 @@ fn first_edit_and_following_session_stay_private() {
     }
     // The same library now has a consumer in the graph. Its fresh private
     // fingerprint must not satisfy this request.
-    check(&consumer, BUDGET)
+    history(&consumer)
+        .with_stderr_contains("[..]measured downstream incremental seed rebuild[..]")
         .with_stderr_contains(COMPILED)
         .with_stderr_does_not_contain(CLONED)
         .run();
+    let output = consumer
+        .cargo("report cache -Zbuild-analysis --format json --redact --all-projects")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .exec_with_output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let seeds = &report["virtual_paths"]["seeds"];
+    for name in ["captures", "edits", "downstream_rebuilds"] {
+        assert_eq!(seeds[name], 1, "{seeds}");
+    }
+    for name in [
+        "capture_us",
+        "restore_us",
+        "edit_us",
+        "cold_reference_us",
+        "downstream_us",
+    ] {
+        assert!(seeds[name].as_u64().unwrap() > 0, "{seeds}");
+    }
     consumer.change_file("src/lib.rs", ORIGINAL);
     check(&consumer, BUDGET)
         .arg("--lib")
@@ -258,6 +285,7 @@ fn a_failed_first_edit_can_retry_cold_and_links_are_never_imported() {
         .with_status(101)
         .with_stderr_contains(CLONED)
         .with_stderr_contains("[ERROR] broken edit")
+        .with_stderr_does_not_contain("[..]measured first incremental seed edit[..]")
         .run();
     assert!(
         fs::read_dir(broken.target_debug_dir().join("incremental"))
@@ -286,5 +314,35 @@ fn a_failed_first_edit_can_retry_cold_and_links_are_never_imported() {
         .arg("--lib")
         .with_stderr_contains(COMPILED)
         .with_stderr_does_not_contain(CLONED)
+        .run();
+}
+
+#[cargo_test]
+fn unused_captures_let_future_checkouts_share_the_ordinary_identity() {
+    if !supported() {
+        return;
+    }
+    for i in 0..4 {
+        let p = checkout(&format!("producer{i}"));
+        p.change_file(
+            "src/lib.rs",
+            &format!("pub mod large; pub const VALUE: usize = {i};"),
+        );
+        check(&p, BUDGET)
+            .arg("--lib")
+            .with_stderr_contains(PRODUCED)
+            .run();
+    }
+    // Even though a leaf result for this exact source already exists, the
+    // first ordinary check needs its own product. A consumer can then reuse it.
+    let ordinary = checkout("ordinary");
+    check(&ordinary, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains("[..]skipping unprofitable incremental seed[..]")
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(PRODUCED)
+        .run();
+    check(&ordinary, BUDGET)
+        .with_stderr_does_not_contain(COMPILED)
         .run();
 }
