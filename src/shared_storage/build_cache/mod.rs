@@ -558,7 +558,19 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
                 {
                     continue;
                 }
-                if product.is_host_tool() || path.parent() != Some(root) {
+                if path.parent() != Some(root) {
+                    return Err(Bypass::PackageLayout);
+                }
+                // For a standalone build script in a virtual workspace the
+                // compiler writes to /cargo/build, distinct from this alias
+                // under /cargo/source. Require an observation of compiler
+                // reads through the omitted alias before sharing the binary.
+                if product.is_host_tool()
+                    && !(product == Product::BuildScript
+                        && member.is_some()
+                        && virtual_source(runner, unit)
+                        && runner.unit_deps(unit).is_empty())
+                {
                     return Err(Bypass::PackageLayout);
                 }
                 excluded.push(path.into_owned());
@@ -583,6 +595,9 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         // Cargo identifies a package outside by its name and version alone.
         if let Some(relative) = member {
             key.field("package", relative.as_os_str().as_encoded_bytes());
+        }
+        if product == Product::BuildScript && !excluded.is_empty() {
+            key.field("observed-generator-outputs-v1", b"");
         }
         for path in &excluded {
             key.field("excluded", path.file_name().unwrap().as_encoded_bytes());

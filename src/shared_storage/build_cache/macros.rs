@@ -120,11 +120,23 @@ impl fmt::Display for Withheld {
 }
 
 impl Request {
+    fn check_generator_outputs(&self) -> bool {
+        self.recipe.product == super::Product::BuildScript && !self.recipe.excluded.is_empty()
+    }
+
     /// Observe the compiler if it can load macros or starts a linker.
     pub(crate) fn observer(&self, cmd: &ProcessBuilder) -> Option<AccessRecorder> {
         let is_observed = self.recipe.searches() == Searches::Observed;
         let recorder = AccessRecorder::new();
-        if self.recipe.dependencies.macros().is_empty() {
+        if self.check_generator_outputs() {
+            // rustc can reopen its freshly linked executable. Avoid
+            // attributing pre-existing files to this invocation.
+            if !matches!(self.recipe.output.try_exists(), Ok(false))
+                && self.recipe.output.read_dir().ok()?.next().is_some()
+            {
+                return None;
+            }
+        } else if self.recipe.dependencies.macros().is_empty() {
             return is_observed.then(|| recorder.scope(Scope::Searches));
         }
         // The request covers the linker, and the host link identity covers
@@ -141,6 +153,78 @@ impl Request {
         })
     }
 
+    /// A build script is compiled separately from its execution. The
+    /// compiler may inspect files or missing names not listed in dep-info.
+    /// Only share the binary if no such lookup used an excluded package
+    /// directory. The actual linker remains covered by the host link ID.
+    fn review_generator_outputs(&self, observation: &Observation) -> Result<(), Withheld> {
+        let withheld = |input| Withheld {
+            program: Program::BuildScript {},
+            input,
+        };
+        let Observation::Complete(accesses) = observation else {
+            return Err(withheld(UncoveredInput::Unobserved));
+        };
+        let layout = self
+            .recipe
+            .cache
+            .virtual_paths
+            .as_ref()
+            .ok_or_else(|| withheld(UncoveredInput::Unobserved))?;
+        let mut seen = HashSet::default();
+        for access in accesses {
+            if !seen.insert(access) {
+                continue;
+            }
+            let path = match access {
+                Access::Open(path)
+                | Access::List(path)
+                | Access::Inspect(path)
+                | Access::Execute(path)
+                | Access::Modify(path)
+                | Access::Replace(path) => path,
+                Access::Socket => return Err(withheld(UncoveredInput::Socket)),
+                Access::Delegated(_) => continue,
+            };
+            let location = Location::of(path);
+            let below = |dir: &Path| path.starts_with(dir) || location.path.starts_with(dir);
+            // The same files also have a spelling in the output mounts.
+            // rustc creates and inspects its own outputs, but an actual
+            // input file there (including a prior incremental cache) might
+            // hide a source read that did not appear in dep-info.
+            let output = &self.recipe.output;
+            let incremental = self.recipe.incremental.as_deref();
+            let own_output = location.path.starts_with(output)
+                || match access {
+                    Access::Inspect(_) => {
+                        output.starts_with(&location.path)
+                            || incremental.is_some_and(|dir| {
+                                dir.starts_with(&location.path) || location.path.starts_with(dir)
+                            })
+                    }
+                    Access::Modify(_) => {
+                        incremental.is_some_and(|dir| location.path.starts_with(dir))
+                    }
+                    Access::Open(_) | Access::List(_) => {
+                        // rustc searches the crate directory for prior
+                        // sessions even on the first build. Never allow a
+                        // read of a session file.
+                        location.kind == Kind::Directory
+                            && incremental.is_some_and(|dir| location.path.parent() == Some(dir))
+                    }
+                    _ => false,
+                };
+            if location.kind == Kind::Unknown
+                || self.recipe.excluded.iter().any(|dir| below(dir))
+                || ((below(layout.build()) || below(layout.target())) && !own_output)
+            {
+                tracing::trace!(?access, "uncovered generator input");
+                return Err(withheld(UncoveredInput::File(path.clone())));
+            }
+        }
+        Ok(())
+    }
+
     /// Return the inputs that neither the request nor the `external` files in
     /// dep-info cover. The result is only valid for the same inputs.
     ///
@@ -152,6 +236,9 @@ impl Request {
         external: &BTreeSet<RootedPath>,
     ) -> Result<Reviewed, Withheld> {
         let mut reviewed = Reviewed::default();
+        if self.check_generator_outputs() {
+            self.review_generator_outputs(&observation)?;
+        }
         let macros = self.recipe.dependencies.macros();
         if macros.is_empty() {
             return Ok(reviewed);

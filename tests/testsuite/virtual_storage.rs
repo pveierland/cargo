@@ -355,3 +355,94 @@ fn deferred_input_cleanup_keeps_one_completed_tree() {
     assert!(one().is_symlink());
     assert_eq!(p.read_file("src/lib.rs"), "second");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn standalone_generator_with_a_workspace_target_directory() {
+    if !supported() {
+        return;
+    }
+    const COMPILE: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
+    for (root, identity, reuse) in [
+        ("first", Some("one"), false),
+        ("second", Some("one"), true),
+        ("missing", None, false),
+        ("different", Some("two"), false),
+        ("again", Some("two"), true),
+    ] {
+        let p = project()
+            .at(root)
+            .file("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\nedition='2024'\n")
+            .file(
+                "build.rs",
+                r#"fn main() {
+                    println!("cargo::rustc-env=VALUE={}", std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                }"#,
+            )
+            .file("src/lib.rs", "pub const VALUE: &str = env!(\"VALUE\");")
+            .build();
+        let mut cmd = p.cargo("check -v -Zvirtual-paths -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"])
+            .env("CARGO_INCREMENTAL", "1");
+        if let Some(id) = identity {
+            cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", id);
+        } else {
+            cmd.env_remove("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID");
+        }
+        if reuse {
+            cmd.with_stderr_does_not_contain(COMPILE);
+        } else {
+            cmd.with_stderr_contains(COMPILE);
+        }
+        cmd.run();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn generator_assembly_cannot_consume_an_excluded_output() {
+    if !supported() {
+        return;
+    }
+    // The same file can be reached through the workspace or the output mount.
+    // LLVM opens it while assembling the generator, outside Rust dep-info.
+    for (root, byte, path) in [
+        ("first", "A", "target/answer"),
+        ("second", "B", "target/answer"),
+        ("third", "C", "/cargo/build/answer"),
+        ("fourth", "D", "/cargo/build/answer"),
+    ] {
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='demo'\nversion='0.1.0'\nedition='2024'\n",
+            )
+            .file(
+                "build.rs",
+                &r##"
+                std::arch::global_asm!(r#"
+                    .section .rodata
+                    .global answer
+                    answer: .incbin "target/answer"
+                "#);
+                unsafe extern "C" { static answer: u8; }
+                fn main() {
+                    println!("cargo::rustc-env=VALUE={}", unsafe { answer } as char);
+                }"##
+                .replace("target/answer", path),
+            )
+            .file("target/answer", byte)
+            .file(
+                "src/main.rs",
+                r#"fn main() { println!("{}", env!("VALUE")); }"#,
+            )
+            .build();
+        p.cargo("run -v -Zvirtual-paths -Zbuild-cache")
+            .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"])
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .with_stderr_contains("[RUNNING] [..]rustc --crate-name build_script_build [..]")
+            .with_stdout_data(&format!("{byte}\n"))
+            .run();
+    }
+}
