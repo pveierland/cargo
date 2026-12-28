@@ -237,14 +237,17 @@ pub fn cli() -> Command {
             .conflicts_with("replay"),
         )
         .arg(
-            opt("map", "Print source mappings for an external tool")
-                .value_parser(["gdb", "lldb", "llvm-cov", "json"])
-                .conflicts_with_all(["capture", "materialize", "program"]),
+            opt(
+                "map",
+                "Print source mappings or inspect runtime paths in an executable",
+            )
+            .value_parser(["gdb", "lldb", "llvm-cov", "json", "runtime"])
+            .conflicts_with_all(["capture", "materialize", "program"]),
         )
         .arg(
             opt(
                 "artifact",
-                "Bind the JSON map to a frozen layout and native executable",
+                "Choose the virtual executable for a JSON map or runtime inspection",
             )
             .value_name("PATH")
             .requires("map")
@@ -370,9 +373,19 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             .get_one::<PathBuf>("require-layout")
             .map(PathBuf::as_path);
         if let Some(tool) = args.get_one::<String>("map") {
+            if tool == "runtime" {
+                let path = args
+                    .get_one::<PathBuf>("artifact")
+                    .ok_or_else(|| anyhow::anyhow!("--map runtime requires --artifact PATH"))?;
+                let report = gctx.virtual_runtime_paths(path)?;
+                cargo::drop_println!(gctx, "{report}");
+                return Ok(());
+            }
             if let Some(path) = args.get_one::<PathBuf>("artifact") {
                 if tool != "json" {
-                    return Err(anyhow::anyhow!("--artifact requires --map json").into());
+                    return Err(
+                        anyhow::anyhow!("--artifact requires --map json or --map runtime").into(),
+                    );
                 }
                 let map = gctx.virtual_artifact_map(path)?;
                 cargo::drop_println!(gctx, "{map}");

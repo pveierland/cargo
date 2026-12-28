@@ -1,4 +1,4 @@
-//! Physical runtime builds.
+//! Physical runtime builds and advisory executable inspection.
 
 use crate::prelude::*;
 use crate::virtual_paths::supported;
@@ -114,6 +114,45 @@ fn host_does_not_bypass_virtual_constraints() {
         .args(&["--config", "virtual-paths.runtime='rewrite'"])
         .with_stderr_contains("[..]unknown variant `rewrite`, expected `layout` or `host`[..]")
         .with_status(101)
+        .run();
+}
+
+#[cargo_test]
+fn inspect_loadable_prefixes_without_executing_or_rewriting() {
+    if !supported() {
+        return;
+    }
+    let p = executable();
+    let cmd = |args| {
+        let mut c = cargo(&p, args);
+        c.args(&["--config", "virtual-paths.root='/custom-vfs'"]);
+        c
+    };
+    cmd("build").run();
+    let path = p.bin("probe");
+    let before = std::fs::read(&path).unwrap();
+    let inspect = || {
+        let out = cmd("vfs --map runtime --artifact /custom-vfs/build/debug/probe")
+            .exec_with_output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["matched_prefixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "/custom-vfs/source")
+    };
+    assert!(inspect());
+    assert_eq!(before, std::fs::read(&path).unwrap());
+    host(&p, "build").run();
+    assert!(!inspect());
+    cmd("vfs --map runtime")
+        .with_status(101)
+        .with_stderr_contains("[..]requires --artifact PATH[..]")
+        .run();
+    cmd("vfs --map runtime --artifact /custom-vfs/source/data")
+        .with_status(101)
+        .with_stderr_contains("[..]expected a canonical virtual path[..]")
         .run();
 }
 

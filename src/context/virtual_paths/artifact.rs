@@ -110,19 +110,8 @@ impl VirtualPaths {
                 .all(|m| m.snapshot.is_some()),
             "an artifact map requires a frozen source and inputs"
         );
-        ensure!(
-            (path.starts_with(self.build()) || path.starts_with(self.target()))
-                && path.canonicalize()?.as_os_str() == path.as_os_str(),
-            "expected a canonical virtual path under the build or target directory"
-        );
-        let file = open(path)?;
+        let file = self.open_executable(path)?;
         let before = file.metadata()?;
-        let mut magic = [0_u8; 4];
-        file.read_exact_at(&mut magic, 0)?;
-        ensure!(
-            before.mode() & 0o111 != 0 && &magic == b"\x7fELF",
-            "expected an executable ELF artifact"
-        );
         let mut hasher = blake3::Hasher::new();
         hasher.update_reader((&file).take(before.len().saturating_add(1)))?;
         let after = file.metadata()?;
@@ -146,6 +135,23 @@ impl VirtualPaths {
             },
             file,
         ))
+    }
+
+    pub(super) fn open_executable(&self, path: &Path) -> CargoResult<File> {
+        ensure!(
+            (path.starts_with(self.build()) || path.starts_with(self.target()))
+                && path.canonicalize()?.as_os_str() == path.as_os_str(),
+            "expected a canonical virtual path under the build or target directory"
+        );
+        let file = open(path)?;
+        let before = file.metadata()?;
+        let mut magic = [0_u8; 4];
+        file.read_exact_at(&mut magic, 0)?;
+        ensure!(
+            before.mode() & 0o111 != 0 && &magic == b"\x7fELF",
+            "expected an executable ELF artifact"
+        );
+        Ok(file)
     }
 
     pub(super) fn checked_program(&self, path: &Path, map: &Path) -> CargoResult<(Command, File)> {

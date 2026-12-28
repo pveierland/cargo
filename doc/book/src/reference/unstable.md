@@ -2865,6 +2865,20 @@ no effect on host builds. For a session or graph replay, pass
 `--config 'virtual-paths.runtime="layout"'` to `cargo vfs`. The layout
 choice carries over to nested session commands and replayed Cargo.
 
+To check a suspected path dependency, inspect the executable in the layout
+in which it was built.
+
+```sh
+cargo vfs -Zvirtual-paths --map runtime --artifact /cargo/build/debug/app
+```
+
+The JSON report lists virtual mount prefixes seen as plain byte strings
+in loadable ELF segments. Cargo never executes or modifies the artifact.
+Debug-only sections and matches at the end of known longer physical mount
+paths are excluded. An unused literal can match, and paths
+assembled at runtime, encoded strings and shared libraries can escape the
+scan. Test real file access in the intended launch environment.
+
 The following commands use the default layout.
 
 ```sh
