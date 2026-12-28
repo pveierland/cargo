@@ -3149,7 +3149,7 @@ fn bundle_checks_the_effective_wrapper_and_keys_builds_on_sdk_content() {
         .run();
 }
 
-fn library_workspace() -> Project {
+pub(super) fn library_workspace() -> Project {
     let p = project()
         .file("Cargo.toml", "[workspace]\nmembers=['app','base']\nresolver='3'")
         .file("app/Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nbase={path='../base'}")

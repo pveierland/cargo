@@ -381,6 +381,7 @@ impl VirtualPaths {
             bundle: options.bundle_id.clone(),
             host_locations: Default::default(),
             libraries: Default::default(),
+            private_source: false,
         })
     }
 

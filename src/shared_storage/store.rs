@@ -1184,7 +1184,7 @@ fn stream_file(
 }
 
 #[cfg(target_os = "linux")]
-fn mount_id(file: &File) -> Option<u64> {
+pub(crate) fn mount_id(file: &File) -> Option<u64> {
     use std::os::fd::AsRawFd;
 
     #[cfg(target_env = "gnu")]

@@ -1,6 +1,43 @@
-use super::virtual_paths::{supported, virtual_cargo};
+use super::virtual_paths::{library_workspace, supported, virtual_cargo};
 use crate::prelude::*;
 use cargo_test_support::project;
+
+#[cargo_test]
+fn private_session_evidence_survives_accounting_reset() {
+    if !supported() {
+        return;
+    }
+    let p = library_workspace();
+    let trace = "cargo::context::virtual_paths::generation=trace,cargo::context::virtual_paths::library=trace";
+    let script = r#"
+            "$CARGO" check --workspace --lib --frozen -Zbuild-cache
+            echo "pub const X:u16=9;" > "$ORIGIN/base/src/sub.rs"
+            "$CARGO" check --workspace --lib --frozen -Zbuild-cache
+        "#;
+    let out = virtual_cargo(
+        &p,
+        "vfs --session --config virtual-paths.private-budget=8388608",
+    )
+    .env("CARGO_INCREMENTAL", "0")
+    .env("CARGO_LOG", trace)
+    .env("ORIGIN", p.root())
+    .args(&["--", "sh", "-ec", script])
+    .exec_with_output()
+    .unwrap();
+    let logs = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        logs.matches("adopted private session evidence").count() >= 2,
+        "{logs}"
+    );
+    assert!(logs.contains("reused private library inputs"), "{logs}");
+    virtual_cargo(
+        &p,
+        "check --workspace --lib --frozen --config virtual-paths.private-budget=8388608",
+    )
+    .with_status(101)
+    .with_stderr_contains("[..]mismatched types[..]")
+    .run();
+}
 
 #[cargo_test]
 fn live_session_refuses_stale_sibling_input_and_frozen_escape() {
@@ -91,6 +128,28 @@ fn frozen_session_inherits_cli_options_and_physical_workspace_hash() {
         .args(&["--", "sh", "-ec", r#""$CARGO" check --lib --frozen"#])
         .run();
     assert!(p.root().join("build").is_dir());
+}
+
+#[cargo_test]
+fn editor_with_a_nested_file_mount_cannot_adopt_old_module_evidence() {
+    if !supported() {
+        return;
+    }
+    let p = library_workspace();
+    p.change_file("replacement.rs", "pub const X:u16=2;");
+    let script = r#"
+        "$CARGO" check --workspace --lib --frozen
+        exec "$BWRAP" --unshare-user --dev-bind / / --ro-bind /cargo/source/replacement.rs /cargo/source/base/src/sub.rs -- "$CARGO" check --workspace --lib --frozen
+    "#;
+    virtual_cargo(
+        &p,
+        "vfs --session --config virtual-paths.private-budget=8388608",
+    )
+    .env("BWRAP", option_env!("CFG_BWRAP").unwrap_or("bwrap"))
+    .args(&["--", "sh", "-ec", script])
+    .with_status(101)
+    .with_stderr_contains("[..]mismatched types[..]")
+    .run();
 }
 
 #[cargo_test]

@@ -305,6 +305,11 @@ impl GlobalContext {
                 );
             }
         }
+        if let Some(root) = &private
+            && session.is_some()
+        {
+            layout.prepare_library_evidence(root, &ws);
+        }
         tracing::debug!(
             toolchain_us,
             provider_us,
@@ -380,6 +385,7 @@ impl GlobalContext {
                 root.is_absolute()
                     && root.canonicalize()? == root
                     && meta.is_dir()
+                    && super::generation::private_volume(root, false)
                     && meta.dev() != parent.metadata()?.dev()
                     && meta.mode() & 0o777 == 0o700
                     && root.read_dir()?.next().is_none(),
@@ -750,7 +756,7 @@ impl VirtualPaths {
     fn read(root: &Path) -> CargoResult<Self> {
         inputs::validate_root(root)?;
         let data = fs::read(root.join(DESCRIPTOR)).context("missing virtual layout descriptor")?;
-        let layout: Self = serde_json::from_slice(&data)?;
+        let mut layout: Self = serde_json::from_slice(&data)?;
         ensure!(layout.root == root, "virtual layout root mismatch");
         for role in [
             Role::Source,
@@ -790,6 +796,7 @@ impl VirtualPaths {
                 m.logical.display()
             );
         }
+        layout.adopt_generation();
         Ok(layout)
     }
 

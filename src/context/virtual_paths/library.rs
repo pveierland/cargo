@@ -16,7 +16,7 @@ use crate::shared_storage::keys::ContentHash;
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_FILES: usize = 1024;
 
-#[derive(Debug, Hash)]
+#[derive(Debug, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LibraryInputs {
     pub(crate) files: BTreeMap<PathBuf, ContentHash>,
     pub(crate) frozen: bool,
@@ -205,21 +205,22 @@ impl LibraryInputs {
 /// Never populate this from a live or retained host directory. Even when
 /// reused here, publication and restore still revalidate the observed files.
 #[derive(Debug, Default)]
-pub(super) struct PrivateLibraries(Mutex<BTreeMap<PathBuf, Arc<LibraryInputs>>>);
+pub(super) struct PrivateLibraries(pub(super) Mutex<BTreeMap<PathBuf, Arc<LibraryInputs>>>);
 
 impl VirtualPaths {
     fn library(&self, root: &Path) -> Option<Arc<LibraryInputs>> {
-        if self.preparation.work.private == 0 {
+        if !self.private_source {
             return LibraryInputs::frozen(root).map(Arc::new);
         }
-        if let Some(inputs) = self.libraries.0.lock().unwrap().get(root) {
+        let path = root.join("src/lib.rs");
+        if let Some(inputs) = self.libraries.0.lock().unwrap().get(&path) {
             tracing::trace!("reused private library inputs");
             return Some(inputs.clone());
         }
         let inputs = Arc::new(LibraryInputs::frozen(root)?);
         let mut cached = self.libraries.0.lock().unwrap();
         if cached.len() < 64 {
-            cached.insert(root.to_owned(), inputs.clone());
+            cached.insert(path, inputs.clone());
         }
         Some(inputs)
     }

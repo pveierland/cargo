@@ -2917,6 +2917,13 @@ requested program directly through Bubblewrap. Sessions with external
 inputs, snapshots, restrictions or a saved layout go through Cargo inside
 the namespace first.
 
+With `private-budget`, Cargo can prepare the Rust library input list once
+for an explicit session. The evidence lives beside the private source on
+the same read-only tmpfs. Each child checks the mounted generation, the
+Cargo executable and overlaid submounts. Cargo falls back to ordinary input
+checks if evidence is unavailable. This covers up to 64 workspace libraries
+and 1,024 input files. It does not make a host projection immutable.
+
 If you use a native compiler cache, start its server **inside** the session.
 A server started on the host or in another session can resolve the same
 logical path to a different file. Keep the socket private to the session

@@ -9,6 +9,8 @@ mod bundle;
 #[cfg(target_os = "linux")]
 mod cleanup;
 #[cfg(target_os = "linux")]
+mod generation;
+#[cfg(target_os = "linux")]
 mod graph;
 #[cfg(target_os = "linux")]
 mod inputs;
@@ -163,6 +165,10 @@ pub(crate) struct VirtualPaths {
     host_locations: std::sync::OnceLock<Vec<PathBuf>>,
     #[serde(skip)]
     libraries: library::PrivateLibraries,
+    /// Re-established on entry from the mounted generation, independent of
+    /// both the descriptor and per-command accounting.
+    #[serde(skip)]
+    private_source: bool,
 }
 
 fn translate(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
