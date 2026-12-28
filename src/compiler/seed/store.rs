@@ -1,0 +1,332 @@
+//! The store lock protects directory membership, reservations and eviction.
+//! A record lock pins just one generation. Never wait for either lock.
+
+use std::fs::{self, File};
+use std::io::{Seek, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::ensure;
+use serde::{Deserialize, Serialize};
+use tracing::debug;
+
+use super::{Origin, Plan, SESSION, Session, exclusive, read_small, regular};
+use crate::CargoResult;
+use crate::shared_storage::keys::ContentHash;
+use crate::shared_storage::locking::{self, StorageLock};
+use crate::util::flock;
+
+const MAX_ENTRIES: usize = 128;
+// Reserve a fixed upper bound for each small record in the byte budget.
+const RECORD_BYTES: u64 = 512;
+const RECORD: &str = "seed.json";
+// Older binaries remove .pending-* under the store lock. Use a different
+// prefix for reservations that outlive that lock.
+const RESERVED: &str = ".reserved-";
+const UPDATE: &str = ".record-";
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Record {
+    key: ContentHash,
+    bytes: u64,
+    compile_us: u64,
+    #[serde(default)]
+    capture_us: u64,
+    #[serde(default)]
+    restore_us: Option<u64>,
+    pub(super) digest: ContentHash,
+}
+
+impl Record {
+    pub(super) fn new(key: ContentHash, bytes: u64, elapsed: Duration) -> CargoResult<Self> {
+        Ok(Self {
+            key,
+            bytes: bytes
+                .checked_add(RECORD_BYTES)
+                .ok_or_else(|| anyhow::anyhow!("oversized seed"))?,
+            compile_us: elapsed.as_micros().try_into()?,
+            capture_us: 0,
+            restore_us: None,
+            digest: ContentHash::of_bytes(&[]),
+        })
+    }
+
+    /// Estimate an upper bound on one first edit's savings. Charge roughly
+    /// 1 KiB/us for unmeasured transfers including hashing. Once a session
+    /// has seen reuse, amortize capture over that edit and the next one.
+    fn savings(&self) -> u64 {
+        let transfer = self.bytes.div_ceil(1024);
+        let capture = if self.capture_us == 0 {
+            transfer
+        } else {
+            self.capture_us
+        };
+        let (capture, restore) = match self.restore_us {
+            Some(restore) => (capture / 2, restore),
+            None => (capture, transfer),
+        };
+        self.compile_us
+            .saturating_sub(capture)
+            .saturating_sub(restore)
+    }
+
+    fn read(file: &File) -> CargoResult<Self> {
+        let record: Self = serde_json::from_slice(&read_small(file, RECORD_BYTES)?)?;
+        ensure!(record.bytes >= RECORD_BYTES);
+        Ok(record)
+    }
+
+    fn write(&self, mut file: &File) -> CargoResult<()> {
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(bytes.len() as u64 <= RECORD_BYTES);
+        file.rewind()?;
+        file.write_all(&bytes)?;
+        file.set_len(bytes.len() as u64)?;
+        Ok(())
+    }
+}
+
+pub(super) struct Reservation {
+    staged: tempfile::TempDir,
+    writer: StorageLock,
+    record: Record,
+}
+
+impl Reservation {
+    pub(super) fn path(&self) -> &Path {
+        self.staged.path()
+    }
+
+    pub(super) fn publish(
+        mut self,
+        plan: &Plan,
+        digest: ContentHash,
+        elapsed: Duration,
+    ) -> CargoResult<()> {
+        let _guard = plan.lock_store()?;
+        let file = self.writer.file();
+        ensure!(locking::is_current(file, &self.staged.path().join(RECORD))?);
+        self.record.digest = digest;
+        self.record.capture_us = elapsed.as_micros().try_into()?;
+        self.record.write(file)?;
+        let destination = plan.store.join(self.record.key.to_string());
+        fs::rename(self.staged.path(), destination)?;
+        Ok(())
+    }
+}
+
+pub(super) struct Pin {
+    pub(super) path: PathBuf,
+    pub(super) record: Record,
+    reader: StorageLock,
+}
+
+impl Pin {
+    pub(super) fn session(&self) -> CargoResult<Session> {
+        ensure!(fs::read_dir(&self.path)?.take(3).count() == 2);
+        let session = Session::read(&self.path.join(SESSION), Origin::Frozen)?;
+        ensure!(session.bytes.checked_add(RECORD_BYTES) == Some(self.record.bytes));
+        Ok(session)
+    }
+
+    /// Best effort only. The last reader can discard corrupt state or
+    /// record the first successful restore. Never change a pinned record,
+    /// and avoid any mutation on subsequent hits.
+    pub(super) fn finish(self, plan: &Plan, restored: Option<Duration>) {
+        if restored.is_some() && self.record.restore_us.is_some() {
+            return;
+        }
+        if let Err(error) = self.update(plan, restored) {
+            debug!(%error, "skipping incremental seed record update");
+        }
+    }
+
+    fn update(mut self, plan: &Plan, restored: Option<Duration>) -> CargoResult<()> {
+        let _guard = plan.lock_store()?;
+        let path = self.path.join(RECORD);
+        ensure!(locking::is_current(self.reader.file(), &path)?);
+        drop(self.reader);
+        let _writer = exclusive(&path)?;
+        if let Some(elapsed) = restored {
+            self.record.restore_us = Some(elapsed.as_micros().try_into()?);
+            let file = tempfile::Builder::new()
+                .prefix(UPDATE)
+                .tempfile_in(&plan.store)?;
+            self.record.write(file.as_file())?;
+            file.persist(&path)?;
+        } else {
+            fs::remove_dir_all(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
+impl Plan {
+    fn lock_store(&self) -> CargoResult<StorageLock> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(true).create(&self.store)?;
+        let meta = self.store.symlink_metadata()?;
+        ensure!(meta.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                meta.permissions().mode() & 0o077 == 0,
+                "non-private incremental seed store"
+            );
+        }
+        exclusive(&self.store.join(".lock"))
+    }
+
+    pub(super) fn reserve(&self, record: Record) -> CargoResult<Reservation> {
+        let _guard = self.lock_store()?;
+        self.collect(Some(record))?;
+        let staged = tempfile::Builder::new()
+            .prefix(RESERVED)
+            .tempdir_in(&self.store)?;
+        let writer = exclusive(&staged.path().join(RECORD))?;
+        record.write(writer.file())?;
+        Ok(Reservation {
+            staged,
+            writer,
+            record,
+        })
+    }
+
+    pub(super) fn pin(&self, key: ContentHash) -> CargoResult<Pin> {
+        let _guard = self.lock_store()?;
+        self.collect(None)?;
+        let path = self.store.join(key.to_string());
+        ensure!(
+            path.symlink_metadata().is_ok_and(|m| m.is_dir()),
+            "no compatible incremental seed"
+        );
+        let reader = locking::try_lock(&path.join(RECORD), |file| {
+            match flock::try_lock_shared(file) {
+                Ok(()) => Ok(true),
+                Err(fs::TryLockError::WouldBlock) => Ok(false),
+                Err(fs::TryLockError::Error(e)) => Err(e),
+            }
+        })?
+        .ok_or_else(|| anyhow::anyhow!("incremental seed busy"))?;
+        let record = Record::read(reader.file())?;
+        ensure!(record.key == key && record.bytes <= self.budget);
+        Ok(Pin {
+            path,
+            record,
+            reader,
+        })
+    }
+
+    /// Inspect only the small records here. The selected session's layout
+    /// and exact sizes are checked once, outside the lock. Nobody can start
+    /// a new pin while we hold the store lock, so a successful exclusive
+    /// probe is enough to establish that a generation can be collected.
+    fn collect(&self, pending: Option<Record>) -> CargoResult<()> {
+        let started = Instant::now();
+        let mut entries = Vec::new();
+        let mut remaining = self.budget;
+        let mut slots = MAX_ENTRIES;
+        let mut duplicate = false;
+        let mut evicted = 0;
+        for child in fs::read_dir(&self.store)? {
+            let child = child?;
+            let path = child.path();
+            let name = child.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(UPDATE) && child.file_type()?.is_file() {
+                fs::remove_file(path)?;
+                continue;
+            }
+            if name.starts_with(".pending-") && child.file_type()?.is_dir() {
+                fs::remove_dir_all(path)?;
+                continue;
+            }
+            let reserved = name.starts_with(RESERVED);
+            let key = name.parse::<ContentHash>().ok();
+            if !reserved && key.is_none() {
+                continue;
+            }
+            ensure!(child.file_type()?.is_dir());
+            let record_path = path.join(RECORD);
+            let file = match regular(&record_path) {
+                Ok((file, _)) => file,
+                Err(error) => {
+                    // An absent record or a non-file cannot hold a pin.
+                    // Leave inaccessible but otherwise valid entries alone.
+                    match record_path.symlink_metadata() {
+                        Ok(meta) if !meta.is_file() => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        _ => return Err(error),
+                    }
+                    fs::remove_dir_all(path)?;
+                    debug!(%error, "removed incomplete incremental seed");
+                    continue;
+                }
+            };
+            let pinned = match flock::try_lock_exclusive(&file) {
+                Ok(()) => {
+                    flock::unlock(&file)?;
+                    false
+                }
+                Err(fs::TryLockError::WouldBlock) => true,
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            };
+            if reserved && !pinned {
+                // The writer exited without publishing its reservation.
+                fs::remove_dir_all(path)?;
+                continue;
+            }
+            let record = match Record::read(&file) {
+                Ok(record) if reserved || Some(record.key) == key => record,
+                _ if !pinned => {
+                    fs::remove_dir_all(path)?;
+                    continue;
+                }
+                _ => anyhow::bail!("invalid pinned incremental seed"),
+            };
+            duplicate |= pending.is_some_and(|new| new.key == record.key);
+            if pinned {
+                remaining = remaining.saturating_sub(record.bytes);
+                slots = slots.saturating_sub(1);
+            } else {
+                entries.push(record);
+            }
+        }
+        if !duplicate && let Some(record) = pending {
+            entries.push(record);
+        }
+        entries.sort_unstable_by(|a, b| {
+            (u128::from(b.savings()) * u128::from(a.bytes))
+                .cmp(&(u128::from(a.savings()) * u128::from(b.bytes)))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        // Also enforce a newly reduced budget if this candidate cannot fit.
+        let mut admitted = pending.is_none();
+        for record in entries {
+            let new = !duplicate && pending.is_some_and(|new| record.key == new.key);
+            if record.bytes <= remaining && slots > 0 && (!new || record.savings() > 0) {
+                remaining -= record.bytes;
+                slots -= 1;
+                admitted |= new;
+            } else if !new {
+                fs::remove_dir_all(self.store.join(record.key.to_string()))?;
+                evicted += 1;
+            }
+        }
+        debug!(
+            evicted,
+            remaining,
+            elapsed_us = started.elapsed().as_micros(),
+            "collected incremental seeds"
+        );
+        ensure!(!duplicate, "seed already present");
+        ensure!(admitted, "seed exceeds retention or transfer budget");
+        Ok(())
+    }
+}

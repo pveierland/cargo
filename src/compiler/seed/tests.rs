@@ -1,0 +1,160 @@
+use super::*;
+
+const DIR: &str = "leaf-abc/s-123-456-789";
+const GRAPH: &str = "leaf-abc/s-123-456-789/dep-graph.bin";
+
+fn populate(root: &Path) {
+    fs::create_dir_all(root.join(DIR)).unwrap();
+    fs::write(root.join("leaf-abc/s-123-456.lock"), []).unwrap();
+    fs::write(root.join(GRAPH), vec![0x57; 256 * 1024 + 7]).unwrap();
+    fs::write(root.join(DIR).join("query-cache.bin"), b"queries").unwrap();
+}
+
+#[test]
+fn producer_stream_and_verified_restore_match_the_v1_digest() {
+    let live = tempfile::tempdir().unwrap();
+    let frozen = tempfile::tempdir().unwrap();
+    let restored = tempfile::tempdir().unwrap();
+    populate(live.path());
+    let session = Session::read(live.path(), Origin::Compiler).unwrap();
+    let mut expected = blake3::Hasher::new_derive_key("cargo.virtual-check.session.v1");
+    for (file, size) in &session.files {
+        let name = file.as_os_str().as_encoded_bytes();
+        expected.update(&(name.len() as u64).to_le_bytes());
+        expected.update(name);
+        expected.update(&size.to_le_bytes());
+        expected.update(&fs::read(live.path().join(file)).unwrap());
+    }
+
+    let capture = session.copy(live.path(), frozen.path()).unwrap();
+    assert_eq!(capture.reflinked, 0);
+    assert_eq!(capture.fallbacks, 0);
+    assert_eq!(capture.digest, ContentHash::from(expected.finalize()));
+    fs::write(live.path().join(GRAPH), b"changed").unwrap();
+
+    let stored = Session::read(frozen.path(), Origin::Frozen).unwrap();
+    let copy = stored.copy(frozen.path(), restored.path()).unwrap();
+    assert_eq!(copy.digest, capture.digest);
+    // Only the large file should have attempted a clone.
+    assert_eq!(usize::from(copy.reflinked > 0) + copy.fallbacks, 1);
+    fs::write(restored.path().join(GRAPH), b"edited").unwrap();
+    assert_eq!(
+        fs::read(frozen.path().join(GRAPH)).unwrap(),
+        vec![0x57; 256 * 1024 + 7]
+    );
+}
+
+#[test]
+fn copying_is_bounded_by_the_inventory() {
+    let live = tempfile::tempdir().unwrap();
+    populate(live.path());
+    let session = Session::read(live.path(), Origin::Compiler).unwrap();
+    for size in [1, 512 * 1024] {
+        fs::write(live.path().join(GRAPH), vec![0; size]).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        assert!(session.copy(live.path(), target.path()).is_err());
+    }
+    let mut file = File::open(live.path().join(GRAPH)).unwrap();
+    let mut bytes = 0;
+    chunks(&mut file, 17, &mut [0; 10], |chunk| {
+        bytes += chunk.len();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(bytes, 17);
+    assert_eq!(file.stream_position().unwrap(), 17);
+    assert!(chunks(&mut file, 512 * 1024, &mut [0; 1024], |_| Ok(())).is_err());
+}
+
+#[cfg(target_os = "linux")]
+mod store {
+    use super::*;
+    use crate::util::flock::test_support::locking_supported;
+
+    fn plan(root: &Path, budget: u64) -> Plan {
+        Plan {
+            store: root.join("store"),
+            live: root.join("live"),
+            marker: root.join("marker"),
+            locked: true,
+            budget,
+        }
+    }
+
+    #[test]
+    fn reservations_survive_collection_and_count_against_the_budget() {
+        let root = tempfile::tempdir().unwrap();
+        if !locking_supported(root.path()) {
+            return;
+        }
+        let plan = plan(root.path(), 4096);
+        let a = ContentHash::of_bytes(b"a");
+        let b = ContentHash::of_bytes(b"b");
+        let record = |key| Record::new(key, 2048, MIN_COMPILE).unwrap();
+        let pending = plan.reserve(record(a)).unwrap();
+        assert!(plan.reserve(record(a)).is_err());
+        assert!(plan.reserve(record(b)).is_err());
+        assert!(plan.pin(a).is_err());
+        assert!(pending.path().exists());
+        drop(pending);
+        let reservation = plan.reserve(record(b)).unwrap();
+        // Simulate a crash by leaving a staged record behind without a writer.
+        let abandoned = plan.store.join(".reserved-abandoned");
+        fs::rename(reservation.path(), &abandoned).unwrap();
+        drop(reservation);
+        let _next = plan.reserve(record(a)).unwrap();
+        assert!(!abandoned.exists());
+    }
+
+    #[test]
+    fn pinned_sessions_allow_concurrent_readers_and_block_eviction() {
+        let root = tempfile::tempdir().unwrap();
+        if !locking_supported(root.path()) {
+            return;
+        }
+        let mut plan = plan(root.path(), 512 * 1024);
+        let key = ContentHash::of_bytes(b"key");
+        populate(&plan.live);
+        let session = Session::read(&plan.live, Origin::Compiler).unwrap();
+        let record = Record::new(key, session.bytes, Duration::from_millis(200)).unwrap();
+        let pending = plan.reserve(record).unwrap();
+        let path = pending.path().join(SESSION);
+        let copy = session.copy(&plan.live, &path).unwrap();
+        pending
+            .publish(&plan, copy.digest, Duration::from_millis(40))
+            .unwrap();
+
+        let first = plan.pin(key).unwrap();
+        let second = plan.pin(key).unwrap();
+        first.finish(&plan, None);
+        assert_eq!(second.session().unwrap().bytes, session.bytes);
+        second.finish(&plan, Some(Duration::from_millis(1)));
+        // The known reuse amortizes the 40 ms capture, so the retained
+        // session outranks a new 170 ms candidate of the same size.
+        let other = ContentHash::of_bytes(b"other");
+        let candidate = Record::new(other, session.bytes, Duration::from_millis(170)).unwrap();
+        assert!(plan.reserve(candidate).is_err());
+        let reader = plan.pin(key).unwrap();
+        plan.budget = 1;
+        assert!(plan.pin(key).is_err());
+        assert!(reader.path.exists());
+        drop(reader);
+        assert!(plan.pin(key).is_err());
+        assert!(!plan.store.join(key.to_string()).exists());
+    }
+
+    #[test]
+    fn rejects_oversized_and_transfer_dominated_candidates() {
+        let root = tempfile::tempdir().unwrap();
+        if !locking_supported(root.path()) {
+            return;
+        }
+        let plan = plan(root.path(), u64::MAX);
+        let key = ContentHash::of_bytes(b"key");
+        assert!(Record::new(key, u64::MAX, MIN_COMPILE).is_err());
+        let large = Record::new(key, 64 * 1024 * 1024, MIN_COMPILE).unwrap();
+        assert!(plan.reserve(large).is_err());
+        let expensive = Record::new(key, 64 * 1024 * 1024, Duration::from_secs(1)).unwrap();
+        assert!(plan.reserve(expensive).is_ok());
+    }
+}

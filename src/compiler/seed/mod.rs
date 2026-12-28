@@ -1,9 +1,14 @@
 //! Experimental, private rustc incremental state for a first edit after a hit.
 //!
 //! The build directory or unit write guard spans the restore marker, rustc
-//! execution and capture. The short-lived store lock serializes cloning,
-//! capture and eviction across checkouts. Neither lock is held by a provider.
-//! rustc alone decides whether to use the copied session.
+//! execution and capture. A separate lock serializes admission and eviction
+//! across checkouts. Per-record locks protect copies outside the store lock.
+//! Providers never see these files. Only rustc decides whether to use them.
+
+mod store;
+
+#[cfg(test)]
+mod tests;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
@@ -13,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::ensure;
 use cargo_util::collections::HashSet;
-use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use super::layout::BuildDirAccess;
@@ -21,12 +25,9 @@ use super::{BuildRunner, CompileMode, Unit};
 use crate::CargoResult;
 use crate::shared_storage::keys::ContentHash;
 use crate::shared_storage::locking;
+use store::Record;
 
 const MIN_COMPILE: Duration = Duration::from_millis(100);
-const MAX_ENTRIES: usize = 128;
-// Reserve a fixed upper bound for each small record in the byte budget.
-const RECORD_BYTES: u64 = 512;
-const RECORD: &str = "seed.json";
 const SESSION: &str = "incremental";
 
 pub(super) fn leaves(runner: &BuildRunner<'_, '_>) -> HashSet<Unit> {
@@ -104,7 +105,7 @@ impl Plan {
         if !self.locked || self.marker.symlink_metadata().is_err() {
             return None;
         }
-        let bytes = read_small(&self.marker, 64);
+        let bytes = regular(&self.marker).and_then(|(file, _)| read_small(&file, 64));
         fs::remove_file(&self.marker).ok()?;
         std::str::from_utf8(&bytes.ok()?).ok()?.parse().ok()
     }
@@ -160,23 +161,35 @@ impl Seed {
         let started = Instant::now();
         let restore = || -> CargoResult<()> {
             let key = self.key(entry);
-            let (_guard, entries) = plan.collect(None)?;
-            let record = entries
-                .iter()
-                .find(|record| record.key == key)
-                .ok_or_else(|| anyhow::anyhow!("no compatible incremental seed"))?;
-            let directory = plan.store.join(key.to_string());
-            let source = directory.join(SESSION);
-            let session = Session::read(&source, Origin::Frozen)?;
-            ensure!(session.bytes.checked_add(RECORD_BYTES) == Some(record.bytes));
+            let pin = plan.pin(key)?;
+            let source = pin.path.join(SESSION);
+            let session = match pin.session() {
+                Ok(session) => session,
+                Err(error) => {
+                    pin.finish(plan, None);
+                    return Err(error);
+                }
+            };
             let staged = tempfile::tempdir_in(plan.live.parent().unwrap())?;
-            let digest = session.copy(&source, staged.path())?;
-            if digest != record.digest {
-                fs::remove_dir_all(directory)?;
+            let copy = session.copy(&source, staged.path())?;
+            if copy.digest != pin.record.digest {
+                pin.finish(plan, None);
                 anyhow::bail!("incremental seed checksum mismatch");
             }
             fs::rename(staged.path(), &plan.live)?;
-            debug!(%key, bytes = session.bytes, elapsed_us = started.elapsed().as_micros(), "cloned private incremental seed");
+            // Once installed, accounting failures cannot make this session
+            // eligible for publication.
+            pin.finish(plan, Some(started.elapsed()));
+            debug!(
+                %key,
+                bytes = session.bytes,
+                reflinked_bytes = copy.reflinked,
+                streamed_bytes = session.bytes - copy.reflinked,
+                fallbacks = copy.fallbacks,
+                copy_us = copy.elapsed.as_micros(),
+                elapsed_us = started.elapsed().as_micros(),
+                "cloned private incremental seed"
+            );
             Ok(())
         };
         match restore() {
@@ -213,27 +226,21 @@ impl Seed {
             let session = Session::read(&plan.live, Origin::Compiler)?;
             let _session_lock = exclusive(&plan.live.join(&session.lock))?;
             let key = self.key(entry);
-            let mut record = Record {
-                key,
-                bytes: session
-                    .bytes
-                    .checked_add(RECORD_BYTES)
-                    .ok_or_else(|| anyhow::anyhow!("oversized seed"))?,
-                compile_us: elapsed.as_micros().try_into()?,
-                digest: ContentHash::of_bytes(&[]),
-            };
-            let (_guard, _) = plan.collect(Some(record))?;
-            let staged = tempfile::Builder::new()
-                .prefix(".pending-")
-                .tempdir_in(&plan.store)?;
-            let target = staged.path().join(SESSION);
+            let record = Record::new(key, session.bytes, elapsed)?;
+            let reservation = plan.reserve(record)?;
+            let target = reservation.path().join(SESSION);
             fs::create_dir(&target)?;
-            record.digest = session.copy(&plan.live, &target)?;
-            let data = serde_json::to_vec(&record)?;
-            ensure!(data.len() as u64 <= RECORD_BYTES);
-            fs::write(staged.path().join(RECORD), data)?;
-            fs::rename(staged.path(), plan.store.join(key.to_string()))?;
-            debug!(%key, bytes = session.bytes, compile_us = record.compile_us, elapsed_us = started.elapsed().as_micros(), "captured private incremental seed");
+            let copy = session.copy(&plan.live, &target)?;
+            reservation.publish(plan, copy.digest, started.elapsed())?;
+            debug!(
+                %key,
+                bytes = session.bytes,
+                streamed_bytes = session.bytes,
+                compile_us = elapsed.as_micros(),
+                copy_us = copy.elapsed.as_micros(),
+                elapsed_us = started.elapsed().as_micros(),
+                "captured private incremental seed"
+            );
             Ok(())
         };
         if let Err(error) = capture() {
@@ -246,7 +253,7 @@ fn exclusive(path: &Path) -> CargoResult<locking::StorageLock> {
     locking::try_lock_exclusive(path)?.ok_or_else(|| anyhow::anyhow!("incremental seed busy"))
 }
 
-fn regular(path: &Path) -> CargoResult<File> {
+fn regular(path: &Path) -> CargoResult<(File, fs::Metadata)> {
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -257,109 +264,14 @@ fn regular(path: &Path) -> CargoResult<File> {
     let file = options.open(path)?;
     let meta = file.metadata()?;
     ensure!(meta.is_file());
-    Ok(file)
+    Ok((file, meta))
 }
 
-fn read_small(path: &Path, limit: u64) -> CargoResult<Vec<u8>> {
+fn read_small(file: &File, limit: u64) -> CargoResult<Vec<u8>> {
     let mut bytes = Vec::new();
-    regular(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= limit);
     Ok(bytes)
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct Record {
-    key: ContentHash,
-    bytes: u64,
-    compile_us: u64,
-    digest: ContentHash,
-}
-
-impl Record {
-    fn read(path: &Path, key: ContentHash) -> CargoResult<Self> {
-        ensure!(path.symlink_metadata()?.is_dir());
-        ensure!(fs::read_dir(path)?.take(3).count() == 2);
-        let record: Self = serde_json::from_slice(&read_small(&path.join(RECORD), RECORD_BYTES)?)?;
-        ensure!(record.key == key);
-        let session = Session::read(&path.join(SESSION), Origin::Frozen)?;
-        ensure!(session.bytes.checked_add(RECORD_BYTES) == Some(record.bytes));
-        Ok(record)
-    }
-}
-
-impl Plan {
-    /// Reserve space before starting a copy. Prefer the largest potential
-    /// saving per byte, using the observed cold compiler time as an estimate.
-    fn collect(&self, pending: Option<Record>) -> CargoResult<(locking::StorageLock, Vec<Record>)> {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.recursive(true).create(&self.store)?;
-        let meta = self.store.symlink_metadata()?;
-        ensure!(meta.is_dir());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                meta.permissions().mode() & 0o077 == 0,
-                "non-private incremental seed store"
-            );
-        }
-        let guard = exclusive(&self.store.join(".lock"))?;
-        let started = Instant::now();
-        let mut entries = Vec::new();
-        for child in fs::read_dir(&self.store)? {
-            let child = child?;
-            let path = child.path();
-            let name = child.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name.starts_with(".pending-") && child.file_type()?.is_dir() {
-                fs::remove_dir_all(path)?;
-                continue;
-            }
-            let Ok(key) = name.parse() else { continue };
-            match Record::read(&path, key) {
-                Ok(record) => entries.push(record),
-                Err(_) if child.file_type()?.is_dir() => fs::remove_dir_all(path)?,
-                Err(error) => return Err(error),
-            }
-        }
-        let duplicate = pending.is_some_and(|new| entries.iter().any(|old| old.key == new.key));
-        if !duplicate && let Some(record) = pending {
-            entries.push(record);
-        }
-        entries.sort_unstable_by(|a, b| {
-            (u128::from(b.compile_us) * u128::from(a.bytes))
-                .cmp(&(u128::from(a.compile_us) * u128::from(b.bytes)))
-        });
-        // Also enforce a newly reduced budget if this candidate cannot fit.
-        let mut remaining = self.budget;
-        let mut retained = Vec::new();
-        let mut evicted = 0;
-        let mut admitted = pending.is_none();
-        for record in entries {
-            let new = !duplicate && pending.is_some_and(|new| record.key == new.key);
-            if record.bytes <= remaining && retained.len() < MAX_ENTRIES {
-                remaining -= record.bytes;
-                retained.push(record);
-                admitted |= new;
-            } else if !new {
-                fs::remove_dir_all(self.store.join(record.key.to_string()))?;
-                evicted += 1;
-            }
-        }
-        debug!(
-            evicted,
-            elapsed_us = started.elapsed().as_micros(),
-            "collected incremental seeds"
-        );
-        ensure!(!duplicate, "seed already present");
-        ensure!(admitted, "seed exceeds retention budget");
-        Ok((guard, retained))
-    }
 }
 
 enum Origin {
@@ -370,6 +282,8 @@ enum Origin {
 /// One crate, one finalized session and its lock. Reject unfamiliar rustc
 /// layouts, incomplete sessions, extra files and symlinks before any cloning.
 struct Session {
+    origin: Origin,
+    dir: PathBuf,
     lock: PathBuf,
     files: Vec<(PathBuf, u64)>,
     bytes: u64,
@@ -442,35 +356,107 @@ impl Session {
             );
         }
         files.sort_unstable();
-        Ok(Self { lock, files, bytes })
+        Ok(Self {
+            origin,
+            dir,
+            lock,
+            files,
+            bytes,
+        })
     }
 
     /// Both directions copy into a fresh, unpublished directory. Never
     /// install a hard link or pass a path in the store to the compiler.
-    fn copy(&self, source: &Path, target: &Path) -> CargoResult<ContentHash> {
+    fn copy(&self, source: &Path, target: &Path) -> CargoResult<SessionCopy> {
+        let started = Instant::now();
         let mut digest = blake3::Hasher::new_derive_key("cargo.virtual-check.session.v1");
+        let mut buffer = vec![0; 256 * 1024];
+        let mut reflinked = 0;
+        let mut fallbacks = 0;
+        fs::create_dir_all(target.join(&self.dir))?;
         for (file, size) in &self.files {
-            let dest = target.join(file);
-            fs::create_dir_all(dest.parent().unwrap())?;
-            let input = regular(&source.join(file))?;
-            ensure!(input.metadata()?.len() == *size);
-            let mut output = File::create_new(dest)?;
-            // Bound both paths by the reserved size, even if an external
-            // process grows the source after the session was inventoried.
-            if let Some(length) = NonZeroU64::new(*size)
-                && reflink_copy::ReflinkBlockBuilder::new(&input, &output, length)
-                    .reflink_block()
-                    .is_err()
-            {
-                ensure!(io::copy(&mut input.take(*size), &mut output)? == *size);
-            }
-            output.rewind()?;
+            let (mut input, metadata) = regular(&source.join(file))?;
+            ensure!(metadata.len() == *size);
+            let mut output = File::create_new(target.join(file))?;
             let path = file.as_os_str().as_encoded_bytes();
             digest.update(&(path.len() as u64).to_le_bytes());
             digest.update(path);
             digest.update(&size.to_le_bytes());
-            ensure!(io::copy(&mut output.take(size.saturating_add(1)), &mut digest)? == *size);
+
+            match self.origin {
+                Origin::Compiler => {
+                    // Cloning recently written rustc data can wait for a
+                    // transaction on ZFS. Hash the exact stream we write.
+                    chunks(&mut input, *size, &mut buffer, |chunk| {
+                        output.write_all(chunk)?;
+                        digest.update(chunk);
+                        Ok(())
+                    })?;
+                }
+                Origin::Frozen => {
+                    #[cfg(unix)]
+                    ensure!(std::os::unix::fs::MetadataExt::nlink(&metadata) == 1);
+                    // Avoid an ioctl for tiny files. Range cloning bounds
+                    // the copy even if a file grows after the inventory.
+                    let length = NonZeroU64::new(*size).filter(|n| n.get() >= 4096);
+                    if let Some(length) = length
+                        && reflink_copy::ReflinkBlockBuilder::new(&input, &output, length)
+                            .reflink_block()
+                            .is_ok()
+                    {
+                        reflinked += size;
+                    } else {
+                        if length.is_some() {
+                            // A failed range clone may leave partial data.
+                            fallbacks += 1;
+                            output.set_len(0)?;
+                            output.rewind()?;
+                            input.rewind()?;
+                        }
+                        chunks(&mut input, *size, &mut buffer, |chunk| {
+                            output.write_all(chunk)
+                        })?;
+                    }
+                    // Verify the private destination on both restore paths
+                    // before it becomes visible at rustc's live path.
+                    output.rewind()?;
+                    chunks(&mut output, *size, &mut buffer, |chunk| {
+                        digest.update(chunk);
+                        Ok(())
+                    })?;
+                }
+            }
+            ensure!(input.metadata()?.len() == *size && output.metadata()?.len() == *size);
         }
-        Ok(digest.finalize().into())
+        Ok(SessionCopy {
+            digest: digest.finalize().into(),
+            reflinked,
+            fallbacks,
+            elapsed: started.elapsed(),
+        })
     }
+}
+
+struct SessionCopy {
+    digest: ContentHash,
+    reflinked: u64,
+    fallbacks: usize,
+    elapsed: Duration,
+}
+
+/// Read exactly the reserved bytes. Use explicit reads and writes to keep
+/// streaming independent of the platform's choice of io::copy fast paths.
+fn chunks(
+    file: &mut File,
+    mut remaining: u64,
+    buffer: &mut [u8],
+    mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    while remaining > 0 {
+        let len = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..len])?;
+        consume(&buffer[..len])?;
+        remaining -= len as u64;
+    }
+    Ok(())
 }
