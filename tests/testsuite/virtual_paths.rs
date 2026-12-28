@@ -2316,3 +2316,107 @@ fn parallel_snapshot_members_are_verified_before_installation() {
         );
     }
 }
+
+#[cargo_test]
+fn paged_directory_snapshots_survive_edits_gc_and_sparse_provider_reads() {
+    if !supported() {
+        return;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("tree/live/item", "first")
+        .file("tree/copy/item", "first")
+        .file("tree/unwanted", "private")
+        .file("patch", "second")
+        .build();
+    let raw = std::ffi::OsStr::from_bytes(b"name-\xff");
+    let root = p.root().join("tree");
+    std::fs::write(root.join(raw), "raw").unwrap();
+    for name in ["live", "copy"] {
+        symlink("item", root.join(name).join("link")).unwrap();
+        std::fs::create_dir(root.join(name).join("empty")).unwrap();
+    }
+    for i in 0..520 {
+        std::fs::write(root.join(format!("extra-{i}")), format!("content {i}")).unwrap();
+    }
+    let provider = p.root().join("provider");
+    let run = |args: &[&str]| {
+        let o = virtual_cargo(&p, "vfs")
+            .args(args)
+            .env("CARGO_STORAGE_DIR", &provider)
+            .exec_with_output()
+            .unwrap();
+        String::from_utf8(o.stdout).unwrap().trim().to_owned()
+    };
+    let preview = run(&["--preview", "tree", "--directory-objects"]);
+    let details: serde_json::Value = serde_json::from_str(&preview).unwrap();
+    assert_eq!(details["flat_snapshot"], run(&["--capture", "tree"]));
+    // Root, three pages, one copy of the identical directories and the empty directory.
+    let graph = &details["directory_graph"]["cargo.virtual-directories.v1"];
+    assert_eq!(graph["nodes"], 6);
+    let id = run(&[
+        "--capture",
+        "tree",
+        "--directory-objects",
+        "--publish",
+        "--expect",
+        details["snapshot"].as_str().unwrap(),
+    ]);
+    assert_eq!(preview, run(&["--inspect", &id]));
+    let consumer = p.root().join("consumer");
+    let remote = |args: &[&str]| {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.args(args)
+            .env("CARGO_STORAGE_DIR", &provider)
+            .env("CARGO_HOME", &consumer);
+        cmd
+    };
+    remote(&[
+        "--materialize",
+        &id,
+        "--subtree",
+        "live",
+        "--output",
+        "subset",
+    ])
+    .run();
+    assert_eq!(p.read_file("subset/link"), "first");
+    assert!(p.root().join("subset/empty").is_dir());
+    let hash = blake3::hash(b"private").to_hex();
+    let objects = consumer.join("storage/v2/objects");
+    assert!(!objects.join(&hash[..2]).join(&hash[2..]).exists());
+    remote(&["--materialize", &id, "--output", "complete"]).run();
+    assert_eq!(
+        std::fs::read(p.root().join("complete").join(raw)).unwrap(),
+        b"raw"
+    );
+    let patch = run(&["--capture", "patch"]);
+    let update = run(&["--derive", &id, "--put", &format!("live/item={patch}")]);
+    p.change_file("tree/live/item", "second");
+    assert_eq!(update, run(&["--capture", "tree", "--directory-objects"]));
+    p.cargo("clean gc -Zgc -Zshared-object-storage --max-shared-storage-size=1GB")
+        .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+        .run();
+    virtual_cargo(&p, "vfs")
+        .args(&["--materialize", &update, "--output", "edited"])
+        .run();
+    assert_eq!(p.read_file("edited/live/link"), "second");
+    assert_eq!(p.read_file("edited/copy/link"), "first");
+    let hash = graph["root"].as_str().unwrap();
+    let object = objects.join(&hash[..2]).join(&hash[2..]);
+    let mut bytes = std::fs::read(&object).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&object, bytes).unwrap();
+    remote(&["--materialize", &id, "--output", "bad"])
+        .with_status(101)
+        .with_stderr_contains("[..]invalid directory object[..]")
+        .run();
+    assert!(!p.root().join("bad").exists());
+    virtual_cargo(&p, "vfs --capture patch --directory-objects")
+        .with_status(101)
+        .with_stderr_contains("[..]directory objects require a directory[..]")
+        .run();
+}

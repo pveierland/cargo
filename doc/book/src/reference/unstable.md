@@ -2502,6 +2502,23 @@ Use the snapshot ID for restoration. A subtree selection fetches only required
 objects and their containing batches, and must be a file or a directory
 whose links stay within that directory. The destination must be absent.
 
+Use `--directory-objects` on both `--preview PATH` and `--capture PATH`
+to store an explicitly selected directory as a graph. Each directory
+references sorted entries or pages of up to 256 entries. Identical pages
+and subdirectories share objects across snapshots. File digests remain
+unchanged. The root still carries the full inventory of distinct objects
+so a single storage lease and garbage collection root cover the graph.
+Directory metadata is limited to 16 MiB. Readers fetch and validate it
+before fetching selected file payloads. This can cost more than a flat
+manifest, especially for small trees.
+
+Use the resulting `snapshot` ID with `--expect`, `--inspect`, `--derive` and
+`--materialize` as usual. The additional `flat_snapshot` field reports the
+equivalent flat manifest ID for comparison. A separate flat snapshot is
+only available if you captured it. Derived generations retain the format
+of their baseline. Existing flat snapshots remain readable. Use a reader
+with directory object support when transferring the new format.
+
 Use repeated `--include PATH` arguments on preview, capture or graph export
 to select disjoint relative files or subtrees. Cargo preserves their
 ancestor directories and skips siblings. Names must be canonical, with

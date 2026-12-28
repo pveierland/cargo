@@ -33,7 +33,11 @@ pub(crate) struct Projection {
 
 fn verified(path: &Path, hash: ContentHash) -> Option<Manifest> {
     let manifest = Capture::read(Operation::Verify, path, BTreeSet::new()).ok()?;
-    (manifest.id().ok()? == hash).then_some(manifest)
+    if manifest.id().ok()? == hash || manifest.directory_graph(None).ok()?.id().ok()? == hash {
+        Some(manifest)
+    } else {
+        None
+    }
 }
 
 fn size(m: &Manifest) -> u64 {

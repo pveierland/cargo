@@ -347,7 +347,8 @@ impl SnapshotReader<'_> {
         }
         if !missing.is_empty() {
             let local = &self.store.layout;
-            return self.provider()?.fetch(local, manifest, &missing);
+            let transport = manifest.transport.as_deref().unwrap_or(manifest);
+            return self.provider()?.fetch(local, transport, &missing);
         }
         Ok(Default::default())
     }

@@ -199,6 +199,11 @@ pub(crate) fn derive(
             }
             result.validate()?;
             result.id()?;
+            let result = if base.transport.is_some() {
+                result.directory_graph(Some(store))?
+            } else {
+                result
+            };
             let (id, _pin) = store.write_manifest(&result)?;
             register(store, id)?;
             Ok(id.to_string())

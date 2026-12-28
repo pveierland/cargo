@@ -65,6 +65,11 @@ impl Manifest {
             "directory_ids": directories,
             "manifest": self,
         });
+        if let Some(graph) = &self.transport {
+            json["flat_snapshot"] = json["snapshot"].take();
+            json["snapshot"] = serde_json::to_value(graph.id()?)?;
+            json["directory_graph"] = serde_json::to_value(&graph.schema)?;
+        }
         if let Some(id) = from {
             json["changes"] = serde_json::to_value(self.changes(gctx, id)?)?;
         }
@@ -129,12 +134,16 @@ pub(crate) fn preview(
     excluded: &[PathBuf],
     include: &[PathBuf],
     from: Option<&str>,
+    directories: bool,
 ) -> CargoResult<String> {
     let excluded: BTreeSet<_> = excluded
         .iter()
         .filter_map(|p| p.strip_prefix(source).ok())
         .collect();
-    let current = Capture::selected(Operation::Describe, source, excluded.clone(), include)?;
+    let mut current = Capture::selected(Operation::Describe, source, excluded.clone(), include)?;
+    if directories {
+        current.transport = Some(Box::new(current.directory_graph(None)?));
+    }
     let description = current.describe(gctx, from)?;
     if from.is_some() {
         ensure!(

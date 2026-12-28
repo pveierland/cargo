@@ -157,6 +157,14 @@ pub fn cli() -> Command {
             .value_name("PATH")
             .value_parser(value_parser!(PathBuf)),
         )
+        .group(clap::ArgGroup::new("directory-source").args(["preview", "capture"]))
+        .arg(
+            flag(
+                "directory-objects",
+                "Store a directory as content-addressed directory pages",
+            )
+            .requires("directory-source"),
+        )
         .arg(flag("stream", "Stage large files while hashing a cold capture").requires("capture"))
         .arg(
             flag(
@@ -265,7 +273,8 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
         let info = gctx.inspect_virtual_graph(id)?;
         cargo::drop_println!(gctx, "{info}");
     } else if let Some(path) = args.get_one::<PathBuf>("preview") {
-        let info = gctx.preview_virtual_input(path, &include, from)?;
+        let info =
+            gctx.preview_virtual_input(path, &include, from, args.flag("directory-objects"))?;
         cargo::drop_println!(gctx, "{info}");
     } else if let Some(id) = args.get_one::<String>("inspect") {
         let info = gctx.inspect_virtual_input(id, from)?;
@@ -283,6 +292,7 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             path,
             args.flag("publish"),
             args.flag("stream"),
+            args.flag("directory-objects"),
             expected,
             &include,
         )?;

@@ -315,16 +315,18 @@ impl GlobalContext {
         path: &Path,
         publish: bool,
         stream: bool,
+        directories: bool,
         expected: Option<&str>,
         include: &[PathBuf],
     ) -> CargoResult<String> {
         let path = paths::normalize_path(&self.cwd().join(path));
-        let tree = snapshot::capture_selected(
+        let tree = snapshot::capture_format(
             self,
             &path,
             &inputs::excluded(self, &path),
             stream,
             include,
+            directories,
         )?;
         snapshot::check_expected(&tree.id, expected)?;
         if publish {
@@ -339,9 +341,17 @@ impl GlobalContext {
         path: &Path,
         include: &[PathBuf],
         from: Option<&str>,
+        directories: bool,
     ) -> CargoResult<String> {
         let path = paths::normalize_path(&self.cwd().join(path));
-        snapshot::preview(self, &path, &inputs::excluded(self, &path), include, from)
+        snapshot::preview(
+            self,
+            &path,
+            &inputs::excluded(self, &path),
+            include,
+            from,
+            directories,
+        )
     }
 
     /// Read a snapshot's metadata without fetching its file contents.

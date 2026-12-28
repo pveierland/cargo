@@ -39,6 +39,8 @@ enum Schema {
     #[default]
     #[serde(rename = "cargo.virtual-snapshot.v1")]
     Current,
+    #[serde(rename = "cargo.virtual-directories.v1")]
+    Directory { root: ContentHash, nodes: usize },
 }
 
 /// The empty name is the root, either a file or a directory. A directory has
@@ -52,6 +54,12 @@ pub(super) struct Manifest {
     pub(super) files: BTreeMap<String, StoredFile>,
     pub(super) sizes: BTreeMap<ContentHash, u64>,
     links: BTreeMap<String, String>,
+    /// The pack order follows the authenticated inventory even when
+    /// paths are expanded in memory for ordinary tree validation.
+    #[serde(skip)]
+    pub(super) transport: Option<Box<Manifest>>,
+    #[serde(skip)]
+    metadata_work: SnapshotWork,
 }
 
 /// One immutable request per index. The provider only exports conditional
@@ -155,6 +163,17 @@ pub(crate) fn capture_selected(
     stream: bool,
     include: &[PathBuf],
 ) -> CargoResult<Captured> {
+    capture_format(gctx, source, excluded, stream, include, false)
+}
+
+pub(crate) fn capture_format(
+    gctx: &GlobalContext,
+    source: &Path,
+    excluded: &[PathBuf],
+    stream: bool,
+    include: &[PathBuf],
+    directories: bool,
+) -> CargoResult<Captured> {
     let store = gctx
         .shared_store()
         .context("virtual snapshot storage unavailable")?;
@@ -174,7 +193,10 @@ pub(crate) fn capture_selected(
         include,
     )
     .with_context(|| format!("failed to snapshot `{}`", source.display()))?;
-    let (id, _pin) = store.write_manifest(&manifest)?;
+    let directory = directories
+        .then(|| manifest.directory_graph(Some(store)))
+        .transpose()?;
+    let (id, _pin) = store.write_manifest(directory.as_ref().unwrap_or(&manifest))?;
     register(store, id)?;
     Ok(Captured {
         id: id.to_string(),
@@ -755,6 +777,7 @@ pub(crate) fn materialize_subtree(
 }
 
 mod changes;
+mod directory;
 mod workers;
 pub(crate) use changes::derive;
 mod selection;
@@ -822,6 +845,7 @@ fn with_snapshot<T>(
         manifest.id()? == id,
         "noncanonical virtual snapshot manifest {id}"
     );
+    let manifest = manifest.expand(store, &mut require)?;
     consume(store, manifest, &mut require, &|| {
         if current == expected {
             store.touch_index(key);
@@ -865,6 +889,7 @@ fn restore(
         // Transport offsets are derived from the complete, authenticated
         // manifest. Only ask for members of the validated selection.
         let mut work = require.prepare(&manifest, &view.sizes)?;
+        work += manifest.metadata_work;
         let mut repaired_dir = None;
         let mut install = || -> CargoResult<()> {
             tree.populate(gctx, store, &root, &mut work)?;
