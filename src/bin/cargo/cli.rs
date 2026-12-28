@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fmt::Write;
 
 use anyhow::{Context as _, anyhow};
-use cargo::context::TermConfig;
+use cargo::context::{TermConfig, VirtualSession};
 use cargo::util::style;
 use cargo::workspace::{CliUnstable, features};
 use cargo::{CargoResult, drop_print, drop_println};
@@ -116,7 +116,18 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
                 "configured virtual path command"
             );
             let manifest = subcommand_args.root_manifest(gctx)?;
-            let session = cmd == "vfs" && subcommand_args.flag("session");
+            let session = (cmd == "vfs" && subcommand_args.flag("session")).then(|| {
+                if subcommand_args.contains_id("require-layout") {
+                    VirtualSession::Checked
+                } else {
+                    let program = subcommand_args
+                        .get_many::<OsString>("program")
+                        .expect("--session requires a program")
+                        .cloned()
+                        .collect();
+                    VirtualSession::Program(program)
+                }
+            });
             gctx.enter_virtual_paths(&manifest, &original_cwd, cmd, session)?;
         }
         super::init_git();

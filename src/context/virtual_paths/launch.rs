@@ -13,7 +13,7 @@ use std::time::Instant;
 use anyhow::{Context as _, ensure};
 use cargo_util::paths;
 
-use super::{Role, VirtualPaths, inputs};
+use super::{Role, VirtualPaths, VirtualSession, inputs};
 use crate::shared_storage::{folders, snapshot, tier};
 use crate::workspace::Workspace;
 use crate::{CargoResult, GlobalContext};
@@ -30,7 +30,7 @@ impl GlobalContext {
         manifest: &Path,
         original_cwd: &Path,
         command: &str,
-        session: bool,
+        session: Option<VirtualSession>,
     ) -> CargoResult<()> {
         let start = Instant::now();
         let options = inputs::Options::load(self)?;
@@ -177,7 +177,7 @@ impl GlobalContext {
             );
         }
         let provider_start = Instant::now();
-        if (command != "vfs" || session) && parent.is_none() {
+        if (command != "vfs" || session.is_some()) && parent.is_none() {
             tier::prepare_virtual_paths(self)?;
         }
         let provider_us = provider_start.elapsed().as_micros();
@@ -210,10 +210,27 @@ impl GlobalContext {
             "prepared virtual inputs"
         );
         drop(ws);
+        // A plain outer live session has no remaining Cargo action. Give
+        // Bubblewrap the parsed argv without loading Cargo a second time.
+        // Nested Cargo still validates every mount against the descriptor.
+        let program = match &session {
+            Some(VirtualSession::Program(argv))
+                if parent.is_none()
+                    && !layout.restricted
+                    && layout.snapshots().next().is_none()
+                    && layout.find(Role::Input).is_none()
+                    && self
+                        .cwd()
+                        .starts_with(layout.find(Role::Source).unwrap().source()) =>
+            {
+                Some(argv.as_slice())
+            }
+            _ => None,
+        };
         let cwd = host(original_cwd);
         layout.setup_us = start.elapsed().as_micros() as u64;
         let status = layout
-            .launch(self, &cwd, dir, pin_rustup, private.as_deref())
+            .launch(self, &cwd, dir, pin_rustup, private.as_deref(), program)
             .context(
                 "failed to enter -Zvirtual-paths (requires bubblewrap and Linux user namespaces)",
             )?;
@@ -444,9 +461,7 @@ impl GlobalContext {
                 .env("PWD", cwd.as_ref())
                 .env("TMPDIR", layout.temporary());
             if session {
-                cmd.env(SESSION, "1")
-                    .env("CARGO", env::current_exe()?)
-                    .env("CARGO_UNSTABLE_VIRTUAL_PATHS", "true");
+                configure_session(&mut cmd)?;
             }
             if let Some(client) = self.jobserver_from_env() {
                 client.configure(&mut cmd);
@@ -456,6 +471,13 @@ impl GlobalContext {
         crate::drop_println!(self, "{}", serde_json::to_string_pretty(layout.as_ref())?);
         Ok(())
     }
+}
+
+fn configure_session(cmd: &mut Command) -> CargoResult<()> {
+    cmd.env(SESSION, "1")
+        .env("CARGO", env::current_exe()?)
+        .env("CARGO_UNSTABLE_VIRTUAL_PATHS", "true");
+    Ok(())
 }
 
 fn is_rustup_proxy(rustc: &Path) -> bool {
@@ -530,6 +552,7 @@ impl VirtualPaths {
         dir: &Path,
         pin_rustup: bool,
         private: Option<&Path>,
+        program: Option<&[OsString]>,
     ) -> CargoResult<std::process::ExitStatus> {
         let start = Instant::now();
         let mut cmd = Command::new(option_env!("CFG_BWRAP").unwrap_or("bwrap"));
@@ -639,12 +662,26 @@ impl VirtualPaths {
             .arg(self.root.join(DESCRIPTOR))
             .arg("--setenv")
             .arg(PREFIX)
-            .arg(&self.root)
-            .arg("--chdir")
-            .arg(cwd)
-            .arg("--")
-            .arg(env::current_exe()?)
-            .args(env::args_os().skip(1));
+            .arg(&self.root);
+        if let Some(argv) = program {
+            let cwd = self.workspace_path(gctx.cwd());
+            configure_session(&mut cmd)?;
+            cmd.args(["--setenv", "TMPDIR"])
+                .arg(self.temporary())
+                .args(["--setenv", "PWD"])
+                .arg(cwd.as_ref())
+                .arg("--chdir")
+                .arg(cwd.as_ref())
+                .arg("--")
+                .args(argv);
+            tracing::debug!("launching live virtual session directly");
+        } else {
+            cmd.arg("--chdir")
+                .arg(cwd)
+                .arg("--")
+                .arg(env::current_exe()?)
+                .args(env::args_os().skip(1));
+        }
         if let Some(client) = gctx.jobserver_from_env() {
             client.configure(&mut cmd);
         }

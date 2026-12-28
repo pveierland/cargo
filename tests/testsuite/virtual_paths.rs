@@ -1689,6 +1689,56 @@ fn streaming_capture_preserves_identity_and_private_staging() {
 }
 
 #[cargo_test]
+fn live_session_launches_the_requested_program_once() {
+    if !supported() {
+        return;
+    }
+    let p = package("session");
+    let cmd = || {
+        let mut cmd = virtual_cargo(&p, "vfs --session");
+        cmd.cwd("nested")
+            .args(&["--config", "virtual-paths.root='/session-test'"]);
+        cmd
+    };
+    cmd()
+        .args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#"
+            test "$PWD" = /session-test/source/nested
+            test "$(pwd -P)" = "$PWD"
+            test "$TMPDIR" = /session-test/tmp
+            test "$1" = "spaces and *"
+            test "$2" = "--help"
+            test "$CARGO_UNSTABLE_VIRTUAL_PATHS" = true
+            "$CARGO" vfs -- cat data
+            exit 42
+            "#,
+            "probe",
+            "spaces and *",
+            "--help",
+        ])
+        .env("CARGO_LOG", "cargo::context::virtual_paths=debug")
+        .with_status(42)
+        .with_stdout_data("first")
+        .with_stderr_contains("[..]launching live virtual session directly[..]")
+        .run();
+
+    let plan = virtual_cargo(&p, "vfs").exec_with_output().unwrap();
+    let path = p.root().join("layout.json");
+    std::fs::write(&path, plan.stdout).unwrap();
+    cmd()
+        .arg("--require-layout")
+        .arg(path)
+        .args(&["--", "sh", "-c", "echo should-never-run"])
+        .with_status(101)
+        .with_stderr_contains("[..]layout or its immutable inputs have changed[..]")
+        .with_stdout_data("")
+        .run();
+}
+
+#[cargo_test]
 fn command_line_session_inherits_the_original_generation() {
     if !supported() {
         return;

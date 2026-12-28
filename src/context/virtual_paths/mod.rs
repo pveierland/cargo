@@ -63,6 +63,13 @@ enum InputPolicy {
     Immutable,
 }
 
+/// The CLI can hand a live session's argv directly to the namespace launcher.
+/// Saved-layout checks must run in Cargo inside the new namespace.
+pub enum VirtualSession {
+    Checked,
+    Program(Vec<std::ffi::OsString>),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Mount {
     #[serde(default)]
@@ -455,7 +462,13 @@ impl GlobalContext {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn enter_virtual_paths(&mut self, _: &Path, _: &Path, _: &str, _: bool) -> CargoResult<()> {
+    pub fn enter_virtual_paths(
+        &mut self,
+        _: &Path,
+        _: &Path,
+        _: &str,
+        _: Option<VirtualSession>,
+    ) -> CargoResult<()> {
         anyhow::bail!("-Zvirtual-paths requires Linux mount namespaces")
     }
 }

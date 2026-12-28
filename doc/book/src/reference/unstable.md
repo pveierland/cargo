@@ -2623,6 +2623,36 @@ are rejected. Each command still runs Cargo's checks and requested actions.
 Session commands have a separate counter in `cargo report cache` so setup
 and capture time are counted only at entry.
 
+For a plain live session started inside the source tree, Cargo can launch
+the requested program directly through Bubblewrap. Nested Cargo commands
+still validate the mounted layout. Sessions with external inputs, snapshots,
+restrictions or a saved layout go through Cargo inside the namespace first.
+
+If you use a native compiler cache, start its server **inside** the session.
+A server started on the host or in another session can resolve the same
+logical path to a different file. Keep the socket private to the session
+and put the disk cache in a trusted directory outside the source tree.
+For example, with an absolute `SCCACHE_DIR` and a project that uses
+the `cc` crate, the following runs a build with sccache 0.19.0.
+
+```sh
+cargo vfs -Zvirtual-paths --session -- sh -ec '
+    export SCCACHE_SERVER_UDS="$TMPDIR/sccache.sock"
+    export SCCACHE_DIRECT=false
+    export CC="sccache gcc" CXX="sccache g++"
+    sccache --start-server
+    trap "sccache --stop-server" EXIT
+    "$CARGO" build --frozen
+'
+```
+
+Keep preprocessing enabled for each compilation. In a test with two
+include directories, sccache direct mode reused the old object after a
+header appeared earlier in the search order. The build script still needs
+to rerun when a lookup might change. Include both directories in its
+`rerun-if-changed` declarations. Check the result against a clean build
+when changing compiler, SDK or cache settings.
+
 For tools that modify the source, `--writable` gives just the requested
 program and its children a disposable overlay on a frozen source. This
 requires Linux overlay support and Bubblewrap with `--tmp-overlay`. It
