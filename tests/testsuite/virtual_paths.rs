@@ -1624,6 +1624,70 @@ fn declared_live_and_immutable_inputs_do_not_install_objects() {
 }
 
 #[cargo_test]
+fn observed_data_includes_follow_selection_freshness_and_restore() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='asset'\nversion='1.0.0'\nedition='2024'\n[workspace]",
+        )
+        .file("src/lib.rs", "pub mod inner;")
+        .file(
+            "src/inner.rs",
+            r#"pub const BYTES:&[u8;3]=include_bytes!("data/blob");
+            pub const TEXT:&str=include_str!("text");"#,
+        )
+        .file("src/data/blob", "one")
+        .file("src/text", "value")
+        .file("src/other", "irrelevant")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let export = || {
+        virtual_cargo(&p, "vfs --export --library-inputs")
+            .exec_with_output()
+            .unwrap()
+            .stdout
+    };
+    let check = || {
+        let mut cmd = virtual_cargo(&p, "check --lib -v --frozen -Zbuild-cache");
+        cmd.args(&["--config", "virtual-paths.snapshot=true"])
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=debug");
+        cmd
+    };
+    let original = export();
+    check().run();
+    p.change_file("src/other", "another");
+    assert_eq!(export(), original);
+    check().with_stderr_contains("[FRESH] asset [..]").run();
+    p.cargo("clean").run();
+    check()
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+    p.change_file("src/text", "changed");
+    assert_ne!(export(), original);
+    check()
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=1[..]")
+        .run();
+    p.change_file("src/data/blob", "four");
+    check()
+        .with_status(101)
+        .with_stderr_contains("[..]mismatched types[..]")
+        .run();
+    p.change_file(
+        "src/inner.rs",
+        r#"use core::include as include_str;
+        pub const N:u32=include_str!("text");"#,
+    );
+    virtual_cargo(&p, "vfs --export --library-inputs")
+        .with_status(101)
+        .with_stderr_contains("[..]plain Rust libraries[..]")
+        .run();
+}
+
+#[cargo_test]
 fn frozen_library_probes_both_module_locations_on_reuse() {
     if !supported() {
         return;

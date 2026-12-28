@@ -2606,9 +2606,9 @@ no parent traversals. The resulting tree must still have self-contained
 links. A missing or excluded selection is an error.
 
 For a workspace containing only simple Rust libraries, `--library-inputs`
-can select the lockfile, manifests and reachable file modules. The resulting
-tree is intended for `check --workspace --lib --frozen`. It omits other targets,
-data files and unrelated Rust files.
+can select the lockfile, manifests, reachable file modules and direct data
+includes. The resulting tree is intended for `check --workspace --lib --frozen`.
+It omits other targets, unrelated data and unrelated Rust files.
 
 ```console
 cargo vfs -Zvirtual-paths --preview . --library-inputs
@@ -2622,8 +2622,13 @@ module discovery before publication. The workspace needs a regular lockfile,
 a `[workspace]` table, and at most 64 packages in the root or literal child
 directories. Only plain file modules, simple package metadata and direct
 path dependencies between listed members are supported. The selection
-is limited to 1,024 files. Build scripts, workspace Cargo configuration,
-macros, unknown module syntax and ambiguous paths make selection fail.
+is limited to 1,024 files. Direct `include_str!("assets/text")` and
+`include_bytes!("data")` expressions with plain, unescaped descendant paths
+can select data relative to the containing Rust file. To avoid renamed macros,
+this case excludes packages containing `use` or `extern` in the selected
+Rust sources. Comment markers in the file containing the expression, hidden
+path components, code inclusion, build scripts, workspace Cargo configuration,
+other macros, unknown module syntax and ambiguous paths make selection fail.
 Use explicit paths or a full capture for other projects.
 
 To review a change, pass `--changes-from ID` with `--preview PATH` or
@@ -2819,7 +2824,7 @@ an empty `[workspace]` and a simple library with optional plain file modules.
 The second accepts a workspace of plain libraries with local dependencies.
 Its source snapshot must contain exactly the files selected by
 `--library-inputs`. The two commands have separate receipts.
-Both require immutable Nix host tools and exclude scripts, macros, wrappers
+Both require immutable Nix host tools and exclude scripts, arbitrary macros, wrappers
 and Cargo configuration.
 Cargo verifies the graph, full environment digest, tool identities, target
 membership, timestamps and content. The target limit is 1,024 entries
@@ -2976,7 +2981,8 @@ shortcut to 64 workspace library units, 1,024 files across the reachable
 graph and 1 MiB per package. Each unit tracks its own source files and
 the dependency edges. A private tmpfs view can share file observations
 within the same Cargo process. Unloaded source files do not
-invalidate these checks. Attributes, macros, inline modules, links on a
+invalidate these checks. Direct data includes use the same rules as
+`--library-inputs`. Attributes, other macros, inline modules, links on a
 probed path, wrappers and other uncertain inputs retain broad invalidation.
 
 ```console

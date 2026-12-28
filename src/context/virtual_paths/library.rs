@@ -54,9 +54,56 @@ fn identifier(b: &u8) -> bool {
     b.is_ascii_alphanumeric() || *b == b'_'
 }
 
+/// Accept only the two built-in data macros in an expression containing a
+/// direct, unescaped descendant path. No code inclusion. A renamed import
+/// can bind even the name `include_str` to an arbitrary macro, so callers
+/// also reject imports throughout a package that uses the shortcut.
+fn data_files(source: &[u8], mut visit: impl FnMut(&str) -> Option<()>) -> Option<()> {
+    if memchr::memchr(b'!', source).is_none() {
+        return Some(());
+    }
+    if memchr::memmem::find(source, b"//").is_some()
+        || memchr::memmem::find(source, b"/*").is_some()
+    {
+        return None;
+    }
+    for bang in memchr::memchr_iter(b'!', source) {
+        let before = &source[..bang];
+        let prefix = before
+            .strip_suffix(b"include_str")
+            .or_else(|| before.strip_suffix(b"include_bytes"))?;
+        if !matches!(
+            prefix.trim_ascii_end().last(),
+            Some(b'=' | b'(' | b'{' | b',')
+        ) {
+            return None;
+        }
+        let arg = source[bang + 1..]
+            .trim_ascii_start()
+            .strip_prefix(b"(")?
+            .trim_ascii_start()
+            .strip_prefix(b"\"")?;
+        let end = memchr::memchr(b'"', arg)?;
+        let name = std::str::from_utf8(&arg[..end]).ok()?;
+        if !arg[end + 1..].trim_ascii_start().starts_with(b")")
+            || !name.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with('.')
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+        {
+            return None;
+        }
+        visit(name)?;
+    }
+    Some(())
+}
+
 fn modules(source: &[u8], mut visit: impl FnMut(&str) -> Option<()>) -> Option<()> {
-    // Includes attributes, raw identifiers and every macro invocation.
-    if memchr::memchr2(b'!', b'#', source).is_some() {
+    // Attributes and raw identifiers require an unrestricted scan.
+    if memchr::memchr(b'#', source).is_some() {
         return None;
     }
     for start in memchr::memmem::find_iter(source, b"mod") {
@@ -83,6 +130,7 @@ impl LibraryInputs {
     pub(super) fn single(package: &Path, path: &Path) -> Option<Self> {
         let mut left = MAX_BYTES;
         let bytes = read(path, &mut left)?;
+        data_files(&bytes, |_| None)?;
         modules(&bytes, |_| None)?;
         let relative = path.strip_prefix(package).ok()?.to_owned();
         Some(Self {
@@ -100,9 +148,19 @@ impl LibraryInputs {
             PathBuf::from("Cargo.toml"),
             ContentHash::of_bytes(&manifest),
         )]);
+        let mut data = BTreeSet::new();
+        let mut can_import = false;
         let mut work = vec![(PathBuf::from("src/lib.rs"), PathBuf::from("src"))];
         while let Some((file, parent)) = work.pop() {
             let source = read(&package.join(&file), &mut left)?;
+            can_import |= memchr::memmem::find(&source, b"use").is_some()
+                || memchr::memmem::find(&source, b"extern").is_some();
+            data_files(&source, |name| {
+                // Paths in include_bytes!/include_str! are relative to
+                // the file itself, unlike an external mod declaration.
+                data.insert(file.parent()?.join(name));
+                (data.len() < MAX_FILES).then_some(())
+            })?;
             if files.insert(file, ContentHash::of_bytes(&source)).is_some() {
                 return None;
             }
@@ -122,6 +180,19 @@ impl LibraryInputs {
                 work.push((if has_sibling { sibling } else { nested }, dir));
                 Some(())
             })?;
+        }
+        if !data.is_empty() && can_import {
+            return None;
+        }
+        for file in data {
+            if files.contains_key(&file) {
+                continue;
+            }
+            if files.len() >= MAX_FILES {
+                return None;
+            }
+            let bytes = read(&package.join(&file), &mut left)?;
+            files.insert(file, ContentHash::of_bytes(&bytes));
         }
         Some(Self {
             files,
@@ -234,7 +305,9 @@ mod tests {
             "#[path=\"other.rs\"] mod name;",
         ] {
             assert!(
-                modules(source.as_bytes(), |_| Some(())).is_none(),
+                data_files(source.as_bytes(), |_| Some(()))
+                    .and_then(|()| modules(source.as_bytes(), |_| Some(())))
+                    .is_none(),
                 "{source}"
             );
         }
@@ -248,6 +321,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(names, ["one", "two_2"]);
+    }
+
+    #[test]
+    fn reject_ambiguous_or_escaping_data_includes() {
+        for example in [
+            r#"x = include!("code.rs")"#,
+            r#"x = alias::include_str!("a")"#,
+            r#"x = myinclude_bytes!("b")"#,
+            r#"x = include_str!("/a")"#,
+            r#"x = include_bytes!("a/../b")"#,
+            r#"x = include_str!("a\\b")"#,
+            r#"x = include_str!(concat!("a", "b"))"#,
+            r#"// x = include_str!("a")"#,
+        ] {
+            assert!(
+                data_files(example.as_bytes(), |_| Some(())).is_none(),
+                "{example}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_inputs_use_the_containing_files_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let src = root.join("src");
+        fs::create_dir_all(src.join("assets")).unwrap();
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        fs::write(src.join("lib.rs"), "mod x;").unwrap();
+        fs::write(
+            src.join("x.rs"),
+            r#"const X:&[u8]=include_bytes!("assets/data");"#,
+        )
+        .unwrap();
+        let file = src.join("assets/data");
+        fs::write(&file, [255]).unwrap();
+        let inputs = LibraryInputs::frozen(&root).unwrap();
+        assert_eq!(
+            inputs.files[Path::new("src/assets/data")],
+            ContentHash::of_bytes(&[255])
+        );
+        fs::write(
+            src.join("lib.rs"),
+            "use core::include as include_bytes; mod x;",
+        )
+        .unwrap();
+        assert!(LibraryInputs::frozen(&root).is_none());
+        fs::write(src.join("lib.rs"), "mod x;").unwrap();
+        fs::remove_file(file).unwrap();
+        assert!(LibraryInputs::frozen(&root).is_none());
     }
 
     #[cfg(unix)]
