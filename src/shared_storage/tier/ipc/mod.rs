@@ -18,7 +18,7 @@ use curl::easy::{Easy, HttpVersion, List};
 use tempfile::TempDir;
 
 use super::protocol::{self, FILE, Key, Operation, Reply, Session};
-use super::{Blob, ContentHash, Fetch, LookupKey, Publication, Root, ServiceError, Tier};
+use super::{Blob, ContentHash, Fetch, LookupKey, Payload, Publication, Root, ServiceError, Tier};
 use crate::CargoResult;
 use crate::shared_storage::read_limited;
 use crate::shared_storage::store::MAX_INDEX;
@@ -265,6 +265,42 @@ struct Download {
     token: Option<String>,
 }
 
+/// These files were just written. In particular, copy_file_range can force
+/// synchronous writeback per object on ZFS. Keep the provider's writable
+/// inode separate from the store, including on a shared mount.
+fn stream(
+    blob: Blob,
+    source: &Path,
+    into: &mut File,
+    expected: Option<u64>,
+    deadline: Instant,
+) -> CargoResult<()> {
+    let mut source = super::regular_file(source, blob.limit())?;
+    let size = source.metadata()?.len();
+    ensure!(
+        size <= blob.limit() && expected.is_none_or(|n| n == size),
+        "storage item changed"
+    );
+    let mut buffer = vec![0; size.clamp(1, 128 * 1024) as usize];
+    let mut hash = blake3::Hasher::new();
+    let mut left = size;
+    while left != 0 {
+        remaining(deadline)?;
+        let len = left.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..len])?;
+        hash.update(&buffer[..len]);
+        into.write_all(&buffer[..len])?;
+        left -= len as u64;
+    }
+    ensure!(
+        source.read(&mut [0])? == 0 && ContentHash::from_blake3(hash.finalize()) == blob.hash(),
+        "invalid storage object {}",
+        blob.hash()
+    );
+    remaining(deadline)?;
+    Ok(())
+}
+
 impl From<Blob> for Key {
     fn from(blob: Blob) -> Self {
         match blob {
@@ -298,28 +334,52 @@ impl Tier for Client {
         let Some(download) = self.get_item(blob.into(), deadline)? else {
             return Ok(Fetch::Missing);
         };
-        let mut source = super::regular_file(&download.dir.path().join(FILE), download.size)?
-            .take(download.size + 1);
-        ensure!(
-            io::copy(&mut source, into)? == download.size,
-            "storage item changed"
-        );
-        remaining(deadline)?;
+        stream(
+            blob,
+            &download.dir.path().join(FILE),
+            into,
+            Some(download.size),
+            deadline,
+        )?;
         Ok(Fetch::Present)
     }
 
-    fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
+    #[cfg(target_os = "linux")]
+    fn get_bytes(
+        &mut self,
+        blob: Blob,
+        limit: u64,
+        _staging: &Path,
+    ) -> CargoResult<Option<Vec<u8>>> {
+        let deadline = Instant::now() + self.timeout;
+        let Some(download) = self.get_item(blob.into(), deadline)? else {
+            return Ok(None);
+        };
+        ensure!(download.size <= limit, "oversized storage item");
+        let bytes = read_limited(&download.dir.path().join(FILE), download.size)?;
+        ensure!(bytes.len() as u64 == download.size, "storage item changed");
+        remaining(deadline)?;
+        Ok(Some(bytes))
+    }
+
+    fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
         let deadline = Instant::now() + self.timeout;
         let dir = self.stage()?;
         let path = dir.path().join(FILE);
         let mut file = File::create_new(&path)?;
-        let mut src = super::regular_file(source, blob.limit())?.take(blob.limit() + 1);
-        ensure!(
-            io::copy(&mut src, &mut file)? <= blob.limit(),
-            "oversized storage object"
-        );
+        match source {
+            Payload::Path(source) => stream(blob, source, &mut file, None, deadline)?,
+            #[cfg(target_os = "linux")]
+            Payload::Bytes(bytes) => {
+                ensure!(
+                    bytes.len() as u64 <= blob.limit()
+                        && ContentHash::of_bytes(bytes) == blob.hash(),
+                    "invalid storage payload"
+                );
+                file.write_all(bytes)?;
+            }
+        }
         drop(file);
-        super::verify(blob, &path)?;
         let reply = self.send(&blob.into(), Operation::Put, &dir, deadline)?;
         ensure!(reply == Reply::Stored, "immutable storage write failed");
         Ok(())
@@ -362,5 +422,32 @@ impl Tier for Client {
             // restarts the intent and rereads the root after a lost reply.
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_stream_checks_size_digest_deadline_and_file_type() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join(FILE);
+        let bytes = vec![7u8; (128 << 10) + 3];
+        fs::write(&path, &bytes)?;
+        let blob = Blob::Object(ContentHash::of_bytes(&bytes));
+        let size = bytes.len() as u64;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut out = tempfile::NamedTempFile::new_in(tmp.path())?;
+        stream(blob, &path, out.as_file_mut(), Some(size), deadline)?;
+        assert_eq!(fs::read(out.path())?, bytes);
+        assert!(stream(blob, &path, out.as_file_mut(), Some(size + 1), deadline).is_err());
+        assert!(stream(blob, &path, out.as_file_mut(), None, Instant::now()).is_err());
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(stream(blob, &link, out.as_file_mut(), Some(size), deadline).is_err());
+        fs::write(&path, vec![0; bytes.len()])?;
+        assert!(stream(blob, &path, out.as_file_mut(), None, deadline).is_err());
+        Ok(())
     }
 }

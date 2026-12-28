@@ -13,7 +13,9 @@ use cargo_util::paths;
 use tempfile::TempDir;
 
 use super::super::{locking, read_limited};
-use super::{Blob, ContentHash, Fetch, LookupKey, Publication, Root, SharedStorageLayout, Tier};
+use super::{
+    Blob, ContentHash, Fetch, LookupKey, Payload, Publication, Root, SharedStorageLayout, Tier,
+};
 use crate::CargoResult;
 
 /// The start of the name of each staging directory. The seconds since the epoch
@@ -122,10 +124,28 @@ impl Tier for Directory {
         }
     }
 
-    fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
+    #[cfg(target_os = "linux")]
+    fn get_bytes(
+        &mut self,
+        blob: Blob,
+        limit: u64,
+        _staging: &Path,
+    ) -> CargoResult<Option<Vec<u8>>> {
+        match read_limited(&blob.path(&self.layout), limit.min(blob.limit())) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => Ok(Some(result?)),
+        }
+    }
+
+    fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
         self.staging()?;
-        super::install(blob, &blob.path(&self.layout), |dest| {
-            copy(blob, source, dest)
+        super::install(blob, &blob.path(&self.layout), |dest| match source {
+            Payload::Path(path) => copy(blob, path, dest),
+            #[cfg(target_os = "linux")]
+            Payload::Bytes(bytes) => {
+                dest.write_all(bytes)?;
+                Ok(Fetch::Present)
+            }
         })?;
         Ok(())
     }
@@ -227,7 +247,7 @@ mod tests {
         fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch> {
             self.next()?.get(blob, into)
         }
-        fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
+        fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
             self.next()?.put(blob, source)
         }
         fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>> {

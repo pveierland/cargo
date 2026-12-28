@@ -554,6 +554,29 @@ impl Store {
         };
         #[cfg(not(unix))]
         let mode = None;
+        self.insert_object(hash, || {
+            let mut staged = self.stage()?;
+            let mut source = open_regular(src)?.take(metadata.len().saturating_add(1));
+            ensure!(
+                io::copy(&mut source, &mut staged)? == metadata.len(),
+                "storage source changed"
+            );
+            ensure!(file_hash(staged.path())? == hash, "storage source changed");
+            Ok(staged)
+        })?;
+        Ok(StoredObject {
+            file: StoredFile { hash, mode },
+            pin: self.pin.clone(),
+        })
+    }
+
+    /// Share the conflict and repair checks between hash-first capture
+    /// and insertion from a private, already hashed stream.
+    fn insert_object(
+        &self,
+        hash: ContentHash,
+        stage: impl FnOnce() -> CargoResult<tempfile::NamedTempFile>,
+    ) -> CargoResult<()> {
         let dst = self.layout.object_path(hash);
         create_partition(&dst)?;
         let existing = match file_hash(&dst) {
@@ -565,13 +588,7 @@ impl Store {
             if existing.is_some() {
                 self.health.record(|h| h.object_corruptions += 1);
             }
-            let mut staged = self.stage()?;
-            let mut source = open_regular(src)?.take(metadata.len().saturating_add(1));
-            ensure!(
-                io::copy(&mut source, &mut staged)? == metadata.len(),
-                "storage source changed"
-            );
-            ensure!(file_hash(staged.path())? == hash, "storage source changed");
+            let staged = stage()?;
             if let Some(damaged) = existing {
                 // Replace only a known bad regular file. An atomic rename
                 // leaves any build hard-linked to the old inode untouched.
@@ -584,9 +601,29 @@ impl Store {
             }
             ensure!(file_hash(&dst)? == hash, "invalid stored object");
         }
-        Ok(StoredObject {
-            file: StoredFile { hash, mode },
-            pin: self.pin.clone(),
+        Ok(())
+    }
+
+    /// On an expected cold miss, hash while reading the source exactly
+    /// once. Keep the ordinary post-install check, including for races.
+    #[cfg(target_os = "linux")]
+    pub(super) fn stream_object(&self, source: File, size: u64) -> CargoResult<ContentHash> {
+        let mut staged = self.stage()?;
+        let hash = copy_and_hash(source.take(size + 1), &mut staged, &mut [0; 64 * 1024])?;
+        ensure!(hash.count() == size, "virtual snapshot source changed");
+        let hash = ContentHash::from_blake3(hash.finalize());
+        self.insert_object(hash, || Ok(staged))?;
+        Ok(hash)
+    }
+
+    /// Small members fit in the capture buffer. A hit needs no staging
+    /// file and a miss never needs a second read of the source.
+    #[cfg(target_os = "linux")]
+    pub(super) fn store_buffer(&self, hash: ContentHash, bytes: &[u8]) -> CargoResult<()> {
+        self.insert_object(hash, || {
+            let mut staged = self.stage()?;
+            staged.write_all(bytes)?;
+            Ok(staged)
         })
     }
 
@@ -624,6 +661,44 @@ impl Store {
         }
         tmp.persist_noclobber(dst)?;
         Ok(hasher.count())
+    }
+
+    /// A complete validated tree is built in an empty private directory and
+    /// renamed as a unit. Avoid a second temporary and rename per member.
+    /// Unlike materialize_object, a failed member may leave an invalid file
+    /// behind, so the caller must discard the whole staging directory.
+    #[cfg(target_os = "linux")]
+    pub(super) fn populate_member(
+        &self,
+        file: &StoredFile,
+        dst: &Path,
+        modified: std::time::SystemTime,
+    ) -> CargoResult<u64> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = self.layout.object_path(file.hash);
+        let source = check_partition(&path)
+            .and_then(|()| open_regular(&path))
+            .inspect_err(|err| self.object_read_error(err))?;
+        let mut output = File::create_new(dst)?;
+        let hash = materialize_and_hash(source, &mut output)
+            .inspect_err(|_| self.health.record(|h| h.read_failures += 1))?;
+        let len = hash.count();
+        ensure!(
+            self.matches_object(file.hash, ContentHash::from_blake3(hash.finalize())),
+            "invalid stored object"
+        );
+        let mode = file
+            .mode
+            .filter(|m| *m <= 0o777)
+            .ok_or_else(|| anyhow::anyhow!("invalid stored mode"))?;
+        output.set_modified(modified)?;
+        output.set_permissions(fs::Permissions::from_mode(mode))?;
+        drop(output);
+        if mode & 0o111 != 0 {
+            locking::ensure_no_writers(&File::open(dst)?)?;
+        }
+        Ok(len)
     }
 
     pub(crate) fn write_manifest<T: Serialize>(

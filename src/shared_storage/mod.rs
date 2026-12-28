@@ -151,6 +151,10 @@ fn collect_inner(
     if !clean.dry_run {
         let folders = Folders::new(&layout);
         for path in &paths {
+            #[cfg(target_os = "linux")]
+            if path.starts_with(snapshot::projection_root(&layout)) {
+                folders::unseal(path)?;
+            }
             if path.starts_with(folders.root()) {
                 folders::unseal(path)?;
             }
@@ -290,6 +294,8 @@ fn garbage(
             remove.push(path);
         }
     }
+    #[cfg(target_os = "linux")]
+    snapshot::collect_projections(layout, &live, limit.map(|_| remaining), &mut remove)?;
     if has_outbox {
         tier::collect_obsolete_intents(layout, &retained_indexes, &mut remove)?;
     }

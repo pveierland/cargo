@@ -10,7 +10,7 @@ use std::io::Read as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context as _, bail, ensure};
 use cargo_util::paths;
@@ -21,8 +21,7 @@ use super::keys::{ContentHash, LookupKey};
 use super::store::{self, Candidate, Index, LoadedManifest, Store, StoredFile};
 use super::tier::{self, Blob, Persistence};
 use super::tree::{self, MAX_BYTES, MAX_ENTRIES};
-use super::{check_directory, folders, locking, open_regular};
-use crate::util::flock;
+use super::{folders, open_regular};
 use crate::{CargoResult, GlobalContext};
 
 const MAX_DEPTH: usize = 128;
@@ -44,11 +43,11 @@ enum Schema {
 /// are hex-encoded Unix bytes. Keep the standard files map for GC and upload.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(super) struct Manifest {
     schema: Schema,
     directories: BTreeMap<String, u32>,
-    files: BTreeMap<String, StoredFile>,
-    sizes: BTreeMap<ContentHash, u64>,
+    pub(super) files: BTreeMap<String, StoredFile>,
+    pub(super) sizes: BTreeMap<ContentHash, u64>,
     links: BTreeMap<String, String>,
 }
 
@@ -81,6 +80,23 @@ pub(crate) fn capture(
     excluded: &[PathBuf],
     publish: bool,
 ) -> CargoResult<String> {
+    Ok(capture_with_options(gctx, source, excluded, publish, false)?.id)
+}
+
+pub(crate) struct Captured {
+    pub id: String,
+    pub files: usize,
+    pub entries: usize,
+    pub bytes: u64,
+}
+
+pub(crate) fn capture_with_options(
+    gctx: &GlobalContext,
+    source: &Path,
+    excluded: &[PathBuf],
+    publish: bool,
+    stream: bool,
+) -> CargoResult<Captured> {
     let store = gctx
         .shared_store()
         .context("virtual snapshot storage unavailable")?;
@@ -89,7 +105,7 @@ pub(crate) fn capture(
         .chain([&store.layout.root])
         .filter_map(|p| p.strip_prefix(source).ok())
         .collect();
-    let manifest = Capture::read(Some(store), source, excluded)
+    let manifest = Capture::read(Operation::Store { store, stream }, source, excluded)
         .with_context(|| format!("failed to snapshot `{}`", source.display()))?;
     let (id, _pin) = store.write_manifest(&manifest)?;
     if publish {
@@ -107,12 +123,37 @@ pub(crate) fn capture(
     } else {
         register(store, id)?;
     }
-    Ok(id.to_string())
+    Ok(Captured {
+        id: id.to_string(),
+        files: manifest.files.len(),
+        entries: manifest.len(),
+        bytes: manifest
+            .files
+            .values()
+            .map(|f| manifest.sizes[&f.hash])
+            .sum(),
+    })
+}
+
+enum Operation<'a> {
+    Store { store: &'a Store, stream: bool },
+    Verify,
+    Describe,
+}
+
+/// Compute an ordinary manifest ID without inserting or trusting any
+/// blobs. A warm projection can be checked directly against this ID.
+pub(crate) fn describe(source: &Path, excluded: &[PathBuf]) -> CargoResult<String> {
+    let excluded = excluded
+        .iter()
+        .filter_map(|p| p.strip_prefix(source).ok())
+        .collect();
+    let manifest = Capture::read(Operation::Describe, source, excluded)?;
+    Ok(manifest.id()?.to_string())
 }
 
 struct Capture<'a> {
-    /// No store when just verifying a previously materialized tree.
-    store: Option<&'a Store>,
+    operation: Operation<'a>,
     excluded: BTreeSet<&'a Path>,
     manifest: Manifest,
     bytes_left: u64,
@@ -121,12 +162,12 @@ struct Capture<'a> {
 
 impl<'a> Capture<'a> {
     fn read(
-        store: Option<&'a Store>,
+        operation: Operation<'a>,
         source: &Path,
         excluded: BTreeSet<&'a Path>,
     ) -> CargoResult<Manifest> {
         let mut capture = Self {
-            store,
+            operation,
             excluded,
             manifest: Manifest::default(),
             bytes_left: MAX_BYTES,
@@ -158,7 +199,7 @@ impl<'a> Capture<'a> {
         );
         let name = self.encode(relative)?;
         let meta = path.symlink_metadata()?;
-        if self.store.is_none() {
+        if matches!(self.operation, Operation::Verify) {
             // A restored file must never share a writable inode with a
             // checkout or an object, even if it currently has the right bytes.
             ensure!(
@@ -211,16 +252,41 @@ impl<'a> Capture<'a> {
             .bytes_left
             .checked_sub(size)
             .context("virtual snapshot too large")?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update_reader(open_regular(path)?.take(size + 1))?;
-        ensure!(hasher.count() == size, "virtual snapshot source changed");
-        let hash = ContentHash::from_blake3(hasher.finalize());
-        let file = match self.store {
-            Some(store) => store.store_object(path, hash)?.file,
-            None => StoredFile {
-                hash,
-                mode: Some(meta.mode() & 0o777),
-            },
+        let source = open_regular(path)?;
+        let hash = match self.operation {
+            Operation::Store { store, .. } if size <= 128 * 1024 => {
+                let mut bytes = Vec::with_capacity(size as usize + 1);
+                source.take(size + 1).read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() as u64 == size,
+                    "virtual snapshot source changed"
+                );
+                let hash = ContentHash::of_bytes(&bytes);
+                if !self.manifest.sizes.contains_key(&hash) {
+                    store.store_buffer(hash, &bytes)?;
+                }
+                hash
+            }
+            Operation::Store {
+                store,
+                stream: true,
+            } => store.stream_object(source, size)?,
+            _ => {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_reader(source.take(size + 1))?;
+                ensure!(hasher.count() == size, "virtual snapshot source changed");
+                let hash = ContentHash::from_blake3(hasher.finalize());
+                if let Operation::Store { store, .. } = self.operation
+                    && !self.manifest.sizes.contains_key(&hash)
+                {
+                    store.store_object(path, hash)?;
+                }
+                hash
+            }
+        };
+        let file = StoredFile {
+            hash,
+            mode: Some(meta.mode() & 0o777),
         };
         self.manifest.files.insert(name, file);
         self.manifest.sizes.insert(hash, size);
@@ -230,14 +296,14 @@ impl<'a> Capture<'a> {
 
 /// All names and links have been checked before the first write.
 #[derive(Default)]
-struct Tree<'a> {
+pub(super) struct Tree<'a> {
     directories: BTreeMap<PathBuf, u32>,
     files: BTreeMap<PathBuf, (&'a StoredFile, u64)>,
     links: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Manifest {
-    fn id(&self) -> CargoResult<ContentHash> {
+    pub(super) fn id(&self) -> CargoResult<ContentHash> {
         let bytes = store::encode_manifest(self)?;
         ensure!(
             bytes.len() as u64 <= store::MAX_MANIFEST,
@@ -250,7 +316,7 @@ impl Manifest {
         self.directories.len() + self.files.len() + self.links.len()
     }
 
-    fn validate(&self) -> CargoResult<Tree<'_>> {
+    pub(super) fn validate(&self) -> CargoResult<Tree<'_>> {
         let mut tree = Tree::default();
         ensure!(
             self.len() <= MAX_ENTRIES,
@@ -406,10 +472,13 @@ impl Tree<'_> {
                 "invalid virtual snapshot object size"
             );
             ensure!(
-                store.materialize_object(file, &dst)? == size,
+                store.populate_member(
+                    file,
+                    &dst,
+                    UNIX_EPOCH + Duration::from_secs(SNAPSHOT_TIME as u64)
+                )? == size,
                 "virtual snapshot object changed"
             );
-            filetime::set_file_mtime(&dst, time)?;
         }
         for (path, target) in &self.links {
             let dst = root.join(path);
@@ -440,49 +509,24 @@ pub(crate) fn materialize(gctx: &GlobalContext, id: &str, dest: &Path) -> CargoR
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Installation::New,
         Err(error) => return Err(error.into()),
     };
-    restore(gctx, id, dest, installation)
+    restore(gctx, id, dest, installation, None).map(drop)
 }
 
-/// A retained import can be the last copy after local GC or remote eviction.
-/// Derive its manifest again without storing files or trusting a marker. Share
-/// the lock between readers, then recheck after waiting for another installer.
-pub(crate) fn materialize_cached(gctx: &GlobalContext, id: &str, dest: &Path) -> CargoResult<()> {
-    let hash = ContentHash::from_hex(id).context("invalid virtual snapshot ID")?;
-    let parent = dest
-        .parent()
-        .context("missing virtual snapshot cache parent")?;
-    ensure!(
-        dest.as_os_str() == parent.join(id).as_os_str(),
-        "invalid virtual snapshot cache path"
-    );
-    paths::create_dir_all(parent)?;
-    check_directory(parent)?;
-    let lock = parent.join(format!(".{id}.lock"));
-    let verified = || {
-        let result = Capture::read(None, dest, BTreeSet::new()).and_then(|manifest| manifest.id());
-        if !result.is_ok_and(|actual| actual == hash) {
-            return false;
-        }
-        if let Some(store) = gctx.shared_store() {
-            store.touch_index(LookupKey::from_hash(hash));
-        }
-        true
-    };
-    {
-        let _reader = locking::lock(&lock, flock::lock_shared)?;
-        if verified() {
-            return Ok(());
-        }
-    }
-    let _writer = locking::lock(&lock, flock::lock_exclusive)?;
-    let installation = match dest.symlink_metadata() {
-        Ok(_) if verified() => return Ok(()),
-        Ok(_) => Installation::Repair,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Installation::New,
-        Err(error) => return Err(error.into()),
-    };
-    restore(gctx, hash, dest, installation)
+pub(crate) fn materialize_subtree(
+    gctx: &GlobalContext,
+    id: &str,
+    dest: &Path,
+    prefix: &Path,
+) -> CargoResult<()> {
+    let id = ContentHash::from_hex(id).context("invalid virtual snapshot ID")?;
+    restore(gctx, id, dest, Installation::New, Some(prefix)).map(drop)
 }
+
+mod selection;
+pub(crate) use selection::{inspect, preview};
+mod projection;
+pub(crate) use projection::{Projection, materialize_cached, project, projection_path};
+pub(super) use projection::{collect as collect_projections, root as projection_root};
 
 enum Installation {
     New,
@@ -490,12 +534,40 @@ enum Installation {
     Repair,
 }
 
-fn restore(
+/// Graph metadata is a bounded single file. Read and verify the object in
+/// memory without writing a second copy, even for a cold provider lookup.
+pub(crate) fn read_file(gctx: &GlobalContext, id: &str, limit: u64) -> CargoResult<Vec<u8>> {
+    let id = ContentHash::from_hex(id).context("invalid virtual snapshot ID")?;
+    with_snapshot(gctx, id, |store, manifest, require, remember| {
+        let tree = manifest.validate()?;
+        let (file, size) = tree
+            .files
+            .get(Path::new(""))
+            .context("expected a file snapshot")?;
+        ensure!(*size <= limit, "oversized virtual snapshot file");
+        ensure!(
+            require(Blob::Object(file.hash))? == *size,
+            "invalid snapshot size"
+        );
+        let data = store
+            .read_object(file.hash, *size)
+            .context("invalid snapshot object")?;
+        ensure!(data.len() as u64 == *size, "invalid snapshot size");
+        remember()?;
+        Ok(data)
+    })
+}
+
+fn with_snapshot<T>(
     gctx: &GlobalContext,
     id: ContentHash,
-    dest: &Path,
-    installation: Installation,
-) -> CargoResult<()> {
+    consume: impl FnOnce(
+        &Store,
+        Manifest,
+        &mut dyn FnMut(Blob) -> CargoResult<u64>,
+        &dyn Fn() -> CargoResult<()>,
+    ) -> CargoResult<T>,
+) -> CargoResult<T> {
     let key = LookupKey::from_hash(id);
     let store = gctx
         .shared_store()
@@ -519,52 +591,78 @@ fn restore(
         manifest.id()? == id,
         "noncanonical virtual snapshot manifest {id}"
     );
-    let tree = manifest.validate()?;
-    ensure!(
-        !matches!(installation, Installation::EmptyDirectory) || !tree.directories.is_empty(),
-        "virtual snapshot file requires an absent destination"
-    );
-    let parent = dest
-        .parent()
-        .context("missing virtual snapshot destination parent")?;
-    let stage = tempfile::Builder::new()
-        .prefix(if matches!(installation, Installation::Repair) {
-            ".rejected-"
-        } else {
-            ".snapshot-"
-        })
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(parent)?;
-    let root = stage.path().join(id.to_string());
-    let install = || -> CargoResult<()> {
-        tree.populate(store, &root, require)?;
+    consume(store, manifest, &mut require, &|| {
         if current == expected {
             store.touch_index(key);
+            Ok(())
         } else {
-            register(store, id)?;
+            register(store, id)
         }
-        match installation {
-            Installation::New => {
-                tempfile::TempPath::try_from_path(&root)?.persist_noclobber(dest)?
+    })
+}
+
+fn restore(
+    gctx: &GlobalContext,
+    id: ContentHash,
+    dest: &Path,
+    installation: Installation,
+    prefix: Option<&Path>,
+) -> CargoResult<Manifest> {
+    with_snapshot(gctx, id, |store, manifest, require, remember| {
+        let manifest = match prefix {
+            Some(prefix) => manifest.select(prefix)?,
+            None => manifest,
+        };
+        let tree = manifest.validate()?;
+        ensure!(
+            !matches!(installation, Installation::EmptyDirectory) || !tree.directories.is_empty(),
+            "virtual snapshot file requires an absent destination"
+        );
+        let parent = dest
+            .parent()
+            .context("missing virtual snapshot destination parent")?;
+        let stage = tempfile::Builder::new()
+            .prefix(if matches!(installation, Installation::Repair) {
+                ".rejected-"
+            } else {
+                ".snapshot-"
+            })
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(parent)?;
+        let root = stage.path().join(id.to_string());
+        let install = || -> CargoResult<()> {
+            tree.populate(store, &root, require)?;
+            if prefix.is_some() {
+                // Do not claim a complete parent when only selected
+                // objects are present locally.
+                let (child, _pin) = store.write_manifest(&manifest)?;
+                register(store, child)?;
+            } else {
+                remember()?;
             }
-            Installation::EmptyDirectory => fs::rename(&root, dest)?,
-            Installation::Repair => exchange(&root, dest)?,
+            match installation {
+                Installation::New => {
+                    tempfile::TempPath::try_from_path(&root)?.persist_noclobber(dest)?
+                }
+                Installation::EmptyDirectory => fs::rename(&root, dest)?,
+                Installation::Repair => exchange(&root, dest)?,
+            }
+            Ok(())
+        };
+        install().inspect_err(|_| {
+            let _ = folders::unseal(&root);
+        })?;
+        if matches!(installation, Installation::Repair) {
+            // Never traverse a damaged tree for cleanup. It could contain
+            // unrelated data, or still be mounted by a concurrent build.
+            let _ = stage.keep();
+            gctx.shell().warn(format!(
+                "repaired virtual snapshot {id}, retained changed input at `{}`",
+                root.display()
+            ))?;
         }
-        Ok(())
-    };
-    install().inspect_err(|_| {
-        let _ = folders::unseal(&root);
-    })?;
-    if matches!(installation, Installation::Repair) {
-        // Never traverse a damaged tree for cleanup. It could contain
-        // unrelated data, or still be mounted by a concurrent build.
-        let _ = stage.keep();
-        gctx.shell().warn(format!(
-            "repaired virtual snapshot {id}, retained changed input at `{}`",
-            root.display()
-        ))?;
-    }
-    Ok(())
+        Ok(manifest)
+    })
 }
 
 /// Keep the old tree reachable after the switch. If the filesystem cannot
@@ -593,7 +691,7 @@ fn exchange(staged: &Path, dest: &Path) -> CargoResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared_storage::{garbage, layout::SharedStorageLayout};
+    use crate::shared_storage::{garbage, layout::SharedStorageLayout, locking};
     use cargo_util_terminal::Shell;
 
     fn context(home: &Path, provider: &Path) -> CargoResult<GlobalContext> {

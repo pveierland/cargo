@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 use super::directory::Directory;
-use super::{Blob, Fetch, Publication, Root};
+use super::{Blob, Fetch, Payload, Publication, Root};
 use super::{
     Candidate, ContentHash, Index, LookupKey, MAX_CANDIDATES, MAX_INDEX, SharedStorageLayout, Tier,
     decode_index, fetch, publish,
@@ -994,7 +994,7 @@ impl Tier for Transfer<'_> {
         Ok(result)
     }
 
-    fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
+    fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
         // Each replay first checks that the connection still identifies
         // this worker's repository. Only reuse acknowledged immutable puts.
         let slot = self.uploaded.slot(blob);
@@ -1003,7 +1003,11 @@ impl Tier for Transfer<'_> {
             self.totals.reused_uploads += 1;
             return Ok(());
         }
-        let len = source.symlink_metadata()?.len();
+        let len = match &source {
+            Payload::Path(path) => path.symlink_metadata()?.len(),
+            #[cfg(target_os = "linux")]
+            Payload::Bytes(bytes) => bytes.len() as u64,
+        };
         self.call(|tier| tier.put(blob, source))?;
         if let Some(status) = status.as_deref_mut() {
             *status = Upload::Stored;
@@ -2285,7 +2289,11 @@ mod tests {
             operations: 0,
         };
         let blob = Blob::Object(ContentHash::of_bytes(b"contents"));
-        assert!(transfer.put(blob, &tmp.path().join("missing")).is_err());
+        assert!(
+            transfer
+                .put(blob, Payload::Path(&tmp.path().join("missing")))
+                .is_err()
+        );
         for id in [b"one", b"two"] {
             let key = LookupKey::from_hash(ContentHash::of_bytes(id));
             publish(&mut transfer, &store.layout, key, item.clone())?;
@@ -2520,7 +2528,7 @@ mod tests {
         fn get(&mut self, _: Blob, _: &mut File) -> CargoResult<Fetch> {
             Err(super::super::ServiceError::Exhausted.into())
         }
-        fn put(&mut self, _: Blob, _: &Path) -> CargoResult<()> {
+        fn put(&mut self, _: Blob, _: Payload<'_>) -> CargoResult<()> {
             Err(super::super::ServiceError::Exhausted.into())
         }
         fn read(&mut self, _: LookupKey) -> CargoResult<Option<Root>> {
@@ -2748,7 +2756,7 @@ mod tests {
         fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch> {
             self.dir.get(blob, into)
         }
-        fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
+        fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
             self.dir.put(blob, source)
         }
         fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>> {
@@ -2915,7 +2923,7 @@ mod tests {
             fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch> {
                 self.0.get(blob, into)
             }
-            fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()> {
+            fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
                 self.0.put(blob, source)
             }
             fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>> {

@@ -7,6 +7,8 @@ mod config;
 mod directory;
 #[cfg(unix)]
 mod ipc;
+#[cfg(target_os = "linux")]
+mod packs;
 mod persistence;
 pub(super) use persistence::{collect_obsolete_intents, pending_uploads};
 #[cfg(unix)]
@@ -88,6 +90,14 @@ enum Fetch {
     Missing,
 }
 
+/// Batches are already bounded and verified in memory. Pass those bytes
+/// through the normal publication queue without another staging copy.
+enum Payload<'a> {
+    Path(&'a Path),
+    #[cfg(target_os = "linux")]
+    Bytes(&'a [u8]),
+}
+
 /// A worker which has stopped attempting connections is different from a
 /// provider that returned a malformed frame or denied one request.
 #[derive(Debug, thiserror::Error)]
@@ -131,7 +141,22 @@ trait Tier: Send {
     /// Stable repository identity. Read-only tiers have no upload destination.
     fn repository(&mut self) -> CargoResult<Option<ContentHash>>;
     fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch>;
-    fn put(&mut self, blob: Blob, source: &Path) -> CargoResult<()>;
+    /// Snapshot transport records have a tighter bound than the provider's
+    /// object size limit. Read into private memory when possible.
+    #[cfg(target_os = "linux")]
+    fn get_bytes(
+        &mut self,
+        blob: Blob,
+        limit: u64,
+        staging: &Path,
+    ) -> CargoResult<Option<Vec<u8>>> {
+        let mut file = NamedTempFile::new_in(staging)?;
+        if self.get(blob, file.as_file_mut())? == Fetch::Missing {
+            return Ok(None);
+        }
+        Ok(Some(super::read_limited(file.path(), limit)?))
+    }
+    fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()>;
     fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>>;
     fn replace(
         &mut self,
@@ -237,24 +262,12 @@ pub(super) fn snapshot_reader<'a>(
         let meta = match metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if reader.is_none() {
-                    let (_, mut tier) = configured_tier(gctx, store)?.context(
+                    let (_, tier) = configured_tier(gctx, store)?.context(
                         "virtual snapshot missing locally and no storage provider enabled",
                     )?;
-                    let root = tier
-                        .read(key)?
-                        .context("virtual snapshot missing from provider")?;
-                    ensure!(
-                        decode_index(&root.bytes)? == *expected,
-                        "unexpected virtual snapshot index"
-                    );
-                    reader = Some(tier);
+                    reader = Some(packs::Reader::open(tier, &store.layout, key, expected)?);
                 }
-                let tier = reader.as_mut().unwrap();
-                ensure!(
-                    install(blob, &dest, |out| tier.get(blob, out))? == Fetch::Present,
-                    "virtual snapshot is missing member {}",
-                    blob.hash()
-                );
+                reader.as_mut().unwrap().require(&store.layout, blob)?;
                 metadata()?
             }
             other => other?,
@@ -354,6 +367,15 @@ fn publish(
         !candidate.is_unconditional(),
         "cannot export a mutable snapshot"
     );
+    #[cfg(target_os = "linux")]
+    if key == LookupKey::from_hash(candidate.entry)
+        && candidate.request == Some(candidate.entry)
+        && candidate.files.is_empty()
+        && candidate.env.is_empty()
+        && packs::publish(tier, local, candidate.entry)?
+    {
+        return Ok(());
+    }
     let objects = members(local, candidate.entry)?;
     // A source snapshot has one object, keyed by the digest of the
     // captured bytes. A prior acknowledgement alone cannot survive root
@@ -376,11 +398,11 @@ fn publish(
         let blob = Blob::Object(hash);
         let source = blob.path(local);
         verify(blob, &source)?;
-        tier.put(blob, &source)?;
+        tier.put(blob, Payload::Path(&source))?;
     }
     tier.put(
         Blob::Manifest(candidate.entry),
-        &local.manifest_path(candidate.entry),
+        Payload::Path(&local.manifest_path(candidate.entry)),
     )?;
     merge(tier, local, key, candidate)
 }
