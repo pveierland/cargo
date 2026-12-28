@@ -202,7 +202,7 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
     let success = add_deps_for_unit(&mut deps, build_runner, unit, &mut visited).is_ok();
     let deps = deps
         .iter()
-        .map(|f| render_filename(f, basedir))
+        .map(|f| render_filename(&bcx.gctx.host_path(f), basedir))
         .collect::<CargoResult<Vec<_>>>()?;
 
     let mut seen_depinfo = HashSet::default();
@@ -218,7 +218,7 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
             continue;
         }
         if success {
-            let target_fn = render_filename(link_dst, basedir)?;
+            let target_fn = render_filename(&bcx.gctx.host_path(link_dst), basedir)?;
 
             let mut outfile = Vec::new();
             write!(outfile, "{target_fn}:")?;

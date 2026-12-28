@@ -513,7 +513,7 @@ impl<'gctx> JobQueue<'gctx> {
     pub fn new(bcx: &BuildContext<'_, 'gctx>, skipped: usize) -> JobQueue<'gctx> {
         if let Some(sink) = bcx.gctx.cache_observer() {
             sink.send(crate::shared_storage::analysis::Event::Graph {
-                worktree: crate::util::short_hash(&bcx.ws.root()),
+                worktree: crate::util::short_hash(&bcx.gctx.host_path(bcx.ws.root())),
                 jobs: bcx.jobs(),
                 skipped,
             });
@@ -1675,10 +1675,12 @@ impl<'gctx> DrainState<'gctx> {
             unit,
             lease_start,
         );
+        let paths = build_runner.bcx.gctx.virtual_paths.clone();
         let doit = move |diag_dedupe| {
             let mut state =
                 JobState::new(id, messages, diag_dedupe, rmeta_required, warning_handling);
             state.measurement = measurement;
+            state.paths = paths;
             state.run_to_finish(job);
         };
         if build {

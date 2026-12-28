@@ -69,6 +69,14 @@ impl Recipe {
         let root = unit.pkg.root();
         let package_path = root.strip_prefix(bcx.ws.root()).ok()?;
         let build = bcx.ws.build_dir().into_path_unlocked();
+        let target = bcx.ws.target_dir();
+        // An output under the package is also reachable through the source
+        // mount. Compare all overlapping inputs in the host's path space.
+        let outputs = [
+            bcx.gctx.host_path(&build),
+            bcx.gctx.host_path(target.as_path_unlocked()),
+        ];
+        let host_root = bcx.gctx.host_path(root);
         // Exclude incoming metadata and artifact dependencies. In extended
         // mode we also bind linked build dependencies to the request.
         let [dep] = runner.unit_deps(unit) else {
@@ -81,8 +89,7 @@ impl Recipe {
             || unit.pkg.manifest().links().is_some()
             || unit.pkg.manifest().metabuild().is_some()
             || package_path.as_os_str().is_empty()
-            || build.starts_with(root)
-            || bcx.ws.target_dir().as_path_unlocked().starts_with(root)
+            || outputs.iter().any(|output| output.starts_with(&host_root))
             || bcx.rustc().wrapper.is_some()
             || bcx.rustc().workspace_wrapper.is_some()
         {
@@ -131,11 +138,11 @@ impl Recipe {
                 return None;
             }
             let input = bcx.ws.root().join(path);
-            if input.starts_with(&build)
-                || build.starts_with(&input)
-                || input.starts_with(bcx.ws.target_dir().as_path_unlocked())
-                || bcx.ws.target_dir().as_path_unlocked().starts_with(&input)
-                || path.is_absolute() && input.starts_with(bcx.ws.root())
+            let host = bcx.gctx.host_path(&input);
+            if outputs
+                .iter()
+                .any(|output| host.starts_with(output) || output.starts_with(&host))
+                || path.is_absolute() && host.starts_with(bcx.gctx.host_path(bcx.ws.root()))
             {
                 return None;
             }

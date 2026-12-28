@@ -124,7 +124,7 @@ impl BuildLogger {
 
     /// Generates a unique run ID.
     pub fn generate_run_id(ws: &Workspace<'_>) -> RunId {
-        RunId::new(&ws.root(), ws.gctx().invocation_time())
+        RunId::new(&ws.gctx().host_path(ws.root()), ws.gctx().invocation_time())
     }
 
     /// Returns the run ID for this build session.

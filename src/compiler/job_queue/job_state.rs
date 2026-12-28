@@ -57,6 +57,7 @@ pub struct JobState<'a, 'gctx> {
 
     pub(in crate::compiler) measurement:
         Option<Box<crate::shared_storage::build_cache::report::Measurement>>,
+    pub(in crate::compiler) paths: Option<Arc<crate::context::VirtualPaths>>,
     metadata: Cell<MetadataState>,
     /// A compiled library is discoverable only after the local write succeeds.
     pub(in crate::compiler) cache_publication:
@@ -83,6 +84,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             id,
             cache_publication: Cell::new(None),
             measurement: None,
+            paths: None,
             metadata: Cell::new(if rmeta_required {
                 MetadataState::Required
             } else {
@@ -91,6 +93,20 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             warning_handling,
             _marker: marker::PhantomData,
         }
+    }
+
+    /// Project structured messages back to the caller, including on replay.
+    pub(in crate::compiler) fn package_spec(
+        &self,
+        id: crate::workspace::PackageId,
+    ) -> crate::workspace::PackageIdSpec {
+        if let Some(layout) = &self.paths
+            && let Some(path) = id.source_id().local_path()
+            && let Ok(url) = url::Url::from_file_path(layout.host(&path))
+        {
+            return id.to_spec().with_url(url);
+        }
+        id.to_spec()
     }
 
     pub fn running(&self, cmd: &ProcessBuilder) {

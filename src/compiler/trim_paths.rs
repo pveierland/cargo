@@ -352,7 +352,7 @@ struct Remap<'a> {
 }
 
 /// Whether an unremap file is worth emitting beside its artifacts.
-pub(crate) fn should_emit_unremap_file(unit: &Unit) -> bool {
+pub(crate) fn should_emit_unremap_file(unit: &Unit, gctx: &crate::GlobalContext) -> bool {
     // The unremap file is a debug companion like a dSYM or PDB.
     // Without debuginfo there is nothing worth unmapping.
     if !unit.profile.debuginfo.is_turned_on() {
@@ -360,17 +360,15 @@ pub(crate) fn should_emit_unremap_file(unit: &Unit) -> bool {
     }
 
     match unit.profile.trim_paths {
-        TomlTrimPaths::None => false,
+        TomlTrimPaths::None => gctx.virtual_paths.is_some(),
         TomlTrimPaths::Object | TomlTrimPaths::All => true,
     }
 }
 
-/// Writes the unremap file for a unit's final artifacts.
-pub(crate) fn write_unremap_file(
-    mut out: impl Write,
-    build_runner: &BuildRunner<'_, '_>,
-    unit: &Unit,
-) -> CargoResult<()> {
+fn unremap_pairs(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> BTreeMap<String, PathBuf> {
+    if unit.profile.trim_paths.is_none() {
+        return BTreeMap::new();
+    }
     let mut remaps = BTreeMap::new();
 
     let mut insert = |(from, to): RemapPair| match remaps.entry(to) {
@@ -413,11 +411,31 @@ pub(crate) fn write_unremap_file(
         }
     }
 
+    remaps
+}
+
+/// Writes the unremap file for a unit's final artifacts.
+pub(crate) fn write_unremap_file(
+    mut out: impl Write,
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<()> {
+    // Debuggers consume this sidecar outside the build namespace.
+    let gctx = build_runner.bcx.gctx;
+    let mut remaps = unremap_pairs(build_runner, unit);
+    if let Some(layout) = &gctx.virtual_paths {
+        for path in remaps.values_mut() {
+            *path = layout.host(path).into_owned();
+        }
+        for (mount, source) in layout.mounts() {
+            remaps.insert(mount.to_owned(), source.to_owned());
+        }
+    }
     let rust_version = build_runner.bcx.rustc().version.to_string();
     let file = UnremapFile {
         v: CURRENT_UNREMAP_VERSION,
         rust_version: &rust_version,
-        workspace_root: build_runner.bcx.ws.root(),
+        workspace_root: &gctx.host_path(build_runner.bcx.ws.root()),
         remaps: remaps.iter().map(|(from, to)| Remap { from, to }).collect(),
     };
     serde_json::to_writer(&mut out, &file)?;

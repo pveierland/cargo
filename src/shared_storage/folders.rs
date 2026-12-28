@@ -74,6 +74,7 @@ fn is_plain(c: char) -> bool {
 #[derive(Clone, Debug)]
 pub(crate) struct Folders {
     root: PathBuf,
+    paths: Option<std::sync::Arc<crate::context::VirtualPaths>>,
     /// For each folder, the build directories that use it.
     users: PathBuf,
     locks: PathBuf,
@@ -83,6 +84,7 @@ impl Folders {
     pub(crate) fn new(layout: &SharedStorageLayout) -> Self {
         Self {
             root: layout.root.join("out"),
+            paths: None,
             users: layout.root.join("out-users"),
             locks: layout.root.join(".locks/out"),
         }
@@ -90,7 +92,12 @@ impl Folders {
 
     /// The folders of the user, even if the build cache is not enabled.
     pub(crate) fn of_user(gctx: &GlobalContext) -> Self {
-        Self::new(&SharedStorageLayout::new(&super::user_root(gctx)))
+        let mut folders = Self::new(&SharedStorageLayout::new(&super::user_root(gctx)));
+        if let Some(layout) = &gctx.virtual_paths {
+            folders.root = "/generated".into();
+            folders.paths = Some(layout.clone());
+        }
+        folders
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -162,7 +169,9 @@ impl Folders {
     /// Keep the folder as long as `record`, a file in a build directory,
     /// contains its path.
     pub(crate) fn retain(&self, name: &FolderName, record: &Path) -> CargoResult<()> {
-        let bytes = paths::path2bytes(record)?;
+        // A collector in another process must be able to follow the pin.
+        let host = self.paths.as_ref().map(|p| p.host(record));
+        let bytes = paths::path2bytes(host.as_deref().unwrap_or(record))?;
         let directory = self.users.join(&name.0);
         paths::create_dir_all(&directory)?;
         let user = directory.join(ContentHash::of_bytes(bytes).to_string());
@@ -207,7 +216,9 @@ impl Folders {
         let read = |path: &Path| paths::bytes2path(&read_limited(path, MAX_PATH).ok()?).ok();
         read(user)
             .and_then(|record| read(&record))
-            .is_some_and(|folder| folder == self.path(name))
+            .is_some_and(|folder| {
+                folder == self.path(name) || folder == Path::new("/generated").join(&name.0)
+            })
     }
 }
 

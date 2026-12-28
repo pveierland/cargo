@@ -1150,8 +1150,20 @@ fn link_targets(
                 test: unit_mode.is_any_test(),
             };
 
+            let mut manifest_path = manifest_path;
+            let mut executable = executable;
+            if let Some(layout) = &state.paths {
+                layout.host_target(&mut target);
+                for path in destinations
+                    .iter_mut()
+                    .chain(&mut executable)
+                    .chain([&mut manifest_path])
+                {
+                    *path = layout.host(path).into_owned();
+                }
+            }
             let msg = machine_message::Artifact {
-                package_id: package_id.to_spec(),
+                package_id: state.package_spec(package_id),
                 manifest_path,
                 target: &target,
                 profile: art_profile,
@@ -1269,6 +1281,9 @@ fn prepare_rustc(
         base.args(args);
     }
     base.args(&unit.rustflags);
+    if gctx.virtual_paths.is_some() {
+        crate::context::VirtualPaths::use_toolchain(&mut base);
+    }
 
     // Library unit tests should not warn about unused public items,
     // including when the lint is enabled through RUSTFLAGS.
@@ -1456,6 +1471,9 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
         rustdoc.args(args);
     }
     rustdoc.args(&unit.rustdocflags);
+    if bcx.gctx.virtual_paths.is_some() {
+        crate::context::VirtualPaths::use_toolchain(&mut rustdoc);
+    }
 
     if !crate_version_flag_already_present(&rustdoc) {
         append_crate_version_flag(unit, &mut rustdoc);
@@ -2891,10 +2909,17 @@ fn on_stderr_line_inner(
         count_diagnostic(&msg.level, options);
     }
 
+    let mut target = Cow::Borrowed(target);
+    let mut manifest_path = Cow::Borrowed(manifest.path.as_path());
+    if let Some(layout) = &state.paths {
+        layout.host_target(target.to_mut());
+        manifest_path = layout.host(&manifest.path);
+        layout.host_spans(&mut compiler_message);
+    }
     let msg = machine_message::FromCompiler {
-        package_id: package_id.to_spec(),
-        manifest_path: &manifest.path,
-        target,
+        package_id: state.package_spec(package_id),
+        manifest_path: &manifest_path,
+        target: &target,
         message: compiler_message,
     }
     .to_json_string();

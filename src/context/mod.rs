@@ -109,7 +109,9 @@ pub use crate::config::{
 };
 
 mod target;
+mod virtual_paths;
 pub use target::{TargetCfgConfig, TargetConfig};
+pub(crate) use virtual_paths::VirtualPaths;
 
 pub use crate::config::schema::*;
 
@@ -184,6 +186,7 @@ pub struct GlobalContext {
     jobserver: Option<&'static jobserver::Client>,
     /// Cli flags of the form "-Z something" merged with config file values
     unstable_flags: CliUnstable,
+    pub(crate) virtual_paths: Option<Arc<VirtualPaths>>,
     /// Cli flags of the form "-Z something"
     unstable_flags_cli: Option<Vec<String>>,
     /// Cache of the `SourceId` for crates.io
@@ -334,6 +337,7 @@ impl GlobalContext {
             offline: false,
             jobserver,
             unstable_flags: CliUnstable::default(),
+            virtual_paths: None,
             unstable_flags_cli: None,
             crates_io_source_id: Default::default(),
             cache_rustc_info,
@@ -407,6 +411,9 @@ impl GlobalContext {
     /// Gets the directory of code sources Cargo checkouts from Git bare repos
     /// (`<cargo_home>/git/checkouts`).
     pub fn git_checkouts_path(&self) -> Filesystem {
+        if self.virtual_paths.is_some() {
+            return Filesystem::new("/git-checkouts".into());
+        }
         self.git_path().join("checkouts")
     }
 
@@ -418,6 +425,9 @@ impl GlobalContext {
 
     /// Gets the Cargo base directory for all registry information (`<cargo_home>/registry`).
     pub fn registry_base_path(&self) -> Filesystem {
+        if self.virtual_paths.is_some() {
+            return Filesystem::new("/registry".into());
+        }
         self.cargo_home.join("registry")
     }
 
@@ -1526,7 +1536,10 @@ impl GlobalContext {
             "package cache lock is not currently held, Cargo forgot to call \
              `acquire_package_cache_lock` before we got to this stack frame",
         );
-        assert!(ret.starts_with(self.cargo_home.as_path_unlocked()));
+        assert!(
+            self.host_path(ret)
+                .starts_with(self.cargo_home.as_path_unlocked())
+        );
         ret
     }
 

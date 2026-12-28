@@ -206,6 +206,8 @@ mod utils;
 mod vendor;
 mod verify_project;
 mod version;
+#[cfg(target_os = "linux")]
+mod virtual_paths;
 mod warn_on_failure;
 mod warning_override;
 mod weak_dep_features;

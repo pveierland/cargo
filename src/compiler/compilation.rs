@@ -485,6 +485,9 @@ impl<'gctx> Compilation<'gctx> {
         }
 
         cmd.cwd(pkg.root());
+        if self.gctx.virtual_paths.is_some() {
+            cmd.env("PWD", pkg.root()).env("TMPDIR", "/tmp");
+        }
 
         apply_env_config(self.gctx, &mut cmd)?;
 

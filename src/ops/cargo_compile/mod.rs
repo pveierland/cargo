@@ -216,8 +216,11 @@ fn compile_ws<'a>(
             profile: options.build_config.requested_profile.to_string(),
             rustc_version: rustc.version.to_string(),
             rustc_version_verbose: rustc.verbose_version.clone(),
-            target_dir: ws.target_dir().as_path_unlocked().to_path_buf(),
-            workspace_root: ws.root().to_path_buf(),
+            target_dir: ws
+                .gctx()
+                .host_path(ws.target_dir().as_path_unlocked())
+                .into_owned(),
+            workspace_root: ws.gctx().host_path(ws.root()).into_owned(),
         });
 
         if options.build_config.emit_json() {

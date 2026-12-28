@@ -87,7 +87,7 @@ impl Recipe {
         }
         key.str_field("version", &bcx.rustc().verbose_version);
         key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
-        let folders = surroundings.cache.store.folders();
+        let folders = surroundings.cache.folders.clone();
         // The files and the environment of a result contain this location.
         key.field("folders", folders.root().as_os_str().as_encoded_bytes());
         surroundings.cache.environment.hash_kind(&mut key);

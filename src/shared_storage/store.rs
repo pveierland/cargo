@@ -15,7 +15,7 @@ use cargo_util::paths;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::folders::{FolderName, Folders};
+use super::folders::FolderName;
 use super::health::Recorder;
 use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::layout::SharedStorageLayout;
@@ -471,10 +471,6 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    pub(crate) fn folders(&self) -> Folders {
-        Folders::new(&self.layout)
-    }
-
     pub(crate) fn open(root: &Path) -> CargoResult<Self> {
         Self::open_with_health(root, &Recorder::default())
     }

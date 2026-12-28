@@ -977,6 +977,7 @@ unstable_cli_options!(
     term_graphics: bool = ("Enable the `term.graphics` key in the .cargo/config.toml file"),
     unstable_options: bool = ("Allow the usage of unstable options"),
     version_availability: bool = ("Respect the `availability` field for version resolution"),
+    virtual_paths: bool = ("Use stable build paths in a Linux mount namespace"),
 );
 
 const STABILIZED_COMPILE_PROGRESS: &str = "The progress bar is now always \
@@ -1555,6 +1556,7 @@ impl CliUnstable {
             "term-graphics" => self.term_graphics = parse_empty(k, v)?,
             "unstable-options" => self.unstable_options = parse_empty(k, v)?,
             "version-availability" => self.version_availability = parse_empty(k, v)?,
+            "virtual-paths" => self.virtual_paths = parse_empty(k, v)?,
             _ => bail!(
                 "\
             unknown `-Z` flag specified: {k}\n\n\

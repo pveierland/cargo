@@ -201,6 +201,9 @@ impl TargetInfo {
                 process.inherit_jobserver(client);
             }
 
+            if gctx.virtual_paths.is_some() {
+                crate::context::VirtualPaths::use_toolchain(&mut process);
+            }
             kind.add_target_arg(&mut process);
 
             let crate_type_process = process.clone();

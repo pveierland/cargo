@@ -138,7 +138,10 @@ pub fn path_args(ws: &Workspace<'_>, unit: &Unit) -> (PathBuf, PathBuf) {
         // but this can be overwritten with a `-Z` flag.
         let root = match &ws.gctx().cli_unstable().root_dir {
             None => ws.root().to_owned(),
-            Some(root_dir) => normalize_path(&ws.gctx().cwd().join(root_dir)),
+            Some(root_dir) => ws
+                .gctx()
+                .workspace_path(&normalize_path(&ws.gctx().cwd().join(root_dir)))
+                .into_owned(),
         };
         if let Ok(path) = src.strip_prefix(&root) {
             return (path.to_path_buf(), root);
@@ -150,5 +153,8 @@ pub fn path_args(ws: &Workspace<'_>, unit: &Unit) -> (PathBuf, PathBuf) {
 pub fn add_path_args(ws: &Workspace<'_>, unit: &Unit, cmd: &mut ProcessBuilder) {
     let (arg, cwd) = path_args(ws, unit);
     cmd.arg(arg);
+    if ws.gctx().virtual_paths.is_some() {
+        cmd.env("PWD", &cwd);
+    }
     cmd.cwd(cwd);
 }

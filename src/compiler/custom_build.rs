@@ -348,16 +348,24 @@ fn emit_build_output(
     let library_paths = output
         .library_paths
         .iter()
-        .map(|l| l.as_ref().display().to_string())
+        .map(|l| {
+            let path = l.as_ref().display().to_string();
+            match &state.paths {
+                Some(layout) => layout.host_search_path(&path),
+                None => path,
+            }
+        })
         .collect::<Vec<_>>();
 
+    let out = output.shared_out_dir.as_deref().unwrap_or(local_out_dir);
+    let host = state.paths.as_ref().map(|paths| paths.host(out));
     let msg = machine_message::BuildScript {
-        package_id: package_id.to_spec(),
+        package_id: state.package_spec(package_id),
         linked_libs: &output.library_links,
         linked_paths: &library_paths,
         cfgs: &output.cfgs,
         env: &output.env,
-        out_dir: output.shared_out_dir.as_deref().unwrap_or(local_out_dir),
+        out_dir: host.as_deref().unwrap_or(out),
     }
     .to_json_string();
     state.stdout(msg)?;

@@ -102,6 +102,7 @@ Each new feature described below should explain how to use it.
     * [json-target-spec](#json-target-spec) --- Allows the use of `.json` custom target specs.
     * [hint-msrv](#hint-msrv) --- Allows Cargo to set `-Zhint-msrv`
     * [shared-object-storage](#shared-object-storage) --- Deduplicates build artifacts between workspaces
+    * [virtual-paths](#virtual-paths) --- Give Linux builds stable paths across worktrees.
     * [build-cache](#build-cache) --- Reuses compiled libraries across build directories.
     * [build-cache-script](#trusting-a-deterministic-build-script) --- Allows reuse of a trusted workspace build script's outputs.
     * [source-cache](#source-cache) --- Shares registry archives, offline index data and pinned Git sources.
@@ -2281,6 +2282,79 @@ build cache checks both the link text and file contents for Git packages.
 Keep a normal source of dependencies
 available when resolving new revisions.
 
+## virtual-paths
+
+On Linux, `-Zvirtual-paths` gives each worktree the same absolute paths during
+a build. This includes build scripts, procedural macros, native tools and the
+programs launched by `cargo run`, `cargo test` and `cargo bench`. For example,
+two checkouts of the same project can both use `/workspace/app` as a package
+directory while writing to separate physical build directories.
+
+```console
+$ cargo build -Zvirtual-paths
+$ cargo run -Zvirtual-paths
+```
+
+The flag also applies to `check`, `doc`, `rustc` and `rustdoc`. Other commands,
+including `metadata` and `clean`, keep their ordinary view. To enable the
+feature for all supported commands, set `CARGO_UNSTABLE_VIRTUAL_PATHS=true`
+or add the following to Cargo configuration.
+
+```toml
+[unstable]
+virtual-paths = true
+```
+
+Cargo needs Bubblewrap (`bwrap` on `PATH` unless provided by the Cargo package)
+and permission to create user and mount namespaces. Cargo determines the
+workspace and output directories from the original invocation, then enters
+one mount namespace for the build. Setup errors and conflicting mount points
+stop the command. The host's files, devices and network remain accessible.
+**This does not sandbox builds.**
+
+| Path during a build | Backing directory |
+| --- | --- |
+| `/workspace` | Workspace root, or the source root selected by `-Zroot-dir` |
+| `/build` | Build directory, normally also the target directory |
+| `/target` | Target directory when separate from the build directory |
+| `/registry` | Cargo home's registry |
+| `/git-checkouts` | Cargo home's Git checkouts |
+| `/generated` | Shared build script output folders in Cargo storage |
+| `/toolchain` | The compiler's default sysroot |
+| `/tmp`, `/nix/store` | Existing host directories, when present |
+
+Ordinary `OUT_DIR` values are under `/build`. Reused scripts can use
+`/generated`. Cargo sets `TMPDIR` to `/tmp` for build commands. An explicit
+`--sysroot` takes precedence. To include a sibling path dependency, run
+`cargo build -Zvirtual-paths -Zroot-dir=..` from the workspace root. Choose
+the same relative layout in each checkout. A relative path dependency that
+escapes the mount could name an unrelated directory at the filesystem root,
+so Cargo rejects it. Check symlinks and paths used directly by scripts too.
+
+### Paths recorded by a build
+
+**An embedded path keeps its virtual spelling.** For instance, a binary
+that opens `concat!(env!("CARGO_MANIFEST_DIR"), "/data")` can use that file
+with `cargo run -Zvirtual-paths`. Launched directly on the host, it may fail
+or open a different file. For a standalone program, provide a runtime data
+directory, embed the contents with `include_bytes!`, or build without the
+flag when the physical checkout path is part of the program's contract.
+Cargo leaves user arguments, arbitrary environment variables, generated text
+and literals intact. These can still carry host paths.
+
+Cargo translates paths in artifact and build script JSON, diagnostic span
+filenames and exported `.d` files back to the host. Human-readable output
+and rendered diagnostics can show virtual paths. With debug information,
+the `.trim-paths.json` companion for a root artifact includes the local
+mount mappings, even without `trim-paths`.
+
+Virtual builds use separate artifact identities and incremental sessions.
+Stable arguments can help rustc load a copied incremental session. Cargo
+does not transfer that state. With [build caching](#build-cache), mapped
+workspace libraries can be shared without trimming paths, including when
+they read `CARGO_MANIFEST_DIR`. The usual dependency and input validation
+still applies. Namespace setup adds work even when everything is fresh.
+
 ## build-cache
 
 With `-Zbuild-cache`, Cargo can skip a rustc invocation by restoring a matching
@@ -2332,7 +2406,8 @@ edit after restoring a library into a new worktree may therefore require
 a full local compilation. Later edits can use the local incremental state.
 For a root library with debug information Cargo recreates the
 `.trim-paths.json` companion file from the current checkout's paths. Explicit
-reads of `CARGO_MANIFEST_DIR` remain sensitive to relocation.
+reads of `CARGO_MANIFEST_DIR` normally remain sensitive to relocation.
+[Virtual paths](#virtual-paths) keep this value stable for mapped packages.
 With `trim-paths = "object"`, Cargo can reuse workspace
 libraries across output directories at the same source location, including
 with an explicit target triple. Metadata can retain absolute paths, so
@@ -2443,7 +2518,8 @@ By default, Cargo links every program and procedural macro in the worktree.
 On `x86_64-unknown-linux-gnu`, users with a reproducible native toolchain
 can opt into reusing applications, examples, tests, benchmarks, build script
 executables and procedural macros compiled for the host with
-`trim-paths = "all"`. Embedded debug information is supported.
+`trim-paths = "all"`. [Virtual paths](#virtual-paths) also satisfy the path
+requirement for mapped sources. Embedded debug information is supported.
 Split debug information and runtime library paths prevent reuse. Set
 `storage.build-cache-host-link-id` in Cargo home configuration, via
 `CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID` or on the command line. A project

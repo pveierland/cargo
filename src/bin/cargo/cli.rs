@@ -27,6 +27,7 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
     // In general, try to avoid loading config values unless necessary (like
     // the [alias] table).
 
+    let original_cwd = gctx.cwd().to_owned();
     let args = cli(gctx).try_get_matches()?;
 
     // Update the process-level notion of cwd
@@ -96,6 +97,15 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
             global_args,
             Some(&exec),
         )?;
+        if gctx.cli_unstable().virtual_paths
+            && matches!(
+                cmd,
+                "build" | "check" | "rustc" | "rustdoc" | "doc" | "run" | "test" | "bench"
+            )
+        {
+            let manifest = subcommand_args.root_manifest(gctx)?;
+            gctx.enter_virtual_paths(&manifest, &original_cwd)?;
+        }
         super::init_git();
         gctx.start_cache_analysis(cmd)?;
 

@@ -626,7 +626,8 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                 }
 
                 // Only generates unremap files for root units.
-                if bcx.roots.contains(unit) && trim_paths::should_emit_unremap_file(unit) {
+                if bcx.roots.contains(unit) && trim_paths::should_emit_unremap_file(unit, bcx.gctx)
+                {
                     let unremap_files: Vec<_> = outputs
                         .iter()
                         .filter(|o| matches!(o.flavor, FileFlavor::Normal | FileFlavor::Linkable))
@@ -767,6 +768,16 @@ fn compute_metadata(
     let mut shared_hasher = StableHasher::new();
 
     METADATA_VERSION.hash(&mut shared_hasher);
+    // A path can be part of a program's behaviour. Separate artifacts, local
+    // fingerprints, incremental sessions and shared requests in both directions.
+    if let Some(paths) = &bcx.gctx.virtual_paths {
+        "virtual-paths-v1".hash(&mut shared_hasher);
+        paths.target().hash(&mut shared_hasher);
+        unit.pkg.root().hash(&mut shared_hasher);
+        crate::util::path_args(bcx.ws, unit)
+            .1
+            .hash(&mut shared_hasher);
+    }
 
     // Also mix in enabled features to our metadata. This'll ensure that
     // when changing feature sets each lib is separately cached.

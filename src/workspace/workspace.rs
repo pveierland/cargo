@@ -225,6 +225,16 @@ impl<'gctx> Workspace<'gctx> {
     /// root and all member packages. It will then validate the workspace
     /// before returning it, so `Ok` is only returned for valid workspaces.
     pub fn new(manifest_path: &Path, gctx: &'gctx GlobalContext) -> CargoResult<Workspace<'gctx>> {
+        let mut ws = Self::locate(manifest_path, gctx)?;
+        ws.find_members()?;
+        ws.set_resolve_behavior()?;
+        ws.validate()?;
+        Ok(ws)
+    }
+
+    /// Discover just the roots. The namespace launcher does not need to
+    /// expand member globs or validate the entire graph on the host.
+    pub(crate) fn locate(manifest_path: &Path, gctx: &'gctx GlobalContext) -> CargoResult<Self> {
         let mut ws = Workspace::new_default(manifest_path.to_path_buf(), gctx);
 
         if manifest_path.is_relative() {
@@ -236,15 +246,19 @@ impl<'gctx> Workspace<'gctx> {
             ws.root_manifest = ws.find_root(manifest_path)?;
         }
 
-        ws.target_dir = gctx.target_dir()?;
-        ws.build_dir = gctx.build_dir(ws.root_manifest())?;
+        if let Some(paths) = &gctx.virtual_paths
+            && manifest_path.starts_with("/workspace")
+        {
+            ws.target_dir = Some(Filesystem::new(paths.target().into()));
+            ws.build_dir = Some(Filesystem::new("/build".into()));
+        } else {
+            ws.target_dir = gctx.target_dir()?;
+            ws.build_dir = gctx.build_dir(ws.root_manifest())?;
+        }
 
         ws.custom_metadata = ws
             .load_workspace_config()?
             .and_then(|cfg| cfg.custom_metadata);
-        ws.find_members()?;
-        ws.set_resolve_behavior()?;
-        ws.validate()?;
         Ok(ws)
     }
 

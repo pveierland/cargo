@@ -1865,9 +1865,9 @@ impl DeferredGlobalLastUse {
         path: Filesystem,
     ) {
         let workspace_build = WorkspaceBuild {
-            workspace_manifest_path: ws.root_manifest().to_path_buf(),
+            workspace_manifest_path: ws.gctx().host_path(ws.root_manifest()).into_owned(),
             kind,
-            path: path.into_path_unlocked(),
+            path: ws.gctx().host_path(path.as_path_unlocked()).into_owned(),
         };
         self.workspace_build_timestamps
             .insert(workspace_build, self.now);

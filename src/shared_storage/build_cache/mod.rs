@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use self::diagnostics::Diagnostics;
 use self::report::{Miss, PublicationStatus};
 use self::searches::Searches;
+use super::folders::Folders;
 use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
 use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
 use super::tier::Persistence;
@@ -99,6 +100,8 @@ pub(crate) struct UnitCache {
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
     immutable: immutable::ImmutableRoots,
+    folders: Folders,
+    virtual_paths: Option<Arc<crate::context::VirtualPaths>>,
     compilations: Outcomes,
     scripts: Outcomes,
     persistence: Option<Persistence>,
@@ -140,10 +143,13 @@ impl UnitCache {
             );
             return Ok(None);
         };
+        let folders = Folders::of_user(gctx);
         Ok(Some(Self {
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
-            immutable: immutable::ImmutableRoots::configured(gctx, &store.folders())?,
+            immutable: immutable::ImmutableRoots::configured(gctx, &folders)?,
+            folders,
+            virtual_paths: gctx.virtual_paths.clone(),
             compilations: Outcomes::default(),
             scripts: Outcomes::default(),
             lookups: OnceLock::new(),
@@ -438,6 +444,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         match unit.profile.trim_paths {
             TomlTrimPaths::All => {}
             TomlTrimPaths::Object => {}
+            TomlTrimPaths::None if virtual_source(runner, unit) => {}
             _ => return Err(Bypass::UntrimmedPaths),
         }
         let root = unit.pkg.root();
@@ -446,12 +453,16 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         // A compiler read below one cannot be published because dep-info
         // must resolve every file to a digest in the package snapshot.
         for path in [bcx.ws.build_dir(), bcx.ws.target_dir()] {
+            // A bind mount does not remove the original directory from
+            // the package tree. Exclude that spelling just as on the host.
             let path = path.into_path_unlocked();
+            let path = bcx.gctx.host_path(&path);
+            let path = bcx.gctx.workspace_path(&path);
             if path.starts_with(root) {
                 if product.is_host_tool() || path.parent() != Some(root) {
                     return Err(Bypass::PackageLayout);
                 }
-                excluded.push(path);
+                excluded.push(path.into_owned());
             }
         }
         let mut key = if member.is_some() {
@@ -516,6 +527,15 @@ enum Product {
     ProcMacro,
     /// An application, an example, a test or a benchmark.
     Executable,
+}
+
+/// These package names and build paths are part of the unit identity even
+/// without trim-paths. An arbitrary external path still needs trimming.
+fn virtual_source(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    runner.bcx.gctx.virtual_paths.is_some()
+        && ["/workspace", "/registry", "/git-checkouts"]
+            .iter()
+            .any(|root| unit.pkg.root().starts_with(root))
 }
 
 impl Product {
@@ -584,7 +604,7 @@ impl Product {
         {
             return Err(Bypass::HostOutputLayout);
         }
-        if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
+        if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) && !virtual_source(runner, unit) {
             return Err(Bypass::UntrimmedPaths);
         }
         // Reject native links and custom code generation throughout the graph.
@@ -598,7 +618,8 @@ impl Product {
                     .split_debuginfo
                     .is_some_and(|mode| mode.as_str() != "off")
                 || (dep.profile.debuginfo.is_turned_on()
-                    && !matches!(dep.profile.trim_paths, TomlTrimPaths::All))
+                    && !matches!(dep.profile.trim_paths, TomlTrimPaths::All)
+                    && !virtual_source(runner, dep))
                 || runner.bcx.extra_args_for(dep).is_some()
             {
                 return Err(Bypass::HostDependency);
@@ -771,7 +792,7 @@ impl Recipe {
                     self.product,
                     &self.build,
                     &self.cache.immutable,
-                    &self.cache.store.folders(),
+                    &self.cache.folders,
                 )?;
             }
         }
@@ -986,7 +1007,7 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                 aliases.insert(to);
             } else if from == recipe.build {
                 hash.str_field("mapped-build", to);
-            } else if from == recipe.cache.store.folders().root() {
+            } else if from == recipe.cache.folders.root() {
                 hash.str_field("mapped-out", to);
             } else {
                 hash.str_field("arg", value);
@@ -1643,10 +1664,20 @@ fn artifact_digest(path: &Path, recipe: &Recipe) -> io::Result<Option<ContentHas
     use std::io::Read as _;
 
     let mut roots = vec![&recipe.build, &recipe.output];
-    if matches!(recipe.trim, TomlTrimPaths::All) {
+    if recipe.cache.virtual_paths.is_some() || matches!(recipe.trim, TomlTrimPaths::All) {
         roots.push(&recipe.cwd);
         roots.push(&recipe.package);
         roots.push(&recipe.resolved_package);
+    }
+    // Inside a namespace the logical paths are stable and part of the
+    // request. Still withhold a product that leaked their physical names.
+    let physical;
+    if let Some(paths) = &recipe.cache.virtual_paths {
+        physical = roots
+            .iter()
+            .map(|path| paths.host(path).into_owned())
+            .collect::<Vec<_>>();
+        roots = physical.iter().collect();
     }
     let patterns = roots
         .iter()

@@ -172,6 +172,8 @@ mod tests {
             report: None,
             host_link_id: None,
             immutable: Default::default(),
+            folders: crate::shared_storage::folders::Folders::new(&store.layout),
+            virtual_paths: None,
             compilations: Default::default(),
             scripts: Default::default(),
             persistence: None,
