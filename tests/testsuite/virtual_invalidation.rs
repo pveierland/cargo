@@ -2,7 +2,7 @@
 
 use crate::prelude::*;
 use crate::virtual_paths::{supported, virtual_cargo};
-use cargo_test_support::project;
+use cargo_test_support::{Project, project};
 
 #[cargo_test]
 fn frozen_checks_follow_modules_macros_and_binary_roots() {
@@ -80,6 +80,134 @@ fn frozen_checks_follow_modules_macros_and_binary_roots() {
         .with_status(101)
         .with_stderr_contains("[..]file for module [..] found at both [..]")
         .run();
+}
+
+fn generator() -> Project {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['generator']\nresolver='3'\n[profile.dev]\nincremental=false",
+        )
+        .file(
+            "generator/Cargo.toml",
+            "[package]\nname='generator'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file(
+            "generator/build.rs",
+            r#"
+            fn main() {
+                println!("cargo:rerun-if-changed=../first");
+                println!("cargo:rerun-if-changed=../second");
+                let value = std::fs::read_to_string("../first/value.h")
+                    .or_else(|_| std::fs::read_to_string("../second/value.h")).unwrap();
+                println!("cargo:rustc-env=VALUE={value}");
+            }
+        "#,
+        )
+        .file(
+            "generator/src/main.rs",
+            r#"fn main(){ println!("{}",env!("VALUE")); }"#,
+        )
+        .file("first/other.h", "")
+        .file("second/value.h", "one")
+        .file("irrelevant", "")
+        .build();
+    p.cargo("generate-lockfile").run();
+    p
+}
+
+#[cargo_test]
+fn planned_script_rechecks_search_directories_in_a_retained_target() {
+    if !supported() {
+        return;
+    }
+    let p = generator();
+    let run = |target: &str| {
+        let mut cmd = virtual_cargo(&p, "run -v --frozen -Zbuild-cache");
+        let pin = blake3::hash(b"header generator");
+        cmd.arg(format!(
+            "-Zbuild-cache-script=generator@closure-{pin}:first:second"
+        ))
+        .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache", "build-cache-script"])
+        .args(&[
+            "--target-dir",
+            target,
+            "--config",
+            "virtual-paths.snapshot=true",
+        ])
+        .env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::script=trace",
+        );
+        cmd
+    };
+    run("target/seed").with_stdout_data("one\n").run();
+    let check = || run("target/retained");
+    let planned = "[..]verified generator plan[..]";
+    check()
+        .with_stderr_contains(planned)
+        .with_stdout_data("one\n")
+        .run();
+    p.change_file("irrelevant", "different");
+    check()
+        .with_stderr_contains(planned)
+        .with_stdout_data("one\n")
+        .run();
+    p.change_file("first/value.h", "two");
+    check().with_stdout_data("two\n").run();
+    p.change_file("first/value.h", "new");
+    check().with_stdout_data("new\n").run();
+    std::fs::remove_file(p.root().join("first/value.h")).unwrap();
+    check().with_stdout_data("one\n").run();
+}
+
+#[cargo_test]
+fn trusted_script_covers_both_header_search_directories() {
+    if !supported() {
+        return;
+    }
+    let p = generator();
+    let check = || {
+        let mut cmd = virtual_cargo(
+            &p,
+            "run -v --frozen -Zbuild-cache -Zbuild-cache-script=generator:first:second",
+        );
+        cmd.masquerade_as_nightly_cargo(&["virtual-paths", "build-cache", "build-cache-script"])
+           .args(&["--config","virtual-paths.snapshot=true"])
+           .env("CARGO_LOG","cargo::shared_storage::build_cache=debug,cargo::shared_storage::build_cache::script=trace");
+        cmd
+    };
+    let miss = "[..]script_hits=0 script_misses=1[..]";
+    let hit = "[..]script_hits=1 script_misses=0[..]";
+    check()
+        .with_stderr_contains(miss)
+        .with_stdout_data("one\n")
+        .run();
+    p.change_file("irrelevant", "different");
+    p.cargo("clean").run();
+    check()
+        .with_stderr_contains(hit)
+        .with_stdout_data("one\n")
+        .run();
+    p.change_file("first/value.h", "two");
+    p.cargo("clean").run();
+    check()
+        .with_stderr_contains(miss)
+        .with_stdout_data("two\n")
+        .run();
+    std::fs::remove_file(p.root().join("first/value.h")).unwrap();
+    p.cargo("clean").run();
+    check()
+        .with_stderr_contains(hit)
+        .with_stdout_data("one\n")
+        .run();
+    // Retain normalized output timestamps across addition, edit and removal.
+    p.change_file("first/value.h", "new");
+    check().with_stdout_data("new\n").run();
+    p.change_file("first/value.h", "alt");
+    check().with_stdout_data("alt\n").run();
+    std::fs::remove_file(p.root().join("first/value.h")).unwrap();
+    check().with_stdout_data("one\n").run();
 }
 
 #[cargo_test]

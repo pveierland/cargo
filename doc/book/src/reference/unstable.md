@@ -3808,6 +3808,10 @@ output directory and at least one relative file watch. Only rerun directives, `r
 the executable, tools, package contents and directory membership, along
 with the command environment and declared environment values. It leaves
 overrides in effect and ignores scripts outside this subset.
+With a frozen virtual workspace, edits outside the package and declared
+inputs can still reuse the trusted script result. Declare **every**
+search directory, including empty directories that may later supply a
+higher-priority header. Each directory's membership affects reuse.
 
 Pass `-Zbuild-cache-script` before a Cargo alias or invoke the built-in
 command directly. A workspace can define aliases, so Cargo rejects this

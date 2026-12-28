@@ -47,6 +47,7 @@ pub(crate) struct Recipe {
     key: LookupKey,
     generator: Generator,
     package: PathBuf,
+    frozen_source: bool,
     inputs: Vec<PathBuf>,
     workspace: PathBuf,
     home: PathBuf,
@@ -98,10 +99,20 @@ impl Recipe {
         }
         let mut key = KeyHasher::new(WORKSPACE_SCRIPT_DOMAIN);
         cache.environment.hash_script_policy(&mut key);
+        let mut frozen_source = false;
         if let Some(layout) = &cache.virtual_paths {
             for (path, id) in layout.snapshots() {
                 key.field("snapshot", path.as_os_str().as_encoded_bytes());
-                key.str_field("snapshot-id", id);
+                // Only explicitly trusted scripts reach this recipe. Their
+                // contract excludes ambient workspace reads. input_digest_with
+                // rechecks all package and declared trees (including names,
+                // empty directories and tools) before and after reuse.
+                if path == layout.source() && root.starts_with(path) {
+                    frozen_source = true;
+                    key.field("trusted-source-trees-v1", b"");
+                } else {
+                    key.str_field("snapshot-id", id);
+                }
             }
         }
         key.str_field("package", name);
@@ -164,6 +175,7 @@ impl Recipe {
             workspace: bcx.ws.root().to_owned(),
             home: bcx.gctx.cargo_home().as_path_unlocked().to_owned(),
             package: root.to_owned(),
+            frozen_source,
             build,
             out: runner.files().out_dir(unit),
         })

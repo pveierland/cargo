@@ -36,7 +36,7 @@ impl Recipe {
         hash: &mut KeyHasher,
         digest: &mut impl FnMut(&Path) -> Option<ContentHash>,
     ) -> Option<()> {
-        if !self.inputs.is_empty() && !plain_path(&self.package) {
+        if (self.frozen_source || !self.inputs.is_empty()) && !plain_path(&self.package) {
             return None;
         }
         let mut remaining = MAX_ENTRIES;
