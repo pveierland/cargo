@@ -432,6 +432,10 @@ fn members(
 ) -> CargoResult<BTreeSet<ContentHash>> {
     let bytes = read_manifest(&layout.manifest_path(manifest), manifest)?;
     let manifest: ManifestFiles = decode_manifest(&bytes)?;
+    ensure!(
+        manifest.local_rlib_v1.is_empty(),
+        "cannot transfer a local archive recipe"
+    );
     Ok(manifest.files.into_values().map(|file| file.hash).collect())
 }
 

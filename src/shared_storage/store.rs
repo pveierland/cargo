@@ -49,6 +49,24 @@ pub(crate) struct ManifestFiles {
     #[serde(default)]
     pub(crate) folder: Option<FolderName>,
     pub(crate) files: BTreeMap<PathBuf, StoredFile>,
+    #[serde(default)]
+    pub(super) local_rlib_v1: BTreeMap<PathBuf, super::archive::Archive>,
+}
+
+impl ManifestFiles {
+    /// Walk the same physical objects for local publication and collection.
+    /// A reconstructed library has a logical digest but no whole-file object.
+    pub(super) fn objects(&self) -> impl Iterator<Item = ContentHash> + '_ {
+        self.files
+            .iter()
+            .filter(|(path, _)| !self.local_rlib_v1.contains_key(*path))
+            .map(|(_, file)| file.hash)
+            .chain(
+                self.local_rlib_v1
+                    .values()
+                    .flat_map(super::archive::Archive::objects),
+            )
+    }
 }
 
 /// Identifies what a manifest provides, without the messages of its build.
@@ -69,6 +87,9 @@ impl OutputDigest {
 /// client does not know count as one.
 #[derive(Deserialize, Serialize)]
 struct ManifestOutput {
+    // A local storage recipe has no effect on the verified output.
+    #[serde(default, rename = "local_rlib_v1", skip_serializing)]
+    _local_rlib_v1: IgnoredAny,
     #[serde(default, rename = "diagnostics", skip_serializing)]
     _diagnostics: IgnoredAny,
     #[serde(default, rename = "stderr", skip_serializing)]
@@ -665,7 +686,6 @@ impl Store {
 
     /// Small members fit in the capture buffer. A hit needs no staging
     /// file and a miss never needs a second read of the source.
-    #[cfg(target_os = "linux")]
     pub(super) fn store_buffer(&self, hash: ContentHash, bytes: &[u8]) -> CargoResult<()> {
         self.insert_object(hash, || {
             let mut staged = self.stage()?;
@@ -682,14 +702,26 @@ impl Store {
     /// Callers supply a fresh private destination. Hash the independent copy
     /// before installation because a build may have hard links to the source.
     pub(crate) fn materialize_object(&self, file: &StoredFile, dst: &Path) -> CargoResult<u64> {
+        self.materialize_with(file, dst, |out| {
+            let (source, len) = self.open_object(file.hash)?;
+            let (hasher, _) = self
+                .copies
+                .materialize_and_hash(source, len, out)
+                .inspect_err(|_| self.health.record(|h| h.read_failures += 1))?;
+            Ok(hasher)
+        })
+    }
+
+    pub(super) fn materialize_with(
+        &self,
+        file: &StoredFile,
+        dst: &Path,
+        populate: impl FnOnce(&mut File) -> CargoResult<blake3::Hasher>,
+    ) -> CargoResult<u64> {
         let parent = dst.parent().unwrap();
         paths::create_dir_all(parent)?;
-        let (source, len) = self.open_object(file.hash)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        let (hasher, _) = self
-            .copies
-            .materialize_and_hash(source, len, tmp.as_file_mut())
-            .inspect_err(|_| self.health.record(|h| h.read_failures += 1))?;
+        let hasher = populate(tmp.as_file_mut())?;
         ensure!(
             self.matches_object(file.hash, ContentHash::from_blake3(hasher.finalize())),
             "invalid stored object"
@@ -913,9 +945,9 @@ impl Store {
         else {
             bail!("missing or invalid shared manifest")
         };
-        for file in manifest.files.values() {
+        for hash in manifest.objects() {
             ensure!(
-                self.object_present(file.hash),
+                self.object_present(hash),
                 "missing or invalid shared object"
             );
         }

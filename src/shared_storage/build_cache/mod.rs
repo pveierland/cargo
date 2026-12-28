@@ -105,6 +105,7 @@ pub(crate) struct UnitCache {
     compilations: Outcomes,
     scripts: Outcomes,
     persistence: Option<Persistence>,
+    local_archives: bool,
     publication_wait: Option<std::time::Duration>,
     lookups: OnceLock<BTreeMap<UnitIndex, LookupKey>>,
     store: Arc<Store>,
@@ -144,6 +145,12 @@ impl UnitCache {
             return Ok(None);
         };
         let folders = Folders::of_user(gctx);
+        let persistence = Persistence::start(gctx, store.clone())?;
+        let local_archives = persistence.is_none()
+            && gctx.virtual_paths.is_some()
+            && gctx
+                .get::<Option<bool>>(["build-cache", "local-archives"])?
+                .unwrap_or(false);
         Ok(Some(Self {
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
@@ -154,7 +161,8 @@ impl UnitCache {
             scripts: Outcomes::default(),
             lookups: OnceLock::new(),
             publication_wait,
-            persistence: Persistence::start(gctx, store.clone())?,
+            persistence,
+            local_archives,
             store,
             toolchains: toolchain::Toolchains::default(),
             admission: Default::default(),
@@ -1426,6 +1434,8 @@ pub(crate) struct Request {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     diagnostics: Diagnostics,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    local_rlib_v1: BTreeMap<PathBuf, super::archive::Archive>,
     files: BTreeMap<PathBuf, StoredFile>,
     request: ContentHash,
     inputs: Vec<CandidateFile>,
@@ -1549,6 +1559,7 @@ impl Request {
             reason = Miss::ManifestUnavailable;
             if let LoadedManifest::Found(_pin, manifest) =
                 store.load_manifest::<Manifest>(candidate.entry)
+                && (manifest.local_rlib_v1.is_empty() || self.recipe.cache.persistence.is_none())
                 && manifest.request == digest
                 && manifest.inputs == candidate.files
                 && manifest.env == candidate.env
@@ -1677,6 +1688,7 @@ impl Request {
         env.sort_by(|a, b| a.name.cmp(&b.name));
         let store = &recipe.cache.store;
         let mut files = BTreeMap::new();
+        let mut local_rlib_v1 = BTreeMap::new();
         let scanner = artifact_scanner(recipe);
         for name in &recipe.outputs {
             let path = recipe.output.join(name);
@@ -1686,11 +1698,21 @@ impl Request {
             let Some(hash) = artifact_digest(&path, &scanner)? else {
                 return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
             };
-            let object = store.store_object(&path, hash)?;
-            files.insert(name.clone(), object.file);
+            if recipe.cache.local_archives
+                && recipe.product == Product::Library
+                && path.extension() == Some(OsStr::new("rlib"))
+                && let Some((file, archive)) = super::archive::Archive::capture(store, &path, hash)?
+            {
+                local_rlib_v1.insert(name.clone(), archive);
+                files.insert(name.clone(), file);
+            } else {
+                let object = store.store_object(&path, hash)?;
+                files.insert(name.clone(), object.file);
+            }
         }
         let manifest = Manifest {
             diagnostics,
+            local_rlib_v1,
             files,
             request,
             inputs,
@@ -2058,6 +2080,7 @@ mod tests {
             };
             OutputDigest::of_manifest(&encode_manifest(&Manifest {
                 diagnostics,
+                local_rlib_v1: BTreeMap::new(),
                 files: BTreeMap::from([(name.into(), file)]),
                 request: ContentHash::of_bytes(b"request"),
                 inputs: Vec::new(),

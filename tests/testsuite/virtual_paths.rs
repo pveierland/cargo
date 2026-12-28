@@ -186,6 +186,74 @@ fn json_names_host_files_even_on_fresh_builds() {
 }
 
 #[cargo_test]
+fn local_archives_preserve_library_bytes_through_collection_and_repair() {
+    if !supported() {
+        return;
+    }
+    let lib = |root| {
+        project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='large'\nversion='0.1.0'\nedition='2024'\n[profile.dev]\nincremental=false",
+            )
+            .file("src/lib.rs", "pub static DATA: [u8; 9 << 20] = [19; 9 << 20];")
+            .build()
+    };
+    let build = |p: &Project| {
+        let mut cmd = virtual_cargo(p, "build -v -Zbuild-cache");
+        cmd.args(&["--config", "build-cache.local-archives=true"])
+            .env("CARGO_LOG", "cargo::shared_storage=debug");
+        cmd
+    };
+    let first = lib("archive-first");
+    build(&first)
+        .with_stderr_contains("[..]captured local library archive[..]")
+        .run();
+    let bytes = |p: &Project| {
+        let library = p
+            .glob("target/debug/build/large/*/out/*.rlib")
+            .next()
+            .unwrap()
+            .unwrap();
+        std::fs::read(library).unwrap()
+    };
+    let expected = bytes(&first);
+    let objects = cargo_test_support::paths::home().join(".cargo/storage/v2/objects");
+    let hash = blake3::hash(&expected).to_hex();
+    assert!(!objects.join(&hash[..2]).join(&hash[2..]).exists());
+    let collect = |limit| {
+        first
+            .cargo("clean gc -Zgc -Zshared-object-storage")
+            .arg(format!("--max-shared-storage-size={limit}"))
+            .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+            .run();
+    };
+    collect("1GB");
+    let second = lib("archive-second");
+    build(&second)
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+    assert_eq!(blake3::hash(&bytes(&second)), blake3::hash(&expected));
+    let chunk = walkdir::WalkDir::new(&objects)
+        .into_iter()
+        .map(Result::unwrap)
+        .find(|f| f.file_type().is_file() && f.metadata().unwrap().len() == 8 << 20)
+        .unwrap();
+    std::fs::write(chunk.path(), b"damaged").unwrap();
+    let third = lib("archive-third");
+    build(&third)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name large [..]")
+        .run();
+    assert_eq!(blake3::hash(&bytes(&third)), blake3::hash(&expected));
+    build(&lib("archive-fourth"))
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+    collect("0");
+    assert!(!chunk.path().exists());
+}
+
+#[cargo_test]
 fn untrimmed_library_is_shared_only_with_matching_virtual_builds() {
     if !supported() {
         return;

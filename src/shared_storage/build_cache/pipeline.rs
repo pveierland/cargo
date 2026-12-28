@@ -177,6 +177,7 @@ mod tests {
             compilations: Default::default(),
             scripts: Default::default(),
             persistence: None,
+            local_archives: false,
             publication_wait: None,
             lookups: Default::default(),
             store,

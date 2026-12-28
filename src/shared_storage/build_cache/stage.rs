@@ -67,6 +67,15 @@ impl Request {
                 .eq(manifest.files.keys().map(|path| path.as_os_str())),
             "unexpected compiler outputs"
         );
+        anyhow::ensure!(
+            manifest
+                .local_rlib_v1
+                .keys()
+                .all(|name| recipe.product == Product::Library
+                    && name.extension() == Some(OsStr::new("rlib"))
+                    && manifest.files.contains_key(name)),
+            "unexpected archive recipe"
+        );
         let dir = tempfile::tempdir_in(recipe.output.parent().unwrap())?;
         let mut bytes = 0;
         for (name, file) in &manifest.files {
@@ -76,10 +85,12 @@ impl Request {
                     "non-executable program"
                 );
             }
-            bytes += recipe
-                .cache
-                .store
-                .materialize_object(file, &dir.path().join(name))?;
+            let dst = dir.path().join(name);
+            let store = &recipe.cache.store;
+            bytes += match manifest.local_rlib_v1.get(name) {
+                Some(archive) => archive.restore(store, file, &dst)?,
+                None => store.materialize_object(file, &dst)?,
+            };
         }
         let contents = self.dep_info(&manifest, cmd, dep_info)?;
         let raw = dir.path().join(dep_info.file_name().unwrap());

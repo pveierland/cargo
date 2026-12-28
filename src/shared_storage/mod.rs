@@ -8,6 +8,7 @@
 //! since those collectors do not honor the lock.
 
 pub(crate) mod analysis;
+mod archive;
 pub(crate) mod build_cache;
 pub(crate) mod folders;
 pub(crate) mod health;
@@ -359,13 +360,8 @@ fn named_objects(layout: &SharedStorageLayout, path: &Path) -> CargoResult<Closu
         };
         if ContentHash::of_bytes(&bytes) == hash {
             let manifest: store::ManifestFiles = store::decode_manifest(&bytes)?;
+            live.extend(manifest.objects().map(Record::Object));
             folders.extend(manifest.folder);
-            live.extend(
-                manifest
-                    .files
-                    .values()
-                    .map(|file| Record::Object(file.hash)),
-            );
         }
     }
     Ok(Closure {

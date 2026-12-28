@@ -2337,6 +2337,30 @@ available. Nested virtual Cargo commands can reuse a compatible view or
 create a new one for a different target directory. Use separate build
 directories to avoid waiting on locks held by the outer Cargo.
 
+### Local library archives
+
+To save local storage across related builds, try the following with
+`-Zbuild-cache` and `-Zvirtual-paths` together.
+
+```toml
+[build-cache]
+local-archives = true
+```
+
+When there is no persistence provider, Cargo can store the members of a
+new large `.rlib` separately in the existing object store. Identical payloads
+share storage across library versions. Cargo checks the member contents
+and the complete archive digest before installing a private copy. Missing
+or damaged objects cause a cache miss. The final output is still a normal
+library. Reading and writing many objects can take longer than using one file.
+
+The experimental writer handles ordinary archives from 8 MiB through
+2 GiB with 2 to 1,024 ASCII member headers. It splits payloads at 8 MiB
+and preserves padding and order. Other files use whole objects. Turning
+this option off stops new captures in this format. Existing local entries
+can still be read without a provider. Builds with a provider use whole
+objects and may need to compile again to populate them.
+
 ### Declaring and discovering inputs
 
 By default Cargo discovers external path dependencies through package
