@@ -778,7 +778,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     }
 
     /// The scheduler and fingerprint must omit exactly the same edges.
-    pub(super) fn scheduled_deps(&self, unit: &Unit) -> &[UnitDep] {
+    pub(crate) fn scheduled_deps(&self, unit: &Unit) -> &[UnitDep] {
         if unit.mode.is_run_custom_build() && self.planned_scripts.contains_key(unit) {
             return &[];
         }

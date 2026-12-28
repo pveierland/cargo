@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::compiler::{BuildScriptOutputs, BuildScripts, DiagnosticWidth};
-use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::collections::HashMap;
 use cargo_util::{Observation, ProcessBuilder, paths};
 use cargo_util_schemas::core::CrateType;
 use cargo_util_schemas::manifest::TomlTrimPaths;
@@ -113,7 +113,7 @@ pub(crate) struct UnitCache {
     /// Non-root units for which all local consumers use separate metadata.
     metadata_only: BTreeSet<UnitIndex>,
     publication_wait: Option<std::time::Duration>,
-    lookups: OnceLock<BTreeMap<UnitIndex, LookupKey>>,
+    lookups: OnceLock<BTreeMap<UnitIndex, prefetch::Planned>>,
     store: Arc<Store>,
     toolchains: toolchain::Toolchains,
     /// Metadata readiness does not imply that all objects have been published.
@@ -269,9 +269,9 @@ impl UnitCache {
         let first = self.complete_producer(index);
         if first
             && let Some(tier) = &self.persistence
-            && let Some(&key) = self.lookups.get().and_then(|keys| keys.get(&index))
+            && let Some(plan) = self.lookups.get().and_then(|keys| keys.get(&index))
         {
-            tier.completed(key);
+            tier.completed(plan.key);
         }
     }
 
@@ -293,20 +293,15 @@ impl UnitCache {
             self.lookups
                 .get()
                 .and_then(|keys| keys.get(&index))
-                .is_some_and(|&key| tier.reading(key))
+                .is_some_and(|plan| tier.reading(plan.key))
         })
     }
 
-    pub(crate) fn runnable(&self, index: UnitIndex, priority: usize, mode: CompileMode) {
+    pub(crate) fn runnable(&self, index: UnitIndex) {
         if let Some(tier) = &self.persistence
-            && let Some(key) = self.lookups.get().and_then(|keys| keys.get(&index))
+            && let Some(plan) = self.lookups.get().and_then(|keys| keys.get(&index))
         {
-            // Favor units on long dependency paths. Within a path, a
-            // code-generating invocation typically costs more than a check.
-            let cost = priority
-                .saturating_mul(2)
-                .saturating_add(if mode.is_check() { 1 } else { 2 });
-            tier.prioritize(*key, cost);
+            tier.prioritize(plan.key, plan.cost);
         }
     }
 
@@ -320,12 +315,12 @@ impl UnitCache {
             // Inspection visits consumers first. A limited prefetch budget
             // is more useful to commands that can start immediately. Use
             // stable discovery order for equally expensive ready units.
-            let dirty: HashSet<_> = units.iter().collect();
+            let costs = prefetch::priorities(runner, units, priority, self.virtual_paths.is_some());
             let (mut ready, mut waiting): (Vec<_>, Vec<_>) = units.iter().partition(|unit| {
                 runner
-                    .unit_deps(unit)
+                    .scheduled_deps(unit)
                     .iter()
-                    .all(|dep| !dirty.contains(&dep.unit))
+                    .all(|dep| !costs.contains_key(&dep.unit))
             });
             for group in [&mut ready, &mut waiting] {
                 group.sort_by_cached_key(|unit| {
@@ -338,7 +333,7 @@ impl UnitCache {
                     } else {
                         1
                     };
-                    std::cmp::Reverse((priority(unit), work))
+                    std::cmp::Reverse((costs[*unit], work))
                 });
             }
             let mut lookups = BTreeMap::new();
@@ -357,7 +352,13 @@ impl UnitCache {
                 } else {
                     continue;
                 };
-                lookups.insert(runner.bcx.unit_to_index[unit], key);
+                let cost = costs[unit]
+                    .saturating_mul(2)
+                    .saturating_add(if unit.mode.is_check() { 1 } else { 2 });
+                lookups.insert(
+                    runner.bcx.unit_to_index[unit],
+                    prefetch::Planned { key, cost },
+                );
                 tracing::trace!(target = %unit.target.name(), %key, "build cache lookup");
                 keys.push(key);
             }
@@ -378,10 +379,10 @@ impl UnitCache {
             // takes precedence over all the metadata-only ones.
             let mut metadata = BTreeSet::new();
             if !self.metadata_only.is_empty() {
-                metadata.extend(lookups.values().copied());
-                for (&index, key) in &lookups {
+                metadata.extend(lookups.values().map(|plan| plan.key));
+                for (&index, plan) in &lookups {
                     if !self.metadata_only(index) {
-                        metadata.remove(key);
+                        metadata.remove(&plan.key);
                     }
                 }
             }

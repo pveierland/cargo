@@ -446,3 +446,48 @@ fn generator_assembly_cannot_consume_an_excluded_output() {
             .run();
     }
 }
+
+#[cargo_test]
+fn remote_prefetch_orders_long_chains_before_wide_fanout() {
+    if !supported() {
+        return;
+    }
+    let mut fixture = project().file(
+        "Cargo.toml",
+        "[workspace]\nresolver='3'\nmembers=['wide','a','b','c','deep','mid','tip']",
+    );
+    for (name, dep) in [
+        ("wide", None),
+        ("a", Some("wide")),
+        ("b", Some("wide")),
+        ("c", Some("wide")),
+        ("deep", None),
+        ("mid", Some("deep")),
+        ("tip", Some("mid")),
+    ] {
+        let mut manifest = format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n");
+        if let Some(dep) = dep {
+            manifest.push_str(&format!("[dependencies]\n{dep}={{path='../{dep}'}}\n"));
+        }
+        fixture = fixture
+            .file(&format!("{name}/Cargo.toml"), &manifest)
+            .file(&format!("{name}/src/lib.rs"), "pub const N:u8=1;");
+    }
+    let p = fixture.build();
+    let output = p
+        .cargo("check --workspace --lib -Zbuild-cache -Zvirtual-paths")
+        .masquerade_as_nightly_cargo(&["build-cache", "virtual-paths"])
+        .env("CARGO_STORAGE_DIR", paths::root().join("prefetch"))
+        .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace")
+        .run();
+    let log = String::from_utf8(output.stderr).unwrap();
+    let lookups: Vec<_> = log
+        .lines()
+        .filter_map(|line| {
+            let (_, fields) = line.split_once("build cache lookup target=")?;
+            Some(fields.split_once(" key=")?.0)
+        })
+        .collect();
+    assert!(lookups.starts_with(&["deep", "wide", "mid"]), "{lookups:?}");
+}

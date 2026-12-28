@@ -772,7 +772,7 @@ impl<'gctx> DrainState<'gctx> {
                 if job.is_dirty()
                     && let Some(cache) = &runner.unit_cache
                 {
-                    cache.runnable(runner.bcx.unit_to_index[&unit], priority, unit.mode);
+                    cache.runnable(runner.bcx.unit_to_index[&unit]);
                 }
                 self.enqueue_ready(
                     runner,

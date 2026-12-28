@@ -1,3 +1,4 @@
+//! Order speculative reads and reject provably stale inputs.
 //! A stale crate root can rule out a transfer, never authorize a restore.
 //! Read only the path selected by Cargo, never a provider-supplied path.
 
@@ -6,9 +7,49 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use cargo_util::collections::HashMap;
 use cargo_util::paths;
 
-use super::{CandidateFile, ContentHash, InputDigest, RootedPath, Unit};
+use super::{BuildRunner, CandidateFile, ContentHash, InputDigest, LookupKey, RootedPath, Unit};
+
+pub(super) struct Planned {
+    pub key: LookupKey,
+    pub cost: usize,
+}
+
+/// Rank reads independently of compiler dispatch. Count the longest chain
+/// of dirty consumers before breaking ties by total downstream work. A
+/// broad fan-out alone need not delay the only input to a long serial chain.
+pub(super) fn priorities<'a>(
+    runner: &BuildRunner<'_, '_>,
+    units: &'a [Unit],
+    downstream: impl Fn(&Unit) -> usize,
+    critical: bool,
+) -> HashMap<&'a Unit, usize> {
+    let mut costs: HashMap<_, _> = units.iter().map(|u| (u, downstream(u))).collect();
+    if !critical || units.len() < 2 {
+        return costs;
+    }
+    // The scheduler assigns a positive cost to each unit. A scheduled
+    // producer therefore has strictly greater total cost than any of its
+    // consumers. Visit consumers first and disregard unscheduled edges.
+    let mut order = units.iter().collect::<Vec<_>>();
+    order.sort_unstable_by_key(|u| costs[*u]);
+    let stride = costs[order.last().unwrap()].saturating_add(1);
+    let mut depths = HashMap::default();
+    for unit in order {
+        let depth = depths.get(unit).copied().unwrap_or(0usize);
+        for edge in runner.scheduled_deps(unit) {
+            if costs.contains_key(&edge.unit) {
+                let n = depths.entry(&edge.unit).or_insert(0);
+                *n = (*n).max(depth + 1);
+            }
+        }
+        let cost = costs.get_mut(unit).unwrap();
+        *cost = cost.saturating_add(stride.saturating_mul(depth));
+    }
+    costs
+}
 
 const MAX_SOURCE: u64 = 256 * 1024;
 
