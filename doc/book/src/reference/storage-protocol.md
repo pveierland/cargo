@@ -86,6 +86,61 @@ It publishes immutable members and the manifest before referencing them
 in an index. Eviction can still leave an incomplete result, in which case
 Cargo uses the ordinary build path.
 
+## Optional sealed snapshot packs on Linux
+
+A provider supporting this extension returns `sealed_packs = 1` in
+`GetCapabilities`. The request is unchanged. Any other value or an
+absent field selects ordinary staging, as does leaving
+[`storage.sealed-packs` disabled](unstable.md#sharing-compiled-libraries-through-a-local-service).
+Keep supporting the stream methods even when the extension is available.
+Indexes, manifests and loose objects still use them.
+
+Listen on a Unix datagram socket at the endpoint path with `.packs`
+appended. Both paths must fit in 107 bytes and share a canonical, private
+user-owned directory. Cargo connects a fresh abstract socket per request.
+Reply to its source address from the same provider socket. Ignore errors
+caused by clients going away. Each datagram contains a single UTF-8 JSON
+object within the negotiated message limit. Cargo uses ordinary staging
+when the encoded request would exceed that limit.
+
+| Request field | Meaning |
+|---|---|
+| `repository` | Negotiated repository ID |
+| `pack` | 64 lowercase hexadecimal digits of the whole object's BLAKE3 digest |
+| `size` | Byte length of the whole object, at most 2,097,152 |
+| `missing` | Array of up to 256 objects with `hash`, `size` and `offset` |
+
+Member hashes use the same format as pack hashes. Sizes and offsets are
+nonnegative integer byte counts. Ranges are ordered, disjoint and within
+the pack. Validate the repository, access, lengths, member selection and
+descriptor count before serving a request. The response must echo
+`repository` and `pack` and include exactly two further fields,
+`status` and `size`.
+
+* For a nonempty `missing` list, accept no descriptor. Return `present`
+  with the length of the selected data and one descriptor containing
+  just those members concatenated in request order. For an unavailable
+  selection return `missing`, zero and no descriptor. Cargo can then
+  try ordinary staging and look for evicted pack members individually.
+* For an empty list without a descriptor, check whether the complete
+  pack already satisfies the same integrity and publication requirements
+  as a successful immutable `Put`. Return `stored` and the full size
+  only if it does. Otherwise return `missing` and zero.
+* For an empty list with a descriptor, verify the full pack digest and
+  publish atomically as for `Put`. Return `stored` and the full size.
+  Neither write operation returns a descriptor. Both require write access.
+
+Pass descriptors with `SCM_RIGHTS` and receive with `MSG_CMSG_CLOEXEC`.
+Reject truncated control or data messages. Transfer an anonymous regular
+memfd with no directory links and all of `F_SEAL_WRITE`, `F_SEAL_SEAL`,
+`F_SEAL_SHRINK` and `F_SEAL_GROW`. Check the seals before checking the
+exact size. Read at explicit offsets starting at zero because the sender
+can move the shared file position. Cargo verifies individual member
+digests against the snapshot and also verifies the pack digest on full
+reads. It installs verified members from private memory into its own
+store and closes the descriptor. A malformed response fails the
+transfer. A subsequent restore can reuse independently verified members.
+
 ## Checking interoperability
 
 Start a service with an empty test repository and point Cargo at its socket

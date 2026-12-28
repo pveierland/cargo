@@ -23,6 +23,8 @@ pub(super) const FILE: &str = "data";
 pub(super) struct Session {
     pub(super) frame: usize,
     pub(super) repository: String,
+    #[cfg(target_os = "linux")]
+    pub(super) sealed_packs: bool,
     access: Access,
     token: usize,
 }
@@ -116,6 +118,8 @@ pub(super) fn negotiated(frame: &[u8]) -> CargoResult<Session> {
     Ok(Session {
         frame,
         repository: agreement.repository,
+        #[cfg(target_os = "linux")]
+        sealed_packs: agreement.sealed_packs == 1,
         access,
         token,
     })
@@ -205,6 +209,7 @@ pub(super) fn capabilities() -> Capabilities {
         max_message_bytes: 4096,
         max_token_bytes: 32,
         access: Access::ReadWrite.into(),
+        sealed_packs: 0,
     }
 }
 

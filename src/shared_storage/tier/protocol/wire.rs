@@ -19,6 +19,9 @@ pub struct Capabilities {
     pub max_token_bytes: u32,
     #[prost(enumeration = "Access", tag = "5")]
     pub access: i32,
+    /// Optional Linux snapshot-packs side channel. Zero means unavailable.
+    #[prost(uint32, tag = "6")]
+    pub sealed_packs: u32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Transfer {

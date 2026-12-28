@@ -1051,12 +1051,25 @@ impl Tier for Transfer<'_> {
             #[cfg(target_os = "linux")]
             Payload::Bytes(bytes) => bytes.len() as u64,
         };
-        self.call(|tier| tier.put(blob, source))?;
+        let sent = self.call(|tier| {
+            #[cfg(target_os = "linux")]
+            if let (Blob::Object(hash), Payload::Bytes(_)) = (blob, &source)
+                && tier.pack_stored(hash, len)?
+            {
+                return Ok(false);
+            }
+            tier.put(blob, source)?;
+            Ok(true)
+        })?;
         if let Some(status) = status.as_deref_mut() {
             *status = Upload::Stored;
         }
-        self.totals.blob_writes += 1;
-        self.totals.bytes_written += len;
+        if sent {
+            self.totals.blob_writes += 1;
+            self.totals.bytes_written += len;
+        } else {
+            self.totals.reused_uploads += 1;
+        }
         Ok(())
     }
 

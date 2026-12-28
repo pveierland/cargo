@@ -161,6 +161,19 @@ trait Tier: Send {
         }
         Ok(Some(super::read_limited(file.path(), limit)?))
     }
+    /// Optional negotiated transfer of just the missing, named members.
+    /// None requests ordinary v1 transfer. Invalid responses must fail.
+    #[cfg(target_os = "linux")]
+    fn selected_pack(
+        &mut self,
+        _hash: ContentHash,
+        _size: u64,
+        _members: &[packs::Member],
+        _cancelled: &std::sync::atomic::AtomicBool,
+    ) -> CargoResult<Option<packs::Ranges>> {
+        Ok(None)
+    }
+
     /// Read a subset of a pack into private memory. Providers without
     /// positional I/O fall back to staging the complete object first.
     #[cfg(target_os = "linux")]
@@ -176,6 +189,13 @@ trait Tier: Send {
             return Ok(None);
         }
         packs::read_ranges(file.as_file(), size, ranges, size).map(Some)
+    }
+
+    /// An affirmative reply must have the same durability and content
+    /// verification as an immutable Put. Silence or a miss is not an ack.
+    #[cfg(target_os = "linux")]
+    fn pack_stored(&mut self, _hash: ContentHash, _size: u64) -> CargoResult<bool> {
+        Ok(false)
     }
 
     fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()>;
@@ -258,6 +278,8 @@ fn configured_tier(
                 command,
                 timeout,
             );
+            #[cfg(target_os = "linux")]
+            let tier = tier.with_sealed_packs(config::sealed_packs(gctx)?);
             Ok(Some((endpoint, Box::new(tier))))
         }
         _ => Ok(None),

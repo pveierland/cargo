@@ -4,6 +4,8 @@
 #[cfg(target_os = "linux")]
 mod launch;
 #[cfg(target_os = "linux")]
+mod sealed;
+#[cfg(target_os = "linux")]
 pub(super) use launch::{check_existing, prepare};
 
 use std::fs::{self, File};
@@ -144,6 +146,8 @@ pub(super) struct Client {
     repository: Option<String>,
     timeout: Duration,
     failures: usize,
+    #[cfg(target_os = "linux")]
+    sealed_packs: bool,
 }
 
 impl Client {
@@ -161,6 +165,8 @@ impl Client {
             repository: None,
             timeout,
             failures: 0,
+            #[cfg(target_os = "linux")]
+            sealed_packs: false,
         }
     }
 
@@ -322,6 +328,10 @@ impl Tier for Client {
             self.timeout,
         );
         client.repository = Some(self.repository.clone()?);
+        #[cfg(target_os = "linux")]
+        {
+            client.sealed_packs = self.sealed_packs;
+        }
         Some(Box::new(client))
     }
 
@@ -366,6 +376,17 @@ impl Tier for Client {
     }
 
     #[cfg(target_os = "linux")]
+    fn selected_pack(
+        &mut self,
+        hash: ContentHash,
+        size: u64,
+        members: &[super::packs::Member],
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> CargoResult<Option<super::packs::Ranges>> {
+        self.read_selected(hash, size, members, cancelled)
+    }
+
+    #[cfg(target_os = "linux")]
     fn get_ranges(
         &mut self,
         blob: Blob,
@@ -386,8 +407,19 @@ impl Tier for Client {
         Ok(Some(data))
     }
 
+    #[cfg(target_os = "linux")]
+    fn pack_stored(&mut self, hash: ContentHash, size: u64) -> CargoResult<bool> {
+        self.acknowledge_pack(hash, size)
+    }
+
     fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
         let deadline = Instant::now() + self.timeout;
+        #[cfg(target_os = "linux")]
+        if let (Blob::Object(hash), Payload::Bytes(bytes)) = (blob, &source)
+            && self.write_pack(hash, bytes, deadline)?
+        {
+            return Ok(());
+        }
         let dir = self.stage()?;
         let path = dir.path().join(FILE);
         let mut file = File::create_new(&path)?;

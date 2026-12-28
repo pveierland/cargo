@@ -22,6 +22,8 @@ message Capabilities {
   uint32 max_message_bytes = 3;
   uint32 max_token_bytes = 4;
   Access access = 5;
+  // Optional Linux snapshot-packs side channel. Zero means unavailable.
+  uint32 sealed_packs = 6;
 }
 
 enum Access {

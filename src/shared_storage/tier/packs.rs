@@ -30,8 +30,8 @@ use crate::shared_storage::store::{StoredFile, encode_manifest};
 const SCHEMA: &str = "cargo.virtual-snapshot-packs.v1";
 // Part of v1. Cap both the transfer and the work a single miss can trigger.
 const SMALL: u64 = 128 << 10;
-const MAX_BYTES: u64 = 2 << 20;
-const MAX_MEMBERS: usize = 256;
+pub(super) const MAX_BYTES: u64 = 2 << 20;
+pub(super) const MAX_MEMBERS: usize = 256;
 const MIN_SMALL: usize = 8;
 
 fn key(id: ContentHash) -> LookupKey {
@@ -306,12 +306,21 @@ impl Reader {
     }
 }
 
+/// The selected digest, size and position in the original pack all
+/// come from the authenticated snapshot. Never use a provider's index.
+#[derive(Serialize, Clone, Copy)]
+pub(super) struct Member {
+    pub hash: ContentHash,
+    pub size: u64,
+    pub offset: usize,
+}
+
 enum Request {
     Loose(ContentHash, u64),
     Packed {
         hash: ContentHash,
         size: u64,
-        members: Vec<(ContentHash, u64)>,
+        members: Vec<Member>,
         ranges: Vec<Range<usize>>,
     },
 }
@@ -350,7 +359,11 @@ impl Catalog {
                 if !missing.contains(&hash) {
                     continue;
                 }
-                members.push((hash, size));
+                members.push(Member {
+                    hash,
+                    size,
+                    offset: start,
+                });
                 if let Some(last) = ranges.last_mut()
                     && last.end == start
                 {
@@ -374,8 +387,8 @@ impl Catalog {
 
 /// The provider may have staged more bytes than the consumer copied.
 pub(super) struct Ranges {
-    bytes: Vec<u8>,
-    received: u64,
+    pub bytes: Vec<u8>,
+    pub received: u64,
 }
 
 pub(super) fn read_ranges(
@@ -481,8 +494,15 @@ impl Request {
         let blob = Blob::Object(*hash);
         stats.requests += 1;
         stats.batches += 1;
-        let data = if matches!(ranges.as_slice(), [range] if range.start == 0 && range.end == *size as usize)
-        {
+        let full =
+            matches!(ranges.as_slice(), [range] if range.start == 0 && range.end == *size as usize);
+        let data = if let Some(selected) = tier.selected_pack(*hash, *size, members, cancelled)? {
+            ensure!(
+                !full || ContentHash::of_bytes(&selected.bytes) == *hash,
+                "invalid sealed snapshot pack"
+            );
+            Some(selected)
+        } else if full {
             get_bytes(tier, local, blob, *size)?.map(|bytes| Ranges {
                 bytes,
                 received: *size,
@@ -493,7 +513,7 @@ impl Request {
         let Some(data) = data else {
             // An evicted batch may still have loose copies. Only probe
             // selected misses and never retry the same pack per member.
-            for &(hash, size) in members {
+            for &Member { hash, size, .. } in members {
                 if cancelled.load(Ordering::Relaxed) {
                     break;
                 }
@@ -505,7 +525,7 @@ impl Request {
         stats.received += data.received;
         stats.copied += data.bytes.len() as u64;
         let mut bytes = data.bytes.as_slice();
-        for &(hash, size) in members {
+        for &Member { hash, size, .. } in members {
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(());
             }

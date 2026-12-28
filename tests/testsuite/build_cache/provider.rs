@@ -320,6 +320,7 @@ impl Repository {
                     max_message_bytes: offer.max_message_bytes.min(FRAME as u32),
                     max_token_bytes: offer.max_token_bytes.min(1024),
                     repository: self.id.clone(),
+                    sealed_packs: 0,
                     access: if matches!(fault, Some(Fault::ReadOnly)) {
                         Access::ReadOnly
                     } else {

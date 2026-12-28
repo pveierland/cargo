@@ -218,6 +218,19 @@ fn path(gctx: &GlobalContext, key: &[&str]) -> CargoResult<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+/// A project cannot redirect pack traffic to another socket.
+#[cfg(target_os = "linux")]
+pub(super) fn sealed_packs(gctx: &GlobalContext) -> CargoResult<bool> {
+    let Some(value) = gctx.get::<Option<Value<bool>>>(["storage", "sealed-packs"])? else {
+        return Ok(false);
+    };
+    ensure!(
+        trusted(gctx, &value.definition),
+        "storage.sealed-packs must be configured by the user"
+    );
+    Ok(value.val)
+}
+
 /// A project cannot change how long a caller waits for a storage service.
 pub(super) fn timeout(
     gctx: &GlobalContext,

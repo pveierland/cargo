@@ -3802,6 +3802,14 @@ existing entries and receives no uploads. The identity returned by the
 service and the endpoint path scope pending uploads. Selecting a different
 destination leaves the old queue untouched.
 
+On Linux you can set `storage.sealed-packs = true` in your Cargo home,
+via `CARGO_STORAGE_SEALED_PACKS=true` or with `--config`. A service
+advertising [sealed snapshot packs](storage-protocol.md#optional-sealed-snapshot-packs-on-linux)
+can then transfer just the missing snapshot members and acknowledge
+existing packs before upload. This also allows access to the endpoint
+path with `.packs` appended. The option is off by default and older
+services continue using ordinary staging.
+
 ### Storage timeouts
 
 On a slower service you can extend the budget for one operation and the
