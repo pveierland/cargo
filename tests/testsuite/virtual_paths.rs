@@ -2199,6 +2199,54 @@ fn graph_publication_waits_for_the_entire_reviewed_input_set() {
 }
 
 #[cargo_test]
+fn derive_requires_the_complete_reviewed_generation_before_installing_the_manifest() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("base/file", "old")
+        .file("base/gone", "remove")
+        .file("partial/file", "new")
+        .file("partial/gone", "remove")
+        .file("target-tree/file", "new")
+        .build();
+    let run = |args: &[&str]| {
+        let out = virtual_cargo(&p, "vfs")
+            .args(args)
+            .exec_with_output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let patch = run(&["--capture", "target-tree/file"]);
+    let change = format!("file={patch}");
+    for format in [&[][..], &["--directory-objects"][..]] {
+        let base = run(&[&["--capture", "base"][..], format].concat());
+        let preview = |name: &str| {
+            let output = run(&[&["--preview", name][..], format].concat());
+            let info: serde_json::Value = serde_json::from_str(&output).unwrap();
+            info["snapshot"].as_str().unwrap().to_owned()
+        };
+        let target = preview("target-tree");
+        let partial = preview("partial");
+        let derive = ["--derive", &base, "--put", &change, "--expect", &target];
+        virtual_cargo(&p, "vfs")
+            .args(&derive)
+            .with_status(101)
+            .with_stderr_contains(&format!("[..]{partial} differs from the reviewed ID[..]"))
+            .run();
+        // A failed update must not leave even an unindexed partial manifest.
+        virtual_cargo(&p, "vfs")
+            .args(&["--inspect", &partial])
+            .with_status(101)
+            .with_stderr_contains("[..]virtual snapshot missing locally[..]")
+            .run();
+        assert_eq!(run(&[&derive[..], &["--remove", "gone"]].concat()), target);
+        run(&["--inspect", &target]);
+    }
+}
+
+#[cargo_test]
 fn derive_snapshots_from_verified_generations_and_compare_live_edits() {
     use std::os::unix::fs::symlink;
     if !supported() {

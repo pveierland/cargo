@@ -55,13 +55,14 @@ pub fn cli() -> Command {
             .requires("replay"),
         )
         .group(clap::ArgGroup::new("source").args(["capture", "export"]))
+        .group(clap::ArgGroup::new("reviewed-source").args(["capture", "export", "derive"]))
         .arg(
             opt(
                 "expect",
-                "Require the reviewed snapshot or source graph ID before publication",
+                "Require the reviewed ID before derivation or publication",
             )
             .value_name("ID")
-            .requires("source"),
+            .requires("reviewed-source"),
         )
         .arg(
             opt(
@@ -312,7 +313,7 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             .flatten()
             .cloned()
             .collect::<Vec<_>>();
-        let updated = gctx.derive_virtual_input(id, &put, &remove)?;
+        let updated = gctx.derive_virtual_input(id, &put, &remove, expected)?;
         cargo::drop_println!(gctx, "{updated}");
     } else if let Some(id) = args.get_one::<String>("inspect-graph") {
         let info = gctx.inspect_virtual_graph(id)?;

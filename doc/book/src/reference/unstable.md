@@ -2650,6 +2650,15 @@ manifest and registers it locally. The caller must include every intended
 edit. No checkout is consulted. Cargo verifies the actual file bytes when
 materializing the new tree.
 
+If you have an independently reviewed target snapshot ID, add
+`--expect ID` to `--derive`. Cargo checks the final ID before storing or
+registering the derived manifest. A dropped edit or a stale baseline
+that changes the result fails this check. Use the same snapshot format
+as the baseline, including `--directory-objects` when previewing a target
+for a directory graph. This check cannot establish that a mutable checkout
+was read atomically. If the change history is incomplete, capture the
+whole target again from a stable source.
+
 On a cold store, add `--stream` to `--capture` to stage large files while
 hashing. This can write unnecessary temporary data on a warm store.
 Small members are buffered individually in either mode.

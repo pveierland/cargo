@@ -399,8 +399,9 @@ impl GlobalContext {
         from: &str,
         put: &[OsString],
         remove: &[PathBuf],
+        expected: Option<&str>,
     ) -> CargoResult<String> {
-        snapshot::derive(self, from, put, remove)
+        snapshot::derive(self, from, put, remove, expected)
     }
 
     /// Restore by manifest digest, without requiring a Cargo workspace.

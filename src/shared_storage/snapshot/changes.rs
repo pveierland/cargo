@@ -142,6 +142,7 @@ pub(crate) fn derive(
     from: &str,
     put: &[OsString],
     remove: &[PathBuf],
+    expected: Option<&str>,
 ) -> CargoResult<String> {
     let mut edits = BTreeMap::new();
     let mut add = |path: &Path, id| -> CargoResult<()> {
@@ -204,6 +205,11 @@ pub(crate) fn derive(
             } else {
                 result
             };
+            // Check the final representation, including directory pages. Even an
+            // unindexed manifest can be inspected by ID once it reaches the store.
+            if expected.is_some() {
+                super::check_expected(&result.id()?.to_string(), expected)?;
+            }
             let (id, _pin) = store.write_manifest(&result)?;
             register(store, id)?;
             Ok(id.to_string())
