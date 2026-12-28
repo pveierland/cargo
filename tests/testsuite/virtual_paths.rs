@@ -1685,3 +1685,88 @@ fn command_line_session_inherits_the_original_generation() {
         .with_stderr_contains("[..]would replace a frozen virtual session[..]")
         .run();
 }
+
+#[cargo_test]
+fn graph_publication_waits_for_the_entire_reviewed_input_set() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .at("original/app")
+        .file("src/lib.rs", "pub fn current() {}")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let root = p.root();
+    let parent = root.parent().unwrap();
+    let provider = parent.join("provider");
+    let external = parent.join("schema");
+    let export = || {
+        let mut cmd = virtual_cargo(&p, "vfs --export");
+        cmd.args(&["--config", "virtual-paths.inputs.schema='../schema'"])
+            .env("CARGO_STORAGE_DIR", &provider);
+        cmd
+    };
+    // The workspace is readable. A later invalid sibling must not leak
+    // any workspace files to a provider.
+    export()
+        .arg("--publish")
+        .with_status(101)
+        .with_stderr_contains("[..]failed to snapshot [..]schema[..]")
+        .run();
+    assert!(!provider.exists());
+    std::fs::write(&external, "one").unwrap();
+    export()
+        .arg("--publish")
+        .args(&["--config", "virtual-paths.exclude=['Cargo.lock']"])
+        .with_status(101)
+        .with_stderr_contains("[..]cannot exclude[..]Cargo.lock[..]")
+        .run();
+    assert!(!provider.exists());
+    let output = export().exec_with_output().unwrap();
+    let id = std::str::from_utf8(&output.stdout).unwrap().trim();
+    let reviewed = virtual_cargo(&p, "vfs")
+        .args(&["--inspect-graph", id])
+        .exec_with_output()
+        .unwrap();
+    let graph: serde_json::Value = serde_json::from_slice(&reviewed.stdout).unwrap();
+    assert_eq!(graph["root"], "/cargo");
+    assert_eq!(graph["source"].as_str().unwrap().len(), 64);
+    let sibling = graph["siblings"]["schema"].as_str().unwrap();
+    assert_eq!(sibling.len(), 64);
+    assert!(!graph.to_string().contains(&root.display().to_string()));
+    std::fs::write(&external, "two").unwrap();
+    export()
+        .args(&["--publish", "--expect", id])
+        .with_status(101)
+        .with_stderr_contains("[..]differs from the reviewed ID[..]")
+        .run();
+    virtual_cargo(&p, "vfs --capture ../schema --publish")
+        .env("CARGO_STORAGE_DIR", &provider)
+        .args(&["--expect", sibling])
+        .with_status(101)
+        .with_stderr_contains("[..]differs from the reviewed ID[..]")
+        .run();
+    assert!(!provider.exists());
+    std::fs::write(&external, "one").unwrap();
+    let published = export()
+        .args(&["--publish", "--expect", id])
+        .exec_with_output()
+        .unwrap();
+    assert_eq!(output.stdout, published.stdout);
+    let cold = parent.join("cold");
+    let fetched = virtual_cargo(&p, "vfs")
+        .env("CARGO_STORAGE_DIR", &provider)
+        .env("CARGO_HOME", &cold)
+        .args(&["--inspect-graph", id])
+        .exec_with_output()
+        .unwrap();
+    assert_eq!(reviewed.stdout, fetched.stdout);
+    let dest = parent.join("restored");
+    virtual_cargo(&p, "vfs")
+        .env("CARGO_STORAGE_DIR", &provider)
+        .env("CARGO_HOME", &cold)
+        .args(&["--materialize", sibling, "--output"])
+        .arg(&dest)
+        .run();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"one");
+}

@@ -232,16 +232,16 @@ impl GlobalContext {
         path: &Path,
         publish: bool,
         stream: bool,
+        expected: Option<&str>,
     ) -> CargoResult<String> {
         let path = paths::normalize_path(&self.cwd().join(path));
-        Ok(snapshot::capture_with_options(
-            self,
-            &path,
-            &inputs::excluded(self, &path),
-            publish,
-            stream,
-        )?
-        .id)
+        let tree =
+            snapshot::capture_with_options(self, &path, &inputs::excluded(self, &path), stream)?;
+        snapshot::check_expected(&tree.id, expected)?;
+        if publish {
+            snapshot::publish_set(self, [tree.id.as_str()])?;
+        }
+        Ok(tree.id)
     }
 
     /// Show exactly the input an explicit capture would publish.

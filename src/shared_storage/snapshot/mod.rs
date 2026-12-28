@@ -80,7 +80,53 @@ pub(crate) fn capture(
     excluded: &[PathBuf],
     publish: bool,
 ) -> CargoResult<String> {
-    Ok(capture_with_options(gctx, source, excluded, publish, false)?.id)
+    let captured = capture_with_options(gctx, source, excluded, false)?;
+    if publish {
+        publish_set(gctx, [captured.id.as_str()])?;
+    }
+    Ok(captured.id)
+}
+
+/// Publish only locally registered snapshots. The caller verifies the
+/// complete set before announcing any intents, including after reviewing an
+/// expected ID. Share one provider session across duplicate and sibling IDs.
+pub(crate) fn publish_set<'a>(
+    gctx: &GlobalContext,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> CargoResult<()> {
+    let store = gctx
+        .shared_store()
+        .context("virtual snapshot storage unavailable")?;
+    let ids = ids
+        .into_iter()
+        .map(ContentHash::from_hex)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    for &id in &ids {
+        ensure!(
+            store.current_index(LookupKey::from_hash(id))? == Index::new(vec![candidate(id)]),
+            "missing local virtual snapshot {id}"
+        );
+    }
+    let limit = tier::publication_wait(gctx)?.unwrap_or(Duration::from_secs(30));
+    let worker = Persistence::start(gctx, store.clone())?
+        .context("publishing a virtual snapshot requires an enabled storage destination")?;
+    gctx.with_publication_budget(limit, |wait| {
+        let started = Instant::now();
+        worker.discover(Some(wait));
+        for id in ids {
+            let upload = worker.announce(LookupKey::from_hash(id), &candidate(id))?;
+            worker.submit(upload);
+        }
+        worker.finish(wait.saturating_sub(started.elapsed()))
+    })
+}
+
+pub(crate) fn check_expected(id: &str, expected: Option<&str>) -> CargoResult<()> {
+    ensure!(
+        expected.is_none_or(|expected| expected == id),
+        "virtual snapshot {id} differs from the reviewed ID"
+    );
+    Ok(())
 }
 
 pub(crate) struct Captured {
@@ -94,7 +140,6 @@ pub(crate) fn capture_with_options(
     gctx: &GlobalContext,
     source: &Path,
     excluded: &[PathBuf],
-    publish: bool,
     stream: bool,
 ) -> CargoResult<Captured> {
     let store = gctx
@@ -108,21 +153,7 @@ pub(crate) fn capture_with_options(
     let manifest = Capture::read(Operation::Store { store, stream }, source, excluded)
         .with_context(|| format!("failed to snapshot `{}`", source.display()))?;
     let (id, _pin) = store.write_manifest(&manifest)?;
-    if publish {
-        let limit = tier::publication_wait(gctx)?.unwrap_or(Duration::from_secs(30));
-        let worker = Persistence::start(gctx, store.clone())?
-            .context("publishing a virtual snapshot requires an enabled storage destination")?;
-        gctx.with_publication_budget(limit, |wait| {
-            let started = Instant::now();
-            worker.discover(Some(wait));
-            let upload = worker.announce(LookupKey::from_hash(id), &candidate(id))?;
-            register(store, id)?;
-            worker.submit(upload);
-            worker.finish(wait.saturating_sub(started.elapsed()))
-        })?;
-    } else {
-        register(store, id)?;
-    }
+    register(store, id)?;
     Ok(Captured {
         id: id.to_string(),
         files: manifest.files.len(),

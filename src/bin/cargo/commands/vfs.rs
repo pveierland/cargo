@@ -22,6 +22,31 @@ pub fn cli() -> Command {
                 .conflicts_with_all(["require-layout", "manifest-path"]),
         )
         .group(clap::ArgGroup::new("source").args(["capture", "export"]))
+        .arg(
+            opt(
+                "expect",
+                "Require the reviewed snapshot or source graph ID before publication",
+            )
+            .value_name("ID")
+            .requires("source"),
+        )
+        .arg(
+            opt(
+                "inspect-graph",
+                "Show the source and sibling IDs of a verified graph",
+            )
+            .value_name("ID")
+            .conflicts_with_all([
+                "source",
+                "preview",
+                "inspect",
+                "materialize",
+                "replay",
+                "program",
+                "map",
+                "manifest-path",
+            ]),
+        )
         .arg_target_dir()
         .arg(
             opt(
@@ -136,17 +161,23 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
     if !gctx.cli_unstable().virtual_paths {
         return Err(anyhow::anyhow!("cargo vfs requires -Zvirtual-paths").into());
     }
-    if let Some(path) = args.get_one::<PathBuf>("preview") {
+    let expected = args.get_one::<String>("expect").map(String::as_str);
+    if let Some(id) = args.get_one::<String>("inspect-graph") {
+        let info = gctx.inspect_virtual_graph(id)?;
+        cargo::drop_println!(gctx, "{info}");
+    } else if let Some(path) = args.get_one::<PathBuf>("preview") {
         let info = gctx.preview_virtual_input(path)?;
         cargo::drop_println!(gctx, "{info}");
     } else if let Some(id) = args.get_one::<String>("inspect") {
         let info = gctx.inspect_virtual_input(id)?;
         cargo::drop_println!(gctx, "{info}");
     } else if args.flag("export") {
-        let id = gctx.export_virtual_graph(&args.root_manifest(gctx)?, args.flag("publish"))?;
+        let id =
+            gctx.export_virtual_graph(&args.root_manifest(gctx)?, args.flag("publish"), expected)?;
         cargo::drop_println!(gctx, "{id}");
     } else if let Some(path) = args.get_one::<PathBuf>("capture") {
-        let id = gctx.capture_virtual_input(path, args.flag("publish"), args.flag("stream"))?;
+        let id =
+            gctx.capture_virtual_input(path, args.flag("publish"), args.flag("stream"), expected)?;
         cargo::drop_println!(gctx, "{id}");
     } else if let Some(id) = args.get_one::<String>("materialize") {
         gctx.restore_virtual_input(

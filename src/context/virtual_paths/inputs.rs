@@ -218,13 +218,11 @@ impl VirtualPaths {
                 None => {
                     let start = std::time::Instant::now();
                     let id = if options.ephemeral {
-                        snapshot::capture_with_options(gctx, &m.host, &skip, false, false).map(
-                            |tree| {
-                                let id = tree.id.clone();
-                                captured = Some(tree);
-                                id
-                            },
-                        )
+                        snapshot::capture_with_options(gctx, &m.host, &skip, false).map(|tree| {
+                            let id = tree.id.clone();
+                            captured = Some(tree);
+                            id
+                        })
                     } else {
                         snapshot::describe(&m.host, &skip)
                     }

@@ -2447,7 +2447,10 @@ same object storage and garbage collection as other Cargo data. Keep another
 copy of important inputs.
 
 Only `--publish` requests upload of a snapshot to a configured provider.
-Review the entire directory first. This is independent of publishing build
+Review the entire directory first. To enforce the result of `--preview`,
+pass its `snapshot` ID to `--expect ID` together with `--capture`. If the
+contents differ, Cargo fails before requesting an upload. A local copy can
+still be present in the shared store. This is independent of publishing build
 products with [build caching](#build-cache). On demand Cargo fetches the
 manifest and missing objects and reconstructs the complete selected tree
 before starting tools. Cargo groups small objects into bounded transport
@@ -2466,7 +2469,10 @@ machine with access to the same provider.
 
 ```sh
 cargo generate-lockfile
-graph=$(cargo vfs -Zvirtual-paths --export --publish)
+graph=$(cargo vfs -Zvirtual-paths --export)
+cargo vfs -Zvirtual-paths --inspect-graph "$graph"
+# Review the source and sibling IDs using cargo vfs -Zvirtual-paths --inspect ID.
+cargo vfs -Zvirtual-paths --export --expect "$graph" --publish
 cargo vfs -Zvirtual-paths --replay "$graph" -- check --workspace
 ```
 
@@ -2476,8 +2482,16 @@ relative paths. Check which other files this includes. External inputs must
 be direct siblings of the selected root, named after their files or directories.
 The graph contains the virtual prefix, relative workspace location when
 needed and pins for source and siblings.
-The same snapshot exclusions apply. Omit `--publish` for a local graph.
+The same snapshot exclusions apply. Keep the lockfile and workspace
+manifests in the captured source. Omit `--publish` for a local graph.
 Garbage collection can evict individual objects or manifests.
+
+Cargo checks the captured roots again before publishing the inputs. With
+`--expect`, it also requires the entire graph to match the reviewed ID.
+Keep review files outside all captured roots. Rechecking detects observed
+changes across roots but cannot make a mutable filesystem atomic. Cargo
+waits for publication of the inputs before submitting the graph itself.
+An interruption during transfer may leave individual inputs on the provider.
 
 Replay verifies the graph and reconstructs the source on demand under the
 shared store. It runs the specified Cargo command with `--locked`

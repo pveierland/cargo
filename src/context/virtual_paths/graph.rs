@@ -28,6 +28,12 @@ struct Graph {
 }
 
 impl Graph {
+    fn load(gctx: &GlobalContext, id: &str) -> CargoResult<Self> {
+        let graph: Self = serde_json::from_slice(&snapshot::read_file(gctx, id, 256 * 1024)?)?;
+        graph.validate()?;
+        Ok(graph)
+    }
+
     fn validate(&self) -> CargoResult<()> {
         ensure!(
             matches!((self.version, &self.workspace), (1, None) | (2, Some(_))),
@@ -58,8 +64,18 @@ impl Graph {
 }
 
 impl GlobalContext {
+    /// Inspect a graph as data, without loading or executing its workspace.
+    pub fn inspect_virtual_graph(&self, id: &str) -> CargoResult<String> {
+        Ok(serde_json::to_string_pretty(&Graph::load(self, id)?)?)
+    }
+
     /// Export an immutable source graph without persisting host paths.
-    pub fn export_virtual_graph(&self, manifest: &Path, publish: bool) -> CargoResult<String> {
+    pub fn export_virtual_graph(
+        &self,
+        manifest: &Path,
+        publish: bool,
+        expected: Option<&str>,
+    ) -> CargoResult<String> {
         let ws = Workspace::new(manifest, self)?;
         let options = inputs::Options::load(self)?;
         let mut layout = VirtualPaths::new(&options)?;
@@ -97,15 +113,12 @@ impl GlobalContext {
             siblings: BTreeMap::new(),
         };
         let temp = tempfile::tempdir()?;
+        // Keep all captures local until the complete graph has passed
+        // validation. In particular, an invalid later sibling must never
+        // cause an earlier workspace snapshot to be announced.
+        let mut captured = Vec::new();
         for m in &layout.entries {
             let id = if let Some(id) = &m.snapshot {
-                if publish {
-                    let _lease = snapshot::materialize_cached(self, id, &m.host)?;
-                    ensure!(
-                        snapshot::capture(self, &m.host, &[], true)? == *id,
-                        "pinned input changed during export"
-                    );
-                }
                 id.clone()
             } else {
                 let mut skip = inputs::excluded(self, &m.host);
@@ -117,7 +130,23 @@ impl GlobalContext {
                     ws.target_dir().into_path_unlocked(),
                     temp.path().to_owned(),
                 ]);
-                snapshot::capture(self, &m.host, &skip, publish)?
+                if m.role == Role::Source {
+                    let lock = ws.root().join("Cargo.lock");
+                    for path in [ws.root_manifest(), &lock]
+                        .into_iter()
+                        .chain(ws.members().map(|p| p.manifest_path()))
+                        .filter(|p| p.starts_with(&source))
+                    {
+                        ensure!(
+                            !skip.iter().any(|ignored| path.starts_with(ignored)),
+                            "source graph cannot exclude required file `{}`",
+                            path.display()
+                        );
+                    }
+                }
+                let id = snapshot::capture(self, &m.host, &skip, false)?;
+                captured.push((&m.host, skip, id.clone()));
+                id
             };
             if m.role == Role::Source {
                 graph.source = id;
@@ -131,7 +160,42 @@ impl GlobalContext {
         graph.validate()?;
         let file = temp.path().join("graph.json");
         fs::write(&file, serde_json::to_vec(&graph)?)?;
-        snapshot::capture(self, &file, &[], publish)
+        let graph_id = snapshot::capture(self, &file, &[], false)?;
+        snapshot::check_expected(&graph_id, expected)?;
+
+        // A later root may have changed an earlier one. Recheck across
+        // the entire input set, including names, modes and link targets.
+        // This detects observed drift, not an atomic host snapshot.
+        for (path, excluded, id) in captured {
+            ensure!(
+                snapshot::describe(path, &excluded)? == id,
+                "virtual input {} changed during graph export",
+                path.display()
+            );
+        }
+        if publish {
+            for input in &layout.entries {
+                if let Some(id) = &input.snapshot {
+                    let _lease = snapshot::materialize_cached(self, id, &input.host)?;
+                    ensure!(
+                        snapshot::capture(self, &input.host, &[], false)? == *id,
+                        "pinned input changed during export"
+                    );
+                }
+            }
+            // Flush children before announcing their parent. Once validated
+            // only the named objects can be uploaded, never a live pathname.
+            snapshot::publish_set(
+                self,
+                graph
+                    .siblings
+                    .values()
+                    .chain([&graph.source])
+                    .map(String::as_str),
+            )?;
+            snapshot::publish_set(self, [graph_id.as_str()])?;
+        }
+        Ok(graph_id)
     }
 
     /// Reconstruct a pinned workspace on a machine with no original checkout.
@@ -145,8 +209,7 @@ impl GlobalContext {
             ),
             "expected a Cargo build, check, test, bench, run, doc, rustc or rustdoc command"
         );
-        let graph: Graph = serde_json::from_slice(&snapshot::read_file(self, id, 256 * 1024)?)?;
-        graph.validate()?;
+        let graph = Graph::load(self, id)?;
         let target = self
             .target_dir()?
             .map(|p| p.into_path_unlocked())
