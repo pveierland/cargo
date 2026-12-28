@@ -3006,3 +3006,80 @@ fn bundle_checks_the_effective_wrapper_and_keys_builds_on_sdk_content() {
         )
         .run();
 }
+
+#[cargo_test]
+fn automatic_library_selection_checks_the_workspace_and_module_alternatives() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", "[workspace]\nmembers=['app','base']\nresolver='3'")
+        .file("app/Cargo.toml", "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nbase={path='../base'}")
+        .file("app/src/lib.rs", "pub fn f()->u8{base::sub::X}")
+        .file("base/Cargo.toml", "[package]\nname='base'\nversion='1.0.0'\nedition='2024'")
+        .file("base/src/lib.rs", "pub mod sub;")
+        .file("base/src/sub.rs", "pub const X:u8=1;")
+        .file("base/src/unrelated.rs", "compile_error!(\"unused\");")
+        .file("app/private", "unrelated")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let preview = || virtual_cargo(&p, "vfs --preview . --library-inputs --directory-objects");
+    let review: serde_json::Value =
+        serde_json::from_slice(&preview().exec_with_output().unwrap().stdout).unwrap();
+    let paths = review["paths"].as_object().unwrap();
+    assert!(paths.values().any(|name| name == "base/src/sub.rs"));
+    assert!(
+        !paths
+            .values()
+            .any(|name| name == "base/src/unrelated.rs" || name == "app/private")
+    );
+    let capture = || virtual_cargo(&p, "vfs --capture . --library-inputs --directory-objects");
+    let id = review["snapshot"].as_str().unwrap();
+    capture().arg("--expect").arg(id).run();
+    capture()
+        .arg("--publish")
+        .with_status(101)
+        .with_stderr_contains("[..]requires --expect[..]")
+        .run();
+    let graph = || virtual_cargo(&p, "vfs --export --library-inputs");
+    let original = graph().exec_with_output().unwrap().stdout;
+    p.change_file("base/src/unrelated.rs", "different");
+    assert_eq!(graph().exec_with_output().unwrap().stdout, original);
+    virtual_cargo(&p, "vfs")
+        .arg("--replay")
+        .arg(std::str::from_utf8(&original).unwrap().trim())
+        .args(&["--", "check", "--workspace", "--lib", "--frozen"])
+        .run();
+    p.change_file("base/src/sub.rs", "pub const X:u8=2;");
+    assert_ne!(graph().exec_with_output().unwrap().stdout, original);
+    p.change_file("base/src/sub/mod.rs", "");
+    preview()
+        .with_status(101)
+        .with_stderr_contains("[..]plain Rust libraries[..]")
+        .run();
+    std::fs::remove_file(p.root().join("base/src/sub/mod.rs")).unwrap();
+    p.change_file("base/src/sub.rs", "pub const X:u8=1;");
+    p.change_file(
+        "app/src/lib.rs",
+        "pub const S:&str = include_str!(\"../private\");",
+    );
+    capture()
+        .with_status(101)
+        .with_stderr_contains("[..]plain Rust libraries[..]")
+        .run();
+    p.change_file("app/src/lib.rs", "");
+    p.change_file("base/build.rs", "fn main() {}");
+    graph()
+        .with_status(101)
+        .with_stderr_contains("[..]plain Rust libraries[..]")
+        .run();
+    std::fs::remove_file(p.root().join("base/build.rs")).unwrap();
+    p.change_file(
+        "app/Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\nbase={path='../../outside'}",
+    );
+    preview()
+        .with_status(101)
+        .with_stderr_contains("[..]plain Rust libraries[..]")
+        .run();
+}

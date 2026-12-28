@@ -111,6 +111,8 @@ pub use crate::config::{
 mod target;
 mod virtual_paths;
 pub use target::{TargetCfgConfig, TargetConfig};
+#[cfg(target_os = "linux")]
+pub use virtual_paths::VirtualSelection;
 pub use virtual_paths::VirtualSession;
 pub(crate) use virtual_paths::{LibraryInputs, VirtualPaths};
 

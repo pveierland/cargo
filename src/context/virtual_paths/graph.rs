@@ -94,7 +94,7 @@ impl GlobalContext {
         manifest: &Path,
         publish: bool,
         expected: Option<&str>,
-        include: &[PathBuf],
+        selection: super::VirtualSelection<'_>,
         bundle: Option<&[String]>,
     ) -> CargoResult<String> {
         if bundle.is_some() {
@@ -103,7 +103,8 @@ impl GlobalContext {
                 "bundle export requires disabling separate -Zsource-cache publication"
             );
             ensure!(
-                self.locked_flag().is_some() && !include.is_empty(),
+                self.locked_flag().is_some()
+                    && matches!(&selection, super::VirtualSelection::Include(paths) if !paths.is_empty()),
                 "bundle export requires --locked and --include"
             );
             ensure!(
@@ -132,6 +133,14 @@ impl GlobalContext {
         );
         layout.add(Role::Source, source.clone());
         layout.plan_inputs(&ws, &options)?;
+        if matches!(selection, super::VirtualSelection::LibraryChecks) {
+            ensure!(
+                source == ws.root() && layout.entries.len() == 1,
+                "--library-inputs requires the workspace root without external inputs"
+            );
+        }
+        let selection = selection.resolve(&source, publish, expected)?;
+        let include = selection.paths.as_ref();
         // Validate every relationship before publishing any source data.
         for input in layout.entries.iter().filter(|m| m.role == Role::Input) {
             ensure!(
@@ -231,6 +240,7 @@ impl GlobalContext {
                 path.display()
             );
         }
+        selection.verify(self, &source, Some(&graph.source))?;
         if let Some(bundle) = &graph.bundle {
             bundle.check_source(ws.root())?;
         }

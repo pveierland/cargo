@@ -831,6 +831,28 @@ pub(crate) fn check_paths(
     })
 }
 
+/// Confirm an automatically computed file set against the captured object,
+/// independently of any subsequent changes in the live checkout.
+pub(crate) fn check_selected_files(
+    gctx: &GlobalContext,
+    id: &str,
+    files: &BTreeMap<PathBuf, ContentHash>,
+) -> CargoResult<()> {
+    with_snapshot(gctx, ContentHash::from_hex(id)?, |_, manifest, _, _| {
+        let tree = manifest.validate()?;
+        ensure!(
+            tree.links.is_empty()
+                && tree.files.len() == files.len()
+                && tree
+                    .files
+                    .iter()
+                    .all(|(path, (file, _))| files.get(path) == Some(&file.hash)),
+            "captured library inputs differ from the observed modules"
+        );
+        Ok(())
+    })
+}
+
 fn with_snapshot<T>(
     gctx: &GlobalContext,
     id: ContentHash,

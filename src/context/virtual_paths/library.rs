@@ -18,7 +18,7 @@ pub(crate) struct LibraryInputs {
     pub(crate) frozen: bool,
 }
 
-fn read(path: &Path, remaining: &mut u64) -> Option<Vec<u8>> {
+pub(super) fn read(path: &Path, remaining: &mut u64) -> Option<Vec<u8>> {
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > *remaining || path.canonicalize().ok()? != path {
         return None;

@@ -328,17 +328,19 @@ impl GlobalContext {
         stream: bool,
         directories: bool,
         expected: Option<&str>,
-        include: &[PathBuf],
+        selection: super::VirtualSelection<'_>,
     ) -> CargoResult<String> {
         let path = paths::normalize_path(&self.cwd().join(path));
+        let selected = selection.resolve(&path, publish, expected)?;
         let tree = snapshot::capture_format(
             self,
             &path,
             &inputs::excluded(self, &path),
             stream,
-            include,
+            &selected.paths,
             directories,
         )?;
+        selected.verify(self, &path, Some(&tree.id))?;
         snapshot::check_expected(&tree.id, expected)?;
         if publish {
             snapshot::publish_set(self, [tree.id.as_str()])?;
@@ -350,19 +352,22 @@ impl GlobalContext {
     pub fn preview_virtual_input(
         &self,
         path: &Path,
-        include: &[PathBuf],
+        selection: super::VirtualSelection<'_>,
         from: Option<&str>,
         directories: bool,
     ) -> CargoResult<String> {
         let path = paths::normalize_path(&self.cwd().join(path));
-        snapshot::preview(
+        let selected = selection.resolve(&path, false, None)?;
+        let description = snapshot::preview(
             self,
             &path,
             &inputs::excluded(self, &path),
-            include,
+            &selected.paths,
             from,
             directories,
-        )
+        )?;
+        selected.verify(self, &path, None)?;
+        Ok(description)
     }
 
     /// Read a snapshot's metadata without fetching its file contents.

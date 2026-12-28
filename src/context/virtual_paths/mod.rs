@@ -18,6 +18,10 @@ pub(crate) use library::LibraryInputs;
 mod proof;
 #[cfg(target_os = "linux")]
 mod restricted;
+#[cfg(target_os = "linux")]
+mod selection;
+#[cfg(target_os = "linux")]
+pub use selection::VirtualSelection;
 
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};

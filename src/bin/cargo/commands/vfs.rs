@@ -131,6 +131,14 @@ pub fn cli() -> Command {
             .action(clap::ArgAction::Append)
             .requires("selectable"),
         )
+        .arg(
+            flag(
+                "library-inputs",
+                "Select only the locked workspace inputs for plain Rust library checks",
+            )
+            .requires("selectable")
+            .conflicts_with("include"),
+        )
         .arg_target_dir()
         .arg(
             opt(
@@ -278,6 +286,11 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
         .flatten()
         .cloned()
         .collect::<Vec<_>>();
+    let selection = if args.flag("library-inputs") {
+        cargo::context::VirtualSelection::LibraryChecks
+    } else {
+        cargo::context::VirtualSelection::Include(&include)
+    };
     let sdks = args
         .get_many::<String>("sdk")
         .into_iter()
@@ -306,7 +319,7 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
         cargo::drop_println!(gctx, "{info}");
     } else if let Some(path) = args.get_one::<PathBuf>("preview") {
         let info =
-            gctx.preview_virtual_input(path, &include, from, args.flag("directory-objects"))?;
+            gctx.preview_virtual_input(path, selection, from, args.flag("directory-objects"))?;
         cargo::drop_println!(gctx, "{info}");
     } else if let Some(id) = args.get_one::<String>("inspect") {
         let info = gctx.inspect_virtual_input(id, from)?;
@@ -316,7 +329,7 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             &args.root_manifest(gctx)?,
             args.flag("publish"),
             expected,
-            &include,
+            selection,
             args.flag("bundle").then_some(&sdks),
         )?;
         cargo::drop_println!(gctx, "{id}");
@@ -327,7 +340,7 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             args.flag("stream"),
             args.flag("directory-objects"),
             expected,
-            &include,
+            selection,
         )?;
         cargo::drop_println!(gctx, "{id}");
     } else if let Some(id) = args.get_one::<String>("materialize") {

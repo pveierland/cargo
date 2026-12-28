@@ -2555,6 +2555,27 @@ ancestor directories and skips siblings. Names must be canonical, with
 no parent traversals. The resulting tree must still have self-contained
 links. A missing or excluded selection is an error.
 
+For a workspace containing only simple Rust libraries, `--library-inputs`
+can select the lockfile, manifests and reachable file modules. The resulting
+tree is intended for `check --workspace --lib --frozen`. It omits other targets,
+data files and unrelated Rust files.
+
+```console
+cargo vfs -Zvirtual-paths --preview . --library-inputs
+cargo vfs -Zvirtual-paths --export --library-inputs
+```
+
+Use the option with preview, capture or export in place of `--include`.
+For publication, supply `--expect` with the reviewed snapshot or graph ID.
+Cargo checks the selected files against the captured objects and repeats
+module discovery before publication. The workspace needs a regular lockfile,
+a `[workspace]` table, and at most 64 packages in the root or literal child
+directories. Only plain file modules, simple package metadata and direct
+path dependencies between listed members are supported. The selection
+is limited to 1,024 files. Build scripts, workspace Cargo configuration,
+macros, unknown module syntax and ambiguous paths make selection fail.
+Use explicit paths or a full capture for other projects.
+
 To review a change, pass `--changes-from ID` with `--preview PATH` or
 `--inspect ID`. The changes use hex-encoded names for additions, removals
 and modifications. `added_bytes` counts newly referenced distinct blobs.
