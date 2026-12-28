@@ -13,7 +13,7 @@ use super::{BuildRunner, Unit, eligible, read_small, regular, store};
 use crate::CargoResult;
 use crate::util::hash_u64;
 
-const FILE: &str = "usage.json";
+pub(super) const FILE: &str = "usage.json";
 pub(super) const BYTES: u64 = 16 * 1024;
 const MAX_SAMPLES: usize = 64;
 const WINDOW: u64 = 24 * 60 * 60;
@@ -169,44 +169,79 @@ impl History {
         Ok(())
     }
 
-    /// Use the producer command as a proxy for the cost of a cold edit.
-    /// A single noisy edit cannot suppress a leaf. Give unused producers
-    /// four chances, then let old samples expire before trying again.
-    pub(super) fn admit(&self, family: u64, current: Option<u64>) -> bool {
-        let (mut captures, mut edits) = (0, 0);
-        let mut savings = 0i128;
-        for sample in self.0.iter().filter(|s| s.family == family) {
+    /// A short window lets the decision adapt when a previously useful
+    /// leaf starts getting built as a dependency (or vice versa). Keep the
+    /// longer checkout history for warm-session and revert protection.
+    fn recent(&self, family: u64) -> Recent {
+        let mut recent = Recent::default();
+        for sample in self.0.iter().rev().filter(|s| s.family == family).take(8) {
             match sample.cost {
                 Cost::Capture { capture_us } => {
-                    captures += 1;
-                    savings -= i128::from(capture_us);
+                    if recent.edits == 0 {
+                        recent.unused += 1;
+                    }
+                    recent.savings -= i128::from(capture_us);
                 }
                 Cost::Edit {
                     cold_us,
                     restore_us,
                     edit_us,
                     downstream_us,
-                    checkout,
+                    ..
                 } => {
-                    // Preserve warm private sessions and their revert hits.
-                    // Apply the decision to new checkouts only.
-                    if current.is_some() && checkout == current {
-                        return true;
-                    }
-                    captures = 0;
-                    edits += 1;
-                    savings += i128::from(cold_us)
+                    recent.edits += 1;
+                    recent.savings += i128::from(cold_us)
                         - i128::from(restore_us)
                         - i128::from(edit_us)
                         - i128::from(downstream_us.unwrap_or_default());
                 }
             }
         }
-        if captures >= 4 || (edits >= 2 && savings <= 0) {
-            debug!(captures, edits, savings_us = %savings, "skipping unprofitable incremental seed");
+        recent
+    }
+
+    pub(super) fn admit(&self, family: u64, current: Option<u64>) -> bool {
+        if current.is_some()
+            && self.0.iter().any(|s| {
+                s.family == family
+                    && matches!(s.cost, Cost::Edit { checkout, .. } if checkout == current)
+            })
+        {
+            return true;
+        }
+        let recent = self.recent(family);
+        if recent.unprofitable() {
+            debug!(captures = recent.unused, edits = recent.edits, savings_us = %recent.savings, "skipping unprofitable incremental seed");
             return false;
         }
         true
+    }
+
+    /// Use the producer command as a proxy for a cold edit. Once there is
+    /// evidence from several edits, cap the optimistic transfer-only savings
+    /// at the observed net savings per edit, including subsequent rebuilds.
+    pub(super) fn savings(&self, family: u64, estimate: u64) -> u64 {
+        let recent = self.recent(family);
+        if recent.unprofitable() {
+            0
+        } else if recent.edits >= 2 {
+            estimate.min((recent.savings / i128::from(recent.edits)) as u64)
+        } else {
+            estimate
+        }
+    }
+}
+
+#[derive(Default)]
+struct Recent {
+    unused: u32,
+    edits: u32,
+    savings: i128,
+}
+
+impl Recent {
+    fn unprofitable(&self) -> bool {
+        self.unused >= 4 || (self.edits >= 2 && self.savings <= 0)
     }
 }
 
@@ -318,6 +353,33 @@ mod tests {
         assert!(history.admit(1, Some(10)));
         history.append(1, edit(12));
         assert!(history.admit(1, None));
+    }
+
+    #[test]
+    fn rank_by_recent_net_savings_and_protect_old_warm_checkouts() {
+        let mut history = History::default();
+        history.append(1, edit(1));
+        assert_eq!(history.savings(1, 100_000), 100_000);
+        history.append(1, Cost::Capture { capture_us: 10_000 });
+        history.append(1, edit(2));
+        assert_eq!(history.savings(1, 100_000), 35_000);
+        assert_eq!(history.savings(1, 10_000), 10_000);
+        for _ in 0..8 {
+            history.append(
+                1,
+                Cost::Edit {
+                    checkout: Some(3),
+                    cold_us: 100,
+                    restore_us: 20,
+                    edit_us: 70,
+                    downstream_us: Some(20),
+                },
+            );
+        }
+        assert_eq!(history.savings(1, 100_000), 0);
+        assert!(!history.admit(1, Some(4)));
+        assert!(history.admit(1, Some(1)));
+        assert_eq!(history.savings(2, 100_000), 100_000);
     }
 
     #[test]

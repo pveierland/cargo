@@ -323,7 +323,9 @@ fn regular(path: &Path) -> CargoResult<(File, fs::Metadata)> {
 }
 
 fn read_small(file: &File, limit: u64) -> CargoResult<Vec<u8>> {
-    let mut bytes = Vec::new();
+    // All limits here are small constants. Avoid repeated short reads
+    // and reallocations when accounting for many seed records.
+    let mut bytes = Vec::with_capacity(usize::try_from(limit)? + 1);
     file.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= limit);
     Ok(bytes)

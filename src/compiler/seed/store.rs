@@ -28,6 +28,9 @@ pub(super) const UPDATE: &str = ".record-";
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Record {
     key: ContentHash,
+    // Advisory only. Older records have no local usage history.
+    #[serde(default)]
+    family: Option<u64>,
     bytes: u64,
     pub(super) compile_us: u64,
     #[serde(default)]
@@ -41,6 +44,7 @@ impl Record {
     pub(super) fn new(key: ContentHash, bytes: u64, elapsed: Duration) -> CargoResult<Self> {
         Ok(Self {
             key,
+            family: None,
             bytes: bytes
                 .checked_add(RECORD_BYTES)
                 .ok_or_else(|| anyhow::anyhow!("oversized seed"))?,
@@ -68,6 +72,12 @@ impl Record {
         self.compile_us
             .saturating_sub(capture)
             .saturating_sub(restore)
+    }
+
+    fn value(&self, history: &history::History) -> u64 {
+        let estimate = self.savings();
+        self.family
+            .map_or(estimate, |family| history.savings(family, estimate))
     }
 
     fn read(file: &File) -> CargoResult<Self> {
@@ -191,9 +201,9 @@ pub(super) fn check_private(store: &Path) -> CargoResult<()> {
 }
 
 impl Plan {
-    pub(super) fn reserve(&self, record: Record) -> CargoResult<Reservation> {
-        let _guard = lock_store(&self.store)?;
-        self.collect(Some(record))?;
+    pub(super) fn reserve(&self, mut record: Record) -> CargoResult<Reservation> {
+        record.family = Some(self.family);
+        let _guard = self.admit(Some(record))?;
         let staged = tempfile::Builder::new()
             .prefix(RESERVED)
             .tempdir_in(&self.store)?;
@@ -207,8 +217,7 @@ impl Plan {
     }
 
     pub(super) fn pin(&self, key: ContentHash) -> CargoResult<Pin> {
-        let _guard = lock_store(&self.store)?;
-        self.collect(None)?;
+        let _guard = self.admit(None)?;
         let path = self.store.join(key.to_string());
         ensure!(
             path.symlink_metadata().is_ok_and(|m| m.is_dir()),
@@ -231,11 +240,36 @@ impl Plan {
         })
     }
 
+    fn admit(&self, pending: Option<Record>) -> CargoResult<StorageLock> {
+        // Reading the small history file is advisory. An older view affects
+        // only retention priority, never identity, pins or capacity.
+        let history = std::cell::LazyCell::new(|| {
+            if self.budget >= history::BYTES * 2 {
+                history::History::read(&self.store)
+            } else {
+                history::History::default()
+            }
+        });
+        #[cfg(target_os = "linux")]
+        let snapshot = if pending.is_none_or(|new| new.value(&history) > 0) {
+            Snapshot::read(self, pending).ok()
+        } else {
+            None
+        };
+        let guard = lock_store(&self.store)?;
+        #[cfg(target_os = "linux")]
+        if snapshot.is_some_and(|s| s.current(&self.store).unwrap_or(false)) {
+            return Ok(guard);
+        }
+        self.collect(pending, &history)?;
+        Ok(guard)
+    }
+
     /// Inspect only the small records here. The selected session's layout
     /// and exact sizes are checked once, outside the lock. Nobody can start
     /// a new pin while we hold the store lock, so a successful exclusive
     /// probe is enough to establish that a generation can be collected.
-    fn collect(&self, pending: Option<Record>) -> CargoResult<()> {
+    fn collect(&self, pending: Option<Record>, history: &history::History) -> CargoResult<()> {
         let started = Instant::now();
         let mut entries = Vec::new();
         let mut remaining = if self.budget >= history::BYTES * 2 {
@@ -308,22 +342,22 @@ impl Plan {
                 remaining = remaining.saturating_sub(record.bytes);
                 slots = slots.saturating_sub(1);
             } else {
-                entries.push(record);
+                entries.push((record, record.value(history)));
             }
         }
         if !duplicate && let Some(record) = pending {
-            entries.push(record);
+            entries.push((record, record.value(history)));
         }
-        entries.sort_unstable_by(|a, b| {
-            (u128::from(b.savings()) * u128::from(a.bytes))
-                .cmp(&(u128::from(a.savings()) * u128::from(b.bytes)))
+        entries.sort_unstable_by(|(a, a_value), (b, b_value)| {
+            (u128::from(*b_value) * u128::from(a.bytes))
+                .cmp(&(u128::from(*a_value) * u128::from(b.bytes)))
                 .then_with(|| a.key.cmp(&b.key))
         });
         // Also enforce a newly reduced budget if this candidate cannot fit.
         let mut admitted = pending.is_none();
-        for record in entries {
+        for (record, value) in entries {
             let new = !duplicate && pending.is_some_and(|new| record.key == new.key);
-            if record.bytes <= remaining && slots > 0 && (!new || record.savings() > 0) {
+            if record.bytes <= remaining && slots > 0 && (!new || value > 0) {
                 remaining -= record.bytes;
                 slots -= 1;
                 admitted |= new;
@@ -341,5 +375,72 @@ impl Plan {
         ensure!(!duplicate, "seed already present");
         ensure!(admitted, "seed exceeds retention or transfer budget");
         Ok(())
+    }
+}
+
+/// In a store with spare capacity nobody needs to be evicted or probed for
+/// pins. Read and account for a bounded set of published records before
+/// locking. Under the lock confirm the inventory is still current. Any race,
+/// debris, reservation, or pressure falls back to the full collector.
+#[cfg(target_os = "linux")]
+pub(super) struct Snapshot(std::collections::BTreeMap<std::ffi::OsString, (File, fs::Metadata)>);
+
+#[cfg(target_os = "linux")]
+impl Snapshot {
+    pub(super) fn read(plan: &Plan, pending: Option<Record>) -> CargoResult<Self> {
+        ensure!(plan.budget >= history::BYTES * 2);
+        check_private(&plan.store)?;
+        let mut bytes = history::BYTES;
+        let mut entries = std::collections::BTreeMap::new();
+        if let Some(new) = pending {
+            ensure!(new.bytes <= plan.budget - bytes);
+            bytes += new.bytes;
+        }
+        for child in fs::read_dir(&plan.store)? {
+            let child = child?;
+            let name = child.file_name();
+            if name == ".lock" || name == history::FILE {
+                continue;
+            }
+            ensure!(entries.len() + usize::from(pending.is_some()) < MAX_ENTRIES);
+            ensure!(child.file_type()?.is_dir());
+            let (file, meta) = regular(&child.path().join(RECORD))?;
+            let record = Record::read(&file)?;
+            ensure!(name.to_str() == Some(record.key.to_hex().as_str()));
+            ensure!(!pending.is_some_and(|new| new.key == record.key));
+            ensure!(record.bytes <= plan.budget - bytes);
+            bytes += record.bytes;
+            ensure!(entries.insert(name, (file, meta)).is_none());
+        }
+        Ok(Self(entries))
+    }
+
+    pub(super) fn current(&self, store: &Path) -> CargoResult<bool> {
+        use std::os::unix::fs::MetadataExt;
+        for child in fs::read_dir(store)? {
+            let child = child?;
+            let name = child.file_name();
+            if name == ".lock" || name == history::FILE {
+                continue;
+            }
+            let Some((_, prior)) = self.0.get(&name) else {
+                return Ok(false);
+            };
+            // Published records are replaced atomically. Keep each descriptor
+            // open until this check so its inode cannot be recycled.
+            if !child.file_type()?.is_dir() {
+                return Ok(false);
+            }
+            let current = child.path().join(RECORD).symlink_metadata()?;
+            if prior.dev() != current.dev()
+                || prior.ino() != current.ino()
+                || prior.ctime() != current.ctime()
+                || prior.ctime_nsec() != current.ctime_nsec()
+            {
+                return Ok(false);
+            }
+        }
+        // Removed entries can only increase available capacity.
+        Ok(true)
     }
 }

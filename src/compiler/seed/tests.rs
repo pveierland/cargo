@@ -147,6 +147,70 @@ mod store {
     }
 
     #[test]
+    fn evict_expensive_generations_before_promising_new_families() {
+        let root = tempfile::tempdir().unwrap();
+        if !locking_supported(root.path()) {
+            return;
+        }
+        let mut plan = plan(root.path(), 48 * 1024);
+        let a = ContentHash::of_bytes(b"a");
+        let b = ContentHash::of_bytes(b"b");
+        let record = |key, ms| Record::new(key, 30 * 1024, Duration::from_millis(ms)).unwrap();
+        plan.reserve(record(a, 500))
+            .unwrap()
+            .publish(&plan, a, Duration::from_millis(10))
+            .unwrap();
+        // One edit is insufficient evidence to evict the ostensibly
+        // expensive-to-rebuild generation. A second confirms the low return.
+        let edit = |plan: &Plan| {
+            History::edited(plan, 500_000, 10_000, Duration::from_millis(475)).unwrap()
+        };
+        edit(&plan);
+        plan.family = 2;
+        assert!(plan.reserve(record(b, 150)).is_err());
+        plan.family = 1;
+        edit(&plan);
+        plan.family = 2;
+        let pending = plan.reserve(record(b, 150)).unwrap();
+        assert!(!plan.store.join(a.to_string()).exists());
+        assert!(pending.path().exists());
+    }
+
+    #[test]
+    fn reject_outdated_capacity_snapshots() {
+        use super::super::store::Snapshot;
+        let root = tempfile::tempdir().unwrap();
+        if !locking_supported(root.path()) {
+            return;
+        }
+        let mut plan = plan(root.path(), 128 * 1024);
+        let a = ContentHash::of_bytes(b"a");
+        let b = ContentHash::of_bytes(b"b");
+        let record = |key| Record::new(key, 30 * 1024, MIN_COMPILE).unwrap();
+        plan.reserve(record(a))
+            .unwrap()
+            .publish(&plan, a, Duration::from_millis(1))
+            .unwrap();
+        let snapshot = Snapshot::read(&plan, Some(record(b))).unwrap();
+        assert!(snapshot.current(&plan.store).unwrap());
+        assert!(Snapshot::read(&plan, Some(record(a))).is_err());
+        let pending = plan.reserve(record(b)).unwrap();
+        assert!(!snapshot.current(&plan.store).unwrap());
+        assert!(Snapshot::read(&plan, None).is_err());
+        pending.publish(&plan, b, Duration::from_millis(1)).unwrap();
+        assert!(!snapshot.current(&plan.store).unwrap());
+        let snapshot = Snapshot::read(&plan, None).unwrap();
+        // The first restore atomically replaces the record under its
+        // original name. A preflight racing that write must be rejected.
+        plan.pin(a)
+            .unwrap()
+            .finish(&plan, Some(Duration::from_millis(1)));
+        assert!(!snapshot.current(&plan.store).unwrap());
+        plan.budget = 48 * 1024;
+        assert!(Snapshot::read(&plan, None).is_err());
+    }
+
+    #[test]
     fn rejects_oversized_and_transfer_dominated_candidates() {
         let root = tempfile::tempdir().unwrap();
         if !locking_supported(root.path()) {
