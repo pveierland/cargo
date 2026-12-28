@@ -318,6 +318,63 @@ fn native_generator_and_link_search_paths() {
     assert_eq!(script["linked_paths"][0], format!("native={directory}"));
 }
 
+/// A configure log can contain the path of a temporary file and a tool
+/// can look in every ancestor for its configuration (as rustfmt does).
+#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn native_configuration_and_ancestor_search() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='configure'\nversion='0.1.0'\nedition='2024'",
+        )
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let config = std::env::current_dir().unwrap().ancestors()
+                    .find_map(|dir| std::fs::read_to_string(dir.join(".configure-test")).ok())
+                    .unwrap_or_else(|| "default".into());
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                let tmp = std::env::temp_dir().join("check.c");
+                std::fs::write(out.join("log"), tmp.as_os_str().as_encoded_bytes()).unwrap();
+                std::fs::write(out.join("result"), config).unwrap();
+            }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() {
+                assert!(include_str!(concat!(env!("OUT_DIR"), "/log")).starts_with("/cargo/tmp/"));
+                println!("{}", include_str!(concat!(env!("OUT_DIR"), "/result")));
+            }"#,
+        )
+        .build();
+    let run = |target: &str| {
+        let mut cmd = virtual_cargo(&p, "run -v -Zbuild-cache");
+        cmd.arg("--target-dir")
+            .arg(target)
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=debug");
+        cmd
+    };
+    // Discover that the path matters, then run in the permanent folder.
+    run("target/a").with_stdout_data("default\n").run();
+    run("target/b").with_stdout_data("default\n").run();
+    run("target/c")
+        .with_stderr_contains("[..]script_hits=1 script_misses=0[..]")
+        .with_stdout_data("default\n")
+        .run();
+    p.change_file(".configure-test", "changed");
+    run("target/d")
+        .with_stderr_contains("[..]script_hits=0 script_misses=1[..]")
+        .with_stdout_data("changed\n")
+        .run();
+}
+
 #[cargo_test]
 fn package_local_outputs_prevent_trusted_script_reuse() {
     if !supported() {
@@ -576,6 +633,7 @@ fn selectable_root_private_snapshots_and_run_existing() {
             [virtual-paths]
             root="/testing-cargo"
             snapshot=true
+            ephemeral=true
             [virtual-paths.inputs]
             schema="../schema"
         "#,
@@ -1161,5 +1219,469 @@ fn relative_environment_is_a_path_and_literal_environment_is_text() {
     );
     virtual_cargo(&p, "run")
         .with_stdout_data("[ROOT]/foo\n")
+        .run();
+}
+
+#[cargo_test]
+fn projection_is_shared_across_roots_rechecked_and_collectable() {
+    if !supported() {
+        return;
+    }
+    use std::os::unix::fs::MetadataExt as _;
+    let app = |name| {
+        project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                "[workspace]\n[package]\nname='same'\nversion='1.0.0'\nedition='2024'\n",
+            )
+            .file("src/lib.rs", "pub const N: u32 = 7;")
+            .file("notes/unused", "secret")
+            .build()
+    };
+    let first = app("first");
+    let second = app("second");
+    let plan = |p: &Project| {
+        let result = virtual_cargo(p, "vfs")
+            .args(&[
+                "--config",
+                "virtual-paths.snapshot=true",
+                "--config",
+                "virtual-paths.exclude=['notes']",
+            ])
+            .exec_with_output()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let path = Path::new(json["entries"][0]["backing"].as_str().unwrap()).to_owned();
+        assert!(!path.join("notes").exists());
+        (path, json["preparation"]["reused"].as_u64().unwrap())
+    };
+    let (view, reused) = plan(&first);
+    assert_eq!(reused, 0);
+    let file = view.join("src/lib.rs");
+    let original = file.metadata().unwrap().ino();
+    assert_ne!(
+        original,
+        first.root().join("src/lib.rs").metadata().unwrap().ino()
+    );
+    assert_eq!(plan(&second), (view.clone(), 1));
+    assert_eq!(file.metadata().unwrap().ino(), original);
+    std::fs::write(&file, "pub const N: u32 = 9;").unwrap();
+    assert_eq!(plan(&second), (view.clone(), 0));
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "pub const N: u32 = 7;"
+    );
+    first
+        .cargo("clean gc -Zgc -Zshared-object-storage --max-shared-storage-size=0")
+        .masquerade_as_nightly_cargo(&["gc", "shared-object-storage"])
+        .run();
+    assert!(!view.exists());
+    assert_eq!(plan(&first), (view, 0));
+}
+
+#[cargo_test]
+fn declared_live_and_immutable_inputs_do_not_install_objects() {
+    if !supported() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("schema/src", "old")
+        .file("sdk/version", "7")
+        .build();
+    let sdk = p.root().join("sdk");
+    let version = sdk.join("version");
+    let plan = || {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.args(&[
+            "--config",
+            "virtual-paths.live.schema='schema'",
+            "--config",
+            "virtual-paths.immutable.sdk='sdk/version'",
+        ])
+        .arg("--config")
+        .arg(format!("storage.immutable-roots=['{}']", sdk.display()));
+        cmd
+    };
+    plan()
+        .with_status(101)
+        .with_stderr_contains("[..]canonical read-only entry[..]")
+        .run();
+    std::fs::set_permissions(&version, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let out = plan().exec_with_output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let entries = json["entries"].as_array().unwrap();
+    for policy in ["live", "immutable"] {
+        let m = entries.iter().find(|m| m["policy"] == policy).unwrap();
+        assert!(m.get("backing").is_none());
+        assert_eq!(m.get("snapshot").is_some(), policy == "immutable");
+    }
+    plan()
+        .args(&[
+            "--",
+            "cat",
+            "/cargo/dependencies/schema/src",
+            "/cargo/dependencies/sdk",
+        ])
+        .with_stdout_data("old7")
+        .run();
+    p.change_file("schema/src", "new");
+    plan()
+        .args(&["--", "cat", "/cargo/dependencies/schema/src"])
+        .with_stdout_data("new")
+        .run();
+    plan()
+        .args(&["--config", "virtual-paths.restricted=true"])
+        .with_status(101)
+        .with_stderr_contains("[..]cannot use live external inputs[..]")
+        .run();
+    plan()
+        .args(&["--config", "virtual-paths.exclude=['../outside']"])
+        .with_status(101)
+        .with_stderr_contains("[..]without parent traversal[..]")
+        .run();
+}
+
+#[cargo_test]
+fn narrow_checks_keep_implicit_module_and_macro_reads() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['simple','included','modules']\nresolver='3'",
+        )
+        .file(
+            "simple/Cargo.toml",
+            "[package]\nname='simple'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file("simple/src/lib.rs", "pub const X: u8 = 1;")
+        .file(
+            "modules/Cargo.toml",
+            "[package]\nname='modules'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file("modules/src/lib.rs", "pub mod nested;")
+        .file("modules/src/nested.rs", "pub const Y: u8 = 1;")
+        .file(
+            "included/Cargo.toml",
+            "[package]\nname='included'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file(
+            "included/src/lib.rs",
+            r#"pub const Z: &str = include_str!("../../data");"#,
+        )
+        .file("data", "one")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let check = || {
+        let mut cmd = virtual_cargo(&p, "check --workspace --frozen -Zbuild-cache -v");
+        cmd.args(&["--config", "virtual-paths.snapshot=true"])
+            .env("CARGO_INCREMENTAL", "0");
+        cmd
+    };
+    check().run();
+    p.change_file("data", "two");
+    check()
+        .with_stderr_contains("[FRESH] simple v1.0.0 [..]")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name included [..]")
+        .run();
+    p.change_file(
+        "simple/src/lib.rs",
+        "compile_error!(\"attribute or macro\");",
+    );
+    check()
+        .with_status(101)
+        .with_stderr_contains("[ERROR] attribute or macro")
+        .run();
+    p.change_file("simple/src/lib.rs", "pub const X: u8 = 1;");
+    p.change_file(
+        "modules/src/nested.rs",
+        "compile_error!(\"module dependency\");",
+    );
+    check()
+        .with_status(101)
+        .with_stderr_contains("[ERROR] module dependency")
+        .run();
+}
+
+#[cargo_test]
+fn preview_and_select_a_closed_subtree_without_unrelated_objects() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("tree/selected/file", "one")
+        .file("tree/other/file", "another")
+        .file("tree/target/private", "ignored")
+        .build();
+    let store = p.root().join("provider");
+    let consumer = p.root().join("consumer");
+    let json = |output: &[u8]| serde_json::from_slice::<serde_json::Value>(output).unwrap();
+    let preview = |path: &str| {
+        let o = virtual_cargo(&p, "vfs")
+            .arg("--preview")
+            .arg(path)
+            .exec_with_output()
+            .unwrap();
+        json(&o.stdout)
+    };
+    let before = preview("tree");
+    assert_eq!(before["paths"][hex::encode("selected")], "selected");
+    assert_eq!(before["bytes"], 10);
+    assert_eq!(
+        before["directory_ids"][hex::encode("selected")],
+        preview("tree/selected")["directory_ids"][""]
+    );
+    let result = virtual_cargo(&p, "vfs --capture tree --publish")
+        .env("CARGO_STORAGE_DIR", &store)
+        .exec_with_output()
+        .unwrap();
+    let id = std::str::from_utf8(&result.stdout).unwrap().trim();
+    assert_eq!(before["snapshot"], id);
+    let hash = before["manifest"]["files"][hex::encode("other/file")]["hash"]
+        .as_str()
+        .unwrap();
+    let unwanted = walkdir::WalkDir::new(&store)
+        .into_iter()
+        .map(Result::unwrap)
+        .find(|e| e.file_name().to_str() == Some(&hash[2..]))
+        .unwrap();
+    std::fs::remove_file(unwanted.path()).unwrap();
+    let invoke = |action| {
+        let mut cmd = virtual_cargo(&p, "vfs");
+        cmd.arg(action)
+            .arg(id)
+            .env("CARGO_HOME", &consumer)
+            .env("CARGO_STORAGE_DIR", &store);
+        cmd
+    };
+    assert_eq!(
+        json(&invoke("--inspect").exec_with_output().unwrap().stdout),
+        before
+    );
+    invoke("--materialize")
+        .args(&["--subtree", "selected", "--output", "out"])
+        .run();
+    assert_eq!(p.read_file("out/file"), "one");
+    invoke("--materialize")
+        .args(&["--subtree", "selected/file", "--output", "single"])
+        .run();
+    assert_eq!(p.read_file("single"), "one");
+    invoke("--materialize")
+        .args(&["--subtree", "../selected", "--output", "failed"])
+        .with_status(101)
+        .with_stderr_contains("[ERROR] invalid tree path")
+        .run();
+    invoke("--materialize")
+        .args(&["--output", "failed"])
+        .with_status(101)
+        .with_stderr_contains("[ERROR] virtual snapshot is missing member [..]")
+        .run();
+    assert!(!p.root().join("failed").exists());
+    std::os::unix::fs::symlink("../other/file", p.root().join("tree/selected/link")).unwrap();
+    let link = virtual_cargo(&p, "vfs --capture tree")
+        .exec_with_output()
+        .unwrap();
+    virtual_cargo(&p, "vfs")
+        .arg("--materialize")
+        .arg(std::str::from_utf8(&link.stdout).unwrap().trim())
+        .args(&["--subtree", "selected", "--output", "failed"])
+        .with_status(101)
+        .with_stderr_contains("[..]escapes the tree[..]")
+        .run();
+}
+
+#[cargo_test]
+fn exported_common_root_preserves_relative_source_relationships() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .no_manifest()
+        .file(
+            "root/dir/app/Cargo.toml",
+            "[workspace]\n[package]\nname='nested'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file(
+            "root/dir/app/src/main.rs",
+            r#"fn main(){
+            println!("{} {}",env!("CARGO_MANIFEST_DIR"),include_str!("../../../other/value"));
+        }"#,
+        )
+        .file("root/other/value", "selected")
+        .build();
+    let path = p.root().join("root/dir/app");
+    p.cargo("generate-lockfile").cwd(&path).run();
+    let output = virtual_cargo(&p, "vfs --export -Zroot-dir=../..")
+        .cwd(&path)
+        .exec_with_output()
+        .unwrap();
+    let id = std::str::from_utf8(&output.stdout).unwrap().trim();
+    std::fs::remove_dir_all(p.root().join("root")).unwrap();
+    virtual_cargo(&p, "vfs")
+        .args(&["--replay", id, "--", "run"])
+        .with_stdout_data("/cargo/source/dir/app selected\n")
+        .run();
+}
+
+#[cargo_test]
+fn virtual_session_preserves_the_selected_generation_and_host_maps() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(".cargo/config.toml", "[virtual-paths]\nsnapshot=true\n")
+        .file("src/lib.rs", "pub const N:u8=1;")
+        .file("data", "first")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let output = virtual_cargo(&p, "vfs --map json")
+        .exec_with_output()
+        .unwrap();
+    let maps: Vec<(String, String)> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        maps.iter()
+            .any(|(from, to)| from == "/cargo/source" && Path::new(to) == p.root())
+    );
+    virtual_cargo(&p, "vfs --session")
+        .args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#"
+            test "$CARGO_UNSTABLE_VIRTUAL_PATHS" = true
+            "$CARGO" check --frozen
+            printf second > "$ORIGIN/data"
+            "$CARGO" vfs -- cat /cargo/source/data
+        "#,
+        ])
+        .env("ORIGIN", p.root())
+        .with_stdout_data("first")
+        .run();
+    virtual_cargo(&p, "vfs")
+        .args(&["--", "cat", "/cargo/source/data"])
+        .with_stdout_data("second")
+        .run();
+}
+
+#[cargo_test]
+fn writable_source_is_private_to_the_requested_process() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("input", "original")
+        .build();
+    virtual_cargo(&p, "vfs --writable")
+        .args(&["--", "true"])
+        .with_status(101)
+        .with_stderr_contains("[..]requires virtual-paths.snapshot=true[..]")
+        .run();
+    let help = Command::new(option_env!("CFG_BWRAP").unwrap_or("bwrap"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    if !String::from_utf8_lossy(&help.stdout).contains("--tmp-overlay") {
+        return;
+    }
+    virtual_cargo(&p, "vfs --writable --config virtual-paths.snapshot=true")
+        .args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#"
+            test "$(cat input)" = original
+            mv input renamed
+            printf replacement > input
+            cat renamed input
+        "#,
+        ])
+        .with_stdout_data("originalreplacement")
+        .run();
+    assert!(!p.root().join("renamed").exists());
+    assert_eq!(p.read_file("input"), "original");
+    virtual_cargo(&p, "vfs --config virtual-paths.snapshot=true")
+        .args(&["--", "cat", "input"])
+        .with_stdout_data("original")
+        .run();
+}
+
+#[cargo_test]
+fn streaming_capture_preserves_identity_and_private_staging() {
+    if !supported() {
+        return;
+    }
+    let bytes = "large-input".repeat(16384);
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("large", &bytes)
+        .build();
+    let id = virtual_cargo(&p, "vfs --capture large --stream")
+        .exec_with_output()
+        .unwrap();
+    let id = std::str::from_utf8(&id.stdout).unwrap();
+    let regular = virtual_cargo(&p, "vfs --capture large")
+        .exec_with_output()
+        .unwrap();
+    assert_eq!(regular.stdout, id.as_bytes());
+    virtual_cargo(&p, "vfs")
+        .args(&["--materialize", id.trim(), "--output", "restored"])
+        .run();
+    assert_eq!(p.read_file("restored"), bytes);
+    for budget in ["1", "8388608"] {
+        virtual_cargo(
+            &p,
+            "vfs --config virtual-paths.snapshot=true --config virtual-paths.ephemeral=true",
+        )
+        .args(&[
+            "--config",
+            &format!("virtual-paths.memory-budget={budget}"),
+            "--",
+            "cmp",
+            "large",
+            "restored",
+        ])
+        .run();
+    }
+}
+
+#[cargo_test]
+fn command_line_session_inherits_the_original_generation() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("data", "before")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let out = virtual_cargo(&p, "vfs --session --config virtual-paths.snapshot=true")
+        .args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#"
+            printf after > "$ORIGIN/data"
+            "$CARGO" vfs -- sh -ec 'test "$(cat data)" = before'
+            "$CARGO" vfs
+        "#,
+        ])
+        .env("ORIGIN", p.root())
+        .exec_with_output()
+        .unwrap();
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["session_reused"], true);
+    assert_eq!(plan["setup_us"], 0);
+    assert_eq!(plan["preparation"]["files"], 0);
+    assert_eq!(p.read_file("data"), "after");
+    virtual_cargo(&p, "vfs --session --config virtual-paths.snapshot=true")
+        .args(&["--", "sh", "-ec", r#""$CARGO" check --target-dir another"#])
+        .with_status(101)
+        .with_stderr_contains("[..]would replace a frozen virtual session[..]")
         .run();
 }

@@ -214,8 +214,14 @@ struct WithheldRow {
 #[derive(Default, Serialize)]
 struct VirtualPathsSummary {
     runs: usize,
+    session_runs: usize,
     setup_us: u128,
     snapshots: u128,
+    capture_us: u128,
+    projection_us: u128,
+    reused: u128,
+    files: u128,
+    bytes: u128,
     installed: usize,
     misses: usize,
 }
@@ -405,7 +411,13 @@ impl Aggregate {
             let summary = self.virtual_paths.get_or_insert_default();
             summary.runs += 1;
             summary.setup_us += u128::from(layout.setup_us);
+            summary.session_runs += usize::from(layout.session_reused);
             summary.snapshots += layout.snapshots as u128;
+            summary.capture_us += u128::from(layout.capture_us);
+            summary.projection_us += u128::from(layout.projection_us);
+            summary.reused += layout.reused as u128;
+            summary.files += layout.files as u128;
+            summary.bytes += u128::from(layout.bytes);
             summary.installed += totals.installed;
             summary.misses += totals.misses;
         }
@@ -523,6 +535,18 @@ impl Report {
                 v.runs, seconds(v.setup_us), v.snapshots, v.installed, v.misses
             )
             .unwrap();
+            if v.session_runs != 0 {
+                writeln!(
+                    out,
+                    "Commands reusing an active session · {}",
+                    v.session_runs
+                )
+                .unwrap();
+            }
+            if v.snapshots != 0 {
+                writeln!(out, "Snapshot work · capture {:.3}s, projection {:.3}s, reused {} trees, {} projected files ({} bytes)",
+                    seconds(v.capture_us), seconds(v.projection_us), v.reused, v.files, v.bytes).unwrap();
+            }
         }
         writeln!(
             out,

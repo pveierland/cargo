@@ -46,8 +46,21 @@ impl Role {
     }
 }
 
+/// Only external inputs can opt out of ordinary capture. Neither live
+/// files nor a trusted installation have a portable content ID until export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum InputPolicy {
+    #[default]
+    Snapshot,
+    Live,
+    Immutable,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Mount {
+    #[serde(default)]
+    policy: InputPolicy,
     role: Role,
     logical: PathBuf,
     host: PathBuf,
@@ -74,6 +87,16 @@ impl Mount {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Preparation {
+    pub(crate) capture_us: u64,
+    pub(crate) projection_us: u64,
+    pub(crate) reused: usize,
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct VirtualPaths {
     root: PathBuf,
@@ -81,6 +104,10 @@ pub(crate) struct VirtualPaths {
     seed_budget: Option<u64>,
     restricted: bool,
     setup_us: u64,
+    #[serde(default)]
+    preparation: Preparation,
+    #[serde(default)]
+    session_reused: bool,
     options_hash: String,
     #[serde(skip)]
     host_locations: std::sync::OnceLock<Vec<PathBuf>>,
@@ -139,8 +166,17 @@ impl VirtualPaths {
         self.path(Role::Temporary)
     }
 
-    pub(crate) fn stats(&self) -> (u64, usize) {
-        (self.setup_us, self.snapshots().count())
+    pub(crate) fn stats(&self) -> crate::shared_storage::analysis::LayoutStats {
+        crate::shared_storage::analysis::LayoutStats {
+            setup_us: self.setup_us,
+            session_reused: self.session_reused,
+            snapshots: self.snapshots().count(),
+            capture_us: self.preparation.capture_us,
+            projection_us: self.preparation.projection_us,
+            reused: self.preparation.reused,
+            files: self.preparation.files,
+            bytes: self.preparation.bytes,
+        }
     }
 
     pub(crate) fn seed_budget(&self) -> Option<u64> {
@@ -196,6 +232,9 @@ impl VirtualPaths {
         for m in &self.entries {
             m.logical.hash(h);
             m.snapshot.is_some().hash(h);
+            if m.policy != InputPolicy::Snapshot {
+                m.policy.hash(h);
+            }
             self.sibling(m).hash(h);
         }
     }
@@ -204,6 +243,63 @@ impl VirtualPaths {
         self.entries
             .iter()
             .filter_map(|m| Some((m.logical.as_path(), m.snapshot.as_deref()?)))
+    }
+
+    /// A dependency-free, single-source check has no implicit path reads if
+    /// it cannot load modules, expand macros or process attributes. Use a
+    /// deliberately conservative byte test (including comments and strings).
+    /// Any ambiguity, other compiler, build script, flag or source kind
+    /// keeps the full set of snapshot identities.
+    pub(crate) fn isolated_check(
+        &self,
+        runner: &crate::compiler::BuildRunner<'_, '_>,
+        unit: &crate::compiler::Unit,
+    ) -> Option<(PathBuf, crate::shared_storage::keys::ContentHash)> {
+        use crate::compiler::{CompileKind, CompileMode};
+        use crate::shared_storage::keys::ContentHash;
+        use std::io::Read as _;
+
+        let bcx = runner.bcx;
+        if self.snapshots().next().is_none()
+            || !matches!(unit.mode, CompileMode::Check { test: false })
+            || !matches!(unit.kind, CompileKind::Host)
+            || !unit.target.is_lib()
+            || unit.target.proc_macro()
+            || !bcx.ws.is_member(&unit.pkg)
+            || !runner.unit_deps(unit).is_empty()
+            || !unit.rustflags.is_empty()
+            || bcx.extra_args_for(unit).is_some()
+            || bcx.rustc().wrapper.is_some()
+            || bcx.rustc().workspace_wrapper.is_some()
+            || bcx.build_config.primary_unit_rustc.is_some()
+            || unit.profile.codegen_backend.is_some()
+            || unit.is_std
+            || unit.artifact.is_true()
+        {
+            return None;
+        }
+        let path = unit.target.src_path().path()?;
+        let relative = path.strip_prefix(unit.pkg.root()).ok()?;
+        if !path.starts_with(self.source())
+            || path.canonicalize().ok()? != path
+            || !path.symlink_metadata().ok()?.is_file()
+        {
+            return None;
+        }
+        const LIMIT: usize = 1024 * 1024;
+        let mut source = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(LIMIT as u64 + 1)
+            .read_to_end(&mut source)
+            .ok()?;
+        if source.len() > LIMIT
+            || memchr::memchr2(b'!', b'#', &source).is_some()
+            || memchr::memmem::find(&source, b"mod").is_some()
+        {
+            return None;
+        }
+        Some((relative.to_owned(), ContentHash::of_bytes(&source)))
     }
 
     /// Keep an explicit sysroot supplied by the user (for example an SDK).
@@ -295,7 +391,7 @@ impl GlobalContext {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn enter_virtual_paths(&mut self, _: &Path, _: &Path, _: &str) -> CargoResult<()> {
+    pub fn enter_virtual_paths(&mut self, _: &Path, _: &Path, _: &str, _: bool) -> CargoResult<()> {
         anyhow::bail!("-Zvirtual-paths requires Linux mount namespaces")
     }
 }

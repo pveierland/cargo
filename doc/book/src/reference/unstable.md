@@ -2375,6 +2375,41 @@ capture also excludes the active output directories. Other files including
 ignored and untracked files can be included. Lockfile updates go to the host.
 Use `--locked` when the source should remain unchanged.
 
+For automatic snapshots and graph export, `exclude = ["docs/drafts", "scratch"]`
+under `[virtual-paths]` omits specific paths relative to the source root.
+Use only paths the build can do without. A relative path containing `..` is
+rejected. Explicit `--capture` and `--preview` have their own input root and
+do not apply workspace exclusions.
+
+To avoid copying external inputs, choose an explicit policy per name.
+
+```toml
+[virtual-paths.live]
+notes = "../shared-notes"
+
+[virtual-paths.immutable]
+sdk = "/nix/store/…-sdk/include"
+```
+
+Both mounts are read-only through their logical names. Live files can change
+through the host, are incompatible with restricted mode and have ordinary
+live freshness semantics. Immutable inputs require a canonical read-only file
+or directory under a trusted `storage.immutable-roots` entry. Symlinks are
+rejected. The identity is based on the path. The owner must guarantee that
+the contents never change and keep the entry alive during use. Graph export
+captures the actual bytes of both types.
+
+Cargo normally retains a disposable read-only view of each digest across
+commands in the shared store. It verifies contents, modes, timestamps and
+links before reuse and holds a lease against cooperating writers and garbage
+collection. Other processes running as the same user may still modify host
+files. For a private copy of each automatically captured tree, use
+`ephemeral = true`. With that setting a positive `memory-budget` in bytes
+allows temporary staging in an executable tmpfs at `/dev/shm`. Cargo charges
+a conservative estimate per tree, checks free capacity and falls back to
+ordinary staging. The budget governs admission, without limiting OS memory
+use. Pinned snapshots and replay still use shared views.
+
 `restricted = true` also enables source snapshots, disables networking and
 mounts most host paths read-only. It requires `--frozen` or `--locked --offline`.
 Processes can still read the host and access devices, Cargo home, writable
@@ -2383,13 +2418,28 @@ build directories and local services. The view does not guarantee hermeticity.
 ### Transferring snapshots
 
 ```sh
+cargo vfs -Zvirtual-paths --preview ../schemas
 id=$(cargo vfs -Zvirtual-paths --capture ../schemas --publish)
+cargo vfs -Zvirtual-paths --inspect "$id"
 cargo vfs -Zvirtual-paths --materialize "$id" --output restored
+cargo vfs -Zvirtual-paths --materialize "$id" --subtree api/v1 --output api-v1
 cargo build -Zvirtual-paths --config "virtual-paths.snapshots.schemas='$id'"
 ```
 
-The first two commands work outside a workspace. The destination must be
-absent. The 64-digit BLAKE3 identifier covers the versioned manifest, names,
+All four snapshot operations work outside a workspace. Preview computes a
+manifest without inserting objects. Inspection fetches metadata without
+requesting file contents. Both report total and distinct bytes, a map from
+hex-encoded names to UTF-8 paths (null for other names), directory hashes
+and the canonical manifest. Directory hashes allow comparing nested trees.
+Use the snapshot ID for restoration. A subtree selection fetches only required
+objects and their containing batches, and must be a file or a directory
+whose links stay within that directory. The destination must be absent.
+
+On a cold store, add `--stream` to `--capture` to stage large files while
+hashing. This can write unnecessary temporary data on a warm store.
+Small members are buffered individually in either mode.
+
+The 64-digit BLAKE3 identifier covers the versioned manifest, names,
 file contents, directory structure, permissions and internal relative symlinks.
 Special files and escaping links are rejected. Limits include 65,536 entries,
 4 GiB of file data and 128 path levels. Times are normalized. Capture uses the
@@ -2400,8 +2450,11 @@ Only `--publish` requests upload of a snapshot to a configured provider.
 Review the entire directory first. This is independent of publishing build
 products with [build caching](#build-cache). On demand Cargo fetches the
 manifest and missing objects and reconstructs the complete selected tree
-before starting tools. Configured IDs are verified and reused under
-`.virtual-inputs` in the build directory. They can satisfy a sibling path
+before starting tools. Cargo groups small objects into bounded transport
+batches. Earlier loose snapshots remain readable. Use an updated Cargo
+reader on receiving machines for snapshots published in the packed format.
+Configured IDs are verified and reused in the shared store under
+`views-v1`. They can satisfy a sibling path
 dependency even when its original checkout is absent. Changing a snapshot
 invalidates dependent builds even if the files have identical timestamps.
 
@@ -2417,14 +2470,17 @@ graph=$(cargo vfs -Zvirtual-paths --export --publish)
 cargo vfs -Zvirtual-paths --replay "$graph" -- check --workspace
 ```
 
-Export requires the default source root and a `Cargo.lock` in the workspace.
-External inputs must be direct siblings named after their files or directories.
-The graph contains the virtual prefix and pins for source and siblings.
+Export requires a `Cargo.lock` in the workspace. Use `-Zroot-dir=..` on
+export to capture a common ancestor when inputs refer to one another through
+relative paths. Check which other files this includes. External inputs must
+be direct siblings of the selected root, named after their files or directories.
+The graph contains the virtual prefix, relative workspace location when
+needed and pins for source and siblings.
 The same snapshot exclusions apply. Omit `--publish` for a local graph.
 Garbage collection can evict individual objects or manifests.
 
 Replay verifies the graph and reconstructs the source on demand under the
-chosen target directory. It runs the specified Cargo command with `--locked`
+shared store. It runs the specified Cargo command with `--locked`
 and read-only sources. Cargo still resolves dependencies, checks fingerprints
 and executes requested programs. Supply any compiler, target and registry
 configuration needed on the new machine. Build only graphs you trust, since
@@ -2445,7 +2501,27 @@ cargo vfs -Zvirtual-paths --require-layout target/view.json -- /cargo/build/debu
 cargo vfs -Zvirtual-paths --map gdb >target/sources.gdb
 cargo vfs -Zvirtual-paths --map lldb >target/sources.lldb
 cargo vfs -Zvirtual-paths --map llvm-cov
+cargo vfs -Zvirtual-paths --map json
+cargo vfs -Zvirtual-paths --session -- sh -c '"$CARGO" check && "$CARGO" test'
+cargo vfs -Zvirtual-paths --config virtual-paths.snapshot=true --writable -- sh
 ```
+
+The JSON map lists pairs of logical and host prefixes. A session sets `CARGO`
+and enables virtual paths for compatible nested Cargo commands. A frozen
+session keeps the same source generation until the program exits. Start a
+new session to see host edits. Nested commands without layout overrides
+inherit the selected mounts, including command-line snapshot settings.
+Incompatible settings or output directories for the same frozen workspace
+are rejected. Each command still runs Cargo's checks and requested actions.
+Session commands have a separate counter in `cargo report cache` so setup
+and capture time are counted only at entry.
+
+For tools that modify the source, `--writable` gives just the requested
+program and its children a disposable overlay on a frozen source. This
+requires Linux overlay support and Bubblewrap with `--tmp-overlay`. It
+cannot be combined with `--session` or `--replay`. Changes to the overlaid
+tree disappear on exit. Writes to other writable mounts and host aliases
+can persist.
 
 `vfs -- PROGRAM` runs an existing binary, test, profiler or other tool in
 the current view. The optional saved JSON checks the mounts, restricted
@@ -2466,7 +2542,11 @@ allow additional libraries and build script outputs to be reused across
 worktrees with `-Zbuild-cache`. Input validation and other admission rules
 still apply. Namespace setup costs time even for a fresh build. With history
 and build analysis enabled, `cargo report cache` includes layout counts,
-host preparation time before Bubblewrap and the number of snapshot mounts.
+host preparation time before Bubblewrap, capture and projection times,
+reused views, file counts and logical bytes. For a conservative subset of
+dependency-free, single-file library checks Cargo can key freshness on the
+actual source instead of all snapshot IDs. Modules, attributes, macros,
+compiler wrappers and other uncertain inputs retain broad invalidation.
 
 ```console
 $ cargo check --lib -Zvirtual-paths -Zbuild-cache --config virtual-paths.seed-budget=268435456
@@ -3039,6 +3119,11 @@ script-pass = ["CC", "CFLAGS", "PKG_CONFIG_*"]
   rest of a name.
 - `script-path` and `script-pass` add programs and variables that only build
   scripts see.
+- On x86-64 Linux, `script-disable-io-uring = true` makes the native
+  `io_uring_setup` system call return `ENOSYS` for build scripts and their
+  children. Use this only with tools that can fall back to ordinary system
+  calls. It also applies when observation is unavailable. If Cargo cannot
+  install the filter, the script cannot start.
 
 Any change to `path` or to a variable in `pass` compiles every crate that uses
 macros and everything that is linked again. Prefer the settings for scripts where
@@ -3110,6 +3195,14 @@ can contain locations of the worktree, for example in
 `cargo::rerun-if-changed`. Cargo replaces them for each worktree. A script that
 needs a program with `setuid` permissions cannot be observed.
 
+By default, a tool that requests an `io_uring` can open files outside Cargo's
+observation. Cargo lets it run and keeps the result local. If
+`CARGO_LOG=cargo::shared_storage::build_cache=debug` shows `reason=IoUring`,
+consider [selecting a build environment](#selecting-the-environment-of-a-build)
+with `script-disable-io-uring = true`. Cargo still checks every observed input.
+For example, a tool that reads `/proc/cpuinfo` can miss the cache because
+processor frequencies change.
+
 A result is reused only where all of the following are the same:
 
 - The executable of the script and the variables that Cargo sets for it.
@@ -3153,6 +3246,13 @@ then depends on their contents, so a script that generates the same files again
 does not cause a compilation. If the files contain the path of `OUT_DIR` itself,
 the first run stays in the worktree. The next worktree runs the script in the
 permanent folder and shares that result.
+
+With virtual paths, a configure log can also contain the stable logical
+temporary directory derived from `OUT_DIR`. The same permanent folder rules
+apply. Cargo still removes temporary files after the run. It keeps results
+local if a log contains a randomly chosen temporary directory.
+For a tool that searches parent directories for configuration, Cargo compares
+the files and missing names at the same logical paths in each worktree.
 
 A script that has to run in every worktree can get a folder as well, unless it
 also changes other files in the build directory. If it generates the same files

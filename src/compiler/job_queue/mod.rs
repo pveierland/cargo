@@ -516,13 +516,7 @@ impl<'gctx> JobQueue<'gctx> {
                 worktree: crate::util::short_hash(&bcx.gctx.host_path(bcx.ws.root())),
                 jobs: bcx.jobs(),
                 skipped,
-                virtual_paths: bcx.gctx.virtual_paths.as_ref().map(|layout| {
-                    let (setup_us, snapshots) = layout.stats();
-                    crate::shared_storage::analysis::LayoutStats {
-                        setup_us,
-                        snapshots,
-                    }
-                }),
+                virtual_paths: bcx.gctx.virtual_paths.as_ref().map(|layout| layout.stats()),
             });
         }
         JobQueue {

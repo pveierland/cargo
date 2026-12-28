@@ -659,6 +659,7 @@ impl Product {
 
 pub(crate) struct Recipe {
     unit: UnitIndex,
+    isolated: Option<(PathBuf, ContentHash)>,
     excluded: Vec<PathBuf>,
     product: Product,
     linker: options::LinkerSelection,
@@ -762,6 +763,10 @@ impl Recipe {
         };
         Some(Self {
             unit: runner.bcx.unit_to_index[unit],
+            isolated: cache
+                .virtual_paths
+                .as_ref()
+                .and_then(|paths| paths.isolated_check(runner, unit)),
             checkout,
             incremental: unit
                 .profile
@@ -879,13 +884,24 @@ impl Recipe {
         for name in &self.outputs {
             hash.field("output", name.as_os_str().as_encoded_bytes());
         }
-        if let Some(layout) = &self.cache.virtual_paths {
+        let sources = package_snapshot(&self.package, &self.excluded, self.checkout.as_deref())?;
+        if let Some((path, digest)) = &self.isolated {
+            // Bind the proof to the bytes in this request, including for
+            // a live workspace with immutable external inputs.
+            if sources.files.get(path) != Some(digest) {
+                return None;
+            }
+            hash.hash_field(
+                "virtual-single-source-v1",
+                path.as_os_str().as_encoded_bytes(),
+                *digest,
+            );
+        } else if let Some(layout) = &self.cache.virtual_paths {
             for (path, digest) in layout.snapshots() {
                 hash.field("snapshot", path.as_os_str().as_encoded_bytes());
                 hash.str_field("digest", digest);
             }
         }
-        let sources = package_snapshot(&self.package, &self.excluded, self.checkout.as_deref())?;
         for (path, target) in &sources.links {
             hash.field("symlink", path.as_os_str().as_encoded_bytes());
             hash.field("target", target.as_encoded_bytes());
@@ -1659,12 +1675,13 @@ impl Request {
         env.sort_by(|a, b| a.name.cmp(&b.name));
         let store = &recipe.cache.store;
         let mut files = BTreeMap::new();
+        let scanner = artifact_scanner(recipe);
         for name in &recipe.outputs {
             let path = recipe.output.join(name);
             if !path.symlink_metadata()?.is_file() {
                 return Ok(Capture::Rejected(PublicationStatus::OutputLayout));
             }
-            let Some(hash) = artifact_digest(&path, recipe)? else {
+            let Some(hash) = artifact_digest(&path, &scanner)? else {
                 return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
             };
             let object = store.store_object(&path, hash)?;
@@ -1693,11 +1710,55 @@ impl Request {
     }
 }
 
-/// Scan and hash in a single pass, carrying enough bytes between reads
-/// to catch paths split across buffer boundaries.
-fn artifact_digest(path: &Path, recipe: &Recipe) -> io::Result<Option<ContentHash>> {
-    use std::io::Read as _;
+/// Compile the physical aliases once for the whole output set. Keep the
+/// cheap substring search for small sets or if the automaton is too large.
+struct ArtifactScanner {
+    patterns: Vec<memchr::memmem::Finder<'static>>,
+    many: Option<aho_corasick::AhoCorasick>,
+    overlap: usize,
+}
 
+impl ArtifactScanner {
+    fn new(patterns: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        let mut patterns = patterns.into_iter().collect::<Vec<_>>();
+        patterns.sort();
+        // A match on a shorter prefix is already sufficient to reject.
+        patterns.dedup_by(|next, previous| next.starts_with(previous));
+        let overlap = patterns
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let many = if patterns.len() > 4 {
+            aho_corasick::AhoCorasick::new(&patterns).ok()
+        } else {
+            None
+        };
+        let patterns = if many.is_some() {
+            Vec::new()
+        } else {
+            patterns
+                .into_iter()
+                .map(|p| memchr::memmem::Finder::new(&p).into_owned())
+                .collect()
+        };
+        Self {
+            patterns,
+            many,
+            overlap,
+        }
+    }
+
+    fn contains(&self, data: &[u8]) -> bool {
+        match &self.many {
+            Some(many) => many.is_match(data),
+            None => self.patterns.iter().any(|p| p.find(data).is_some()),
+        }
+    }
+}
+
+fn artifact_scanner(recipe: &Recipe) -> ArtifactScanner {
     let mut roots = vec![&recipe.build, &recipe.output];
     if recipe.cache.virtual_paths.is_some() || matches!(recipe.trim, TomlTrimPaths::All) {
         roots.push(&recipe.cwd);
@@ -1715,16 +1776,18 @@ fn artifact_digest(path: &Path, recipe: &Recipe) -> io::Result<Option<ContentHas
             .collect::<std::collections::BTreeSet<_>>();
         roots = physical.iter().collect();
     }
-    let patterns = roots
-        .iter()
-        .map(|root| memchr::memmem::Finder::new(root.as_os_str().as_encoded_bytes()))
-        .collect::<Vec<_>>();
-    let overlap = patterns
-        .iter()
-        .map(|p| p.needle().len())
-        .max()
-        .unwrap()
-        .saturating_sub(1);
+    ArtifactScanner::new(
+        roots
+            .iter()
+            .map(|p| p.as_os_str().as_encoded_bytes().to_vec()),
+    )
+}
+
+/// Scan and hash in a single pass, carrying enough bytes between reads
+/// to catch paths split across buffer boundaries.
+fn artifact_digest(path: &Path, scanner: &ArtifactScanner) -> io::Result<Option<ContentHash>> {
+    use std::io::Read as _;
+    let overlap = scanner.overlap;
     let mut bytes = vec![0; 64 * 1024 + overlap];
     let mut retained = 0;
     let mut hash = blake3::Hasher::new();
@@ -1735,7 +1798,7 @@ fn artifact_digest(path: &Path, recipe: &Recipe) -> io::Result<Option<ContentHas
             break;
         }
         let end = retained + n;
-        if patterns.iter().any(|p| p.find(&bytes[..end]).is_some()) {
+        if scanner.contains(&bytes[..end]) {
             return Ok(None);
         }
         hash.update(&bytes[retained..end]);
@@ -2004,5 +2067,24 @@ mod tests {
         assert_eq!(manifest(unused, "lib.rlib")?, silent);
         assert_ne!(manifest(Diagnostics::Silent, "other.rlib")?, silent);
         Ok(())
+    }
+
+    #[test]
+    fn scan_physical_aliases_across_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        for n in [2, 15] {
+            let scanner = ArtifactScanner::new((0..n).map(|i| format!("/{i}/source").into_bytes()));
+            let mut bytes = vec![0; 65534];
+            bytes.extend_from_slice(b"/1/source");
+            fs::write(&path, &bytes).unwrap();
+            assert!(artifact_digest(&path, &scanner).unwrap().is_none());
+            bytes.pop();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                artifact_digest(&path, &scanner).unwrap(),
+                Some(ContentHash::of_bytes(&bytes))
+            );
+        }
     }
 }

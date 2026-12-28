@@ -61,10 +61,17 @@ pub(crate) struct UnitRecord {
 }
 
 /// Keep the locations and content identifiers of mounted inputs private.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct LayoutStats {
     pub setup_us: u64,
+    pub session_reused: bool,
     pub snapshots: usize,
+    pub capture_us: u64,
+    pub projection_us: u64,
+    pub reused: usize,
+    pub files: usize,
+    pub bytes: u64,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -19,6 +19,7 @@ use crate::workspace::Workspace;
 use crate::{CargoResult, GlobalContext};
 
 const PREFIX: &str = "__CARGO_VIRTUAL_ROOT";
+const SESSION: &str = "__CARGO_VIRTUAL_SESSION";
 const DESCRIPTOR: &str = ".layout.json";
 
 impl GlobalContext {
@@ -28,6 +29,7 @@ impl GlobalContext {
         manifest: &Path,
         original_cwd: &Path,
         command: &str,
+        session: bool,
     ) -> CargoResult<()> {
         let start = Instant::now();
         let options = inputs::Options::load(self)?;
@@ -50,11 +52,20 @@ impl GlobalContext {
                 .as_ref()
                 .map_or_else(|| path.to_owned(), |p| p.host(path).into_owned())
         };
+        let session_source = parent
+            .as_ref()
+            .filter(|_| self.get_env_os(SESSION).is_some())
+            .and_then(|p| p.find(Role::Source))
+            .map(|m| m.host.as_path());
+        let in_session = session_source.is_some();
         let physical = host(manifest);
         let ws = Workspace::locate(&physical, self)?;
         let workspace = match &self.cli_unstable().root_dir {
             Some(root) => host(&paths::normalize_path(&self.cwd().join(root))),
-            None => ws.root().to_owned(),
+            None => session_source
+                .filter(|source| ws.root().starts_with(source))
+                .unwrap_or(ws.root())
+                .to_owned(),
         };
         ensure!(
             workspace.parent().is_some()
@@ -69,17 +80,44 @@ impl GlobalContext {
         let build = host(ws.build_dir().as_path_unlocked());
         let target = host(ws.target_dir().as_path_unlocked());
         if let Some(existing) = &parent {
-            if existing.options_hash == layout.options_hash
-                && existing.root == layout.root
-                && existing.find(Role::Source).unwrap().host == workspace
+            // A session's CLI overrides do not appear on the nested
+            // command line. With no new layout options, inherit the
+            // validated mount plan without recapturing the checkout.
+            let inherit = in_session
+                && layout.options_hash == crate::util::short_hash(&inputs::Options::default());
+            let same_workspace = existing.find(Role::Source).unwrap().host == workspace;
+            if (inherit
+                || (existing.options_hash == layout.options_hash && existing.root == layout.root))
+                && same_workspace
                 && existing.host(existing.build()).as_ref() == build
                 && existing.host(existing.target()).as_ref() == target
                 && existing.host(existing.registry()).as_ref()
                     == self.registry_base_path().as_path_unlocked()
             {
-                self.virtual_paths = parent.map(Into::into);
+                let mut adopted = parent.unwrap();
+                if in_session {
+                    ensure!(
+                        !adopted.restricted
+                            || (self.offline_flag().is_some() && self.locked_flag().is_some()),
+                        "restricted virtual builds require --frozen or --locked --offline"
+                    );
+                    // Setup and file work were paid by the session owner.
+                    adopted.setup_us = 0;
+                    adopted.preparation = Default::default();
+                    adopted.session_reused = true;
+                }
+                tracing::debug!(
+                    in_session,
+                    adoption_us = start.elapsed().as_micros(),
+                    "adopted virtual layout"
+                );
+                self.virtual_paths = Some(adopted.into());
                 return Ok(());
             }
+            ensure!(
+                !in_session || !same_workspace || existing.snapshots().next().is_none(),
+                "nested command would replace a frozen virtual session, use matching layout and output settings"
+            );
             ensure!(
                 existing.root == layout.root && !existing.restricted,
                 "nested Cargo requires the same virtual prefix and a compatible layout"
@@ -94,6 +132,7 @@ impl GlobalContext {
                 ),
             }
         }
+        let toolchain_start = Instant::now();
         let rustc = self.load_global_rustc(Some(&ws))?;
         let mut cmd = rustc.process();
         crate::compiler::apply_env_config(self, &mut cmd)?;
@@ -109,6 +148,7 @@ impl GlobalContext {
         let pin_rustup =
             self.get_env_os("RUSTUP_TOOLCHAIN").is_none() && is_rustup_proxy(&rustc.path);
         drop(rustc);
+        let toolchain_us = toolchain_start.elapsed().as_micros();
 
         layout.add(Role::Source, workspace);
         if build != target {
@@ -131,9 +171,11 @@ impl GlobalContext {
                 "restricted virtual builds require --frozen or --locked --offline"
             );
         }
-        if command != "vfs" && parent.is_none() {
+        let provider_start = Instant::now();
+        if (command != "vfs" || session) && parent.is_none() {
             tier::prepare_virtual_paths(self)?;
         }
+        let provider_us = provider_start.elapsed().as_micros();
         // Nested layouts replace the whole prefix, including the parent TMPDIR.
         let temporary = host(&env::temp_dir());
         let stage = Stage(
@@ -144,19 +186,38 @@ impl GlobalContext {
         );
         let dir = stage.0.path();
         layout.add(Role::Temporary, dir.join("tmp"));
+        let discovery_start = Instant::now();
         let ws = if options.discover.unwrap_or(true) {
             ws.load_members()?
         } else {
             ws
         };
-        layout.prepare_inputs(&ws, &options, dir)?;
+        let members_us = discovery_start.elapsed().as_micros();
+        let input_start = Instant::now();
+        let leases = layout.prepare_inputs(&ws, &options, dir)?;
+        tracing::debug!(
+            toolchain_us,
+            provider_us,
+            members_us,
+            inputs_us = input_start.elapsed().as_micros(),
+            capture_us = layout.preparation.capture_us,
+            projection_us = layout.preparation.projection_us,
+            "prepared virtual inputs"
+        );
         drop(ws);
         let cwd = host(original_cwd);
         layout.setup_us = start.elapsed().as_micros() as u64;
         let status = layout.launch(self, &cwd, dir, pin_rustup).context(
             "failed to enter -Zvirtual-paths (requires bubblewrap and Linux user namespaces)",
         )?;
+        let cleanup = Instant::now();
+        drop(leases);
         drop(stage);
+        tracing::debug!(
+            setup_us = layout.setup_us,
+            cleanup_us = cleanup.elapsed().as_micros(),
+            "virtual layout lifecycle"
+        );
         std::process::exit(
             status
                 .code()
@@ -166,19 +227,51 @@ impl GlobalContext {
 
     /// Explicitly capture a file or directory. Ordinary builds never request
     /// publication of source trees or newly discovered external inputs.
-    pub fn capture_virtual_input(&self, path: &Path, publish: bool) -> CargoResult<String> {
+    pub fn capture_virtual_input(
+        &self,
+        path: &Path,
+        publish: bool,
+        stream: bool,
+    ) -> CargoResult<String> {
         let path = paths::normalize_path(&self.cwd().join(path));
-        snapshot::capture(self, &path, &inputs::excluded(self, &path), publish)
+        Ok(snapshot::capture_with_options(
+            self,
+            &path,
+            &inputs::excluded(self, &path),
+            publish,
+            stream,
+        )?
+        .id)
+    }
+
+    /// Show exactly the input an explicit capture would publish.
+    pub fn preview_virtual_input(&self, path: &Path) -> CargoResult<String> {
+        let path = paths::normalize_path(&self.cwd().join(path));
+        snapshot::preview(&path, &inputs::excluded(self, &path))
+    }
+
+    /// Read a snapshot's metadata without fetching its file contents.
+    pub fn inspect_virtual_input(&self, id: &str) -> CargoResult<String> {
+        snapshot::inspect(self, id)
     }
 
     /// Restore by manifest digest, without requiring a Cargo workspace.
-    pub fn restore_virtual_input(&self, id: &str, path: &Path) -> CargoResult<()> {
+    pub fn restore_virtual_input(
+        &self,
+        id: &str,
+        path: &Path,
+        subtree: Option<&Path>,
+    ) -> CargoResult<()> {
         let path = self.cwd().join(path);
         ensure!(
             !path.try_exists()?,
             "virtual input destination already exists"
         );
-        snapshot::materialize(self, id, &path)
+        if let Some(prefix) = subtree {
+            snapshot::materialize_subtree(self, id, &path, prefix)
+        } else {
+            snapshot::materialize(self, id, &path)
+        }
     }
 
     /// Logical prefixes and their host counterparts for editor and debugger integration.
@@ -195,6 +288,8 @@ impl GlobalContext {
         &self,
         args: &[OsString],
         expected: Option<&Path>,
+        session: bool,
+        writable: bool,
     ) -> CargoResult<()> {
         let layout = self
             .virtual_paths
@@ -215,11 +310,49 @@ impl GlobalContext {
         }
         if let Some((program, rest)) = args.split_first() {
             let cwd = self.workspace_path(self.cwd());
-            let mut cmd = Command::new(program);
+            let mut cmd = if writable {
+                ensure!(
+                    layout
+                        .find(Role::Source)
+                        .is_some_and(|m| m.snapshot.is_some()),
+                    "--writable requires virtual-paths.snapshot=true"
+                );
+                // Only the requested program sees the upper layer. It must
+                // never be adopted as the verified generation by Cargo.
+                let mut cmd = Command::new(option_env!("CFG_BWRAP").unwrap_or("bwrap"));
+                cmd.args([
+                    "--unshare-user",
+                    "--unshare-pid",
+                    "--die-with-parent",
+                    "--dev-bind",
+                    "/",
+                    "/",
+                    "--proc",
+                    "/proc",
+                    "--overlay-src",
+                ])
+                .arg(layout.source())
+                .arg("--tmp-overlay")
+                .arg(layout.source())
+                .arg("--chdir")
+                .arg(cwd.as_ref())
+                .arg("--")
+                .arg(program)
+                .env_remove(PREFIX)
+                .env_remove(SESSION);
+                cmd
+            } else {
+                Command::new(program)
+            };
             cmd.args(rest)
                 .current_dir(&cwd)
                 .env("PWD", cwd.as_ref())
                 .env("TMPDIR", layout.temporary());
+            if session {
+                cmd.env(SESSION, "1")
+                    .env("CARGO", env::current_exe()?)
+                    .env("CARGO_UNSTABLE_VIRTUAL_PATHS", "true");
+            }
             if let Some(client) = self.jobserver_from_env() {
                 client.configure(&mut cmd);
             }
@@ -240,11 +373,17 @@ fn is_rustup_proxy(rustc: &Path) -> bool {
     same_file::is_same_file(rustc, rustup).unwrap_or(false)
 }
 
-struct Stage(tempfile::TempDir);
+pub(super) struct Stage(pub(super) tempfile::TempDir);
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        let _ = folders::unseal(self.0.path());
+        // Most stages have ordinary writable directories. Only traverse
+        // them again if an input or build tool left read-only members.
+        if fs::remove_dir_all(self.0.path()).is_ok() {
+            self.0.disable_cleanup(true);
+        } else {
+            let _ = folders::unseal(self.0.path());
+        }
     }
 }
 
@@ -297,8 +436,10 @@ impl VirtualPaths {
         dir: &Path,
         pin_rustup: bool,
     ) -> CargoResult<std::process::ExitStatus> {
+        let start = Instant::now();
         let mut cmd = Command::new(option_env!("CFG_BWRAP").unwrap_or("bwrap"));
-        cmd.args(["--unshare-user", "--unshare-pid", "--die-with-parent"]);
+        cmd.env_remove(SESSION)
+            .args(["--unshare-user", "--unshare-pid", "--die-with-parent"]);
         if self.restricted {
             cmd.arg("--unshare-net");
         }
@@ -359,7 +500,7 @@ impl VirtualPaths {
             if m.snapshot.is_some() {
                 cmd.arg("--ro-bind").arg(m.source()).arg(m.source());
             }
-            let bind = if m.snapshot.is_some() || m.role == Role::Toolchain {
+            let bind = if m.snapshot.is_some() || matches!(m.role, Role::Toolchain | Role::Input) {
                 "--ro-bind"
             } else {
                 "--bind"
@@ -390,9 +531,11 @@ impl VirtualPaths {
         if let Some(client) = gctx.jobserver_from_env() {
             client.configure(&mut cmd);
         }
-        let mut child = cmd.spawn()?;
-        forward_signals(child.id());
-        Ok(child.wait()?)
+        tracing::debug!(
+            mount_plan_us = start.elapsed().as_micros(),
+            "prepared virtual mounts"
+        );
+        supervise(&mut cmd)
     }
 }
 
@@ -483,6 +626,13 @@ impl VirtualPaths {
         }
         Ok(())
     }
+}
+
+/// Keep the owner's leases alive across both replay and namespace entry.
+pub(super) fn supervise(cmd: &mut Command) -> CargoResult<std::process::ExitStatus> {
+    let mut child = cmd.spawn()?;
+    forward_signals(child.id());
+    Ok(child.wait()?)
 }
 
 /// Forward cancellation directed at Cargo's PID and let the supervisor clean

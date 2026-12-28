@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -22,15 +22,26 @@ struct Graph {
     version: u8,
     root: PathBuf,
     source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<PathBuf>,
     siblings: BTreeMap<String, String>,
 }
 
 impl Graph {
     fn validate(&self) -> CargoResult<()> {
         ensure!(
-            self.version == 1,
+            matches!((self.version, &self.workspace), (1, None) | (2, Some(_))),
             "unsupported virtual source graph version"
         );
+        if let Some(path) = &self.workspace {
+            ensure!(
+                path.file_name().is_some()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "invalid workspace location in virtual source graph"
+            );
+        }
         inputs::validate_root(&self.root)?;
         ensure!(
             self.siblings.len() <= 256 && self.siblings.keys().all(|name| inputs::valid_name(name)),
@@ -52,28 +63,35 @@ impl GlobalContext {
         let ws = Workspace::new(manifest, self)?;
         let options = inputs::Options::load(self)?;
         let mut layout = VirtualPaths::new(&options)?;
-        ensure!(
-            self.cli_unstable().root_dir.is_none()
-                && ws.root().parent().is_some()
-                && !ws.root_maybe().is_embedded(),
-            "export requires a Cargo.toml workspace with the default source root"
+        let source = self.cli_unstable().root_dir.as_ref().map_or_else(
+            || ws.root().to_owned(),
+            |path| cargo_util::paths::normalize_path(&self.cwd().join(path)),
         );
+        ensure!(
+            source.parent().is_some()
+                && ws.root().starts_with(&source)
+                && !ws.root_maybe().is_embedded(),
+            "export requires a source directory containing a Cargo.toml workspace"
+        );
+        let workspace =
+            (source != ws.root()).then(|| ws.root().strip_prefix(&source).unwrap().to_owned());
         ensure!(
             ws.root().join("Cargo.lock").is_file(),
             "source graph replay requires a lockfile, run cargo generate-lockfile first"
         );
-        layout.add(Role::Source, ws.root().to_owned());
+        layout.add(Role::Source, source.clone());
         layout.plan_inputs(&ws, &options)?;
         // Validate every relationship before publishing any source data.
         for input in layout.entries.iter().filter(|m| m.role == Role::Input) {
             ensure!(
-                input.origin().parent() == ws.root().parent()
+                input.origin().parent() == source.parent()
                     && input.origin().file_name() == input.logical.file_name(),
                 "portable graphs require sibling inputs named after their directory or file"
             );
         }
         let mut graph = Graph {
-            version: 1,
+            version: if workspace.is_some() { 2 } else { 1 },
+            workspace,
             root: layout.root.clone(),
             source: String::new(),
             siblings: BTreeMap::new(),
@@ -82,7 +100,7 @@ impl GlobalContext {
         for m in &layout.entries {
             let id = if let Some(id) = &m.snapshot {
                 if publish {
-                    snapshot::materialize_cached(self, id, &m.host)?;
+                    let _lease = snapshot::materialize_cached(self, id, &m.host)?;
                     ensure!(
                         snapshot::capture(self, &m.host, &[], true)? == *id,
                         "pinned input changed during export"
@@ -91,6 +109,9 @@ impl GlobalContext {
                 id.clone()
             } else {
                 let mut skip = inputs::excluded(self, &m.host);
+                if m.role == Role::Source {
+                    skip.extend(options.exclusions(&m.host));
+                }
                 skip.extend([
                     ws.build_dir().into_path_unlocked(),
                     ws.target_dir().into_path_unlocked(),
@@ -124,29 +145,24 @@ impl GlobalContext {
             ),
             "expected a Cargo build, check, test, bench, run, doc, rustc or rustdoc command"
         );
-        let temp = tempfile::tempdir()?;
-        let file = temp.path().join("graph.json");
-        snapshot::materialize(self, id, &file)?;
-        let metadata = file.symlink_metadata()?;
-        ensure!(
-            metadata.is_file() && metadata.len() <= 256 * 1024,
-            "invalid virtual source graph"
-        );
-        let graph: Graph = serde_json::from_slice(&fs::read(file)?)?;
+        let graph: Graph = serde_json::from_slice(&snapshot::read_file(self, id, 256 * 1024)?)?;
         graph.validate()?;
-        drop(temp);
         let target = self
             .target_dir()?
             .map(|p| p.into_path_unlocked())
             .unwrap_or_else(|| self.cwd().join("target"));
-        let source = target.join(".virtual-inputs").join(&graph.source);
-        snapshot::materialize_cached(self, &graph.source, &source)?;
+        let source = snapshot::projection_path(self, &graph.source);
+        let _lease = snapshot::materialize_cached(self, &graph.source, &source)?;
+        let workspace = graph
+            .workspace
+            .as_ref()
+            .map_or_else(|| source.clone(), |p| source.join(p));
         ensure!(
-            source.join("Cargo.toml").symlink_metadata()?.is_file(),
+            workspace.join("Cargo.toml").symlink_metadata()?.is_file(),
             "missing source manifest"
         );
         let mut cargo = Command::new(std::env::current_exe()?);
-        cargo.current_dir(&source).env("PWD", &source);
+        cargo.current_dir(&workspace).env("PWD", &workspace);
         // Do not promote workspace aliases or relative CLI configuration
         // from the exporting invocation to trusted flags in a new checkout.
         if self.offline_flag().is_some() {
@@ -160,6 +176,12 @@ impl GlobalContext {
             .arg(format!("virtual-paths.root='{}'", graph.root.display()))
             .arg("--config")
             .arg(format!("virtual-paths.source-id='{}'", graph.source));
+        if graph.workspace.is_some() {
+            cargo.arg(format!(
+                "-Zroot-dir={}",
+                source.to_str().context("non-UTF-8 source root")?
+            ));
+        }
         for (name, digest) in graph.siblings {
             cargo
                 .arg("--config")
@@ -168,6 +190,13 @@ impl GlobalContext {
         if let Some(client) = self.jobserver_from_env() {
             client.configure(&mut cargo);
         }
-        Err(cargo.args(args).exec().into())
+        // exec would drop the projection's close-on-exec locks before
+        // the launcher could acquire its own, racing storage collection.
+        let status = super::launch::supervise(cargo.args(args))?;
+        std::process::exit(
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
+        )
     }
 }

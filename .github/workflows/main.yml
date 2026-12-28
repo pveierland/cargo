@@ -68,7 +68,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - run: bwrap --unshare-user --unshare-pid --dev-bind / / --proc /proc -- true
       - run: rustup toolchain install nightly-2026-12-04 --profile minimal
-      - run: cargo +nightly-2026-12-04 test --locked -p cargo --lib --test testsuite -- virtual_ shared_storage::snapshot::
+      - run: cargo +nightly-2026-12-04 test --locked -p cargo --lib --test testsuite -- virtual_ shared_storage::snapshot:: compiler::seed:: shared_storage::tier::packs:: scan_physical_aliases
+      - run: cargo +nightly-2026-12-04 test --locked -p cargo-util --lib accesses::imp::tests
 
   # Check Code style quickly by running `rustfmt` over all code
   rustfmt:

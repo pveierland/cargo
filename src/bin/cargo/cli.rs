@@ -28,7 +28,9 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
     // the [alias] table).
 
     let original_cwd = gctx.cwd().to_owned();
+    let start = std::time::Instant::now();
     let args = cli(gctx).try_get_matches()?;
+    let parse_us = start.elapsed().as_micros();
 
     // Update the process-level notion of cwd
     if let Some(new_cwd) = args.get_one::<std::path::PathBuf>("directory") {
@@ -100,11 +102,20 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
             )
             && !(cmd == "vfs"
                 && (subcommand_args.contains_id("source")
+                    || subcommand_args.contains_id("preview")
+                    || subcommand_args.contains_id("inspect")
                     || subcommand_args.contains_id("materialize")
                     || subcommand_args.contains_id("replay")))
         {
+            tracing::debug!(
+                target: "cargo::context::virtual_paths",
+                parse_us,
+                configure_us = start.elapsed().as_micros().saturating_sub(parse_us),
+                "configured virtual path command"
+            );
             let manifest = subcommand_args.root_manifest(gctx)?;
-            gctx.enter_virtual_paths(&manifest, &original_cwd, cmd)?;
+            let session = cmd == "vfs" && subcommand_args.flag("session");
+            gctx.enter_virtual_paths(&manifest, &original_cwd, cmd, session)?;
         }
         super::init_git();
         gctx.start_cache_analysis(cmd)?;

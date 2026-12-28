@@ -1777,8 +1777,13 @@ fn calculate_normal(
     if let Some(paths) = &build_runner.bcx.gctx.virtual_paths {
         paths.host(build_runner.bcx.ws.root()).hash(&mut config);
         // Restored files can deliberately have normalized mtimes.
-        for input in paths.snapshots() {
-            input.hash(&mut config);
+        if let Some(source) = paths.isolated_check(build_runner, unit) {
+            "virtual-single-source-v1".hash(&mut config);
+            source.hash(&mut config);
+        } else {
+            for input in paths.snapshots() {
+                input.hash(&mut config);
+            }
         }
     }
     let linker = if unit.target.for_host() && !build_runner.bcx.gctx.target_applies_to_host()? {

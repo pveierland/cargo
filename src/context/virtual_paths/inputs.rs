@@ -1,6 +1,6 @@
 //! Plan input trees on the host before entering the namespace. A mount's
 //! name is part of compiler identity. Its snapshot ID is only a content key.
-use super::{Mount, Role, VirtualPaths};
+use super::{InputPolicy, Mount, Role, VirtualPaths};
 use crate::shared_storage::snapshot;
 use crate::workspace::Workspace;
 use crate::{CargoResult, GlobalContext};
@@ -18,9 +18,14 @@ pub(super) struct Options {
     pub seed_budget: Option<u64>,
     pub restricted: bool,
     pub snapshot: bool,
+    pub ephemeral: bool,
+    memory_budget: u64,
     source_id: Option<String>,
     pub discover: Option<bool>,
     inputs: BTreeMap<String, PathBuf>,
+    live: BTreeMap<String, PathBuf>,
+    immutable: BTreeMap<String, PathBuf>,
+    exclude: Vec<PathBuf>,
     snapshots: BTreeMap<String, String>,
 }
 
@@ -35,10 +40,74 @@ impl Options {
             options.snapshot = true;
             options.discover = Some(false);
             options.inputs.clear();
+            options.live.clear();
+            options.immutable.clear();
+            options.exclude.clear();
             options.commands = None;
+        }
+        ensure!(
+            !options.restricted || options.live.is_empty(),
+            "restricted virtual builds cannot use live external inputs"
+        );
+        for item in &options.exclude {
+            ensure!(
+                item.file_name().is_some()
+                    && item.components().all(|c| matches!(c, Component::Normal(_))),
+                "virtual-paths.exclude must contain relative paths without parent traversal"
+            );
         }
         Ok(options)
     }
+
+    pub(super) fn exclusions(&self, source: &Path) -> impl Iterator<Item = PathBuf> {
+        self.exclude.iter().map(|item| source.join(item))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Leases {
+    projections: Vec<snapshot::Projection>,
+    stages: Vec<super::launch::Stage>,
+}
+
+/// Charge the entire tree, allowing for a partial page and metadata per
+/// entry. Require headroom for other users. This is an admission budget,
+/// not an OS memory limit. A concurrent allocation can still force retry.
+#[allow(clippy::unnecessary_cast, reason = "statvfs fields vary by target")]
+fn memory_stage(tree: &snapshot::Captured, budget: u64) -> Option<(super::launch::Stage, u64)> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if budget == 0 || tree.bytes > budget {
+        return None;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("cargo-vfs-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/dev/shm")
+        .ok()?;
+    let fd = std::fs::File::open(dir.path()).ok()?;
+    let mut info = std::mem::MaybeUninit::uninit();
+    let mut mount = std::mem::MaybeUninit::uninit();
+    // SAFETY: fd stays open. Both calls initialize their output on success.
+    let (info, mount) = unsafe {
+        if libc::fstatfs(fd.as_raw_fd(), info.as_mut_ptr()) != 0
+            || libc::fstatvfs(fd.as_raw_fd(), mount.as_mut_ptr()) != 0
+        {
+            return None;
+        }
+        (info.assume_init(), mount.assume_init())
+    };
+    if info.f_type as u32 != libc::TMPFS_MAGIC as u32 || mount.f_flag & libc::ST_NOEXEC != 0 {
+        return None;
+    }
+    let pages = (mount.f_frsize as u64).max(4096);
+    let cost = tree
+        .bytes
+        .checked_add((tree.entries as u64 + 2).checked_mul(pages + 4096)?)?;
+    let free = (mount.f_bavail as u64).saturating_mul(mount.f_frsize as u64);
+    (cost <= budget && cost <= free / 2 && (mount.f_favail as u64) / 2 > tree.entries as u64)
+        .then_some((super::launch::Stage(dir), cost))
 }
 
 pub(super) fn valid_name(name: &str) -> bool {
@@ -84,6 +153,8 @@ impl VirtualPaths {
             seed_budget: options.seed_budget.filter(|n| *n > 0),
             restricted: options.restricted,
             setup_us: 0,
+            session_reused: false,
+            preparation: Default::default(),
             options_hash: crate::util::short_hash(options),
             host_locations: Default::default(),
         })
@@ -91,6 +162,7 @@ impl VirtualPaths {
 
     pub(super) fn add(&mut self, role: Role, host: PathBuf) {
         self.entries.push(Mount {
+            policy: InputPolicy::Snapshot,
             role,
             logical: self.root.join(role.directory()),
             host,
@@ -105,7 +177,9 @@ impl VirtualPaths {
         ws: &Workspace<'_>,
         options: &Options,
         staging: &Path,
-    ) -> CargoResult<()> {
+    ) -> CargoResult<Leases> {
+        let mut leases = Leases::default();
+        let mut budget = options.memory_budget;
         self.plan_inputs(ws, options)?;
         let gctx = ws.gctx();
         let outputs = [
@@ -118,35 +192,98 @@ impl VirtualPaths {
             {
                 continue;
             }
+            match m.policy {
+                InputPolicy::Live => continue,
+                InputPolicy::Immutable => {
+                    m.snapshot = Some(immutable_identity(gctx, &m.host)?);
+                    continue;
+                }
+                InputPolicy::Snapshot => {}
+            }
             let mut skip = excluded(gctx, &m.host);
+            if m.role == Role::Source {
+                skip.extend(options.exclusions(&m.host));
+            }
             skip.extend(outputs.iter().cloned());
             skip.push(staging.to_owned());
-            let id = match &m.snapshot {
-                Some(id) => id.clone(),
-                None => snapshot::capture(gctx, &m.host, &skip, false)
-                    .with_context(|| format!("capturing virtual input {}", m.host.display()))?,
-            };
-            if m.role == Role::Source
-                && let Some(expected) = &options.source_id
-            {
-                ensure!(&id == expected, "replayed source differs from its snapshot");
-            }
-            if m.snapshot.is_some() {
-                snapshot::materialize_cached(gctx, &id, &m.host)?;
+            let replay = m.role == Role::Source && options.source_id.is_some();
+            let current = if replay {
+                options.source_id.as_ref()
             } else {
-                let dest = staging.join(format!("tree-{i}"));
-                snapshot::materialize(gctx, &id, &dest)?;
-                m.backing = Some(dest);
+                m.snapshot.as_ref()
+            };
+            let mut captured = None;
+            let id = match current {
+                Some(id) => id.clone(),
+                None => {
+                    let start = std::time::Instant::now();
+                    let id = if options.ephemeral {
+                        snapshot::capture_with_options(gctx, &m.host, &skip, false, false).map(
+                            |tree| {
+                                let id = tree.id.clone();
+                                captured = Some(tree);
+                                id
+                            },
+                        )
+                    } else {
+                        snapshot::describe(&m.host, &skip)
+                    }
+                    .with_context(|| format!("capturing virtual input {}", m.host.display()))?;
+                    self.preparation.capture_us += start.elapsed().as_micros() as u64;
+                    id
+                }
+            };
+            let start = std::time::Instant::now();
+            if let Some(tree) = captured {
+                self.preparation.files += tree.files;
+                self.preparation.bytes += tree.bytes;
+                let memory = memory_stage(&tree, budget).and_then(|(stage, cost)| {
+                    let dest = stage.0.path().join("input");
+                    snapshot::materialize(gctx, &id, &dest).ok()?;
+                    Some((stage, cost, dest))
+                });
+                if let Some((stage, cost, dest)) = memory {
+                    tracing::debug!(cost, "staged virtual input in tmpfs");
+                    budget -= cost;
+                    leases.stages.push(stage);
+                    m.backing = Some(dest);
+                } else {
+                    let dest = staging.join(format!("tree-{i}"));
+                    snapshot::materialize(gctx, &id, &dest)?;
+                    m.backing = Some(dest);
+                }
+            } else {
+                let dest = snapshot::projection_path(gctx, &id);
+                if current.is_some() {
+                    ensure!(m.host == dest, "replayed source differs from its snapshot");
+                } else {
+                    m.backing = Some(dest.clone());
+                }
+                let projection = if current.is_some() {
+                    snapshot::materialize_cached(gctx, &id, &dest)?
+                } else {
+                    snapshot::project(gctx, &id, &dest, &m.host, &skip)?
+                };
+                self.preparation.reused += usize::from(projection.reused);
+                self.preparation.files += projection.files;
+                self.preparation.bytes += projection.bytes;
+                leases.projections.push(projection);
             }
+            self.preparation.projection_us += start.elapsed().as_micros() as u64;
             m.snapshot = Some(id);
         }
-        Ok(())
+        Ok(leases)
     }
 
     pub(super) fn plan_inputs(&mut self, ws: &Workspace<'_>, options: &Options) -> CargoResult<()> {
         let mut external = BTreeMap::new();
         let source = self.find(Role::Source).unwrap().host.clone();
-        for (name, path) in &options.inputs {
+        for (name, path) in options
+            .inputs
+            .iter()
+            .chain(&options.live)
+            .chain(&options.immutable)
+        {
             ensure!(valid_name(name), "invalid virtual input name {name:?}");
             let path = paths::normalize_path(&ws.root().join(path));
             ensure!(
@@ -154,7 +291,10 @@ impl VirtualPaths {
                 "input {} contains the workspace",
                 path.display()
             );
-            external.insert(name.clone(), path);
+            ensure!(
+                external.insert(name.clone(), path).is_none(),
+                "duplicate virtual input {name:?}"
+            );
         }
         let mut pinned = BTreeSet::new();
         for name in options.snapshots.keys() {
@@ -173,7 +313,15 @@ impl VirtualPaths {
                 !options.snapshots.contains_key(&name) && roots.insert(host.clone()),
                 "duplicate virtual input {name:?}"
             );
+            let policy = if options.live.contains_key(&name) {
+                InputPolicy::Live
+            } else if options.immutable.contains_key(&name) {
+                InputPolicy::Immutable
+            } else {
+                InputPolicy::Snapshot
+            };
             self.entries.push(Mount {
+                policy,
                 role: Role::Input,
                 logical: self.root.join(Role::Input.directory()).join(name),
                 host,
@@ -186,15 +334,15 @@ impl VirtualPaths {
             let logical = self.root.join(Role::Input.directory()).join(name);
             // An imported object has no checkout. Give editor-facing paths a
             // persistent, verified destination outside the ephemeral namespace.
-            let host = ws.build_dir().into_path_unlocked().join(".virtual-inputs");
             ensure!(
                 id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
                 "invalid virtual input snapshot ID"
             );
             self.entries.push(Mount {
+                policy: InputPolicy::Snapshot,
                 role: Role::Input,
                 logical,
-                host: host.join(id),
+                host: snapshot::projection_path(ws.gctx(), id),
                 origin: Some(source.parent().unwrap().join(name)),
                 snapshot: Some(id.clone()),
                 backing: None,
@@ -202,6 +350,43 @@ impl VirtualPaths {
         }
         Ok(())
     }
+}
+
+/// Trust only the immutable roots selected by the user, just like the
+/// compiler cache. Require a complete read-only entry and a closed subtree.
+/// A symlink could escape through a different parent in the virtual layout.
+fn immutable_identity(gctx: &GlobalContext, path: &Path) -> CargoResult<String> {
+    let trusted = crate::shared_storage::tier::immutable_roots(gctx)?;
+    let canonical = path.canonicalize()?;
+    ensure!(
+        path == canonical
+            && trusted.iter().any(|root| {
+                let Some(root) = root.canonicalize().ok() else {
+                    return false;
+                };
+                let Some(Component::Normal(name)) = canonical
+                    .strip_prefix(&root)
+                    .ok()
+                    .and_then(|p| p.components().next())
+                else {
+                    return false;
+                };
+                root.join(name)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.permissions().readonly())
+            }),
+        "virtual immutable inputs require a canonical read-only entry under storage.immutable-roots"
+    );
+    for entry in walkdir::WalkDir::new(path).follow_root_links(false) {
+        let entry = entry?;
+        ensure!(
+            (entry.file_type().is_file() || entry.file_type().is_dir())
+                && entry.metadata()?.permissions().readonly(),
+            "virtual immutable inputs require read-only files and directories without symlinks"
+        );
+    }
+    let digest = blake3::hash(canonical.as_os_str().as_encoded_bytes());
+    Ok(format!("immutable:{digest}"))
 }
 
 /// Start with manifest-declared path dependencies, including the path
@@ -231,9 +416,11 @@ fn discover(
             .filter_map(|patch| patch.dep.source_id().local_path()),
     );
     let mut seen = BTreeSet::new();
+    let mut covered = BTreeSet::new();
     while let Some(dep) = pending.pop() {
         if dep.starts_with(source)
             || pinned.iter().any(|root| dep.starts_with(root))
+            || covered.contains(&dep)
             || !seen.insert(dep.clone())
         {
             continue;
@@ -241,6 +428,18 @@ fn discover(
         ensure!(seen.len() <= 256, "too many external virtual dependencies");
         let ext = Workspace::new(&dep.join("Cargo.toml"), ws.gctx())?;
         pending.extend(paths(&ext));
+        // All members' dependencies are queued. Avoid reparsing the same
+        // external workspace once per selected member.
+        covered.extend(
+            ext.members()
+                .map(|package| package.root())
+                .filter(|path| {
+                    inputs.values().any(|input| path.starts_with(input))
+                        || (!inputs.values().any(|input| dep.starts_with(input))
+                            && path.starts_with(ext.root()))
+                })
+                .map(Path::to_owned),
+        );
         if inputs.values().any(|input| dep.starts_with(input)) {
             continue;
         }

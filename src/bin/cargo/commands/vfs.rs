@@ -25,12 +25,56 @@ pub fn cli() -> Command {
         .arg_target_dir()
         .arg(
             opt(
+                "preview",
+                "Preview the files and byte counts of an explicit capture",
+            )
+            .value_name("PATH")
+            .value_parser(value_parser!(PathBuf))
+            .conflicts_with_all([
+                "source",
+                "publish",
+                "inspect",
+                "materialize",
+                "replay",
+                "program",
+                "map",
+                "manifest-path",
+            ]),
+        )
+        .arg(
+            opt(
+                "inspect",
+                "Read the manifest without downloading file contents",
+            )
+            .value_name("ID")
+            .conflicts_with_all([
+                "source",
+                "publish",
+                "materialize",
+                "replay",
+                "program",
+                "map",
+                "manifest-path",
+            ]),
+        )
+        .arg(
+            opt(
+                "subtree",
+                "Restore only a selected file or closed directory",
+            )
+            .value_name("PATH")
+            .value_parser(value_parser!(PathBuf))
+            .requires("materialize"),
+        )
+        .arg(
+            opt(
                 "capture",
                 "Capture a file or directory and print its content ID",
             )
             .value_name("PATH")
             .value_parser(value_parser!(PathBuf)),
         )
+        .arg(flag("stream", "Stage large files while hashing a cold capture").requires("capture"))
         .arg(
             flag(
                 "publish",
@@ -51,8 +95,24 @@ pub fn cli() -> Command {
                 .requires("materialize"),
         )
         .arg(
+            flag(
+                "writable",
+                "Run a program with a disposable writable layer over the source snapshot",
+            )
+            .requires("program")
+            .conflicts_with_all(["session", "replay"]),
+        )
+        .arg(
+            flag(
+                "session",
+                "Enable this layout for Cargo commands run by the program",
+            )
+            .requires("program")
+            .conflicts_with("replay"),
+        )
+        .arg(
             opt("map", "Print source mappings for an external tool")
-                .value_parser(["gdb", "lldb", "llvm-cov"])
+                .value_parser(["gdb", "lldb", "llvm-cov", "json"])
                 .conflicts_with_all(["capture", "materialize", "program"]),
         )
         .arg(
@@ -76,14 +136,24 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
     if !gctx.cli_unstable().virtual_paths {
         return Err(anyhow::anyhow!("cargo vfs requires -Zvirtual-paths").into());
     }
-    if args.flag("export") {
+    if let Some(path) = args.get_one::<PathBuf>("preview") {
+        let info = gctx.preview_virtual_input(path)?;
+        cargo::drop_println!(gctx, "{info}");
+    } else if let Some(id) = args.get_one::<String>("inspect") {
+        let info = gctx.inspect_virtual_input(id)?;
+        cargo::drop_println!(gctx, "{info}");
+    } else if args.flag("export") {
         let id = gctx.export_virtual_graph(&args.root_manifest(gctx)?, args.flag("publish"))?;
         cargo::drop_println!(gctx, "{id}");
     } else if let Some(path) = args.get_one::<PathBuf>("capture") {
-        let id = gctx.capture_virtual_input(path, args.flag("publish"))?;
+        let id = gctx.capture_virtual_input(path, args.flag("publish"), args.flag("stream"))?;
         cargo::drop_println!(gctx, "{id}");
     } else if let Some(id) = args.get_one::<String>("materialize") {
-        gctx.restore_virtual_input(id, args.get_one::<PathBuf>("output").unwrap())?;
+        gctx.restore_virtual_input(
+            id,
+            args.get_one::<PathBuf>("output").unwrap(),
+            args.get_one::<PathBuf>("subtree").map(PathBuf::as_path),
+        )?;
     } else {
         let program = args
             .get_many::<OsString>("program")
@@ -98,6 +168,15 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
             .get_one::<PathBuf>("require-layout")
             .map(PathBuf::as_path);
         if let Some(tool) = args.get_one::<String>("map") {
+            if tool == "json" {
+                let map = gctx.virtual_source_mappings()?.collect::<Vec<_>>();
+                cargo::drop_println!(
+                    gctx,
+                    "{}",
+                    serde_json::to_string_pretty(&map).map_err(anyhow::Error::from)?
+                );
+                return Ok(());
+            }
             for (from, to) in gctx.virtual_source_mappings()? {
                 let quote = |path: &std::path::Path| -> anyhow::Result<String> {
                     let text = path
@@ -133,7 +212,12 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
                 cargo::drop_println!(gctx, "{line}");
             }
         } else {
-            gctx.use_virtual_layout(&program, expected)?;
+            gctx.use_virtual_layout(
+                &program,
+                expected,
+                args.flag("session"),
+                args.flag("writable"),
+            )?;
         }
     }
     Ok(())

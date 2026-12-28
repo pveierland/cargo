@@ -75,8 +75,14 @@ if (report.virtual_paths) {
     const layout = report.virtual_paths;
     metrics("overview", {
         "Virtual path runs": count(layout.runs),
+        "Session commands": count(layout.session_runs),
         "Host setup time": duration(layout.setup_us),
         "Input snapshots": count(layout.snapshots),
+        "Snapshot capture": duration(layout.capture_us),
+        "Projection setup": duration(layout.projection_us),
+        "Reused trees": count(layout.reused),
+        "Projected files": count(layout.files),
+        "Projected data": bytes(layout.bytes),
         "Virtual path restores": count(layout.installed),
         "Virtual path misses": count(layout.misses),
     });
