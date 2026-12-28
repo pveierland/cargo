@@ -2624,15 +2624,20 @@ For publication, supply `--expect` with the reviewed snapshot or graph ID.
 Cargo checks the selected files against the captured objects and repeats
 module discovery before publication. The workspace needs a regular lockfile,
 a `[workspace]` table, and at most 64 packages in the root or literal child
-directories. Only plain file modules, simple package metadata and direct
-path dependencies between listed members are supported. The selection
-is limited to 1,024 files. Direct `include_str!("assets/text")` and
-`include_bytes!("data")` expressions with plain, unescaped descendant paths
-can select data relative to the containing Rust file. To avoid renamed macros,
-this case excludes packages containing `use` or `extern` in the selected
-Rust sources. Comment markers in the file containing the expression, hidden
-path components, code inclusion, build scripts, workspace Cargo configuration,
-other macros, unknown module syntax and ambiguous paths make selection fail.
+directories. Selection follows ordinary file and inline modules and checks both
+file names at every external module declaration. It also accepts literal
+`#[path = "platform/unix.rs"]` overrides directly before file modules at the
+top level of a source file. The selection is limited to 1,024 files.
+Direct `include_str!("assets/text")`, `include_bytes!("data")` and
+`include!("constants.rs")` expressions select files relative to the Rust file
+containing the invocation. These paths must be plain, unescaped descendants
+without hidden components. Included code and path overrides cannot declare
+further modules. Cargo follows both branches of conditional compilation,
+so even a disabled module must be present. It accepts common built-in
+attributes such as `cfg`, `derive` and `allow`, and macros such as `assert!`
+and `println!`. Ambiguous macro imports, user-defined macros, `cfg_attr`,
+build scripts, workspace Cargo configuration and unknown syntax can prevent
+selection.
 Use explicit paths or a full capture for other projects.
 
 To review a change, pass `--changes-from ID` with `--preview PATH` or
@@ -3029,17 +3034,16 @@ The inspector bounds the table and decompression work. Malformed or
 unsupported compressed ELF inputs can prevent sharing. This check cannot
 detect arbitrary encodings or reconstruct paths assembled at runtime.
 
-For a conservative subset of host library checks Cargo keys
-freshness on the source files. For frozen libraries with a conventional
-`src/lib.rs`, Cargo follows plain `mod name;` declarations, checks both
-`name.rs` and `name/mod.rs` and includes the package manifest. It limits this
-shortcut to 64 workspace library units, 1,024 files across the reachable
-graph and 1 MiB per package. Each unit tracks its own source files and
-the dependency edges. A private tmpfs view can share file observations
-within the same Cargo process. Unloaded source files do not
-invalidate these checks. Direct data includes use the same rules as
-`--library-inputs`. Attributes, other macros, inline modules, links on a
-probed path, wrappers and other uncertain inputs retain broad invalidation.
+For a conservative subset of host library and binary checks, Cargo keys
+freshness on the source files. In frozen workspaces Cargo follows the
+source rules of `--library-inputs` starting at each target's crate root.
+It checks both `name.rs` and `name/mod.rs` and includes the package manifest.
+This shortcut covers up to 64 workspace units, 1,024 files across the
+reachable graph and 1 MiB per target. Each unit tracks its own source files
+and dependency edges. A private tmpfs view can share file observations
+within the same Cargo process. Unloaded source files do not invalidate
+these checks. Procedural macros, build scripts, links on a probed path,
+wrappers and other uncertain inputs retain broad invalidation.
 
 ```console
 $ cargo check --lib -Zvirtual-paths -Zbuild-cache --config virtual-paths.seed-budget=268435456

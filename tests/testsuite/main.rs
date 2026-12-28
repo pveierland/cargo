@@ -207,6 +207,8 @@ mod vendor;
 mod verify_project;
 mod version;
 #[cfg(target_os = "linux")]
+mod virtual_invalidation;
+#[cfg(target_os = "linux")]
 mod virtual_paths;
 #[cfg(target_os = "linux")]
 mod virtual_runtime;

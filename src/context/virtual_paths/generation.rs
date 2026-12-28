@@ -114,7 +114,7 @@ impl VirtualPaths {
             let mut cache = self.libraries.0.lock().unwrap();
             for (package, inputs) in evidence.packages {
                 cache.insert(
-                    self.source().join(package).join("src/lib.rs"),
+                    (self.source().join(package), PathBuf::from("src/lib.rs")),
                     Arc::new(inputs),
                 );
             }

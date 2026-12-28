@@ -407,6 +407,7 @@ dependencies = [
  "os_info",
  "pathdiff",
  "portable-atomic",
+ "proc-macro2",
  "prost",
  "rand 0.10.1",
  "reflink-copy",

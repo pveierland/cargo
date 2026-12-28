@@ -1000,7 +1000,7 @@ impl Recipe {
             hash.field("output", name.as_os_str().as_encoded_bytes());
         }
         let sources = if let Some(observed) = &self.isolated
-            && observed.frozen
+            && let Some(entry) = &observed.frozen_root
         {
             if !unambiguous_modules(&self.excluded)
                 || self.excluded.iter().any(|dir| {
@@ -1012,10 +1012,13 @@ impl Recipe {
             {
                 return None;
             }
-            hash.field("virtual-library-closure-v3", b"");
+            hash.field(
+                "virtual-check-closure-v4",
+                entry.as_os_str().as_encoded_bytes(),
+            );
             PackageSources {
                 files: observed.files.clone(),
-                frozen_library: true,
+                frozen_root: Some(entry.clone()),
                 ..Default::default()
             }
         } else {
@@ -1370,7 +1373,7 @@ fn can_execute(path: &Path) -> bool {
 
 #[derive(Debug, Default)]
 pub(crate) struct PackageSources {
-    frozen_library: bool,
+    frozen_root: Option<PathBuf>,
     files: BTreeMap<PathBuf, ContentHash>,
     large_files: BTreeMap<PathBuf, u64>,
     links: BTreeMap<PathBuf, OsString>,
@@ -1468,8 +1471,8 @@ fn unchanged_inputs(
     if !unambiguous_modules(excluded) {
         return false;
     }
-    if expected.frozen_library {
-        return crate::context::LibraryInputs::frozen(root)
+    if let Some(entry) = &expected.frozen_root {
+        return crate::context::LibraryInputs::check(root, entry)
             .is_some_and(|closure| closure.files == expected.files);
     }
     visit_inputs(

@@ -17,6 +17,7 @@ mod inputs;
 #[cfg(target_os = "linux")]
 mod launch;
 mod library;
+mod library_syntax;
 pub(crate) use library::LibraryInputs;
 #[cfg(target_os = "linux")]
 mod proof;

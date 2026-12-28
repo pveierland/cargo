@@ -1,6 +1,4 @@
-//! A deliberately small source language for plain Rust library checks.
-//! Recognize an overestimate of external modules. Never discard strings or
-//! comments: guessing their boundaries could hide a real declaration.
+//! Conservative source closures for frozen Rust checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -9,17 +7,18 @@ use std::path::{Path, PathBuf};
 
 use std::sync::{Arc, Mutex};
 
+use super::library_syntax::{Input, Syntax};
 use super::{Role, VirtualPaths};
 use crate::compiler::{BuildRunner, CompileKind, CompileMode, Unit};
 use crate::shared_storage::keys::ContentHash;
 
 const MAX_BYTES: u64 = 1024 * 1024;
-const MAX_FILES: usize = 1024;
+pub(super) const MAX_FILES: usize = 1024;
 
 #[derive(Debug, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LibraryInputs {
     pub(crate) files: BTreeMap<PathBuf, ContentHash>,
-    pub(crate) frozen: bool,
+    pub(crate) frozen_root: Option<PathBuf>,
 }
 
 pub(super) fn read(path: &Path, remaining: &mut u64) -> Option<Vec<u8>> {
@@ -50,98 +49,35 @@ fn present(path: &Path, directory: bool) -> Option<bool> {
     }
 }
 
-fn identifier(b: &u8) -> bool {
-    b.is_ascii_alphanumeric() || *b == b'_'
-}
-
-/// Accept only the two built-in data macros in an expression containing a
-/// direct, unescaped descendant path. No code inclusion. A renamed import
-/// can bind even the name `include_str` to an arbitrary macro, so callers
-/// also reject imports throughout a package that uses the shortcut.
-fn data_files(source: &[u8], mut visit: impl FnMut(&str) -> Option<()>) -> Option<()> {
-    if memchr::memchr(b'!', source).is_none() {
-        return Some(());
-    }
-    if memchr::memmem::find(source, b"//").is_some()
-        || memchr::memmem::find(source, b"/*").is_some()
-    {
-        return None;
-    }
-    for bang in memchr::memchr_iter(b'!', source) {
-        let before = &source[..bang];
-        let prefix = before
-            .strip_suffix(b"include_str")
-            .or_else(|| before.strip_suffix(b"include_bytes"))?;
-        if !matches!(
-            prefix.trim_ascii_end().last(),
-            Some(b'=' | b'(' | b'{' | b',')
-        ) {
-            return None;
-        }
-        let arg = source[bang + 1..]
-            .trim_ascii_start()
-            .strip_prefix(b"(")?
-            .trim_ascii_start()
-            .strip_prefix(b"\"")?;
-        let end = memchr::memchr(b'"', arg)?;
-        let name = std::str::from_utf8(&arg[..end]).ok()?;
-        if !arg[end + 1..].trim_ascii_start().starts_with(b")")
-            || !name.split('/').all(|part| {
-                !part.is_empty()
-                    && !part.starts_with('.')
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            })
-        {
-            return None;
-        }
-        visit(name)?;
-    }
-    Some(())
-}
-
-fn modules(source: &[u8], mut visit: impl FnMut(&str) -> Option<()>) -> Option<()> {
-    // Attributes and raw identifiers require an unrestricted scan.
-    if memchr::memchr(b'#', source).is_some() {
-        return None;
-    }
-    for start in memchr::memmem::find_iter(source, b"mod") {
-        let tail = &source[start + 3..];
-        if tail.first().is_some_and(identifier) {
-            continue;
-        }
-        // Require plain "mod name;". Reject e.g. inline modules, comments
-        // between tokens, Unicode identifiers and non-ASCII whitespace.
-        if !tail.first()?.is_ascii_whitespace() {
-            return None;
-        }
-        let tail = tail.trim_ascii_start();
-        let end = tail.iter().position(|b| !identifier(b))?;
-        if end == 0 || !tail[end..].trim_ascii_start().starts_with(b";") {
-            return None;
-        }
-        visit(std::str::from_utf8(&tail[..end]).ok()?)?;
-    }
-    Some(())
-}
-
 impl LibraryInputs {
     pub(super) fn single(package: &Path, path: &Path) -> Option<Self> {
         let mut left = MAX_BYTES;
         let bytes = read(path, &mut left)?;
-        data_files(&bytes, |_| None)?;
-        modules(&bytes, |_| None)?;
+        // Live checks stay restricted to one source with no macros,
+        // attributes or possible external module declarations.
+        if memchr::memchr2(b'#', b'!', &bytes).is_some()
+            || memchr::memmem::find_iter(&bytes, b"mod").any(|i| {
+                !bytes
+                    .get(i + 3)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            })
+        {
+            return None;
+        }
         let relative = path.strip_prefix(package).ok()?.to_owned();
         Some(Self {
             files: BTreeMap::from([(relative, ContentHash::of_bytes(&bytes))]),
-            frozen: false,
+            frozen_root: None,
         })
     }
 
     /// Re-probe both names on every validation. A file's relative name
     /// therefore identifies both the positive and negative observations.
     pub(crate) fn frozen(package: &Path) -> Option<Self> {
+        Self::check(package, Path::new("src/lib.rs"))
+    }
+
+    pub(crate) fn check(package: &Path, entry: &Path) -> Option<Self> {
         let mut left = MAX_BYTES;
         let manifest = read(&package.join("Cargo.toml"), &mut left)?;
         let mut files = BTreeMap::from([(
@@ -149,40 +85,41 @@ impl LibraryInputs {
             ContentHash::of_bytes(&manifest),
         )]);
         let mut data = BTreeSet::new();
-        let mut can_import = false;
-        let mut work = vec![(PathBuf::from("src/lib.rs"), PathBuf::from("src"))];
+        let mut syntax = Syntax::default();
+        let mut work = vec![(entry.to_owned(), Some(entry.parent()?.to_owned()))];
         while let Some((file, parent)) = work.pop() {
             let source = read(&package.join(&file), &mut left)?;
-            can_import |= memchr::memmem::find(&source, b"use").is_some()
-                || memchr::memmem::find(&source, b"extern").is_some();
-            data_files(&source, |name| {
-                // Paths in include_bytes!/include_str! are relative to
-                // the file itself, unlike an external mod declaration.
-                data.insert(file.parent()?.join(name));
-                (data.len() < MAX_FILES).then_some(())
-            })?;
+            let inputs = syntax.inputs(&source, &file, parent.as_deref())?;
             if files.insert(file, ContentHash::of_bytes(&source)).is_some() {
                 return None;
             }
-            modules(&source, |name| {
-                if files.len() + work.len() >= MAX_FILES || parent.components().count() > 128 {
+            for input in inputs {
+                if files.len() + work.len() + data.len() >= MAX_FILES {
                     return None;
                 }
-                let dir = parent.join(name);
-                let sibling = dir.with_extension("rs");
-                let nested = dir.join("mod.rs");
-                let has_sibling = present(&package.join(&sibling), false)?;
-                let has_nested =
-                    present(&package.join(&dir), true)? && present(&package.join(&nested), false)?;
-                if has_sibling == has_nested {
-                    return None;
+                match input {
+                    Input::Module(dir) => {
+                        if dir.components().count() > 128 {
+                            return None;
+                        }
+                        let sibling = dir.with_extension("rs");
+                        let nested = dir.join("mod.rs");
+                        let has_sibling = present(&package.join(&sibling), false)?;
+                        let has_nested = present(&package.join(&dir), true)?
+                            && present(&package.join(&nested), false)?;
+                        if has_sibling == has_nested {
+                            return None;
+                        }
+                        work.push((if has_sibling { sibling } else { nested }, Some(dir)));
+                    }
+                    // A literal include or path override can supply Rust code.
+                    // Decline further modules whose ownership would be ambiguous.
+                    Input::Source(path) => work.push((path, None)),
+                    Input::Data(path) => {
+                        data.insert(path);
+                    }
                 }
-                work.push((if has_sibling { sibling } else { nested }, dir));
-                Some(())
-            })?;
-        }
-        if !data.is_empty() && can_import {
-            return None;
+            }
         }
         for file in data {
             if files.contains_key(&file) {
@@ -196,7 +133,7 @@ impl LibraryInputs {
         }
         Some(Self {
             files,
-            frozen: true,
+            frozen_root: Some(entry.to_owned()),
         })
     }
 }
@@ -205,24 +142,33 @@ impl LibraryInputs {
 /// Never populate this from a live or retained host directory. Even when
 /// reused here, publication and restore still revalidate the observed files.
 #[derive(Debug, Default)]
-pub(super) struct PrivateLibraries(pub(super) Mutex<BTreeMap<PathBuf, Arc<LibraryInputs>>>);
+pub(super) struct PrivateLibraries(pub(super) Mutex<BTreeMap<LibraryKey, Arc<LibraryInputs>>>);
 
-impl VirtualPaths {
-    fn library(&self, root: &Path) -> Option<Arc<LibraryInputs>> {
-        if !self.private_source {
-            return LibraryInputs::frozen(root).map(Arc::new);
-        }
-        let path = root.join("src/lib.rs");
-        if let Some(inputs) = self.libraries.0.lock().unwrap().get(&path) {
+type LibraryKey = (PathBuf, PathBuf);
+
+impl PrivateLibraries {
+    fn get(&self, root: &Path, entry: &Path) -> Option<Arc<LibraryInputs>> {
+        let key = (root.to_owned(), entry.to_owned());
+        if let Some(inputs) = self.0.lock().unwrap().get(&key) {
             tracing::trace!("reused private library inputs");
             return Some(inputs.clone());
         }
-        let inputs = Arc::new(LibraryInputs::frozen(root)?);
-        let mut cached = self.libraries.0.lock().unwrap();
+        let inputs = Arc::new(LibraryInputs::check(root, entry)?);
+        let mut cached = self.0.lock().unwrap();
         if cached.len() < 64 {
-            cached.insert(path, inputs.clone());
+            cached.insert(key, inputs.clone());
         }
         Some(inputs)
+    }
+}
+
+impl VirtualPaths {
+    fn library(&self, root: &Path, path: &Path) -> Option<Arc<LibraryInputs>> {
+        let entry = path.strip_prefix(root).ok()?;
+        if !self.private_source {
+            return LibraryInputs::check(root, entry).map(Arc::new);
+        }
+        self.libraries.get(root, entry)
     }
 
     /// Check every producer, including transitive edges. Each unit has its
@@ -252,7 +198,7 @@ impl VirtualPaths {
             let path = current.target.src_path().path()?;
             if !matches!(current.mode, CompileMode::Check { test: false })
                 || !matches!(current.kind, CompileKind::Host)
-                || !current.target.is_lib()
+                || !(current.target.is_lib() || frozen && current.target.is_bin())
                 || current.target.proc_macro()
                 || !bcx.ws.is_member(&current.pkg)
                 || !current.rustflags.is_empty()
@@ -266,7 +212,7 @@ impl VirtualPaths {
                 return None;
             }
             let root = current.pkg.root();
-            if !frozen || path != root.join("src/lib.rs") {
+            if !frozen {
                 // Existing live shortcut is restricted to one standalone
                 // file. The shared cache still scans the whole package.
                 if seen.len() == 1 && runner.unit_deps(current).is_empty() {
@@ -274,7 +220,7 @@ impl VirtualPaths {
                 }
                 return None;
             }
-            let inputs = self.library(root)?;
+            let inputs = self.library(root, path)?;
             left = left.checked_sub(inputs.files.len())?;
             result.get_or_insert(inputs);
             for dep in runner.unit_deps(current) {
@@ -295,52 +241,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unsupported_module_syntax_declines_the_shortcut() {
+    fn unsupported_syntax_declines_the_shortcut() {
         for source in [
-            "mod /* hidden */ name;",
-            "mod name {}",
-            "mod r#type;",
             "mod café;",
-            "mod\u{200e}name;",
-            "include!(\"other.rs\");",
-            "#[path=\"other.rs\"] mod name;",
-        ] {
-            assert!(
-                data_files(source.as_bytes(), |_| Some(()))
-                    .and_then(|()| modules(source.as_bytes(), |_| Some(())))
-                    .is_none(),
-                "{source}"
-            );
-        }
-        let mut names = Vec::new();
-        modules(
-            b"pub mod\n one ; pub(crate) mod two_2; fn model() {}",
-            |name| {
-                names.push(name.to_owned());
-                Some(())
-            },
-        )
-        .unwrap();
-        assert_eq!(names, ["one", "two_2"]);
-    }
-
-    #[test]
-    fn reject_ambiguous_or_escaping_data_includes() {
-        for example in [
-            r#"x = include!("code.rs")"#,
+            "\u{200e}\n---\nx = \"\n---\n#![feature(frontmatter)]\nmod hidden;\n// \"",
+            "\u{200f}\n---\n/*\n---\nmod hidden;\n// */",
+            "use dep::{thing as println}; println!();",
+            "use dep::println::{self}; println!();",
+            "use dep::*; println!();",
+            "use dep::include as println; mod test { use super::*; println!(); }",
+            "  ---\nx = \"\n---\n#![feature(frontmatter)]\nmod hidden;\n// \"",
+            "r#if!(hidden);",
+            "#[cfg_attr(unix,path=\"b.rs\")] mod a;",
+            "#[custom] struct Foo;",
+            "mod group { #[path=\"foo.rs\"] mod x; }",
+            "macro_rules! println { () => {} }",
+            "custom!(name);",
+            r#"use core::include as include_str; include_str!("a");"#,
+            r#"use crate::*; include_str!("a");"#,
             r#"x = alias::include_str!("a")"#,
             r#"x = myinclude_bytes!("b")"#,
             r#"x = include_str!("/a")"#,
             r#"x = include_bytes!("a/../b")"#,
             r#"x = include_str!("a\\b")"#,
             r#"x = include_str!(concat!("a", "b"))"#,
-            r#"// x = include_str!("a")"#,
+            r#"include!(concat!(env!("OUT_DIR"),"/code.rs"))"#,
         ] {
             assert!(
-                data_files(example.as_bytes(), |_| Some(())).is_none(),
-                "{example}"
+                Syntax::default()
+                    .inputs(
+                        source.as_bytes(),
+                        Path::new("src/lib.rs"),
+                        Some(Path::new("src"))
+                    )
+                    .is_none(),
+                "{source}"
             );
         }
+    }
+
+    #[test]
+    fn negated_expressions_are_not_macros() {
+        let source = b"fn f(x: bool) -> bool { while !(x) { if !(x && x) { return !(x); } } x }";
+        assert!(
+            Syntax::default()
+                .inputs(source, Path::new("src/lib.rs"), Some(Path::new("src")))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn private_cache_distinguishes_manifests_sharing_a_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let child = root.join("sub");
+        fs::create_dir_all(child.join("src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[lib]\npath='sub/src/lib.rs'").unwrap();
+        fs::write(child.join("Cargo.toml"), "[lib]").unwrap();
+        fs::write(child.join("src/lib.rs"), "").unwrap();
+        let cache = PrivateLibraries::default();
+        let first = cache.get(&root, Path::new("sub/src/lib.rs")).unwrap();
+        let second = cache.get(&child, Path::new("src/lib.rs")).unwrap();
+        assert_ne!(
+            first.files[Path::new("Cargo.toml")],
+            second.files[Path::new("Cargo.toml")]
+        );
+        assert!(second.files.contains_key(Path::new("src/lib.rs")));
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.get(&root, Path::new("sub/src/lib.rs")).unwrap()
+        ));
     }
 
     #[test]
