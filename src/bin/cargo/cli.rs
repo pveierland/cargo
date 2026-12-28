@@ -29,7 +29,10 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
 
     let original_cwd = gctx.cwd().to_owned();
     let start = std::time::Instant::now();
-    let args = cli(gctx).try_get_matches()?;
+    let args = match virtual_command_matches(gctx) {
+        Some(matches) => matches,
+        None => cli(gctx).try_get_matches()?,
+    };
     let parse_us = start.elapsed().as_micros();
 
     // Update the process-level notion of cwd
@@ -96,10 +99,7 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
             Some(&exec),
         )?;
         if gctx.cli_unstable().virtual_paths
-            && matches!(
-                cmd,
-                "build" | "check" | "rustc" | "rustdoc" | "doc" | "run" | "test" | "bench" | "vfs"
-            )
+            && virtual_command(cmd).is_some()
             && !(cmd == "vfs"
                 && (subcommand_args.contains_id("source")
                     || subcommand_args.contains_id("preview")
@@ -655,8 +655,54 @@ impl GlobalArgs {
     }
 }
 
+fn virtual_command(name: &str) -> Option<fn() -> Command> {
+    Some(match name {
+        "build" => commands::build::cli,
+        "check" => commands::check::cli,
+        "rustc" => commands::rustc::cli,
+        "rustdoc" => commands::rustdoc::cli,
+        "doc" => commands::doc::cli,
+        "run" => commands::run::cli,
+        "test" => commands::test::cli,
+        "bench" => commands::bench::cli,
+        "vfs" => commands::vfs::cli,
+        _ => return None,
+    })
+}
+
+/// Both launch and adoption parse the full argv. For explicit virtual
+/// invocations, construct only the matching built-in parser. A name in an
+/// option value is merely a hint: clap must independently select that
+/// command. Errors, help, aliases and completions keep the full command tree.
+fn virtual_command_matches(gctx: &GlobalContext) -> Option<ArgMatches> {
+    let mut command = None;
+    let mut enabled = gctx.get_env_os("__CARGO_VIRTUAL_ROOT").is_some();
+    for arg in std::env::args_os().skip(1).take_while(|a| a != "--") {
+        enabled |= arg == "-Zvirtual-paths";
+        if command.is_none() {
+            command = arg.to_str().and_then(virtual_command);
+        }
+        if enabled && command.is_some() {
+            break;
+        }
+    }
+    if !enabled {
+        return None;
+    }
+    let parser = command?();
+    let name = parser.get_name().to_owned();
+    let args = cli_with_commands(gctx, vec![parser])
+        .try_get_matches()
+        .ok()?;
+    (args.subcommand_name() == Some(&name)).then_some(args)
+}
+
 #[tracing::instrument(skip_all)]
 pub fn cli(gctx: &GlobalContext) -> Command {
+    cli_with_commands(gctx, commands::builtin())
+}
+
+fn cli_with_commands(gctx: &GlobalContext, commands: Vec<Command>) -> Command {
     // Don't let config errors get in the way of parsing arguments
     let term = gctx.get::<TermConfig>(["term"]).unwrap_or_default();
     let color = term
@@ -836,11 +882,7 @@ See '<bright-cyan,bold>cargo help</> <cyan><<command>></>' for more information 
             _ => None,
         })
         .collect();
-    cmd.subcommands(
-        commands::builtin()
-            .into_iter()
-            .map(|sub| sub.args(repeated.clone())),
-    )
+    cmd.subcommands(commands.into_iter().map(|sub| sub.args(repeated.clone())))
 }
 
 fn repeated_options<'a>(
