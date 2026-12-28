@@ -71,6 +71,16 @@ metrics("overview", {
     "Read": bytes(totals.bytes_read),
     "Written": bytes(totals.bytes_written),
 });
+if (report.virtual_paths) {
+    const layout = report.virtual_paths;
+    metrics("overview", {
+        "Virtual path runs": count(layout.runs),
+        "Host setup time": duration(layout.setup_us),
+        "Input snapshots": count(layout.snapshots),
+        "Virtual path restores": count(layout.installed),
+        "Virtual path misses": count(layout.misses),
+    });
+}
 
 // A matching text view is always available under Day in the breakdown.
 function trend(days) {

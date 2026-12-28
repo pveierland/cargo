@@ -428,7 +428,7 @@ pub(crate) fn write_unremap_file(
             *path = layout.host(path).into_owned();
         }
         for (mount, source) in layout.mounts() {
-            remaps.insert(mount.to_owned(), source.to_owned());
+            remaps.insert(mount.display().to_string(), source.to_owned());
         }
     }
     let rust_version = build_runner.bcx.rustc().version.to_string();

@@ -34,6 +34,7 @@ jobs:
       - schema
       - spellcheck
       - test
+      - virtual-paths
       - wasm
     permissions:
       contents: none
@@ -55,6 +56,19 @@ jobs:
           jq --exit-status 'all(.result == "success")' <<< "${JSON_NEEDS}"
         env:
           JSON_NEEDS: ${{ toJson(needs) }}
+
+  virtual-paths:
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_TEST_REQUIRE_VIRTUAL_PATHS: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CFG_DISABLE_CROSS_TESTS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - run: bwrap --unshare-user --unshare-pid --dev-bind / / --proc /proc -- true
+      - run: rustup toolchain install nightly-2026-12-04 --profile minimal
+      - run: cargo +nightly-2026-12-04 test --locked -p cargo --lib --test testsuite -- virtual_ shared_storage::snapshot::
 
   # Check Code style quickly by running `rustfmt` over all code
   rustfmt:

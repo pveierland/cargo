@@ -1776,6 +1776,10 @@ fn calculate_normal(
     // validated cache restore can move a result across physical worktrees.
     if let Some(paths) = &build_runner.bcx.gctx.virtual_paths {
         paths.host(build_runner.bcx.ws.root()).hash(&mut config);
+        // Restored files can deliberately have normalized mtimes.
+        for input in paths.snapshots() {
+            input.hash(&mut config);
+        }
     }
     let linker = if unit.target.for_host() && !build_runner.bcx.gctx.target_applies_to_host()? {
         build_runner.compilation.host_linker()

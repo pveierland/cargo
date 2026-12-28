@@ -97,6 +97,12 @@ impl Recipe {
             return None;
         }
         let mut key = KeyHasher::new(WORKSPACE_SCRIPT_DOMAIN);
+        if let Some(layout) = &cache.virtual_paths {
+            for (path, id) in layout.snapshots() {
+                key.field("snapshot", path.as_os_str().as_encoded_bytes());
+                key.str_field("snapshot-id", id);
+            }
+        }
         key.str_field("package", name);
         key.field("relative", package_path.as_os_str().as_encoded_bytes());
         key.str_field("version", &unit.pkg.version().to_string());

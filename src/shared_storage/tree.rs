@@ -15,8 +15,8 @@ use super::keys::{ContentHash, LookupKey};
 use super::store::{Candidate, EntryPin, Index, LoadedManifest, Store, StoredFile, file_hash};
 use crate::CargoResult;
 
-const MAX_ENTRIES: usize = 65536;
-const MAX_BYTES: u64 = 4 << 30;
+pub(super) const MAX_ENTRIES: usize = 65536;
+pub(super) const MAX_BYTES: u64 = 4 << 30;
 
 #[derive(Default, Serialize, Deserialize)]
 enum TreeSchema {
@@ -39,11 +39,11 @@ pub(crate) struct StoredTree {
     _pin: EntryPin,
 }
 
-fn encode(path: &Path) -> CargoResult<String> {
+pub(super) fn encode(path: &Path) -> CargoResult<String> {
     Ok(hex::encode(paths::path2bytes(path)?))
 }
 
-fn decode(name: &str) -> CargoResult<PathBuf> {
+pub(super) fn decode(name: &str) -> CargoResult<PathBuf> {
     ensure!(
         !name.is_empty() && name.len() <= 8192,
         "invalid tree path length"

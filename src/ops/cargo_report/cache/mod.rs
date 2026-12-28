@@ -75,6 +75,7 @@ struct Run {
     command: String,
     project: Option<String>,
     worktree: Option<String>,
+    virtual_paths: Option<analysis::LayoutStats>,
     jobs: u32,
     graphs: usize,
     machine: String,
@@ -130,12 +131,15 @@ impl Run {
                     worktree,
                     jobs,
                     skipped,
+                    virtual_paths,
                 } => {
                     run.activity.skipped_prerequisites = skipped;
                     run.graphs += 1;
                     if run.graphs == 1 {
                         run.worktree = Some(worktree);
                         run.jobs = jobs;
+                        // Retries reuse the same mount namespace.
+                        run.virtual_paths = virtual_paths;
                     } else if run.worktree.as_ref() != Some(&worktree) {
                         // Multiple workspaces in one command cannot be separated.
                         run.worktree = None;
@@ -206,8 +210,20 @@ struct WithheldRow {
     jobs: usize,
 }
 
+/// Setup runs before cache history starts. Keep it separate from elapsed_us.
+#[derive(Default, Serialize)]
+struct VirtualPathsSummary {
+    runs: usize,
+    setup_us: u128,
+    snapshots: u128,
+    installed: usize,
+    misses: usize,
+}
+
 #[derive(Serialize)]
 struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    virtual_paths: Option<VirtualPathsSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     estimates: Option<model::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +245,7 @@ struct Report {
 
 #[derive(Default)]
 struct Aggregate {
+    virtual_paths: Option<VirtualPathsSummary>,
     model: model::Model,
     health: Health,
     health_runs: usize,
@@ -384,6 +401,14 @@ impl Aggregate {
         if let Some(name) = session_group {
             self.groups.entry(name).or_default().add(&totals);
         }
+        if let Some(layout) = run.virtual_paths {
+            let summary = self.virtual_paths.get_or_insert_default();
+            summary.runs += 1;
+            summary.setup_us += u128::from(layout.setup_us);
+            summary.snapshots += layout.snapshots as u128;
+            summary.installed += totals.installed;
+            summary.misses += totals.misses;
+        }
         self.totals.add(&totals);
         self.daily.entry(day).or_default().add(&totals);
         Ok(())
@@ -402,6 +427,7 @@ impl Aggregate {
         let mut misses = rows(self.misses);
         misses.sort_by_key(|r| std::cmp::Reverse(r.totals.command_us));
         Report {
+            virtual_paths: self.virtual_paths,
             estimates: (opts.estimates == CacheDetail::Include).then_some(self.model.summary),
             health: (opts.health == CacheDetail::Include).then_some(self.health),
             health_runs: self.health_runs,
@@ -490,6 +516,14 @@ impl Report {
             t.peak_rss
         )
         .unwrap();
+        if let Some(v) = &self.virtual_paths {
+            writeln!(
+                out,
+                "Virtual paths · runs {}, host setup {:.3}s, input snapshots {}, installed {}, misses {}",
+                v.runs, seconds(v.setup_us), v.snapshots, v.installed, v.misses
+            )
+            .unwrap();
+        }
         writeln!(
             out,
             "Job totals · commands {:.3}s, restores {:.3}s, recording {:.3}s, lease waits {:.3}s",

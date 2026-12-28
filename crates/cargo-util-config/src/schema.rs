@@ -1074,6 +1074,15 @@ impl EnvConfigValue {
         }
     }
 
+    /// Whether this value is explicitly interpreted as a path relative to
+    /// its configuration file.
+    pub fn is_relative(&self) -> bool {
+        matches!(
+            self.inner,
+            EnvConfigValueInner::WithOptions { relative: true, .. }
+        )
+    }
+
     /// Resolves the environment variable value.
     ///
     /// If `relative = true`,

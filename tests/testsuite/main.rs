@@ -208,6 +208,10 @@ mod verify_project;
 mod version;
 #[cfg(target_os = "linux")]
 mod virtual_paths;
+#[cfg(target_os = "linux")]
+mod virtual_seeds;
+#[cfg(target_os = "linux")]
+mod virtual_storage;
 mod warn_on_failure;
 mod warning_override;
 mod weak_dep_features;

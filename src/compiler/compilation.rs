@@ -485,8 +485,8 @@ impl<'gctx> Compilation<'gctx> {
         }
 
         cmd.cwd(pkg.root());
-        if self.gctx.virtual_paths.is_some() {
-            cmd.env("PWD", pkg.root()).env("TMPDIR", "/tmp");
+        if let Some(layout) = &self.gctx.virtual_paths {
+            cmd.env("PWD", pkg.root()).env("TMPDIR", layout.temporary());
         }
 
         apply_env_config(self.gctx, &mut cmd)?;

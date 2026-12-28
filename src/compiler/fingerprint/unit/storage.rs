@@ -146,7 +146,12 @@ impl StoredOutputs {
             // Scrapes also write to doc/, and artifact dependencies write outside out/.
             return None;
         }
-        let out = runner.files().out_dir(unit);
+        // Object storage uses the host spelling. Linking from the compiler's
+        // bind mount can fail with EXDEV even on the same filesystem.
+        let mut out = runner.files().out_dir(unit);
+        if let std::borrow::Cow::Owned(host) = runner.bcx.gctx.host_path(&out) {
+            out = host;
+        }
         if unit.mode.is_doc() {
             // HTML includes shared files under doc/. Only JSON has a single
             // owned file, even when the package has several document targets.

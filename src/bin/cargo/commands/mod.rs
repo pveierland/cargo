@@ -39,6 +39,7 @@ pub fn builtin() -> Vec<Command> {
         update::cli(),
         vendor::cli(),
         verify_project::cli(),
+        vfs::cli(),
         version::cli(),
         yank::cli(),
     ]
@@ -85,6 +86,7 @@ pub fn builtin_exec(cmd: &str) -> Option<Exec> {
         "update" => update::exec,
         "vendor" => vendor::exec,
         "verify-project" => verify_project::exec,
+        "vfs" => vfs::exec,
         "version" => version::exec,
         "yank" => yank::exec,
         _ => return None,
@@ -130,4 +132,5 @@ pub mod update;
 pub mod vendor;
 pub mod verify_project;
 pub mod version;
+pub mod vfs;
 pub mod yank;

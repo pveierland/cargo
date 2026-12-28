@@ -133,7 +133,24 @@ impl Surroundings {
     pub(super) fn watch(&self, cmd: &mut ProcessBuilder, out: &Path) -> CargoResult<Watch<'_>> {
         // A script can create a project here, which must not become a member
         // of the workspace that contains the build directory.
-        let temporary = tempfile::Builder::new().prefix("cargo-script").tempdir()?;
+        let temporary = if let Some(layout) = &self.cache.virtual_paths {
+            // Each invocation owns its temporary mount. Concurrent scripts
+            // have distinct OUT_DIRs, and a retained or busy directory must
+            // never be inherited as an input of the next run.
+            let name = format!("cargo-script-{}", crate::util::short_hash(&out));
+            tempfile::Builder::new()
+                .prefix(&name)
+                .rand_bytes(0)
+                .tempdir_in(layout.temporary())
+                .or_else(|e| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => tempfile::Builder::new()
+                        .prefix("cargo-script")
+                        .tempdir_in(layout.temporary()),
+                    _ => Err(e),
+                })?
+        } else {
+            tempfile::Builder::new().prefix("cargo-script").tempdir()?
+        };
         let recorder = AccessRecorder::new().scope(Scope::Changes);
         cmd.record_accesses(&recorder);
         for name in TEMPORARY_DIRECTORY {
@@ -546,7 +563,21 @@ impl Watch<'_> {
             .filter(|(role, _)| *role == Role::Out)
             .map(|(_, path)| path.as_os_str().as_encoded_bytes())
             .collect();
-        let patterns: Vec<_> = (relocation.spellings().map(|(_, path)| path))
+        // A script can embed a stable package path. The logical spelling
+        // is bound to the unit and observed reads are still verified. Keep
+        // checking the host spelling, temporary paths and OUT_DIR.
+        let layout = self.surroundings.cache.virtual_paths.as_deref();
+        let physical = layout
+            .into_iter()
+            .flat_map(|p| p.host_locations().iter().map(PathBuf::as_path));
+        let patterns: Vec<_> = relocation
+            .spellings()
+            .filter(|(role, path)| {
+                !matches!(role, Role::Workspace | Role::Package)
+                    || !layout.is_some_and(|l| l.mapped_source(path))
+            })
+            .map(|(_, path)| path)
+            .chain(physical)
             .chain(temporary.iter().map(PathBuf::as_path))
             .map(|path| (Finder::new(path.as_os_str().as_encoded_bytes()), path))
             .collect();

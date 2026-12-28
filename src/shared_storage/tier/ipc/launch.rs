@@ -57,6 +57,27 @@ fn listening_path(endpoint: &Path) -> CargoResult<bool> {
     }
 }
 
+/// A provider started on the host must still pass the normal checks in
+/// the client's mount namespace. Do not run its command there on failure.
+pub(in crate::shared_storage::tier) fn check_existing(endpoint: &Path) -> CargoResult<()> {
+    check_runtime(endpoint)?;
+    ensure!(listening_path(endpoint)?, "storage service is not running");
+    Ok(())
+}
+
+/// A warm service needs no speculative handshake. A cold one must be
+/// ready before the host process starts Bubblewrap.
+pub(in crate::shared_storage::tier) fn prepare(
+    endpoint: &Path,
+    command: Command,
+    timeout: Duration,
+) -> CargoResult<()> {
+    if !listening_path(endpoint)? {
+        connect(endpoint, command, Instant::now() + timeout)?;
+    }
+    Ok(())
+}
+
 pub(super) fn connect(
     endpoint: &Path,
     mut command: Command,
@@ -119,8 +140,8 @@ pub(super) fn connect(
                     // A bound socket can appear just before listen(2).
                     Err(err)
                         if err
-                            .downcast_ref::<curl::Error>()
-                            .is_some_and(|e| e.is_couldnt_connect()) => {}
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused) => {}
                     result => break result,
                 }
             }

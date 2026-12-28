@@ -2284,76 +2284,203 @@ available when resolving new revisions.
 
 ## virtual-paths
 
-On Linux, `-Zvirtual-paths` gives each worktree the same absolute paths during
-a build. This includes build scripts, procedural macros, native tools and the
-programs launched by `cargo run`, `cargo test` and `cargo bench`. For example,
-two checkouts of the same project can both use `/workspace/app` as a package
-directory while writing to separate physical build directories.
+On Linux, `-Zvirtual-paths` gives different checkouts the same names during
+compilation. A package checked out at `/home/me/a/app` and `/home/me/b/app`
+can see `/cargo/source/app` in both builds. Cargo creates one Bubblewrap
+namespace per command. Rustc, build scripts, macros, native tools and programs
+started by Cargo see the same mounts. Each checkout still has its own outputs
+unless you explicitly select shared directories.
 
 ```console
-$ cargo build -Zvirtual-paths
+$ cargo check -Zvirtual-paths
 $ cargo run -Zvirtual-paths
+$ cargo vfs -Zvirtual-paths
 ```
 
-The flag also applies to `check`, `doc`, `rustc` and `rustdoc`. Other commands,
-including `metadata` and `clean`, keep their ordinary view. To enable the
-feature for all supported commands, set `CARGO_UNSTABLE_VIRTUAL_PATHS=true`
-or add the following to Cargo configuration.
+This requires Bubblewrap (`bwrap` on PATH or supplied by the Cargo package)
+and permission to create user, mount and PID namespaces. Cargo fails if the
+root is occupied or setup fails. Ordinary mode retains access to host files,
+devices and networking. **Do not use this to sandbox untrusted code.**
+
+The flag applies to `build`, `check`, `rustc`, `rustdoc`, `doc`, `run`, `test`,
+`bench` and the experimental `vfs` command. Other commands including
+`metadata` and `clean` use the physical paths. You can enable it for a
+workspace in `.cargo/config.toml` or set `CARGO_UNSTABLE_VIRTUAL_PATHS=true`.
+The following example limits the rollout to checks. Omit `commands` to use all
+supported commands. `vfs` remains available for inspection and execution.
 
 ```toml
 [unstable]
 virtual-paths = true
+
+[virtual-paths]
+commands = ["check"]
+root = "/cargo" # choose a free, single top-level directory
 ```
 
-Cargo needs Bubblewrap (`bwrap` on `PATH` unless provided by the Cargo package)
-and permission to create user and mount namespaces. Cargo determines the
-workspace and output directories from the original invocation, then enters
-one mount namespace for the build. Setup errors and conflicting mount points
-stop the command. The host's files, devices and network remain accessible.
-**This does not sandbox builds.**
-
-| Path during a build | Backing directory |
+| Build path | Contents |
 | --- | --- |
-| `/workspace` | Workspace root, or the source root selected by `-Zroot-dir` |
-| `/build` | Build directory, normally also the target directory |
-| `/target` | Target directory when separate from the build directory |
-| `/registry` | Cargo home's registry |
-| `/git-checkouts` | Cargo home's Git checkouts |
-| `/generated` | Shared build script output folders in Cargo storage |
-| `/toolchain` | The compiler's default sysroot |
-| `/tmp`, `/nix/store` | Existing host directories, when present |
+| `/cargo/source` | Workspace or common source root selected by `-Zroot-dir` |
+| `/cargo/dependencies/NAME` | Materialized file or directory |
+| `/cargo/build` | Writable build directory, normally also the target directory |
+| `/cargo/target` | Target directory when distinct from the build directory |
+| `/cargo/generated` | Reusable script outputs in Cargo storage |
+| `/cargo/registry`, `/cargo/git` | Registry and Git checkouts in Cargo home |
+| `/cargo/toolchain` | Read-only default compiler sysroot |
+| `/cargo/tmp` | Private temporary directory for this invocation |
 
-Ordinary `OUT_DIR` values are under `/build`. Reused scripts can use
-`/generated`. Cargo sets `TMPDIR` to `/tmp` for build commands. An explicit
-`--sysroot` takes precedence. To include a sibling path dependency, run
-`cargo build -Zvirtual-paths -Zroot-dir=..` from the workspace root. Choose
-the same relative layout in each checkout. A relative path dependency that
-escapes the mount could name an unrelated directory at the filesystem root,
-so Cargo rejects it. Check symlinks and paths used directly by scripts too.
+Cargo sets `PWD` and `TMPDIR` for build programs. Observed build scripts
+receive separate subdirectories under `/cargo/tmp`. Paths in `[env]` entries
+marked `relative = true` use the logical source roots. An explicit `--sysroot`
+takes precedence. Existing host locations such as `/nix/store` remain
+available. Nested virtual Cargo commands can reuse a compatible view or
+create a new one for a different target directory. Use separate build
+directories to avoid waiting on locks held by the outer Cargo.
 
-### Paths recorded by a build
+### Declaring and discovering inputs
 
-**An embedded path keeps its virtual spelling.** For instance, a binary
-that opens `concat!(env!("CARGO_MANIFEST_DIR"), "/data")` can use that file
-with `cargo run -Zvirtual-paths`. Launched directly on the host, it may fail
-or open a different file. For a standalone program, provide a runtime data
-directory, embed the contents with `include_bytes!`, or build without the
-flag when the physical checkout path is part of the program's contract.
-Cargo leaves user arguments, arbitrary environment variables, generated text
-and literals intact. These can still carry host paths.
+By default Cargo discovers external path dependencies through package
+manifests, including those of external workspaces. It captures their source
+roots in the existing shared object store and mounts verified copies read-only.
+It uses the directory's basename unless you map the package explicitly.
+Use unique names when multiple directories have the same basename. To add
+other files used by a build script, native tool or `include_bytes!`, configure
+paths relative to the workspace root, or use absolute paths.
 
-Cargo translates paths in artifact and build script JSON, diagnostic span
-filenames and exported `.d` files back to the host. Human-readable output
-and rendered diagnostics can show virtual paths. With debug information,
-the `.trim-paths.json` companion for a root artifact includes the local
-mount mappings, even without `trim-paths`.
+```toml
+[virtual-paths]
+discover = true
+snapshot = true
 
-Virtual builds use separate artifact identities and incremental sessions.
-Stable arguments can help rustc load a copied incremental session. Cargo
-does not transfer that state. With [build caching](#build-cache), mapped
-workspace libraries can be shared without trimming paths, including when
-they read `CARGO_MANIFEST_DIR`. The usual dependency and input validation
-still applies. Namespace setup adds work even when everything is fresh.
+[virtual-paths.inputs]
+schemas = "../schemas"
+license = "../../shared/LICENSE"
+```
+
+Cargo resolves manifest dependencies using the original package relationships.
+A sibling of the source root is also accessible by its original basename
+under the virtual root. For instance `../schemas` from `/cargo/source` points
+to `/cargo/dependencies/schemas`. Conflicting aliases are rejected. Arbitrary
+programs can compute paths Cargo cannot discover. For a project relying on
+deeper relative traversal use the explicit logical path or choose a common
+source root with `-Zroot-dir`. Avoid mapping broad directories containing
+unrelated or private files. Set `discover = false` to require explicit mappings.
+
+By default the source is the live checkout. Cargo projects linked Git and
+Jujutsu administration files into the view so read-only version queries
+can follow their pointers. `snapshot = true` selects a read-only snapshot of
+the source as well. Root-level `.git`, `.jj`, `.work`, `.worktrees`, `target`,
+the Cargo home and storage are excluded from input snapshots. Automatic
+capture also excludes the active output directories. Other files including
+ignored and untracked files can be included. Lockfile updates go to the host.
+Use `--locked` when the source should remain unchanged.
+
+`restricted = true` also enables source snapshots, disables networking and
+mounts most host paths read-only. It requires `--frozen` or `--locked --offline`.
+Processes can still read the host and access devices, Cargo home, writable
+build directories and local services. The view does not guarantee hermeticity.
+
+### Transferring snapshots
+
+```sh
+id=$(cargo vfs -Zvirtual-paths --capture ../schemas --publish)
+cargo vfs -Zvirtual-paths --materialize "$id" --output restored
+cargo build -Zvirtual-paths --config "virtual-paths.snapshots.schemas='$id'"
+```
+
+The first two commands work outside a workspace. The destination must be
+absent. The 64-digit BLAKE3 identifier covers the versioned manifest, names,
+file contents, directory structure, permissions and internal relative symlinks.
+Special files and escaping links are rejected. Limits include 65,536 entries,
+4 GiB of file data and 128 path levels. Times are normalized. Capture uses the
+same object storage and garbage collection as other Cargo data. Keep another
+copy of important inputs.
+
+Only `--publish` requests upload of a snapshot to a configured provider.
+Review the entire directory first. This is independent of publishing build
+products with [build caching](#build-cache). On demand Cargo fetches the
+manifest and missing objects and reconstructs the complete selected tree
+before starting tools. Configured IDs are verified and reused under
+`.virtual-inputs` in the build directory. They can satisfy a sibling path
+dependency even when its original checkout is absent. Changing a snapshot
+invalidates dependent builds even if the files have identical timestamps.
+
+### Replaying a source graph
+
+For a locked workspace with sibling inputs, export a portable graph of
+content IDs. Run the last command from a new directory, possibly on another
+machine with access to the same provider.
+
+```sh
+cargo generate-lockfile
+graph=$(cargo vfs -Zvirtual-paths --export --publish)
+cargo vfs -Zvirtual-paths --replay "$graph" -- check --workspace
+```
+
+Export requires the default source root and a `Cargo.lock` in the workspace.
+External inputs must be direct siblings named after their files or directories.
+The graph contains the virtual prefix and pins for source and siblings.
+The same snapshot exclusions apply. Omit `--publish` for a local graph.
+Garbage collection can evict individual objects or manifests.
+
+Replay verifies the graph and reconstructs the source on demand under the
+chosen target directory. It runs the specified Cargo command with `--locked`
+and read-only sources. Cargo still resolves dependencies, checks fingerprints
+and executes requested programs. Supply any compiler, target and registry
+configuration needed on the new machine. Build only graphs you trust, since
+they can contain workspace configuration and executable build scripts.
+
+### Running programs and finding source
+
+**Embedded paths keep their virtual spelling.** A program that opens
+`concat!(env!("CARGO_MANIFEST_DIR"), "/data")` may fail or open a different
+file on the host. Use the same layout at runtime, embed the contents with
+`include_bytes!`, or provide a runtime data directory. Cargo leaves arbitrary
+arguments, environment values, generated text and literals intact.
+
+```sh
+cargo build -Zvirtual-paths
+cargo vfs -Zvirtual-paths >target/view.json
+cargo vfs -Zvirtual-paths --require-layout target/view.json -- /cargo/build/debug/app
+cargo vfs -Zvirtual-paths --map gdb >target/sources.gdb
+cargo vfs -Zvirtual-paths --map lldb >target/sources.lldb
+cargo vfs -Zvirtual-paths --map llvm-cov
+```
+
+`vfs -- PROGRAM` runs an existing binary, test, profiler or other tool in
+the current view. The optional saved JSON checks the mounts, restricted
+mode and immutable input IDs. It cannot pin live files or verify executable
+contents. Save the plan outside the captured source. Inspect debugger scripts
+before loading them with GDB's `source` or LLDB's `command source`. For
+`llvm-cov` use each output line as one argument. With debug information,
+the artifact's `.trim-paths.json` also lists compiler remaps and local paths.
+
+Cargo translates artifact and build script JSON, diagnostic span filenames,
+exported `.d` files and documentation links back to the host. Human-readable
+progress, rendered diagnostics and custom messages can show virtual names.
+
+### Cache behavior
+
+Physical and virtual modes have separate build identities. Stable paths
+allow additional libraries and build script outputs to be reused across
+worktrees with `-Zbuild-cache`. Input validation and other admission rules
+still apply. Namespace setup costs time even for a fresh build. With history
+and build analysis enabled, `cargo report cache` includes layout counts,
+host preparation time before Bubblewrap and the number of snapshot mounts.
+
+```console
+$ cargo check --lib -Zvirtual-paths -Zbuild-cache --config virtual-paths.seed-budget=268435456
+```
+
+A positive byte budget opts into local incremental seeds for leaf workspace
+library checks with incremental compilation. Cargo can save an expensive
+cold session, then copy or reflink its verified files into a private
+incremental directory on the first edit following a cache hit. Rustc decides
+whether it can reuse them. The store in `$CARGO_HOME/.virtual-check-seeds-v1`
+is bounded and never uploaded. Busy or invalid entries are skipped.
+Incremental metadata can differ from a clean build. Seeded results stay
+private and downstream builds use an independent identity, which can cost
+another compilation. Leave this experiment disabled for ordinary builds.
 
 ## build-cache
 
@@ -2876,6 +3003,9 @@ executable. If the results differ, Cargo names the macros and compiles the
 package normally. It does not share the new result. The last line counts the
 results that were equal, different or not comparable. An incremental build
 script and a package that does not compile at another path are not comparable.
+With virtual paths, both rebuilds retain the original logical names and
+read-only inputs. Cargo gives each rebuild private output, incremental
+and temporary mounts. If that setup fails, the result is not comparable.
 
 This takes longer than a build without a cache. Use it occasionally, for
 example in a scheduled job or after adding a macro. A macro that depends on

@@ -1,0 +1,290 @@
+//! A cache hit is cheap. Only the next compatible leaf miss clones a seed.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use crate::prelude::*;
+use crate::virtual_paths::supported;
+use cargo_test_support::{Execs, Project, paths, project};
+
+const BUDGET: u64 = 268_435_456;
+const PRODUCED: &str = "[..]captured private incremental seed[..]";
+const CLONED: &str = "[..]cloned private incremental seed[..]";
+const COMPILED: &str = "[RUNNING] [..]rustc --crate-name leaf [..]--crate-type lib [..]";
+const ORIGINAL: &str = "pub mod large; pub const VALUE: usize = 1;";
+const EDIT: &str = "pub mod large; pub const VALUE: usize = 2;";
+
+fn checkout(name: &str) -> Project {
+    // Give the cold checker enough work to clear the admission threshold.
+    let large: String = (0..8192)
+        .map(|i| format!("pub fn f{i}(n: u32) -> u32 {{ n + {i} }}\n"))
+        .collect();
+    project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            "[package]\nname='leaf'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file("src/lib.rs", ORIGINAL)
+        .file("src/large.rs", &large)
+        .file(
+            "src/main.rs",
+            "fn main() { println!(\"{}\", leaf::VALUE); }",
+        )
+        .build()
+}
+
+fn check(p: &Project, budget: u64) -> Execs {
+    let mut command = p.cargo("check -v -Zvirtual-paths -Zbuild-cache");
+    command
+        .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"])
+        .arg("--config")
+        .arg(format!("virtual-paths.seed-budget={budget}"))
+        .env("CARGO_INCREMENTAL", "1")
+        .env(
+            "CARGO_LOG",
+            "cargo::compiler::seed=debug,cargo::shared_storage::build_cache=debug",
+        );
+    command
+}
+
+fn store() -> PathBuf {
+    paths::cargo_home().join(".virtual-check-seeds-v1")
+}
+
+fn graph(root: &Path) -> PathBuf {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name() == "dep-graph.bin")
+        .unwrap()
+        .into_path()
+}
+
+fn restored(name: &str) -> Project {
+    let p = checkout(name);
+    check(&p, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .with_stderr_does_not_contain(CLONED)
+        .run();
+    assert!(
+        fs::read_dir(p.target_debug_dir().join("incremental"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    p
+}
+
+#[cargo_test]
+fn first_edit_and_following_session_stay_private() {
+    if !supported() {
+        return;
+    }
+    let producer = checkout("producer");
+    check(&producer, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains(PRODUCED)
+        .run();
+    let frozen = graph(&store());
+    let live = graph(&producer.target_debug_dir().join("incremental"));
+    assert_ne!(
+        fs::metadata(live).unwrap().ino(),
+        fs::metadata(&frozen).unwrap().ino()
+    );
+    assert_eq!(fs::metadata(&frozen).unwrap().nlink(), 1);
+    let original = fs::read(&frozen).unwrap();
+    let consumer = restored("consumer");
+    consumer.change_file("src/lib.rs", EDIT);
+    check(&consumer, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains(CLONED)
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(PRODUCED)
+        .run();
+    let next = "pub mod large; pub const VALUE: usize = 3;";
+    consumer.change_file("src/lib.rs", next);
+    check(&consumer, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains("[..]keeping existing leaf session private[..]")
+        .with_stderr_does_not_contain(CLONED)
+        .run();
+    assert!(fs::read(&frozen).unwrap() == original);
+
+    // Neither edit should be a shared product, even for another leaf.
+    let other = checkout("other");
+    for source in [EDIT, next] {
+        other.change_file("src/lib.rs", source);
+        check(&other, BUDGET)
+            .arg("--lib")
+            .with_stderr_contains(COMPILED)
+            .run();
+    }
+    // The same library now has a consumer in the graph. Its fresh private
+    // fingerprint must not satisfy this request.
+    check(&consumer, BUDGET)
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(CLONED)
+        .run();
+    consumer.change_file("src/lib.rs", ORIGINAL);
+    check(&consumer, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+}
+
+#[cargo_test]
+fn corruption_and_a_smaller_budget_fall_back_to_cold_checks() {
+    if !supported() {
+        return;
+    }
+    check(&checkout("producer"), BUDGET)
+        .arg("--lib")
+        .with_stderr_contains(PRODUCED)
+        .run();
+    let consumer = restored("corrupt");
+    let file = graph(&store());
+    let mut data = fs::read(&file).unwrap();
+    data[0] ^= 1;
+    fs::write(file, data).unwrap();
+    consumer.change_file("src/lib.rs", EDIT);
+    check(&consumer, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains("[..]incremental seed checksum mismatch[..]")
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(CLONED)
+        .run();
+
+    let small = restored("small");
+    small.change_file("src/lib.rs", "pub mod large; pub const VALUE: usize = 9;");
+    check(&small, 1)
+        .arg("--lib")
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(CLONED)
+        .with_stderr_does_not_contain(PRODUCED)
+        .run();
+    assert!(
+        fs::read_dir(store())
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == ".lock")
+    );
+}
+
+#[cargo_test]
+fn dependency_content_is_part_of_the_seed_identity() {
+    if !supported() {
+        return;
+    }
+    let with_dep = |name| {
+        let p = checkout(name);
+        let manifest = p.read_file("Cargo.toml");
+        p.change_file(
+            "Cargo.toml",
+            &format!("{manifest}\n[dependencies]\nhelper={{path='helper'}}\n"),
+        );
+        p.change_file(
+            "helper/Cargo.toml",
+            "[package]\nname='helper'\nversion='1.0.0'\nedition='2024'",
+        );
+        p.change_file("helper/src/lib.rs", "pub const N: usize = 1;");
+        p.change_file(
+            "src/lib.rs",
+            "pub mod large; pub const VALUE: usize = helper::N;",
+        );
+        p
+    };
+    check(&with_dep("producer"), BUDGET)
+        .arg("--lib")
+        .with_stderr_contains(PRODUCED)
+        .run();
+    let consumer = with_dep("consumer");
+    check(&consumer, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains("[..]compiler_hits=2 compiler_misses=0[..]")
+        .run();
+    // The artifact path and every --extern argument are still identical.
+    consumer.change_file("helper/src/lib.rs", "pub const N: usize = 2;");
+    check(&consumer, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains("[..]no compatible incremental seed[..]")
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(CLONED)
+        .run();
+}
+
+#[cargo_test]
+fn busy_store_and_disabling_the_experiment_are_safe() {
+    if !supported() {
+        return;
+    }
+    check(&checkout("producer"), BUDGET)
+        .arg("--lib")
+        .with_stderr_contains(PRODUCED)
+        .run();
+    let p = restored("busy");
+    let lock = fs::File::open(store().join(".lock")).unwrap();
+    lock.try_lock().unwrap();
+    p.change_file("src/lib.rs", EDIT);
+    check(&p, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains("[..]incremental seed busy[..]")
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(CLONED)
+        .run();
+    drop(lock);
+    check(&p, 0)
+        .arg("--lib")
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(CLONED)
+        .with_stderr_does_not_contain(PRODUCED)
+        .run();
+}
+
+#[cargo_test]
+fn a_failed_first_edit_can_retry_cold_and_links_are_never_imported() {
+    if !supported() {
+        return;
+    }
+    check(&checkout("producer"), BUDGET)
+        .arg("--lib")
+        .with_stderr_contains(PRODUCED)
+        .run();
+    let broken = restored("broken");
+    broken.change_file("src/lib.rs", r#"compile_error!("broken edit");"#);
+    check(&broken, BUDGET)
+        .arg("--lib")
+        .with_status(101)
+        .with_stderr_contains(CLONED)
+        .with_stderr_contains("[ERROR] broken edit")
+        .run();
+    assert!(
+        fs::read_dir(broken.target_debug_dir().join("incremental"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    broken.change_file("src/lib.rs", EDIT);
+    check(&broken, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(CLONED)
+        .run();
+
+    let linked = restored("linked");
+    // A writable alias of an otherwise valid frozen file must be rejected
+    // even though its checksum is still correct.
+    for entry in fs::read_dir(store()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            fs::hard_link(graph(&path), paths::root().join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    linked.change_file("src/lib.rs", "pub mod large; pub const VALUE: usize = 4;");
+    check(&linked, BUDGET)
+        .arg("--lib")
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(CLONED)
+        .run();
+}

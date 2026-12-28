@@ -60,6 +60,13 @@ pub(crate) struct UnitRecord {
     pub cpu_system_us: Option<u64>,
 }
 
+/// Keep the locations and content identifiers of mounted inputs private.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LayoutStats {
+    pub setup_us: u64,
+    pub snapshots: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub(crate) enum Event {
@@ -75,6 +82,8 @@ pub(crate) enum Event {
         jobs: u32,
         #[serde(default)]
         skipped: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        virtual_paths: Option<LayoutStats>,
     },
     Edges {
         unit: u64,

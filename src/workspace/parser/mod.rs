@@ -2533,19 +2533,12 @@ fn to_dependency_source_id<P: ResolveToPath + Clone>(
             // built from.
             if manifest_ctx.source_id.is_path() {
                 let base = manifest_ctx.file.parent().unwrap();
-                let resolved = paths::normalize_path(&base.join(&path));
-                // A sibling of the source mount would resolve against the
-                // host's filesystem root, possibly selecting another crate.
-                if manifest_ctx.gctx.virtual_paths.is_some()
-                    && path.is_relative()
-                    && base.starts_with("/workspace")
-                    && !resolved.starts_with("/workspace")
-                {
-                    bail!(
-                        "dependency `{name_in_toml}` escapes /workspace, use -Zroot-dir to mount a common ancestor"
-                    );
-                }
-                SourceId::for_path(&manifest_ctx.gctx.workspace_path(&resolved))?
+                let path = if let Some(layout) = &manifest_ctx.gctx.virtual_paths {
+                    layout.dependency(base, &path)?
+                } else {
+                    paths::normalize_path(&base.join(path))
+                };
+                SourceId::for_path(&path)?
             } else {
                 manifest_ctx.source_id
             }

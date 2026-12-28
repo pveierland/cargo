@@ -23,7 +23,7 @@ use itertools::Itertools;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
-use super::config::Destination;
+#[cfg(test)]
 use super::directory::Directory;
 use super::{Blob, Fetch, Publication, Root};
 use super::{
@@ -1055,30 +1055,10 @@ impl Persistence {
     pub(crate) fn start(gctx: &GlobalContext, store: Arc<Store>) -> CargoResult<Option<Self>> {
         let prefetch_timeout =
             super::config::timeout(gctx, "prefetch-timeout-ms", PREFETCH, 10_000)?;
-        let worker = match Destination::configured(gctx)? {
-            Some(Destination::Directory(dir)) => {
-                let path = dir.join("cargo").join("v1");
-                let tier = Box::new(Directory::new(&path));
-                Self::spawn(store, path, tier, prefetch_timeout)
-            }
-            #[cfg(unix)]
-            Some(Destination::Service { endpoint, command }) if gctx.network_allowed() => {
-                let tier = super::ipc::Client::new(
-                    endpoint.clone(),
-                    store.layout.staging.clone(),
-                    command,
-                    super::config::timeout(
-                        gctx,
-                        "request-timeout-ms",
-                        super::ipc::DEFAULT_TIMEOUT,
-                        5000,
-                    )?,
-                );
-                Self::spawn(store, endpoint, Box::new(tier), prefetch_timeout)
-            }
-            _ => return Ok(None),
+        let Some((path, tier)) = super::configured_tier(gctx, &store)? else {
+            return Ok(None);
         };
-        match worker {
+        match Self::spawn(store, path, tier, prefetch_timeout) {
             Ok(worker) => Ok(Some(worker)),
             Err(_) => {
                 tracing::debug!("storage worker unavailable");

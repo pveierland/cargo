@@ -74,7 +74,7 @@ pub fn doc(ws: &Workspace<'_>, options: &DocOptions) -> CargoResult<()> {
         let path = path_by_output_format(&compilation, &kind, &name, &options.output_format);
 
         if path.exists() {
-            util::open::open(&path, ws.gctx())?;
+            util::open::open(&ws.gctx().host_path(&path), ws.gctx())?;
         }
     } else if ws.gctx().shell().verbosity() == Verbosity::Verbose {
         for name in &compilation.root_crate_names {
@@ -83,6 +83,7 @@ pub fn doc(ws: &Workspace<'_>, options: &DocOptions) -> CargoResult<()> {
                     path_by_output_format(&compilation, &kind, &name, &options.output_format);
                 if path.exists() {
                     let mut shell = ws.gctx().shell();
+                    let path = ws.gctx().host_path(&path);
                     let link = shell.err_file_hyperlink(&path);
                     shell.status("Generated", format!("{link}{}{link:#}", path.display()))?;
                 }
@@ -107,6 +108,7 @@ pub fn doc(ws: &Workspace<'_>, options: &DocOptions) -> CargoResult<()> {
             };
 
             let mut shell = ws.gctx().shell();
+            let first_path = ws.gctx().host_path(&first_path);
             let link = shell.err_file_hyperlink(&first_path);
             shell.status(
                 "Generated",

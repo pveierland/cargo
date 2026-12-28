@@ -177,6 +177,7 @@ fn project_selection_without_build_cache() {
             .run();
     }
     let team = report(&p, &["--project", "team", "--group-by", "mode"]);
+    assert!(team.get("virtual_paths").is_none());
     assert_eq!(team["totals"]["runs"], 1);
     assert_eq!(team["misses"][0]["name"], "bypass/cache-disabled");
     assert!(team["totals"]["command_us"].as_u64().unwrap() > 0);
@@ -194,6 +195,37 @@ fn project_selection_without_build_cache() {
     assert!(!text.is_empty());
     assert!(!text.contains("unrelated"));
     assert!(!text.contains("team"));
+}
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn virtual_paths_count_only_the_selected_layouts() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    let p = project().at("private-tree").file("src/lib.rs", "").build();
+    let check = || {
+        let mut cmd = p.cargo("check -Zbuild-analysis --config storage.history=true");
+        cmd.masquerade_as_nightly_cargo(&["build-analysis", "virtual-paths"]);
+        cmd
+    };
+    check().run();
+    check().arg("-Zvirtual-paths").run();
+    check()
+        .args(&["-Zvirtual-paths", "--config", "virtual-paths.snapshot=true"])
+        .run();
+
+    let summary = report(&p, &["--redact"]);
+    assert_eq!(summary["totals"]["runs"], 3);
+    let layouts = &summary["virtual_paths"];
+    assert_eq!(layouts["runs"], 2);
+    assert_eq!(layouts["snapshots"], 1);
+    assert!(layouts["setup_us"].as_u64().unwrap() > 0);
+    assert!(!summary.to_string().contains("private-tree"));
+    p.cargo("report cache -Zbuild-analysis")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .with_stdout_contains("Virtual paths · runs 2, host setup [..]s, input snapshots 1, [..]")
+        .run();
 }
 
 #[cargo_test]

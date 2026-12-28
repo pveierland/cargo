@@ -34,15 +34,11 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
     if let Some(new_cwd) = args.get_one::<std::path::PathBuf>("directory") {
         // This is a temporary hack.
         // This cannot access `GlobalContext`, so this is a bit messy.
-        // This does not properly parse `-Z` flags that appear after the subcommand.
         // The error message is not as helpful as the standard one.
         let nightly_features_allowed = matches!(&*features::channel(), "nightly" | "dev");
         if !nightly_features_allowed
             || (nightly_features_allowed
-                && !args
-                    .get_many("unstable-features")
-                    .map(|mut z| z.any(|value: &String| value == "unstable-options"))
-                    .unwrap_or(false))
+                && !repeated_options(&args, "unstable-features").any(|v| v == "unstable-options"))
         {
             return Err(anyhow::format_err!(
                 "the `-C` flag is unstable, \
@@ -58,8 +54,8 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
 
     let is_verbose = expanded_args.verbose() > 0;
 
-    if expanded_args
-        .get_one::<String>("unstable-features")
+    if repeated_options(&expanded_args, "unstable-features")
+        .next()
         .map(String::as_str)
         == Some("help")
     {
@@ -100,11 +96,15 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
         if gctx.cli_unstable().virtual_paths
             && matches!(
                 cmd,
-                "build" | "check" | "rustc" | "rustdoc" | "doc" | "run" | "test" | "bench"
+                "build" | "check" | "rustc" | "rustdoc" | "doc" | "run" | "test" | "bench" | "vfs"
             )
+            && !(cmd == "vfs"
+                && (subcommand_args.contains_id("source")
+                    || subcommand_args.contains_id("materialize")
+                    || subcommand_args.contains_id("replay")))
         {
             let manifest = subcommand_args.root_manifest(gctx)?;
-            gctx.enter_virtual_paths(&manifest, &original_cwd)?;
+            gctx.enter_virtual_paths(&manifest, &original_cwd, cmd)?;
         }
         super::init_git();
         gctx.start_cache_analysis(cmd)?;
@@ -391,16 +391,13 @@ To pass the arguments to the subcommand, remove `--`",
                 // capture those global options now.
                 // Note that an alias to an external command will not receive
                 // these arguments. That may be confusing, but such is life.
-                let global_args = GlobalArgs::new(sub_args);
+                let global_args = GlobalArgs::new(&args);
                 let new_args = cli(gctx).no_binary_name(true).try_get_matches_from(alias)?;
 
                 // A workspace can define aliases. Never let their expansion
                 // grant permission to reuse a build script's effects.
-                if new_args
-                    .get_many::<String>("unstable-features")
-                    .is_some_and(|mut flags| {
-                        flags.any(|flag| flag.starts_with("build-cache-script="))
-                    })
+                if repeated_options(&new_args, "unstable-features")
+                    .any(|flag| flag.starts_with("build-cache-script="))
                 {
                     return Err(anyhow!(
                         "pass `-Zbuild-cache-script` before the alias or invoke the built-in command directly"
@@ -474,13 +471,9 @@ fn configure_gctx(
     let locked = args.flag("locked") || global_args.locked;
     let offline = args.flag("offline") || global_args.offline;
     let mut unstable_flags = global_args.unstable_flags;
-    if let Some(values) = args.get_many::<String>("unstable-features") {
-        unstable_flags.extend(values.cloned());
-    }
+    unstable_flags.extend(repeated_options(args, "unstable-features").cloned());
     let mut config_args = global_args.config_args;
-    if let Some(values) = args.get_many::<String>("config") {
-        config_args.extend(values.cloned());
-    }
+    config_args.extend(repeated_options(args, "config").cloned());
     gctx.configure(
         verbose,
         quiet,
@@ -673,7 +666,7 @@ pub fn cli(gctx: &GlobalContext) -> Command {
             .invalid(style::INVALID)
     };
 
-    Command::new("cargo")
+    let cmd = Command::new("cargo")
         // Subcommands all count their args' display order independently (from 0),
         // which makes their args interspersed with global args. This puts global args last.
         //
@@ -775,7 +768,7 @@ See '<bright-cyan,bold>cargo help</> <cyan><<command>></>' for more information 
         .arg(multi_opt("config", "KEY=VALUE|PATH", "Override a configuration value").add(clap_complete::engine::ArgValueCompleter::new(
                     clap_complete::engine::PathCompleter::any()
                         .filter(|path| path.is_file() && path.extension() == Some(OsStr::new("toml"))),
-                )).global(true))
+                )))
         // Better suggestion for the unsupported lowercase unstable feature flag.
         .arg( Arg::new("unsupported-lowercase-unstable-feature-flag")
             .help("")
@@ -789,7 +782,6 @@ See '<bright-cyan,bold>cargo help</> <cyan><<command>></>' for more information 
             .short('Z')
             .value_name("FLAG")
             .action(ArgAction::Append)
-            .global(true)
         .add(clap_complete::ArgValueCandidates::new(|| {
             let flags = CliUnstable::help();
             flags.into_iter().map(|flag| {
@@ -807,8 +799,41 @@ See '<bright-cyan,bold>cargo help</> <cyan><<command>></>' for more information 
                 candidates.extend(get_command_candidates(&gctx));
             }
             candidates
-        }))
-        .subcommands(commands::builtin())
+        }));
+    // clap propagates only the last level's values of a global Append
+    // argument. Keep both occurrences when a wrapper supplies --config
+    // before the command and a user adds a layout option after it. The
+    // same applies to -Zvirtual-paths combined with other -Z features.
+    let repeated: Vec<_> = cmd
+        .get_arguments()
+        .filter_map(|arg| match arg.get_id().as_str() {
+            "config" => Some(arg.clone().id("command-config").global(true)),
+            "unstable-features" => Some(arg.clone().id("command-unstable").global(true)),
+            _ => None,
+        })
+        .collect();
+    cmd.subcommands(
+        commands::builtin()
+            .into_iter()
+            .map(|sub| sub.args(repeated.clone())),
+    )
+}
+
+fn repeated_options<'a>(
+    args: &'a ArgMatches,
+    name: &'static str,
+) -> impl Iterator<Item = &'a String> {
+    let local = match name {
+        "config" => "command-config",
+        "unstable-features" => "command-unstable",
+        _ => unreachable!(),
+    };
+    args.get_many::<String>(name).into_iter().flatten().chain(
+        args.subcommand()
+            .and_then(|(_, sub)| sub.try_get_many::<String>(local).ok().flatten())
+            .into_iter()
+            .flatten(),
+    )
 }
 
 fn get_toolchains_from_rustup() -> Vec<String> {

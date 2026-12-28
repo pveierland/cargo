@@ -1,9 +1,9 @@
 //! Compare restored macro expansions with a private rebuild.
 //!
-//! Observation cannot reveal every input of a macro. Compile a copy of the
-//! package at another path, first with the environment of this build and then
-//! with a different one. An expansion that depends on the path or on an
-//! unknown variable then differs from the restored result.
+//! Observation cannot reveal every input of a macro. Compile privately with
+//! the environment of this build and then with a reduced one. Ordinary builds
+//! also vary the package path. A virtual build promises stable names, so give
+//! its verifier separate writable mounts at those names.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -78,12 +78,13 @@ impl Verification {
         let different = self.different.lock().unwrap();
         for Difference { package, macros } in different.iter().collect::<BTreeSet<_>>() {
             let title = format!("a cached result of `{package}` differs from a rebuild");
+            let note = if gctx.virtual_paths.is_some() {
+                "check the environment and inputs of these macros"
+            } else {
+                "the rebuild used another path and environment, which can affect these macros"
+            };
             let report = Group::with_title(Level::WARNING.primary_title(title))
-                .element(Level::NOTE.message(format!(
-                    "the rebuild used another path and environment, which can affect \
-                     these macros: {}",
-                    macros.join(", ")
-                )))
+                .element(Level::NOTE.message(format!("{note}: {}", macros.join(", "))))
                 .element(Level::HELP.message(
                     "set `share = false` for the macro in \
                      `[workspace.build-cache.package.<name>]`",
@@ -159,10 +160,47 @@ impl Request {
         let Some(evidence) = Evidence::select(recipe) else {
             return Ok(Comparison::Unavailable);
         };
-        let dir = tempfile::Builder::new()
-            .prefix("cargo-build-cache-verify")
-            .tempdir()?;
-        let copy = Copy::new(recipe, dir.path())?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("cargo-build-cache-verify");
+        let projection = self.project(cmd)?;
+        let mut cmd = projection
+            .as_ref()
+            .map_or(cmd, |view| &view.command)
+            .clone();
+        let dir;
+        let output = if let Some(layout) = &recipe.cache.virtual_paths {
+            dir = builder.tempdir_in(&recipe.build)?;
+            if matches!(environment, Environment::Reduced) {
+                self.reduce_environment(&mut cmd, None, restored)?;
+            }
+            virtual_rebuild(&mut cmd, recipe, layout, dir.path())?
+        } else {
+            dir = builder.tempdir()?;
+            let copy = Copy::new(recipe, dir.path())?;
+            self.prepare_sources(&copy, restored)?;
+            copy.relocate(&mut cmd, recipe)?;
+            match environment {
+                Environment::Actual => {
+                    cmd.env("TMPDIR", &copy.temporary);
+                }
+                Environment::Reduced => self.reduce_environment(&mut cmd, Some(&copy), restored)?,
+            }
+            copy.output
+        };
+        cmd.exec_with_output()?;
+
+        for name in evidence.files {
+            if !paths::read_bytes(&restored.dir.path().join(name))?
+                .eq(&paths::read_bytes(&output.join(name))?)
+            {
+                return Ok(Comparison::Different);
+            }
+        }
+        Ok(Comparison::Equal)
+    }
+
+    fn prepare_sources(&self, copy: &Copy, restored: &Staged) -> CargoResult<()> {
+        let recipe = &self.recipe;
         self.copy_package(&copy.package)?;
         // The compiler reads the source of some macros of a dependency. An
         // incremental compilation can skip this, so don't rely on the files
@@ -183,28 +221,7 @@ impl Request {
             }
         }
 
-        let projection = self.project(cmd)?;
-        let mut cmd = projection
-            .as_ref()
-            .map_or(cmd, |view| &view.command)
-            .clone();
-        copy.relocate(&mut cmd, recipe)?;
-        match environment {
-            Environment::Actual => {
-                cmd.env("TMPDIR", &copy.temporary);
-            }
-            Environment::Reduced => self.reduce_environment(&mut cmd, &copy, restored)?,
-        }
-        cmd.exec_with_output()?;
-
-        for name in evidence.files {
-            if !paths::read_bytes(&restored.dir.path().join(name))?
-                .eq(&paths::read_bytes(&copy.output.join(name))?)
-            {
-                return Ok(Comparison::Different);
-            }
-        }
-        Ok(Comparison::Equal)
+        Ok(())
     }
 
     /// Recreate exactly the files that the request covers.
@@ -242,10 +259,13 @@ impl Request {
     fn reduce_environment(
         &self,
         cmd: &mut ProcessBuilder,
-        copy: &Copy,
+        copy: Option<&Copy>,
         restored: &Staged,
     ) -> CargoResult<()> {
-        cmd.env("CARGO_BUILD_CACHE_VERIFICATION", &copy.cwd);
+        cmd.env(
+            "CARGO_BUILD_CACHE_VERIFICATION",
+            copy.map_or(&self.recipe.cwd, |copy| &copy.cwd),
+        );
         if self.recipe.product.is_linked() {
             // The host link identity covers the variables of the linker.
             return Ok(());
@@ -257,6 +277,7 @@ impl Request {
         let inherited = (self.recipe.cache.environment).variables(Recipient::Compiler);
         for name in inherited.keys_str() {
             if KEPT.contains(&name)
+                || (copy.is_none() && name == "__CARGO_VIRTUAL_ROOT")
                 || COMPILER_ENVIRONMENT.contains(&name)
                 || name == paths::dylib_path_envvar()
                 || cmd.get_envs().contains_key(name)
@@ -266,15 +287,83 @@ impl Request {
             }
             if !compared.contains(OsStr::new(name)) {
                 cmd.env_remove(name);
-            } else if let Some(value) = inherited.get_env_os(name)
+            } else if let Some(copy) = copy
+                && let Some(value) = inherited.get_env_os(name)
                 && let Some(value) = copy.path(&self.recipe, Path::new(value))
             {
                 cmd.env(name, value);
             }
         }
-        cmd.env("TMPDIR", &copy.temporary);
+        if let Some(copy) = copy {
+            cmd.env("TMPDIR", &copy.temporary);
+        }
         Ok(())
     }
+}
+
+/// Keep all input mounts, including sibling sources and the projected
+/// dependency symlinks. Overlay only this compiler's write destinations.
+/// A failed namespace setup leaves verification unavailable.
+fn virtual_rebuild(
+    cmd: &mut ProcessBuilder,
+    recipe: &Recipe,
+    layout: &crate::context::VirtualPaths,
+    dir: &Path,
+) -> CargoResult<PathBuf> {
+    anyhow::ensure!(
+        layout.mapped_source(&recipe.cwd)
+            && layout.mapped_source(&recipe.package)
+            && recipe.output.starts_with(layout.build())
+            && recipe.output.is_dir()
+            && cmd.get_env("TMPDIR").as_deref() == Some(layout.temporary().as_os_str()),
+        "cannot isolate verifier in this layout"
+    );
+    let compiler = cmd.build_command();
+    let bwrap = paths::resolve_executable(Path::new(option_env!("CFG_BWRAP").unwrap_or("bwrap")))?;
+    let output = dir.join("output");
+    let temporary = dir.join("temporary");
+    paths::create_dir_all(&output)?;
+    paths::create_dir_all(&temporary)?;
+    cmd.args_replace(&[
+        "--unshare-user",
+        "--die-with-parent",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev-bind",
+        "/dev",
+        "/dev",
+    ])
+    .program(bwrap)
+    .retry_with_argfile(false)
+    .arg("--bind")
+    .arg(&output)
+    .arg(&recipe.output)
+    .arg("--bind")
+    .arg(&temporary)
+    .arg(layout.temporary());
+    if let Some(incremental) = &recipe.incremental {
+        // A leaf's private session directory may not exist until rustc
+        // creates it. In that case hide its existing parent.
+        let target = if incremental.is_dir() {
+            incremental.as_path()
+        } else {
+            incremental.parent().unwrap()
+        };
+        anyhow::ensure!(
+            target.starts_with(layout.build()) && target != layout.build() && target.is_dir(),
+            "cannot isolate incremental directory"
+        );
+        let private = dir.join("incremental");
+        paths::create_dir_all(&private)?;
+        cmd.arg("--bind").arg(private).arg(target);
+    }
+    cmd.arg("--chdir")
+        .arg(&recipe.cwd)
+        .arg("--")
+        .arg(compiler.get_program())
+        .args(&compiler.get_args().collect::<Vec<_>>());
+    Ok(output)
 }
 
 /// Files that show whether two compilations expanded to the same code.

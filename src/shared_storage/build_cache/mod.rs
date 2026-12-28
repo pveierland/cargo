@@ -419,7 +419,9 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
                 .ok_or(Bypass::RegistryChecksum)?,
         );
         key
-    } else if id.source_id().is_git() && matches!(unit.profile.trim_paths, TomlTrimPaths::All) {
+    } else if id.source_id().is_git()
+        && (matches!(unit.profile.trim_paths, TomlTrimPaths::All) || virtual_source(runner, unit))
+    {
         // The checkout name and remapped paths use abbreviated object IDs.
         // Always key the full revision resolved for this package.
         let revision = id
@@ -459,6 +461,17 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
             let path = bcx.gctx.host_path(&path);
             let path = bcx.gctx.workspace_path(&path);
             if path.starts_with(root) {
+                // Snapshot capture excluded the active output directories.
+                // There is no alias for this output in the package tree.
+                if bcx
+                    .gctx
+                    .virtual_paths
+                    .as_ref()
+                    .is_some_and(|layout| layout.immutable_source(root))
+                    && matches!(path.try_exists(), Ok(false))
+                {
+                    continue;
+                }
                 if product.is_host_tool() || path.parent() != Some(root) {
                     return Err(Bypass::PackageLayout);
                 }
@@ -532,10 +545,12 @@ enum Product {
 /// These package names and build paths are part of the unit identity even
 /// without trim-paths. An arbitrary external path still needs trimming.
 fn virtual_source(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
-    runner.bcx.gctx.virtual_paths.is_some()
-        && ["/workspace", "/registry", "/git-checkouts"]
-            .iter()
-            .any(|root| unit.pkg.root().starts_with(root))
+    runner
+        .bcx
+        .gctx
+        .virtual_paths
+        .as_ref()
+        .is_some_and(|layout| layout.mapped_source(unit.pkg.root()))
 }
 
 impl Product {
@@ -863,6 +878,12 @@ impl Recipe {
         let environment = hash.checkpoint();
         for name in &self.outputs {
             hash.field("output", name.as_os_str().as_encoded_bytes());
+        }
+        if let Some(layout) = &self.cache.virtual_paths {
+            for (path, digest) in layout.snapshots() {
+                hash.field("snapshot", path.as_os_str().as_encoded_bytes());
+                hash.str_field("digest", digest);
+            }
         }
         let sources = package_snapshot(&self.package, &self.excluded, self.checkout.as_deref())?;
         for (path, target) in &sources.links {
@@ -1425,6 +1446,20 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
 }
 
 impl Request {
+    /// Use the live compiler/dependency/argument/environment prefix before
+    /// hashing sources. Require the exact unprojected command as well, even
+    /// for arguments that are relocatable in finished cache entries.
+    pub(crate) fn incremental_context(&self, cmd: &ProcessBuilder) -> ContentHash {
+        let mut key = KeyHasher::new("virtual-check-context-v1");
+        key.hash_field("inputs", b"", self.components.environment);
+        key.field("cwd", self.recipe.cwd.as_os_str().as_encoded_bytes());
+        key.field("program", cmd.get_program().as_encoded_bytes());
+        for arg in cmd.get_args() {
+            key.field("arg", arg.as_encoded_bytes());
+        }
+        key.finish_hash()
+    }
+
     pub(crate) fn outcomes(&self) -> Admission<'_> {
         Admission {
             key: self.recipe.key,
@@ -1676,7 +1711,8 @@ fn artifact_digest(path: &Path, recipe: &Recipe) -> io::Result<Option<ContentHas
         physical = roots
             .iter()
             .map(|path| paths.host(path).into_owned())
-            .collect::<Vec<_>>();
+            .chain(paths.host_locations().iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>();
         roots = physical.iter().collect();
     }
     let patterns = roots
@@ -1726,6 +1762,12 @@ struct Matched {
 impl Publication {
     pub(crate) fn entry(&self) -> ContentHash {
         self.candidate.entry
+    }
+
+    /// A private incremental snapshot cannot defer validation to the
+    /// scheduler. Skip it if any dependency is still provisional.
+    pub(crate) fn finalized_entry(&self) -> Option<ContentHash> {
+        self.validation.is_none().then_some(self.entry())
     }
 
     pub(crate) fn publish(self, report: Option<&report::Measurement>) -> PublicationStatus {

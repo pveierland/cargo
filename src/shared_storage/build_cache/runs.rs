@@ -87,6 +87,12 @@ impl Recipe {
         }
         key.str_field("version", &bcx.rustc().verbose_version);
         key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
+        if let Some(layout) = &surroundings.cache.virtual_paths {
+            for (path, id) in layout.snapshots() {
+                key.field("snapshot", path.as_os_str().as_encoded_bytes());
+                key.str_field("snapshot-id", id);
+            }
+        }
         let folders = surroundings.cache.folders.clone();
         // The files and the environment of a result contain this location.
         key.field("folders", folders.root().as_os_str().as_encoded_bytes());

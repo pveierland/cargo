@@ -267,22 +267,35 @@ impl SharedStorage {
 
     /// Inserts or deduplicates a file already in object storage.
     ///
-    /// This function will prefer reflink if available on the current filesystem but fallback to
-    /// hardlinking.
+    /// Prefer a reflink, then a hard link. Even with matching device numbers
+    /// separate mounts can prevent either operation.
     fn insert_or_dedup_file(&self, path: &Path) -> CargoResult<Hash> {
-        let hash = hash(path)?;
-        let installation = self.install(hash, |staged| {
+        let digest = hash(path)?;
+        let installation = self.install(digest, |staged| {
             if self.force_hardlink || reflink_copy::reflink(path, staged).is_err() {
-                fs::hard_link(path, staged)?;
+                match fs::hard_link(path, staged) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::CrossesDevices => {
+                        // The source may have changed since hashing. Check the
+                        // private copy before making its name visible to readers.
+                        trace!(?path, "copying object across mounts");
+                        io::copy(&mut File::open(path)?, &mut File::create_new(staged)?)?;
+                        ensure!(
+                            hash(staged)? == digest,
+                            "compiler output changed during copy"
+                        );
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
             #[cfg(target_os = "linux")]
             locking::ensure_no_writers(&File::open(staged)?)?;
             Ok(())
         })?;
         if let Installation::Existing = installation {
-            self.dedup(path, hash)?;
+            self.dedup(path, digest)?;
         }
-        Ok(hash)
+        Ok(digest)
     }
 
     /// A hard link publishes a complete file atomically and never clobbers
@@ -344,7 +357,15 @@ impl SharedStorage {
             {
                 return Ok(());
             }
-            std::fs::hard_link(storage_path, &staged)?;
+            match fs::hard_link(storage_path, &staged) {
+                // The object is already present. Keep this build's private
+                // output when the kernel cannot share the inode.
+                Err(err) if err.kind() == ErrorKind::CrossesDevices => {
+                    trace!(?path, "skipping object deduplication across mounts");
+                    return Ok(());
+                }
+                result => result?,
+            }
         }
         #[cfg(target_os = "linux")]
         locking::ensure_no_writers(&File::open(&staged)?)?;

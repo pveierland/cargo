@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "linux")]
 mod launch;
+#[cfg(target_os = "linux")]
+pub(super) use launch::{check_existing, prepare};
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};

@@ -24,6 +24,8 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+use anyhow::Context as _;
 use anyhow::ensure;
 use cargo_util::paths;
 use tempfile::NamedTempFile;
@@ -34,14 +36,14 @@ use super::store::{
     Candidate, Index, MAX_CANDIDATES, MAX_INDEX, MAX_MANIFEST, ManifestFiles, OutputDigest, Store,
     decode_index, decode_manifest,
 };
-use crate::CargoResult;
+use crate::{CargoResult, GlobalContext};
 
 /// Keep metadata reads bounded even when the source is malformed.
-const MAX_OBJECT: u64 = 2 * 1024 * 1024 * 1024;
+pub(super) const MAX_OBJECT: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_RETRIES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Blob {
+pub(super) enum Blob {
     Object(ContentHash),
     Manifest(ContentHash),
 }
@@ -137,6 +139,132 @@ trait Tier: Send {
         expected: Option<&str>,
         bytes: &[u8],
     ) -> CargoResult<Publication>;
+}
+
+#[cfg(unix)]
+fn request_timeout(gctx: &GlobalContext) -> CargoResult<std::time::Duration> {
+    config::timeout(gctx, "request-timeout-ms", ipc::DEFAULT_TIMEOUT, 5000)
+}
+
+#[cfg(target_os = "linux")]
+fn in_virtual_paths(gctx: &GlobalContext) -> bool {
+    // A nested Cargo can use storage before it adopts a layout, or even
+    // without requesting virtual paths itself.
+    gctx.virtual_paths.is_some() || gctx.get_env_os("__CARGO_VIRTUAL_ROOT").is_some()
+}
+
+/// A persistent service would keep the first checkout's mounts alive.
+/// Give only a user-configured provider a chance to start on the host.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_virtual_paths(gctx: &GlobalContext) -> CargoResult<()> {
+    let flags = gctx.cli_unstable();
+    if !(flags.build_cache || flags.source_cache)
+        || !gctx.network_allowed()
+        || in_virtual_paths(gctx)
+    {
+        return Ok(());
+    }
+    if let Some(Destination::Service {
+        endpoint,
+        command: Some(command),
+    }) = Destination::configured(gctx)?
+        && let Err(error) = ipc::prepare(&endpoint, command, request_timeout(gctx)?)
+    {
+        // As with ordinary startup, the local cache remains available.
+        tracing::debug!(%error, "storage service startup unavailable");
+    }
+    Ok(())
+}
+
+/// Both speculative reads and explicit requests must honor the same trust,
+/// offline and service startup settings.
+fn configured_tier(
+    gctx: &GlobalContext,
+    store: &Store,
+) -> CargoResult<Option<(PathBuf, Box<dyn Tier>)>> {
+    #[cfg(not(unix))]
+    let _ = store;
+    match Destination::configured(gctx)? {
+        Some(Destination::Directory(dir)) => {
+            let path = dir.join("cargo").join("v1");
+            let tier = Box::new(directory::Directory::new(&path));
+            Ok(Some((path, tier)))
+        }
+        #[cfg(unix)]
+        Some(Destination::Service { endpoint, command }) if gctx.network_allowed() => {
+            let timeout = request_timeout(gctx)?;
+            // Never restart an exited provider inside a build namespace.
+            // The next host invocation can retry startup.
+            #[cfg(target_os = "linux")]
+            let command = if command.is_some() && in_virtual_paths(gctx) {
+                if let Err(error) = ipc::check_existing(&endpoint) {
+                    tracing::debug!(%error, "storage service unavailable");
+                    return Ok(None);
+                }
+                None
+            } else {
+                command
+            };
+            let tier = ipc::Client::new(
+                endpoint.clone(),
+                store.layout.staging.clone(),
+                command,
+                timeout,
+            );
+            Ok(Some((endpoint, Box::new(tier))))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// An explicit snapshot request can need more time than speculative prefetch.
+/// Open one read-only session on the first missing blob. The caller validates
+/// the manifest before asking for any objects, and verifies local bytes on use.
+#[cfg(target_os = "linux")]
+pub(super) fn snapshot_reader<'a>(
+    gctx: &'a GlobalContext,
+    store: &'a Store,
+    key: LookupKey,
+    expected: &'a Index,
+) -> impl FnMut(Blob) -> CargoResult<u64> + 'a {
+    let mut reader = None;
+    move |blob| {
+        let dest = blob.path(&store.layout);
+        let metadata = || {
+            super::check_partition(&dest)?;
+            dest.symlink_metadata()
+        };
+        let meta = match metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if reader.is_none() {
+                    let (_, mut tier) = configured_tier(gctx, store)?.context(
+                        "virtual snapshot missing locally and no storage provider enabled",
+                    )?;
+                    let root = tier
+                        .read(key)?
+                        .context("virtual snapshot missing from provider")?;
+                    ensure!(
+                        decode_index(&root.bytes)? == *expected,
+                        "unexpected virtual snapshot index"
+                    );
+                    reader = Some(tier);
+                }
+                let tier = reader.as_mut().unwrap();
+                ensure!(
+                    install(blob, &dest, |out| tier.get(blob, out))? == Fetch::Present,
+                    "virtual snapshot is missing member {}",
+                    blob.hash()
+                );
+                metadata()?
+            }
+            other => other?,
+        };
+        ensure!(
+            meta.is_file() && meta.len() <= blob.limit(),
+            "invalid virtual snapshot member"
+        );
+        Ok(meta.len())
+    }
 }
 
 fn regular_file(path: &Path, limit: u64) -> CargoResult<File> {

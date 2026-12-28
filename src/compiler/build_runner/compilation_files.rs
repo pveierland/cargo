@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cargo_util::collections::HashMap;
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util_schemas::core::CrateType;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use tracing::{debug, warn};
@@ -140,6 +140,8 @@ pub struct CompilationFiles<'a, 'gctx> {
     ws: &'a Workspace<'gctx>,
     /// Metadata hash to use for each unit.
     metas: HashMap<Unit, Metadata>,
+    /// Isolated incremental directories for opt-in leaf checks.
+    leaf_incremental: HashMap<Unit, PathBuf>,
     /// For each Unit, a list all files produced.
     outputs: HashMap<Unit, OnceCell<Arc<Vec<OutputFile>>>>,
     /// The shared object storage
@@ -176,9 +178,24 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         host: Layout,
         target: HashMap<CompileTarget, Layout>,
     ) -> CargoResult<CompilationFiles<'a, 'gctx>> {
+        let leaves = crate::compiler::seed::leaves(build_runner);
         let mut metas = HashMap::default();
         for unit in &build_runner.bcx.roots {
-            metadata_of(unit, build_runner, &mut metas);
+            metadata_of(unit, build_runner, &leaves, &mut metas);
+        }
+        let mut leaf_incremental = HashMap::default();
+        for unit in leaves {
+            let layout = match unit.kind {
+                CompileKind::Host => &host,
+                CompileKind::Target(t) => &target[&t],
+            };
+            // Keep cargo clean -p's crate-name prefix.
+            let name = format!(
+                "{}-leaf-{}",
+                unit.target.crate_name(),
+                metas[&unit].unit_id()
+            );
+            leaf_incremental.insert(unit, layout.build_dir().incremental().join(name));
         }
         let outputs = metas
             .keys()
@@ -204,6 +221,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             roots: build_runner.bcx.roots.clone(),
             ws: build_runner.bcx.ws,
             metas,
+            leaf_incremental,
             outputs,
             shared_storage,
         })
@@ -329,7 +347,12 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
 
     /// Directory where incremental output for the given unit should go.
     pub fn incremental_dir(&self, unit: &Unit) -> &Path {
-        self.layout(unit.kind).build_dir().incremental()
+        self.leaf_incremental_dir(unit)
+            .unwrap_or_else(|| self.layout(unit.kind).build_dir().incremental())
+    }
+
+    pub(in crate::compiler) fn leaf_incremental_dir(&self, unit: &Unit) -> Option<&Path> {
+        self.leaf_incremental.get(unit).map(PathBuf::as_path)
     }
 
     /// Directory where timing output should go.
@@ -738,13 +761,14 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
 fn metadata_of<'a>(
     unit: &Unit,
     build_runner: &BuildRunner<'_, '_>,
+    leaves: &HashSet<Unit>,
     metas: &'a mut HashMap<Unit, Metadata>,
 ) -> &'a Metadata {
     if !metas.contains_key(unit) {
-        let meta = compute_metadata(unit, build_runner, metas);
+        let meta = compute_metadata(unit, build_runner, leaves, metas);
         metas.insert(unit.clone(), meta);
         for dep in build_runner.unit_deps(unit) {
-            metadata_of(&dep.unit, build_runner, metas);
+            metadata_of(&dep.unit, build_runner, leaves, metas);
         }
     }
     &metas[unit]
@@ -754,13 +778,14 @@ fn metadata_of<'a>(
 fn compute_metadata(
     unit: &Unit,
     build_runner: &BuildRunner<'_, '_>,
+    leaves: &HashSet<Unit>,
     metas: &mut HashMap<Unit, Metadata>,
 ) -> Metadata {
     let bcx = &build_runner.bcx;
     let deps_metadata = build_runner
         .unit_deps(unit)
         .iter()
-        .map(|dep| *metadata_of(&dep.unit, build_runner, metas))
+        .map(|dep| *metadata_of(&dep.unit, build_runner, leaves, metas))
         .collect::<Vec<_>>();
     let c_extra_filename = use_extra_filename(bcx, unit);
     let pkg_dir = use_pkg_dir(unit);
@@ -768,11 +793,15 @@ fn compute_metadata(
     let mut shared_hasher = StableHasher::new();
 
     METADATA_VERSION.hash(&mut shared_hasher);
+    // Incremental edit history can affect emitted crate hashes. A later
+    // consumer must never see a fresh fingerprint from a leaf-only check.
+    if leaves.contains(unit) {
+        "virtual-check-leaf-v1".hash(&mut shared_hasher);
+    }
     // A path can be part of a program's behaviour. Separate artifacts, local
     // fingerprints, incremental sessions and shared requests in both directions.
     if let Some(paths) = &bcx.gctx.virtual_paths {
-        "virtual-paths-v1".hash(&mut shared_hasher);
-        paths.target().hash(&mut shared_hasher);
+        paths.hash_layout(&mut shared_hasher);
         unit.pkg.root().hash(&mut shared_hasher);
         crate::util::path_args(bcx.ws, unit)
             .1

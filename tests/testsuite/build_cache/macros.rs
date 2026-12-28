@@ -696,6 +696,51 @@ fn verification_finds_dependence_on_the_location() {
     assert_value(&p, p.root().join("consumer").as_os_str().len() as u32);
 }
 
+#[cargo_test]
+fn verification_keeps_virtual_paths_and_rechecks_the_environment() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    const BODY: &str = r#"
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let tmp = std::env::temp_dir();
+        let name = ["PROBE", "LIMIT"].join("_");
+        let extra = std::env::var(name).map_or(0, |n| n.parse::<u32>().unwrap());
+        (manifest.len() + cwd.as_os_str().len() + tmp.as_os_str().len()) as u32 + extra
+    "#;
+    let build = |p: &Project| {
+        let mut cmd = cargo(p, "build");
+        cmd.arg("-Zvirtual-paths")
+            .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"])
+            .args(&["--config", "build-cache.verify='macros'"])
+            .env_remove("PROBE_LIMIT");
+        cmd
+    };
+    build(&worktree("producer", BODY)).run();
+    let same = worktree("another-checkout", BODY);
+    // The virtual path also allows Cargo to restore the linked application.
+    build(&same)
+        .with_stderr_does_not_contain(CONSUMER)
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+        )
+        .run();
+    let value =
+        ("/cargo/source/consumer".len() + "/cargo/source".len() + "/cargo/tmp".len()) as u32;
+    assert_value(&same, value);
+
+    let changed = worktree("changed", BODY);
+    build(&changed)
+        .env("PROBE_LIMIT", "17")
+        .with_stderr_contains(CONSUMER)
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 0 equal, 1 different, 0 not comparable",
+        )
+        .run();
+    assert_value(&changed, value + 17);
+}
+
 /// Inputs that the request covers do not count as a difference.
 #[cargo_test]
 fn verification_accepts_covered_inputs() {

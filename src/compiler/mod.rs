@@ -48,6 +48,7 @@ mod lto;
 mod output_depinfo;
 mod output_sbom;
 pub mod rustdoc;
+mod seed;
 pub(crate) mod shared_storage;
 pub mod standard_lib;
 pub mod timings;
@@ -666,6 +667,7 @@ fn rustc(
     } else {
         Err(Bypass::AuxiliaryOutput)
     };
+    let seed = seed::Plan::new(build_runner, unit);
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
     let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
     let package_name = unit.pkg.name();
@@ -755,6 +757,13 @@ fn rustc(
             })
             .ok();
         drop(prepare);
+        let mut seed = seed.and_then(|plan| {
+            plan.bind(
+                request
+                    .as_ref()
+                    .map(|request| request.incremental_context(&rustc)),
+            )
+        });
         // An edit during the last input check must be newer than the
         // dep-info timestamp, just like an edit while rustc is running.
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
@@ -776,6 +785,7 @@ fn rustc(
                         report.entry.set(Some(staged.entry));
                         report.restored_bytes.set(staged.bytes);
                     }
+                    let entry = staged.entry;
                     let messages =
                         staged.install(&root, &dep_info_loc, translate, write_unremap)?;
                     paths::set_file_time_no_err(dep_info_loc, timestamp);
@@ -788,6 +798,9 @@ fn rustc(
                             &target,
                             &mut output_options,
                         )?;
+                    }
+                    if let Some(seed) = &seed {
+                        seed.restored(entry);
                     }
                     restorable.outcomes().hit(state.measurement.as_deref());
                     tracing::trace!(%package_id, "restored cached compilation");
@@ -817,6 +830,14 @@ fn rustc(
                 None
             }
         };
+        if let Some(seed) = &mut seed
+            && request.is_some()
+            && seed.private_session()
+        {
+            // Keep the validated dependency projection. No recording, local
+            // publication or upload for this session or any of its edits.
+            request = None;
+        }
         let mut command_line =
             Cow::Borrowed(projection.as_ref().map_or(&rustc, |view| &view.command));
         let observer = (request.as_ref()).and_then(|request| request.observer(&command_line));
@@ -838,6 +859,7 @@ fn rustc(
             .measurement
             .as_ref()
             .map(|r| timer(&r.timings.command_us));
+        let started = seed.as_ref().map(|_| std::time::Instant::now());
         let (stats, result) = exec.exec(
             &command_line,
             package_id,
@@ -857,6 +879,9 @@ fn rustc(
             },
             capture_rusage || state.measurement.is_some(),
         );
+        let seed = seed
+            .zip(started)
+            .map(|(seed, start)| (seed, start.elapsed()));
         drop(command);
         let result = result
             .map_err(|e| {
@@ -889,6 +914,9 @@ fn rustc(
         state.record_stats(stats);
 
         if let Err(e) = result {
+            if let Some((seed, _)) = &seed {
+                seed.failed();
+            }
             if let Some(diagnostic) = failed_scrape_diagnostic {
                 state.warning(diagnostic);
             }
@@ -926,6 +954,11 @@ fn rustc(
                     projection.as_ref(),
                 ) {
                     Ok(Capture::Prepared(publication)) => {
+                        if let Some((seed, elapsed)) = seed
+                            && let Some(entry) = publication.finalized_entry()
+                        {
+                            seed.capture(entry, elapsed);
+                        }
                         state.cache_publication.set(Some(Box::new(publication)))
                     }
                     Ok(Capture::Rejected(reason)) => {
@@ -1121,12 +1154,22 @@ fn link_targets(
             if fresh && unit_mode.is_doc() {
                 paths::create_dir_all(dst.parent().unwrap())?;
             }
-            paths::link_or_copy(src, dst)?;
+            // Distinct bind mounts can return EXDEV even for a single
+            // underlying filesystem. Do both sides of Cargo's own I/O
+            // through the physical names.
+            let link = |to: &Path| {
+                if let Some(layout) = &state.paths {
+                    paths::link_or_copy(&layout.host(src), &layout.host(to))
+                } else {
+                    paths::link_or_copy(src, to)
+                }
+            };
+            link(dst)?;
             if let Some(ref path) = output.export_path {
                 let export_dir = export_dir.as_ref().unwrap();
                 paths::create_dir_all(export_dir)?;
 
-                paths::link_or_copy(src, path)?;
+                link(path)?;
             }
         }
 
@@ -1281,8 +1324,8 @@ fn prepare_rustc(
         base.args(args);
     }
     base.args(&unit.rustflags);
-    if gctx.virtual_paths.is_some() {
-        crate::context::VirtualPaths::use_toolchain(&mut base);
+    if let Some(layout) = &gctx.virtual_paths {
+        layout.use_toolchain(&mut base);
     }
 
     // Library unit tests should not warn about unused public items,
@@ -1471,8 +1514,8 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
         rustdoc.args(args);
     }
     rustdoc.args(&unit.rustdocflags);
-    if bcx.gctx.virtual_paths.is_some() {
-        crate::context::VirtualPaths::use_toolchain(&mut rustdoc);
+    if let Some(layout) = &bcx.gctx.virtual_paths {
+        layout.use_toolchain(&mut rustdoc);
     }
 
     if !crate_version_flag_already_present(&rustdoc) {

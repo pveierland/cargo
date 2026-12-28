@@ -94,7 +94,7 @@ impl Folders {
     pub(crate) fn of_user(gctx: &GlobalContext) -> Self {
         let mut folders = Self::new(&SharedStorageLayout::new(&super::user_root(gctx)));
         if let Some(layout) = &gctx.virtual_paths {
-            folders.root = "/generated".into();
+            folders.root = layout.generated().into();
             folders.paths = Some(layout.clone());
         }
         folders
@@ -217,7 +217,11 @@ impl Folders {
         read(user)
             .and_then(|record| read(&record))
             .is_some_and(|folder| {
-                folder == self.path(name) || folder == Path::new("/generated").join(&name.0)
+                folder == self.path(name)
+                    || folder == Path::new("/generated").join(&name.0)
+                    || (folder.is_absolute()
+                        && folder.components().count() == 4
+                        && folder.ends_with(Path::new("generated").join(&name.0)))
             })
     }
 }

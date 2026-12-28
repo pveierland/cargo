@@ -1,0 +1,366 @@
+//! Cargo owns physical locations. Build programs see stable names. A
+//! materialized input can have a third path, private to the launcher.
+//! Translate only typed paths, never text inside arguments or user data.
+
+#[cfg(target_os = "linux")]
+mod graph;
+#[cfg(target_os = "linux")]
+mod inputs;
+#[cfg(target_os = "linux")]
+mod launch;
+
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
+
+use crate::{CargoResult, GlobalContext};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Role {
+    Source,
+    Build,
+    Target,
+    Registry,
+    Git,
+    Generated,
+    Toolchain,
+    Temporary,
+    Input,
+}
+
+#[cfg(target_os = "linux")]
+impl Role {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Build => "build",
+            Self::Target => "target",
+            Self::Registry => "registry",
+            Self::Git => "git",
+            Self::Generated => "generated",
+            Self::Toolchain => "toolchain",
+            Self::Temporary => "tmp",
+            Self::Input => "dependencies",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Mount {
+    role: Role,
+    logical: PathBuf,
+    host: PathBuf,
+    /// Declared location of a pinned input. It can be absent on this host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backing: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<String>,
+}
+
+impl Mount {
+    fn origin(&self) -> &Path {
+        self.origin.as_deref().unwrap_or(&self.host)
+    }
+
+    fn source(&self) -> &Path {
+        self.backing.as_deref().unwrap_or(&self.host)
+    }
+
+    fn is_source(&self) -> bool {
+        matches!(self.role, Role::Source | Role::Input)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct VirtualPaths {
+    root: PathBuf,
+    entries: Vec<Mount>,
+    seed_budget: Option<u64>,
+    restricted: bool,
+    setup_us: u64,
+    options_hash: String,
+    #[serde(skip)]
+    host_locations: std::sync::OnceLock<Vec<PathBuf>>,
+}
+
+fn translate(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    // .. at a bind mount can cross into an unrelated host directory.
+    // Leave ambiguous paths untouched. Dependency resolution below handles
+    // parent components relative to the *original* manifest instead.
+    if rest.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    Some(if rest.as_os_str().is_empty() {
+        to.to_owned()
+    } else {
+        to.join(rest)
+    })
+}
+
+impl VirtualPaths {
+    fn find(&self, role: Role) -> Option<&Mount> {
+        self.entries.iter().find(|m| m.role == role)
+    }
+
+    fn path(&self, role: Role) -> &Path {
+        &self.find(role).expect("validated virtual layout").logical
+    }
+
+    pub(crate) fn source(&self) -> &Path {
+        self.path(Role::Source)
+    }
+
+    pub(crate) fn build(&self) -> &Path {
+        self.path(Role::Build)
+    }
+
+    pub(crate) fn target(&self) -> &Path {
+        self.find(Role::Target)
+            .map_or_else(|| self.build(), |m| &m.logical)
+    }
+
+    pub(crate) fn registry(&self) -> &Path {
+        self.path(Role::Registry)
+    }
+
+    pub(crate) fn git(&self) -> &Path {
+        self.path(Role::Git)
+    }
+
+    pub(crate) fn generated(&self) -> &Path {
+        self.path(Role::Generated)
+    }
+
+    pub(crate) fn temporary(&self) -> &Path {
+        self.path(Role::Temporary)
+    }
+
+    pub(crate) fn stats(&self) -> (u64, usize) {
+        (self.setup_us, self.snapshots().count())
+    }
+
+    pub(crate) fn seed_budget(&self) -> Option<u64> {
+        self.seed_budget
+    }
+
+    pub(crate) fn mounts(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.entries
+            .iter()
+            .filter(|m| m.role != Role::Temporary)
+            .map(|m| (m.logical.as_path(), m.host.as_path()))
+    }
+
+    /// Check the physical spelling, its canonical alias and any staging
+    /// directory. System sysroots can be broad prefixes such as /usr and
+    /// are identified separately as part of the compiler cache key.
+    pub(crate) fn host_locations(&self) -> &[PathBuf] {
+        self.host_locations.get_or_init(|| {
+            let mut roots = std::collections::BTreeSet::new();
+            for m in self.entries.iter().filter(|m| m.role != Role::Toolchain) {
+                for path in [m.host.as_path(), m.source()] {
+                    if roots.insert(path.to_owned())
+                        && let Ok(real) = path.canonicalize()
+                    {
+                        roots.insert(real);
+                    }
+                }
+            }
+            roots.into_iter().collect()
+        })
+    }
+
+    pub(crate) fn immutable_source(&self, path: &Path) -> bool {
+        self.entries
+            .iter()
+            .any(|m| m.is_source() && m.snapshot.is_some() && path.starts_with(&m.logical))
+    }
+
+    pub(crate) fn mapped_source(&self, path: &Path) -> bool {
+        self.entries.iter().any(|m| {
+            (m.is_source() || matches!(m.role, Role::Registry | Role::Git))
+                && path.starts_with(&m.logical)
+        })
+    }
+
+    /// Include topology in compiler identity. Contents change on an edit and
+    /// belong to freshness checks, not the name of the incremental directory.
+    pub(crate) fn hash_layout(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        "cargo-virtual-paths-v2".hash(h);
+        self.root.hash(h);
+        self.restricted.hash(h);
+        for m in &self.entries {
+            m.logical.hash(h);
+            m.snapshot.is_some().hash(h);
+            self.sibling(m).hash(h);
+        }
+    }
+
+    pub(crate) fn snapshots(&self) -> impl Iterator<Item = (&Path, &str)> {
+        self.entries
+            .iter()
+            .filter_map(|m| Some((m.logical.as_path(), m.snapshot.as_deref()?)))
+    }
+
+    /// Keep an explicit sysroot supplied by the user (for example an SDK).
+    pub(crate) fn use_toolchain(&self, cmd: &mut cargo_util::ProcessBuilder) {
+        if !cmd
+            .get_args()
+            .any(|arg| arg == "--sysroot" || arg.as_encoded_bytes().starts_with(b"--sysroot="))
+        {
+            let mut arg = std::ffi::OsString::from("--sysroot=");
+            arg.push(self.path(Role::Toolchain));
+            cmd.arg(arg);
+        }
+    }
+
+    fn sibling(&self, mount: &Mount) -> Option<PathBuf> {
+        if mount.role == Role::Input
+            && mount.origin().parent() == self.find(Role::Source)?.host.parent()
+        {
+            Some(self.root.join(mount.origin().file_name()?))
+        } else {
+            None
+        }
+    }
+
+    /// Recover a path that can be used outside the namespace.
+    pub(crate) fn host<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        if !path.starts_with(&self.root) {
+            return Cow::Borrowed(path);
+        }
+        let direct = |path: &Path| {
+            self.entries
+                .iter()
+                .find_map(|m| translate(path, &m.logical, &m.host))
+        };
+        // Resolve aliases and parent components in the mount namespace.
+        // Lexical normalization could traverse a different symlink on the host.
+        direct(path)
+            .or_else(|| path.canonicalize().ok().and_then(|p| direct(&p)))
+            .map_or(Cow::Borrowed(path), Cow::Owned)
+    }
+
+    fn workspace_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        self.entries
+            .iter()
+            .filter(|m| m.is_source() && path.starts_with(&m.host))
+            .max_by_key(|m| m.host.components().count())
+            .and_then(|m| translate(path, &m.host, &m.logical))
+            .map_or(Cow::Borrowed(path), Cow::Owned)
+    }
+
+    pub(crate) fn dependency(&self, base: &Path, value: &Path) -> CargoResult<PathBuf> {
+        // Resolve against the declared source graph. A pinned package
+        // may exist only at its digest in the build directory, and can
+        // itself depend on another pinned sibling.
+        let original = self
+            .entries
+            .iter()
+            .find_map(|m| translate(base, &m.logical, m.origin()))
+            .map_or(Cow::Borrowed(base), Cow::Owned);
+        let path = cargo_util::paths::normalize_path(&original.join(value));
+        let mapped = self
+            .entries
+            .iter()
+            .filter(|m| m.is_source() && path.starts_with(m.origin()))
+            .max_by_key(|m| m.origin().components().count())
+            .and_then(|m| translate(&path, m.origin(), &m.logical))
+            .map_or_else(|| self.workspace_path(&path), Cow::Owned);
+        if value.is_relative() && self.mapped_source(base) && !self.mapped_source(&mapped) {
+            anyhow::bail!(
+                "path dependency {} leaves the virtual sources, declare it in [virtual-paths.inputs] or select a common -Zroot-dir",
+                value.display()
+            );
+        }
+        Ok(mapped.into_owned())
+    }
+}
+
+impl GlobalContext {
+    pub(crate) fn workspace_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        self.virtual_paths
+            .as_ref()
+            .map_or(Cow::Borrowed(path), |p| p.workspace_path(path))
+    }
+
+    pub(crate) fn host_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        self.virtual_paths
+            .as_ref()
+            .map_or(Cow::Borrowed(path), |p| p.host(path))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn enter_virtual_paths(&mut self, _: &Path, _: &Path, _: &str) -> CargoResult<()> {
+        anyhow::bail!("-Zvirtual-paths requires Linux mount namespaces")
+    }
+}
+
+impl VirtualPaths {
+    pub(crate) fn host_target(&self, target: &mut crate::workspace::Target) {
+        use crate::workspace::manifest::TargetSourcePath;
+        if let TargetSourcePath::Path(src) = target.src_path() {
+            target.set_src_path(TargetSourcePath::Path(self.host(src).into_owned()));
+        }
+    }
+
+    pub(crate) fn host_search_path(&self, value: &str) -> String {
+        let (prefix, path) = match value.split_once('=') {
+            Some((kind, path))
+                if matches!(
+                    kind,
+                    "native" | "dependency" | "crate" | "framework" | "all"
+                ) =>
+            {
+                (&value[..=kind.len()], path)
+            }
+            _ => ("", value),
+        };
+        format!("{}{}", prefix, self.host(Path::new(path)).display())
+    }
+
+    /// Only rewrite filenames. Diagnostic text, suggested replacements and
+    /// quoted source may themselves contain intentional virtual path literals.
+    pub(crate) fn host_spans(&self, raw: &mut Box<serde_json::value::RawValue>) {
+        use serde_json::Value;
+        // Very deeply nested macro diagnostics can exceed serde's recursion
+        // limit. Forward them verbatim as Cargo normally does.
+        if !raw.get().contains(self.root.to_str().unwrap()) {
+            return;
+        }
+        let Ok(mut message) = serde_json::from_str::<Value>(raw.get()) else {
+            return;
+        };
+        let mut changed = false;
+        let mut stack = vec![&mut message];
+        while let Some(value) = stack.pop() {
+            match value {
+                Value::Object(obj) => {
+                    if obj.contains_key("byte_start")
+                        && let Some(Value::String(name)) = obj.get_mut("file_name")
+                        && let Cow::Owned(host) = self.host(Path::new(name))
+                    {
+                        *name = host.display().to_string();
+                        changed = true;
+                    }
+                    stack.extend(obj.iter_mut().filter_map(|(key, value)| {
+                        matches!(
+                            key.as_str(),
+                            "spans" | "children" | "expansion" | "span" | "def_site_span"
+                        )
+                        .then_some(value)
+                    }));
+                }
+                Value::Array(values) => stack.extend(values),
+                _ => {}
+            }
+        }
+        if changed {
+            *raw = serde_json::value::to_raw_value(&message).unwrap();
+        }
+    }
+}

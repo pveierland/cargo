@@ -411,8 +411,8 @@ impl GlobalContext {
     /// Gets the directory of code sources Cargo checkouts from Git bare repos
     /// (`<cargo_home>/git/checkouts`).
     pub fn git_checkouts_path(&self) -> Filesystem {
-        if self.virtual_paths.is_some() {
-            return Filesystem::new("/git-checkouts".into());
+        if let Some(layout) = &self.virtual_paths {
+            return Filesystem::new(layout.git().into());
         }
         self.git_path().join("checkouts")
     }
@@ -425,8 +425,8 @@ impl GlobalContext {
 
     /// Gets the Cargo base directory for all registry information (`<cargo_home>/registry`).
     pub fn registry_base_path(&self) -> Filesystem {
-        if self.virtual_paths.is_some() {
-            return Filesystem::new("/registry".into());
+        if let Some(layout) = &self.virtual_paths {
+            return Filesystem::new(layout.registry().into());
         }
         self.cargo_home.join("registry")
     }
@@ -898,7 +898,10 @@ impl GlobalContext {
     pub(crate) fn shared_store(&self) -> Option<&Arc<crate::shared_storage::store::Store>> {
         self.shared_store
             .get_or_init(|| {
-                if !self.cli_unstable().build_cache && !self.cli_unstable().source_cache {
+                if !self.cli_unstable().build_cache
+                    && !self.cli_unstable().source_cache
+                    && !self.cli_unstable().virtual_paths
+                {
                     return None;
                 }
                 let root = crate::shared_storage::user_root(self);
@@ -1412,7 +1415,17 @@ impl GlobalContext {
                     .into_iter()
                     .filter_map(|(k, v)| {
                         if v.is_force() || inherited.get_env_os(&k).is_none() {
-                            Some((k, v.resolve(self.cwd()).to_os_string()))
+                            let value = v.resolve(self.cwd());
+                            // Only the path form of [env] carries path semantics.
+                            // Literal strings and inherited variables stay verbatim.
+                            let value = if v.is_relative() && self.virtual_paths.is_some() {
+                                self.workspace_path(Path::new(&value))
+                                    .into_owned()
+                                    .into_os_string()
+                            } else {
+                                value.into_owned()
+                            };
+                            Some((k, value))
                         } else {
                             None
                         }

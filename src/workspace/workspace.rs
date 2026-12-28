@@ -225,15 +225,18 @@ impl<'gctx> Workspace<'gctx> {
     /// root and all member packages. It will then validate the workspace
     /// before returning it, so `Ok` is only returned for valid workspaces.
     pub fn new(manifest_path: &Path, gctx: &'gctx GlobalContext) -> CargoResult<Workspace<'gctx>> {
-        let mut ws = Self::locate(manifest_path, gctx)?;
-        ws.find_members()?;
-        ws.set_resolve_behavior()?;
-        ws.validate()?;
-        Ok(ws)
+        Self::locate(manifest_path, gctx)?.load_members()
     }
 
-    /// Discover just the roots. The namespace launcher does not need to
-    /// expand member globs or validate the entire graph on the host.
+    pub(crate) fn load_members(mut self) -> CargoResult<Self> {
+        self.find_members()?;
+        self.set_resolve_behavior()?;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Discover just the roots. Adopting an existing namespace only
+    /// requires the roots. Input discovery can load members afterwards.
     pub(crate) fn locate(manifest_path: &Path, gctx: &'gctx GlobalContext) -> CargoResult<Self> {
         let mut ws = Workspace::new_default(manifest_path.to_path_buf(), gctx);
 
@@ -247,10 +250,10 @@ impl<'gctx> Workspace<'gctx> {
         }
 
         if let Some(paths) = &gctx.virtual_paths
-            && manifest_path.starts_with("/workspace")
+            && manifest_path.starts_with(paths.source())
         {
             ws.target_dir = Some(Filesystem::new(paths.target().into()));
-            ws.build_dir = Some(Filesystem::new("/build".into()));
+            ws.build_dir = Some(Filesystem::new(paths.build().into()));
         } else {
             ws.target_dir = gctx.target_dir()?;
             ws.build_dir = gctx.build_dir(ws.root_manifest())?;
@@ -763,7 +766,8 @@ impl<'gctx> Workspace<'gctx> {
             let hash = crate::util::hex::short_hash(&real_path);
             self.build_dir().join(hash)
         } else {
-            Filesystem::new(self.root().to_owned())
+            // Cargo owns lockfile updates even when compiler inputs are read-only.
+            Filesystem::new(self.gctx.host_path(self.root()).into_owned())
         }
     }
 

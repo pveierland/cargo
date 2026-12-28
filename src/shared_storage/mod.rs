@@ -16,6 +16,8 @@ pub use inventory::{StorageInventory, inventory};
 pub(crate) mod keys;
 pub(crate) mod layout;
 pub(crate) mod locking;
+#[cfg(target_os = "linux")]
+pub(crate) mod snapshot;
 pub(crate) mod source;
 #[allow(
     dead_code,
