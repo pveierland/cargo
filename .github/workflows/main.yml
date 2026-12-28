@@ -87,7 +87,7 @@ jobs:
           bwrap --unshare-user --unshare-pid --dev-bind / / --proc /proc -- true
       - run: >-
           cargo +nightly-2026-12-04 test --locked -p cargo --lib --test testsuite --
-          virtual_paths virtual_sources virtual_storage:: virtual_seeds:: shared_storage::snapshot::
+          virtual_ shared_storage::snapshot::
           compiler::seed:: shared_storage::tier::
           shared_storage::store:: build_cache::ipc:: scan_physical_aliases
       - run: cargo +nightly-2026-12-04 test --locked -p cargo-util --lib accesses::imp::tests

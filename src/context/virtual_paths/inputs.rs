@@ -338,6 +338,7 @@ impl VirtualPaths {
             launch: None,
             entry_us: 0,
             session_reused: false,
+            discover: options.discover.unwrap_or(true),
             preparation: Default::default(),
             options_hash: crate::util::short_hash(options),
             bundle: options.bundle_id.clone(),
@@ -378,8 +379,8 @@ impl VirtualPaths {
                 super::cleanup::Queue::start(gctx, budget, options.workers.unwrap_or(1));
         }
         let outputs = [
-            ws.build_dir().into_path_unlocked(),
-            ws.target_dir().into_path_unlocked(),
+            self.host(self.build()).into_owned(),
+            self.host(self.target()).into_owned(),
         ];
         for (i, m) in self.entries.iter_mut().enumerate() {
             if m.role != Role::Input
@@ -616,9 +617,14 @@ fn immutable_identity(gctx: &GlobalContext, path: &Path) -> CargoResult<String> 
                 else {
                     return false;
                 };
-                root.join(name)
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.permissions().readonly())
+                let entry = root.join(name);
+                canonical
+                    .ancestors()
+                    .take_while(|p| p.starts_with(&entry))
+                    .all(|p| {
+                        p.symlink_metadata()
+                            .is_ok_and(|m| m.permissions().readonly())
+                    })
             }),
         "virtual immutable inputs require a canonical read-only entry under storage.immutable-roots"
     );
@@ -636,7 +642,7 @@ fn immutable_identity(gctx: &GlobalContext, path: &Path) -> CargoResult<String> 
 
 /// Start with manifest-declared path dependencies, including the path
 /// dependencies of external packages. No arbitrary parent tree is imported.
-fn discover(
+pub(super) fn discover(
     ws: &Workspace<'_>,
     source: &Path,
     inputs: &mut BTreeMap<String, PathBuf>,

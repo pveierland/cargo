@@ -34,12 +34,12 @@ impl GlobalContext {
     ) -> CargoResult<()> {
         let start = Instant::now();
         let options = inputs::Options::load(self)?;
-        if command != "vfs"
+        let excluded = command != "vfs"
             && options
                 .commands
                 .as_ref()
-                .is_some_and(|cmds| !cmds.iter().any(|c| c == command))
-        {
+                .is_some_and(|cmds| !cmds.iter().any(|c| c == command));
+        if excluded && self.get_env_os(PREFIX).is_none() {
             return Ok(());
         }
         let mut layout = VirtualPaths::new(&options)?;
@@ -60,17 +60,26 @@ impl GlobalContext {
             .map(|m| m.host.as_path());
         let in_session = session_source.is_some();
         let physical = host(manifest);
-        let ws = Workspace::locate(&physical, self)?;
+        let frozen = parent
+            .as_ref()
+            .filter(|p| p.find(Role::Source).unwrap().snapshot.is_some());
+        let output_fixture =
+            frozen.is_some_and(|p| p.excluded_output(&physical, p.find(Role::Source).unwrap()));
+        let located = frozen
+            .filter(|_| !output_fixture)
+            .map(|p| p.workspace_path(&physical));
+        let ws = Workspace::locate(located.as_deref().unwrap_or(&physical), self)?;
+        let ws_root = host(ws.root());
         let workspace = match &self.cli_unstable().root_dir {
             Some(root) => host(&paths::normalize_path(&self.cwd().join(root))),
             None => session_source
-                .filter(|source| ws.root().starts_with(source))
-                .unwrap_or(ws.root())
+                .filter(|source| !output_fixture && ws_root.starts_with(source))
+                .unwrap_or(&ws_root)
                 .to_owned(),
         };
         ensure!(
             workspace.parent().is_some()
-                && ws.root().starts_with(&workspace)
+                && ws_root.starts_with(&workspace)
                 && physical.starts_with(&workspace),
             "-Zvirtual-paths requires a source directory containing the workspace and selected package"
         );
@@ -78,14 +87,29 @@ impl GlobalContext {
             !ws.root_maybe().is_embedded(),
             "-Zvirtual-paths requires a Cargo.toml workspace"
         );
-        let build = host(ws.build_dir().as_path_unlocked());
+        // Build directory templates (notably {workspace-path-hash}) must
+        // be expanded with exactly the same host spelling in both processes.
         let target = host(ws.target_dir().as_path_unlocked());
+        let build = if located.is_some() {
+            self.build_dir(&host(ws.root_manifest()))?
+                .map_or_else(|| target.clone(), |dir| host(dir.as_path_unlocked()))
+        } else {
+            host(ws.build_dir().as_path_unlocked())
+        };
+        let mut reuse_inputs = false;
         if let Some(existing) = &parent {
             // A session's CLI overrides do not appear on the nested
             // command line. With no new layout options, inherit the
             // validated mount plan without recapturing the checkout.
-            let inherit = in_session
-                && layout.options_hash == crate::util::short_hash(&inputs::Options::default());
+            let default_options =
+                layout.options_hash == crate::util::short_hash(&inputs::Options::default());
+            let no_input_overrides = default_options
+                || options.commands.is_some() && {
+                    let mut defaults = inputs::Options::default();
+                    defaults.commands.clone_from(&options.commands);
+                    layout.options_hash == crate::util::short_hash(&defaults)
+                };
+            let inherit = in_session && default_options;
             let same_workspace = existing.find(Role::Source).unwrap().host == workspace;
             if (inherit
                 || (existing.options_hash == layout.options_hash && existing.root == layout.root))
@@ -94,7 +118,14 @@ impl GlobalContext {
                 && existing.host(existing.target()).as_ref() == target
                 && existing.host(existing.registry()).as_ref()
                     == self.registry_base_path().as_path_unlocked()
+                && existing.host(existing.git()).as_ref()
+                    == self.git_checkouts_path().as_path_unlocked()
+                && existing.host(existing.generated()).as_ref()
+                    == crate::shared_storage::user_root(self).join("out")
             {
+                if in_session {
+                    existing.check_session(self, &ws, &physical)?;
+                }
                 let mut adopted = parent.unwrap();
                 if in_session {
                     ensure!(
@@ -120,10 +151,27 @@ impl GlobalContext {
                 self.virtual_paths = Some(adopted.into());
                 return Ok(());
             }
+            // Ordinary nested Cargo may need a separate target to avoid
+            // the parent's locks. Rebind its exact captured inputs, never
+            // recapture the checkout. A session has a fixed output contract.
+            reuse_inputs = !in_session
+                && same_workspace
+                && existing.find(Role::Source).unwrap().snapshot.is_some()
+                && existing.bundle.is_none()
+                && (existing.options_hash == layout.options_hash || no_input_overrides)
+                && (existing.host(existing.build()).as_ref() != build
+                    || existing.host(existing.target()).as_ref() != target);
+            let overlaps_frozen = existing
+                .entries
+                .iter()
+                .any(|m| m.snapshot.is_some() && existing.overlaps_input(&workspace, m));
             ensure!(
-                !in_session || !same_workspace || existing.snapshots().next().is_none(),
+                reuse_inputs || !overlaps_frozen,
                 "nested command would replace a frozen virtual session, use matching layout and output settings"
             );
+            if excluded && !reuse_inputs {
+                return Ok(());
+            }
             ensure!(
                 existing.root == layout.root && !existing.restricted,
                 "nested Cargo requires the same virtual prefix and a compatible layout"
@@ -138,7 +186,7 @@ impl GlobalContext {
                 ),
             }
         }
-        let private = match options.private_budget {
+        let private = match options.private_budget.filter(|_| !reuse_inputs) {
             Some(limit) => Some(self.private_mount(limit)?),
             None => None,
         };
@@ -171,7 +219,16 @@ impl GlobalContext {
         drop(rustc);
         let toolchain_us = toolchain_start.elapsed().as_micros();
 
-        layout.add(Role::Source, workspace);
+        if reuse_inputs {
+            let existing = parent.as_ref().unwrap();
+            layout
+                .entries
+                .extend(existing.entries.iter().filter(|m| m.is_source()).cloned());
+            layout.relative = existing.relative.clone();
+            layout.discover = existing.discover;
+        } else {
+            layout.add(Role::Source, workspace);
+        }
         if build != target {
             layout.add(Role::Target, target);
         }
@@ -208,14 +265,31 @@ impl GlobalContext {
         let dir = stage.0.path();
         layout.add(Role::Temporary, dir.join("tmp"));
         let discovery_start = Instant::now();
-        let ws = if options.discover.unwrap_or(true) {
+        let ws = if !reuse_inputs && options.discover.unwrap_or(true) {
             ws.load_members()?
         } else {
             ws
         };
         let members_us = discovery_start.elapsed().as_micros();
         let input_start = Instant::now();
-        let leases = layout.prepare_inputs(&ws, &options, dir, private.as_deref())?;
+        let leases = if reuse_inputs {
+            // The outer launcher still owns all leases and private stages.
+            inputs::Leases::default()
+        } else {
+            layout.prepare_inputs(&ws, &options, dir, private.as_deref())?
+        };
+        if let Some(parent) = &parent
+            && !reuse_inputs
+        {
+            for input in parent.entries.iter().filter(|m| m.snapshot.is_some()) {
+                ensure!(
+                    !layout.entries.iter().any(|m| m.is_source()
+                        && parent.overlaps_input(m.origin(), input)
+                        && (input.origin() != m.origin() || input.snapshot != m.snapshot)),
+                    "nested command would replace a frozen virtual input"
+                );
+            }
+        }
         tracing::debug!(
             toolchain_us,
             provider_us,
@@ -550,6 +624,113 @@ impl Drop for Stage {
 }
 
 impl VirtualPaths {
+    // Output trees were explicitly omitted when capturing this source.
+    // A fixture under an output is independent, unless it follows a link
+    // outside that directory. Pinned and immutable trees have no such gaps.
+    fn excluded_output(&self, path: &Path, input: &super::Mount) -> bool {
+        input.origin.is_none()
+            && input.policy == super::InputPolicy::Snapshot
+            && [self.build(), self.target()].into_iter().any(|logical| {
+                let output = self.host(logical);
+                let (Ok(base), Ok(root), Ok(actual)) = (
+                    input.host.canonicalize(),
+                    output.canonicalize(),
+                    path.canonicalize(),
+                ) else {
+                    return false;
+                };
+                // The launcher can use a symlinked checkout while the
+                // child's working directory has the physical spelling.
+                let Ok(relative) = root.strip_prefix(base) else {
+                    return false;
+                };
+                !relative.as_os_str().is_empty()
+                    && (path.starts_with(&output) || path.starts_with(&root))
+                    && actual.starts_with(&root)
+                    && input
+                        .logical
+                        .join(relative)
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+    }
+
+    fn overlaps_input(&self, path: &Path, input: &super::Mount) -> bool {
+        let overlaps = |base: &Path, candidate: &Path| {
+            candidate.starts_with(base) || base.starts_with(candidate)
+        };
+        // An independent child's live input may alias the captured tree.
+        let overlap = overlaps(&input.host, path)
+            || overlaps(input.origin(), path)
+            || path.canonicalize().is_ok_and(|actual| {
+                overlaps(input.origin(), &actual)
+                    || overlaps(&input.host, &actual)
+                    || input
+                        .host
+                        .canonicalize()
+                        .is_ok_and(|base| overlaps(&base, &actual))
+            });
+        overlap && !self.excluded_output(path, input)
+    }
+
+    fn check_session(
+        &self,
+        gctx: &GlobalContext,
+        ws: &Workspace<'_>,
+        manifest: &Path,
+    ) -> CargoResult<()> {
+        let rustc = gctx.load_global_rustc(Some(ws))?;
+        let mut cmd = rustc.process();
+        crate::compiler::apply_env_config(gctx, &mut cmd)?;
+        cmd.arg("--print=sysroot");
+        let (stdout, _) = rustc.cached_output(&cmd, 0)?;
+        ensure!(
+            same_file::is_same_file(stdout.trim_end(), self.path(Role::Toolchain)).unwrap_or(false),
+            "the compiler sysroot changed, start a new virtual session"
+        );
+
+        let source = self.find(Role::Source).unwrap();
+        if source.snapshot.is_some() {
+            // A frozen session intentionally keeps every captured input.
+            return Ok(());
+        }
+        let mut covered = std::collections::BTreeMap::new();
+        let mut pinned = std::collections::BTreeSet::new();
+        for m in self.entries.iter().filter(|m| m.role == Role::Input) {
+            if m.origin.is_some() {
+                pinned.insert(m.origin().to_owned());
+                continue;
+            }
+            if let Some(id) = &m.snapshot
+                && m.policy == super::InputPolicy::Snapshot
+            {
+                let mut excluded = inputs::excluded(gctx, &m.host);
+                excluded.extend([
+                    self.host(self.build()).into_owned(),
+                    self.host(self.target()).into_owned(),
+                ]);
+                ensure!(
+                    snapshot::describe(&m.host, &excluded)? == *id,
+                    "external virtual input {} changed, start a new virtual session",
+                    m.host.display()
+                );
+            }
+            covered.insert(m.host.display().to_string(), m.host.clone());
+        }
+        // A live manifest edit can add a dependency even when the original
+        // mount list was empty. New roots need a new namespace.
+        if self.discover {
+            let ws = Workspace::new(manifest, gctx)?;
+            let original = covered.len();
+            inputs::discover(&ws, &source.host, &mut covered, &pinned)?;
+            ensure!(
+                covered.len() == original,
+                "external dependencies changed, start a new virtual session"
+            );
+        }
+        Ok(())
+    }
+
     fn read(root: &Path) -> CargoResult<Self> {
         inputs::validate_root(root)?;
         let data = fs::read(root.join(DESCRIPTOR)).context("missing virtual layout descriptor")?;

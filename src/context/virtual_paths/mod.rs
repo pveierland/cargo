@@ -82,7 +82,7 @@ pub enum VirtualSession {
     Program(Vec<std::ffi::OsString>),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Mount {
     #[serde(default)]
     policy: InputPolicy,
@@ -151,6 +151,9 @@ pub(crate) struct VirtualPaths {
     preparation: Preparation,
     #[serde(default)]
     session_reused: bool,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    discover: bool,
     options_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bundle: Option<String>,
@@ -399,7 +402,7 @@ impl VirtualPaths {
             .max_by_key(|m| m.origin().components().count())
             .and_then(|m| translate(&path, m.origin(), &m.logical))
             .map_or_else(|| self.workspace_path(&path), Cow::Owned);
-        if value.is_relative() && self.mapped_source(base) && !self.mapped_source(&mapped) {
+        if self.mapped_source(base) && !self.mapped_source(&mapped) {
             anyhow::bail!(
                 "path dependency {} leaves the virtual sources, declare it in [virtual-paths.inputs] or select a common -Zroot-dir",
                 value.display()

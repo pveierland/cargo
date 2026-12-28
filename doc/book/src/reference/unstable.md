@@ -2333,9 +2333,13 @@ Cargo sets `PWD` and `TMPDIR` for build programs. Observed build scripts
 receive separate subdirectories under `/cargo/tmp`. Paths in `[env]` entries
 marked `relative = true` use the logical source roots. An explicit `--sysroot`
 takes precedence. Existing host locations such as `/nix/store` remain
-available. Nested virtual Cargo commands can reuse a compatible view or
-create a new one for a different target directory. Use separate build
-directories to avoid waiting on locks held by the outer Cargo.
+available. Outside an explicit session, nested virtual Cargo commands can
+use a separate target directory to avoid waiting on the outer build's
+locks. For an unrestricted, unbundled frozen workspace, use the same
+layout settings, including any custom `virtual-paths.root`. When the outer
+build uses the default root, the nested command can also leave all layout
+settings at their defaults apart from `commands`. The nested build keeps
+the captured inputs even if the host checkout has changed.
 
 ### Metadata-only dependency restores
 
@@ -2857,8 +2861,10 @@ and enables virtual paths for compatible nested Cargo commands. A frozen
 session keeps the same source generation until the program exits. Start a
 new session to see host edits. Nested commands without layout overrides
 inherit the selected mounts, including command-line snapshot settings.
-Incompatible settings or output directories for the same frozen workspace
-are rejected. Each command still runs Cargo's checks and requested actions.
+Inside `--session`, Cargo rejects incompatible settings or output directories
+for the same frozen workspace. Independent fixture workspaces under an
+excluded target or build directory can use their own targets, including
+inside a session. Each command still runs Cargo's checks and requested actions.
 Session commands have a separate counter in `cargo report cache` so setup
 and capture time are counted only at entry.
 

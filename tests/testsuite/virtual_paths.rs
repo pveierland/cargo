@@ -39,7 +39,7 @@ pub(super) fn supported() -> bool {
     available
 }
 
-fn virtual_cargo(p: &Project, args: &str) -> Execs {
+pub(super) fn virtual_cargo(p: &Project, args: &str) -> Execs {
     let mut cmd = p.cargo(args);
     cmd.arg("-Zvirtual-paths")
         .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"]);
@@ -3714,4 +3714,158 @@ fn relative_mounts_replay_a_bundle_from_a_cold_home() {
         .with_stdout_data("answer 42\n")
         .run();
     assert!(!home.join("registry/cache").exists());
+}
+
+#[cargo_test]
+fn nested_target_keeps_the_outer_generation_and_input_bindings() {
+    if !supported() {
+        return;
+    }
+    for (name, policy) in [
+        ("cached", None),
+        ("private", Some("virtual-paths.private-budget=8388608")),
+        ("ephemeral", Some("virtual-paths.ephemeral=true")),
+    ] {
+        check_nested_target(name, policy);
+    }
+}
+
+fn check_nested_target(name: &str, policy: Option<&str>) {
+    let p = project()
+        .at(name)
+        .file("app/Cargo.toml","[package]\nname='nested'\nversion='1.0.0'\nedition='2024'\n[workspace]")
+        .file("app/src/main.rs", r#"
+            fn main() {
+                println!("{} {}", include_str!("../data"), include_str!("/cargo/dependencies/asset/value"));
+            }
+        "#)
+        .file("app/data", "original")
+        .file("asset/value", "captured")
+        .build();
+    p.cargo("generate-lockfile --manifest-path app/Cargo.toml")
+        .run();
+    let mut settings = vec![
+        "--config",
+        "virtual-paths.snapshot=true",
+        "--config",
+        "virtual-paths.inputs.asset='../asset'",
+    ];
+    if let Some(policy) = policy {
+        settings.extend(["--config", policy]);
+    }
+    let outer = || {
+        let mut c = virtual_cargo(&p, "vfs --manifest-path app/Cargo.toml");
+        c.args(&settings).env("ORIGIN", p.root());
+        c
+    };
+    outer()
+        .args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#"
+        printf changed > "$ORIGIN/app/data"
+        printf changed > "$ORIGIN/asset/value"
+        cd /cargo/source
+        "$1" run -Zvirtual-paths --target-dir target/alternate --frozen
+        "$1" run -Zvirtual-paths --target-dir target/filtered --frozen --config "virtual-paths.commands=['check']"
+        cargo=$1
+        shift
+        "$cargo" run -Zvirtual-paths --target-dir target/explicit --frozen "$@"
+    "#,
+            "nested",
+        ])
+        .arg(crate::utils::cargo_exe())
+        .args(&settings)
+        .with_stdout_data("original captured\noriginal captured\noriginal captured\n")
+        .run();
+    assert!(p.root().join("app/target/alternate/debug/nested").is_file());
+    outer()
+        .args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#"
+        cd /cargo/source
+        "$1" check -Zvirtual-paths --target-dir other --config "virtual-paths.live.asset='../asset'"
+    "#,
+            "nested",
+        ])
+        .arg(crate::utils::cargo_exe())
+        .with_status(101)
+        .with_stderr_contains("[..]would replace a frozen virtual session[..]")
+        .run();
+}
+
+#[cargo_test]
+fn nested_fixture_under_excluded_target_obeys_the_command_filter() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file(
+            "target/tests/fixture/Cargo.toml",
+            "[package]\nname='fixture'\nversion='1.0.0'\nedition='2024'\n[workspace]",
+        )
+        .file(
+            "target/tests/fixture/src/main.rs",
+            r#"fn main(){println!("{}",env!("CARGO_MANIFEST_DIR"));}"#,
+        )
+        .build();
+    // The snapshot root itself must be a real directory. Reach that
+    // directory through a symlinked ancestor in the manifest path.
+    let link = p.root().parent().unwrap().join("linked-parent");
+    std::os::unix::fs::symlink(p.root().parent().unwrap(), &link).unwrap();
+    let link = link.join(p.root().file_name().unwrap());
+    for (command, workspace) in [
+        ("vfs", p.root()),
+        ("vfs --session", p.root()),
+        ("vfs", link.clone()),
+        ("vfs --session", link),
+    ] {
+        virtual_cargo(&p, command)
+            .args(&["--config", "virtual-paths.snapshot=true", "--manifest-path"])
+            .arg(workspace.join("Cargo.toml"))
+            .args(&[
+                "--",
+                "sh",
+                "-ec",
+                r#"
+            cd "$FIXTURE"
+            "$1" run -Zvirtual-paths
+            "$1" run -Zvirtual-paths --config "virtual-paths.commands=['check']"
+        "#,
+                "nested",
+            ])
+            .arg(crate::utils::cargo_exe())
+            .env("FIXTURE", p.root().join("target/tests/fixture"))
+            .with_stdout_data("/cargo/source\n[ROOT]/foo/target/tests/fixture\n")
+            .run();
+    }
+    // An independent fixture cannot bring back the outer workspace's
+    // captured source as a live input, even through a sibling symlink.
+    let alias = p.root().parent().unwrap().join("alias");
+    std::os::unix::fs::symlink(p.root().join("src"), &alias).unwrap();
+    let escape = p.root().join("target/tests/escape");
+    std::os::unix::fs::symlink(p.root().join("src"), &escape).unwrap();
+    for original in [p.root().join("src"), alias, escape] {
+        virtual_cargo(&p, "vfs --config virtual-paths.snapshot=true")
+            .args(&[
+                "--",
+                "sh",
+                "-ec",
+                r#"
+            cd "$FIXTURE"
+            "$1" check -Zvirtual-paths --config "virtual-paths.live.original='$ORIGINAL'"
+        "#,
+                "nested",
+            ])
+            .arg(crate::utils::cargo_exe())
+            .env("FIXTURE", p.root().join("target/tests/fixture"))
+            .env("ORIGINAL", original)
+            .with_status(101)
+            .with_stderr_contains("[..]would replace a frozen virtual input[..]")
+            .run();
+    }
 }

@@ -211,6 +211,8 @@ mod virtual_paths;
 #[cfg(target_os = "linux")]
 mod virtual_seeds;
 #[cfg(target_os = "linux")]
+mod virtual_sessions;
+#[cfg(target_os = "linux")]
 mod virtual_storage;
 mod warn_on_failure;
 mod warning_override;
