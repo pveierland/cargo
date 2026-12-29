@@ -127,8 +127,7 @@ fn add_deps_for_unit(
         deps.extend(plan.dep_info.iter().cloned());
     }
     // Recursively traverse all transitive dependencies
-    let unit_deps = Vec::from(build_runner.scheduled_deps(unit)); // Create vec due to mutable borrow.
-    for dep in unit_deps {
+    for dep in build_runner.scheduled_deps(unit) {
         if dep.unit.is_local() {
             add_deps_for_unit(deps, build_runner, &dep.unit, visited)?;
         }

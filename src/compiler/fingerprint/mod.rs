@@ -1737,22 +1737,18 @@ fn calculate_normal(
         // recompile, they're just dependencies in the sense that they need to be
         // built. The only exception here are artifact dependencies,
         // which is an actual dependency that needs a recompile.
-        //
-        // Create Vec since mutable build_runner is needed in closure.
-        let deps = Vec::from(build_runner.unit_deps(unit));
-        let mut deps = deps
-            .into_iter()
+        let edges = build_runner.unit_deps(unit);
+        let mut deps = Vec::with_capacity(edges.len());
+        for dep in edges
+            .iter()
             .filter(|dep| !dep.unit.target.is_bin() || dep.unit.artifact.is_true())
-            .map(|dep| {
-                let fingerprint = DepFingerprint::new(build_runner, &dep)?;
-                if dep.unit.target.proc_macro()
-                    || fingerprint.fingerprint.macros == Macros::Reachable
-                {
-                    macros = Macros::Reachable;
-                }
-                Ok(fingerprint)
-            })
-            .collect::<CargoResult<Vec<_>>>()?;
+        {
+            let fingerprint = DepFingerprint::new(build_runner, dep)?;
+            if dep.unit.target.proc_macro() || fingerprint.fingerprint.macros == Macros::Reachable {
+                macros = Macros::Reachable;
+            }
+            deps.push(fingerprint);
+        }
         deps.sort_by(|a, b| a.pkg_id.cmp(&b.pkg_id));
         deps
     };
@@ -2081,11 +2077,12 @@ fn calculate_run_custom_build(
         // Overridden build scripts don't need to track deps.
         vec![]
     } else {
-        // Create Vec since mutable build_runner is needed in closure.
-        let deps = Vec::from(build_runner.scheduled_deps(unit));
-        deps.into_iter()
-            .map(|dep| DepFingerprint::new(build_runner, &dep))
-            .collect::<CargoResult<Vec<_>>>()?
+        let edges = build_runner.scheduled_deps(unit);
+        let mut deps = Vec::with_capacity(edges.len());
+        for dep in edges {
+            deps.push(DepFingerprint::new(build_runner, dep)?);
+        }
+        deps
     };
 
     let rustflags = unit.rustflags.to_vec();

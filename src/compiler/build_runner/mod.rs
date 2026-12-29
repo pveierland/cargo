@@ -792,7 +792,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     }
 
     /// The scheduler and fingerprint must omit exactly the same edges.
-    pub(crate) fn scheduled_deps(&self, unit: &Unit) -> &[UnitDep] {
+    pub(crate) fn scheduled_deps(&self, unit: &Unit) -> &'a [UnitDep] {
         if unit.mode.is_run_custom_build() && self.planned_scripts.contains_key(unit) {
             return &[];
         }
@@ -800,7 +800,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     }
 
     /// All resolved dependencies, including the implementation of a cached generator.
-    pub fn unit_deps(&self, unit: &Unit) -> &[UnitDep] {
+    /// Borrow the immutable build context so callers can mutate the runner during traversal.
+    pub fn unit_deps(&self, unit: &Unit) -> &'a [UnitDep] {
         &self.bcx.unit_graph[unit]
     }
 
