@@ -16,6 +16,7 @@ use crate::util::GlobalContext;
 use crate::util::OnceExt;
 use crate::util::VersionReqMatchMode;
 use crate::util::errors::CargoResult;
+use crate::util::interning::InternedString;
 use crate::workspace::{Dependency, Package, PackageId, SourceId};
 
 /// `DirectorySource` contains a number of crates on the file system. It was
@@ -63,6 +64,7 @@ pub struct DirectorySource<'gctx> {
     root: PathBuf,
     /// Packages that this sources has discovered.
     packages: OnceCell<HashMap<PackageId, (Package, Checksum)>>,
+    by_name: OnceCell<HashMap<InternedString, Vec<PackageId>>>,
     gctx: &'gctx GlobalContext,
 }
 
@@ -85,6 +87,7 @@ impl<'gctx> DirectorySource<'gctx> {
             source_id: id,
             root: path.to_path_buf(),
             packages: OnceCell::new(),
+            by_name: OnceCell::new(),
             gctx,
         }
     }
@@ -183,16 +186,33 @@ impl<'gctx> Source for DirectorySource<'gctx> {
         f: &mut dyn FnMut(IndexSummary),
     ) -> CargoResult<()> {
         let packages = self.packages()?;
-        let packages = packages.values().map(|p| &p.0);
-        let matches = packages.filter(|pkg| match kind {
-            QueryKind::Exact | QueryKind::RejectedVersions => {
-                dep.matches(pkg.summary(), VersionReqMatchMode::Default)
+        match kind {
+            QueryKind::AlternativeNames => {
+                for (pkg, _) in packages.values() {
+                    f(IndexSummary::Candidate(pkg.summary().clone()));
+                }
             }
-            QueryKind::AlternativeNames => true,
-            QueryKind::Normalized => dep.matches(pkg.summary(), VersionReqMatchMode::Default),
-        });
-        for summary in matches.map(|pkg| pkg.summary().clone()) {
-            f(IndexSummary::Candidate(summary));
+            QueryKind::Exact | QueryKind::RejectedVersions | QueryKind::Normalized => {
+                // Index the final map so duplicate IDs and candidate order match
+                // a full scan. Even Normalized uses exact package names here.
+                let by_name = self.by_name.get_or_init(|| {
+                    let mut names: HashMap<_, Vec<_>> = HashMap::default();
+                    for (pkg, _) in packages.values() {
+                        let id = pkg.package_id();
+                        names.entry(id.name()).or_default().push(id);
+                    }
+                    names
+                });
+                let Some(ids) = by_name.get(&dep.package_name()) else {
+                    return Ok(());
+                };
+                for id in ids {
+                    let summary = packages[id].0.summary();
+                    if dep.matches(summary, VersionReqMatchMode::Default) {
+                        f(IndexSummary::Candidate(summary.clone()));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -270,4 +290,76 @@ impl<'gctx> Source for DirectorySource<'gctx> {
     fn set_quiet(&mut self, _quiet: bool) {
         // Directory source does not display status
     }
+}
+
+#[test]
+fn directory_queries_follow_loaded_package_order() -> CargoResult<()> {
+    use crate::util::block_on;
+    use cargo_util_terminal::Shell;
+    use std::fs;
+
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let mut gctx = GlobalContext::new(Shell::new(), root.into(), root.join(".cargo"));
+    gctx.set_env(Default::default());
+    let id = SourceId::for_directory(root)?;
+    let source = DirectorySource::new(root, id, &gctx);
+    let mut dep = Dependency::parse("some-name", Some("1"), id)?;
+    dep.set_explicit_name_in_toml("alias");
+    let checksum = r#"{"files":{}}"#;
+    for (i, (name, version)) in [
+        ("some-name", "1.0.0"),
+        ("some-name", "1.1.0"),
+        ("some-name", "1.0.0"),
+        ("some-name", "2.0.0"),
+        ("some_name", "1.0.0"),
+        ("alias", "1.0.0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = root.join(i.to_string());
+        fs::create_dir_all(dir.join("src"))?;
+        fs::write(dir.join("src/lib.rs"), "")?;
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = '{name}'\nversion = '{version}'\nedition = '2021'\n"),
+        )?;
+        fs::write(dir.join(".cargo-checksum.json"), checksum)?;
+    }
+
+    // A broken unrelated package still fails a targeted query. Retry after repair.
+    let bad = root.join("5/.cargo-checksum.json");
+    fs::write(&bad, "{")?;
+    let mut rows = Vec::new();
+    assert!(block_on(source.query(&dep, QueryKind::Exact, &mut |s| rows.push(s))).is_err());
+    assert!(rows.is_empty());
+    fs::write(bad, checksum)?;
+    for kind in [
+        QueryKind::Exact,
+        QueryKind::Normalized,
+        QueryKind::RejectedVersions,
+        QueryKind::AlternativeNames,
+    ] {
+        let actual = block_on(source.query_vec(&dep, kind))?;
+        let expected: Vec<_> = source
+            .packages()?
+            .values()
+            .filter(|(pkg, _)| {
+                kind == QueryKind::AlternativeNames
+                    || dep.matches(pkg.summary(), VersionReqMatchMode::Default)
+            })
+            .map(|(pkg, _)| pkg.package_id())
+            .collect();
+        assert_eq!(
+            expected.len(),
+            if kind == QueryKind::AlternativeNames {
+                5
+            } else {
+                2
+            }
+        );
+        assert!(actual.iter().map(IndexSummary::package_id).eq(expected));
+    }
+    Ok(())
 }
