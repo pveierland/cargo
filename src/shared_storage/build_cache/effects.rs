@@ -186,12 +186,17 @@ impl Surroundings {
     /// Bind ancestor searches to their original starting points. With these
     /// names fixed, the same absolute lookup (including absence) can be
     /// compared in another mount namespace. Physical roots can still move.
-    fn fixed_locations(&self) -> bool {
+    pub(super) fn fixed_locations(&self) -> bool {
         self.cache.virtual_paths.as_ref().is_some_and(|layout| {
             layout.mapped_source(&self.workspace)
                 && layout.mapped_source(&self.package)
                 && self.build == layout.build()
         })
+    }
+
+    pub(super) fn logical_temporary(&self, out: &Path) -> Option<PathBuf> {
+        let layout = self.cache.virtual_paths.as_ref()?;
+        Some(layout.temporary().join(temporary_name(out)))
     }
 
     pub(super) fn hash_locations(&self, key: &mut KeyHasher) {
@@ -242,7 +247,11 @@ impl Surroundings {
     }
 
     /// Whether an input has the state that another worktree recorded.
-    pub(super) fn has_state(&self, input: &CandidateFile) -> bool {
+    pub(super) fn has_state(
+        &self,
+        input: &CandidateFile,
+        staging: Option<&tempfile::TempDir>,
+    ) -> bool {
         let Some(path) = self.locate(&input.path) else {
             return false;
         };
@@ -250,7 +259,7 @@ impl Surroundings {
             InputDigest::Absent | InputDigest::Kind(_) => self.state(&path, Aspect::Existence),
             InputDigest::Blake3(_) => self.state(&path, Aspect::Contents),
             InputDigest::Execution(_) => self.state(&path, Aspect::Execution),
-            InputDigest::Listing(_) => self.state(&path, Aspect::Names),
+            InputDigest::Listing(_) => listing(&path, staging).map(InputDigest::Listing),
             InputDigest::Link(_) => link(&path),
             InputDigest::Immutable(_) => (self.cache.immutable.recorded(&path))
                 .and_then(|target| Some(paths::path2bytes(&target).ok()?.to_vec()))
@@ -474,7 +483,7 @@ impl Surroundings {
         };
         Some(if metadata.is_dir() {
             match aspect {
-                Aspect::Names => InputDigest::Listing(listing(path)?),
+                Aspect::Names => InputDigest::Listing(listing(path, None)?),
                 Aspect::Socket => return None,
                 Aspect::Existence | Aspect::Contents | Aspect::Execution => {
                     InputDigest::Kind(EntryKind::Directory)
@@ -547,6 +556,12 @@ impl Slot {
 }
 
 impl Watch<'_> {
+    pub(super) fn fixed_temporary(&self) -> bool {
+        self.surroundings.fixed_locations()
+            && self.surroundings.logical_temporary(&self.out).as_deref()
+                == Some(self.temporary.path())
+    }
+
     /// Only find out which hidden programs the script looked for. Cargo cannot
     /// share the result, or the script failed, possibly for lack of a program.
     pub(crate) fn abandon(self) {
@@ -580,7 +595,11 @@ impl Watch<'_> {
 
     /// Return what another worktree needs to know about the finished run, or
     /// the reason why it has to run the script again.
-    pub(super) fn finish(self, started: FileTime) -> Result<Evidence, Unshared> {
+    pub(super) fn finish(
+        self,
+        started: FileTime,
+        dependencies: &[PathBuf],
+    ) -> Result<Evidence, Unshared> {
         let unshared = |input, placement| Unshared {
             reason: Withheld {
                 program: Program::BuildScript {},
@@ -606,7 +625,7 @@ impl Watch<'_> {
         {
             return Err(unshared(UncoveredInput::Change(path.clone()), None));
         }
-        let placement = self.placement().unwrap_or_else(|error| {
+        let placement = self.placement(dependencies).unwrap_or_else(|error| {
             tracing::debug!(%error, "script output unreadable");
             Err(UncoveredInput::Unobserved)
         });
@@ -624,7 +643,10 @@ impl Watch<'_> {
 
     /// Find out where the files are valid. The error names a location that
     /// another worktree does not have.
-    fn placement(&self) -> CargoResult<Result<Placement, UncoveredInput>> {
+    fn placement(
+        &self,
+        dependencies: &[PathBuf],
+    ) -> CargoResult<Result<Placement, UncoveredInput>> {
         let relocation = self.surroundings.relocation(Some(&self.out));
         let temporary = [
             self.temporary.path().to_owned(),
@@ -642,10 +664,7 @@ impl Watch<'_> {
         // deterministic logical spelling follows OUT_DIR into a permanent
         // folder. A random fallback, host spelling or external symlink must
         // still keep the run local.
-        let fixed_temporary = self.surroundings.fixed_locations()
-            && layout.is_some_and(|layout| {
-                self.temporary.path() == layout.temporary().join(temporary_name(&self.out))
-            });
+        let fixed_temporary = self.fixed_temporary();
         let physical = layout
             .into_iter()
             .flat_map(|p| p.host_locations().iter().map(PathBuf::as_path));
@@ -676,8 +695,22 @@ impl Watch<'_> {
             }
             for (pattern, path) in &patterns {
                 for position in pattern.find_iter(bytes) {
-                    // `OUT_DIR` is inside of other locations.
-                    if !(fixed_temporary && *path == self.temporary.path())
+                    // Direct dependencies can embed another build directory
+                    // via DEP_* metadata. Only its exact logical spelling is
+                    // bound to the request. Observed reads still require their
+                    // usual input digest.
+                    let advertised = *path == self.surroundings.build
+                        && dependencies.iter().any(|dep| {
+                            bytes[position..]
+                                .strip_prefix(dep.as_os_str().as_encoded_bytes())
+                                .is_some_and(|rest| {
+                                    rest.first().is_none_or(|b| {
+                                        b.is_ascii_whitespace() || b"/\\\0:;,\"'".contains(b)
+                                    })
+                                })
+                        });
+                    if !advertised
+                        && !(fixed_temporary && *path == self.temporary.path())
                         && !out.iter().any(|out| bytes[position..].starts_with(out))
                     {
                         return Err(UncoveredInput::Location(path.to_path_buf()));
@@ -733,11 +766,22 @@ fn link(path: &Path) -> Option<InputDigest> {
 }
 
 /// Hash the names and types in a directory.
-fn listing(directory: &Path) -> Option<ContentHash> {
+fn listing(directory: &Path, staging: Option<&tempfile::TempDir>) -> Option<ContentHash> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(directory).ok()? {
         let entry = entry.ok()?;
+        let name = entry.file_name();
         let kind = entry.file_type().ok()?;
+        // Rechecking a listing after materialization must see the directory
+        // the script saw. Exclude only our own live staging directory, even
+        // when the script listed its parent through a different spelling.
+        if let Some(staging) = staging
+            && kind.is_dir()
+            && staging.path().file_name() == Some(name.as_os_str())
+            && same_file::is_same_file(staging.path(), entry.path()).ok()?
+        {
+            continue;
+        }
         let kind = if kind.is_dir() {
             "directory"
         } else if kind.is_symlink() {
@@ -745,7 +789,7 @@ fn listing(directory: &Path) -> Option<ContentHash> {
         } else {
             "file"
         };
-        entries.push((entry.file_name(), kind));
+        entries.push((name, kind));
     }
     entries.sort_unstable();
     let mut hash = KeyHasher::new(DIRECTORY_LISTING_DOMAIN);

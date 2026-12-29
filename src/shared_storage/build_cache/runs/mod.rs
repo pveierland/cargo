@@ -4,11 +4,17 @@
 //! is valid wherever its inputs are the same: the program, the variables that
 //! Cargo sets, and the files and inherited variables that the script used.
 //!
-//! The files get a permanent folder that every worktree uses as `OUT_DIR`, see
+//! Native scripts at stable virtual paths can embed their ordinary `OUT_DIR`.
+//! Cargo restores private copies with the same modes at the same location.
+//!
+//! Other shared results use a permanent folder as `OUT_DIR`. See
 //! [`folders`](crate::shared_storage::folders). Usually Cargo moves them there
 //! after the first run. This is not possible if they contain the path of
 //! `OUT_DIR`. The next worktree then runs the script in the permanent folder,
 //! whose name follows from the inputs of the first run.
+
+mod directory;
+mod timestamps;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -39,6 +45,7 @@ use crate::shared_storage::locking::StorageLock;
 use crate::shared_storage::store::LoadedManifest;
 
 const SCRIPT_FINISHED_DOMAIN: &str = "script-finished-v1";
+const SCRIPT_DIRECTORY_DOMAIN: &str = "script-build-directory-v1";
 const SCRIPT_FOLDER_CONTENTS_DOMAIN: &str = "script-folder-contents-v1";
 const SCRIPT_FOLDER_INPUTS_DOMAIN: &str = "script-folder-inputs-v1";
 const SCRIPT_LOCAL_DOMAIN: &str = "script-local-v1";
@@ -66,6 +73,8 @@ pub(crate) struct Recipe {
     folders: Folders,
     may_wait: bool,
     native_folder: bool,
+    /// Metadata directory for a native script at stable virtual paths.
+    fixed_run: Option<Box<directory::Layout>>,
 }
 
 /// The run and its consumers must agree on which scripts can allocate
@@ -103,7 +112,19 @@ impl Recipe {
         let id = unit.pkg.package_id();
         let source = id.source_id();
         let native_folder = surroundings.cache.native_folders && native_output_candidate(unit);
+        let fixed_run = (cfg!(target_os = "linux")
+            && !native_folder
+            && native_output_candidate(unit)
+            && surroundings.fixed_locations())
+        .then(|| directory::Layout::new(runner, unit));
         let mut key = KeyHasher::new(SCRIPT_RUN_DOMAIN);
+        if let Some(run) = &fixed_run {
+            // Keep old folder-promotion records out of this lookup and its lease.
+            key.field(
+                SCRIPT_DIRECTORY_DOMAIN,
+                run.path.as_os_str().as_encoded_bytes(),
+            );
+        }
         if native_folder {
             key.field(SCRIPT_NATIVE_OUTPUT_DOMAIN, b"");
             if let Some(layout) = &surroundings.cache.virtual_paths {
@@ -137,6 +158,7 @@ impl Recipe {
         surroundings.cache.environment.hash_script_policy(&mut key);
         Some(Self {
             native_folder,
+            fixed_run,
             surroundings,
             key: key.finish_key(),
             package: id.name().to_string(),
@@ -163,7 +185,18 @@ impl Recipe {
         let relocation = self.surroundings.relocation(None);
         let mut hash = KeyHasher::new(SCRIPT_RUN_REQUEST_DOMAIN);
         hash.hash_field("index", b"", self.key.as_hash());
-        hash.hash_field("program", b"", self.digest(&program)?);
+        let executable = self.digest(&program)?;
+        hash.hash_field("program", b"", executable);
+        let directory = self.fixed_run.as_ref().and_then(|run| {
+            directory::Destination::capture(
+                &self.surroundings,
+                cmd,
+                out,
+                run,
+                executable,
+                &mut hash,
+            )
+        });
         for (name, value) in cmd.get_envs() {
             if VOLATILE.contains(&name.as_str())
                 || name == paths::dylib_path_envvar()
@@ -188,8 +221,11 @@ impl Recipe {
                 None => hash.field("removed", b""),
             }
         }
+        // A relocatable run can still reuse its permanent folder on a
+        // rerun. Only replacing the two directories requires both empty.
         let is_empty = fs::read_dir(out).is_ok_and(|mut entries| entries.next().is_none());
         Some(Request {
+            directory,
             digest: hash.finish_hash(),
             recipe: self,
             relocation,
@@ -225,11 +261,13 @@ pub(crate) struct Request {
     /// The ordinary `OUT_DIR`.
     out: PathBuf,
     previous: PreviousFiles,
+    directory: Option<Box<directory::Destination>>,
 }
 
 /// How to get the result of a script.
 pub(crate) enum Plan<'a> {
     Restore(Finished),
+    RestoreDirectory(Box<directory::Saved>),
     /// Run the script in its permanent folder.
     RunInFolder(Rerun<'a>),
     /// Run the script in the ordinary `OUT_DIR`. Other builds can wait for the
@@ -367,6 +405,15 @@ enum RunResult {
         #[serde(flatten)]
         tree: Tree,
     },
+    /// An ordinary virtual OUT_DIR. Streams and files keep their original bytes.
+    BuildDirectory {
+        stdout: String,
+        stderr: directory::Stderr,
+        tree: Tree,
+        hard_links: BTreeMap<PathBuf, PathBuf>,
+        #[serde(flatten)]
+        times: timestamps::Times,
+    },
     /// The files are only valid where the script wrote them.
     RequiresFolder {},
     /// The script had another result in a permanent folder.
@@ -395,6 +442,8 @@ impl Conditions {
 /// The outcome of an observed run.
 pub(crate) enum Verdict {
     Shared(Finished, PublicationStatus),
+    /// This producer keeps its original, writable output.
+    Recorded(ContentHash, PublicationStatus),
     /// Another worktree has to run the script again.
     Local,
     Withheld {
@@ -421,6 +470,9 @@ impl Request {
         measurement: Option<&Measurement>,
         notify: impl FnOnce(),
     ) -> Plan<'_> {
+        if self.recipe.fixed_run.is_some() && self.previous == PreviousFiles::Present {
+            return Plan::RunLocally(None);
+        }
         if let Some(found) = self.find(cmd) {
             return self.follow(found, cmd);
         }
@@ -442,6 +494,7 @@ impl Request {
     fn follow(&self, found: Match, cmd: &ProcessBuilder) -> Plan<'_> {
         match found {
             Match::Finished(run) => Plan::Restore(run),
+            Match::Directory(saved) => Plan::RestoreDirectory(saved),
             Match::RequiresFolder(conditions) => {
                 let claim = (self.fixed_folder(&conditions))
                     .and_then(|name| self.claim(name))
@@ -575,7 +628,15 @@ impl Request {
             if manifest.evidence.request != self.digest
                 || (requires_folder.is_some()
                     && matches!(manifest.result, RunResult::RequiresFolder {}))
-                || !self.is_met(&manifest.evidence, cmd)
+                || !self.is_met(&manifest.evidence, cmd, None)
+            {
+                continue;
+            }
+            if matches!(manifest.result, RunResult::BuildDirectory { .. })
+                && (candidate.request.is_none()
+                    || candidate.request != manifest.evidence.digest(SCRIPT_DIRECTORY_DOMAIN).ok()
+                    || !candidate.env.is_empty()
+                    || !candidate.files.is_empty())
             {
                 continue;
             }
@@ -598,7 +659,25 @@ impl Request {
                 stderr,
                 tree,
             } => (stdout, stderr, tree),
-            RunResult::RequiresFolder {} => return Ok(Match::RequiresFolder(manifest.evidence)),
+            RunResult::BuildDirectory { .. } => {
+                ensure!(
+                    self.directory.is_some()
+                        && manifest.folder.is_none()
+                        && manifest.evidence.initial.is_none(),
+                    "unexpected build directory"
+                );
+                return Ok(Match::Directory(Box::new(directory::Saved {
+                    entry,
+                    manifest,
+                })));
+            }
+            RunResult::RequiresFolder {} => {
+                ensure!(
+                    self.recipe.fixed_run.is_none(),
+                    "unexpected folder promotion"
+                );
+                return Ok(Match::RequiresFolder(manifest.evidence));
+            }
             RunResult::Local {} => return Ok(Match::Local),
         };
         let folder = manifest.folder.context("missing folder")?;
@@ -648,7 +727,12 @@ impl Request {
     }
 
     /// Whether this worktree has the same inputs as an earlier run.
-    fn is_met(&self, conditions: &Conditions, cmd: &ProcessBuilder) -> bool {
+    fn is_met(
+        &self,
+        conditions: &Conditions,
+        cmd: &ProcessBuilder,
+        staging: Option<&tempfile::TempDir>,
+    ) -> bool {
         let surroundings = &self.recipe.surroundings;
         // The environment is much faster to compare than files.
         (conditions.env.iter())
@@ -656,7 +740,7 @@ impl Request {
             && conditions
                 .inputs
                 .iter()
-                .all(|input| surroundings.has_state(input))
+                .all(|input| surroundings.has_state(input, staging))
             && self.uses_no_other_variable(conditions, cmd)
     }
 
@@ -875,7 +959,12 @@ impl Request {
             .as_deref()
             .map_or(self.out.as_path(), Initial::path)
             .to_owned();
-        let evidence = match watch.finish(started) {
+        let fixed_temporary = self.directory.is_some() && watch.fixed_temporary();
+        let dependencies = self
+            .directory
+            .as_ref()
+            .map_or(&[][..], |dir| dir.dependencies.as_slice());
+        let evidence = match watch.finish(started, dependencies) {
             Ok(evidence) => evidence,
             Err(Unshared { reason, placement }) => {
                 let output = match placement {
@@ -955,6 +1044,21 @@ impl Request {
             );
         }
         if placement == Placement::Fixed {
+            if self.recipe.fixed_run.is_some() {
+                let Some(destination) = &self.directory else {
+                    return Ok(Verdict::Local);
+                };
+                if !fixed_temporary {
+                    return Ok(Verdict::Local);
+                }
+                return self.record_directory(
+                    destination,
+                    conditions,
+                    output,
+                    started,
+                    measurement,
+                );
+            }
             let result = RunResult::RequiresFolder {};
             self.publish(&Manifest::without_files(conditions, result), measurement)?;
             return Ok(Verdict::Local);
@@ -983,7 +1087,7 @@ impl Request {
         started: FileTime,
         measurement: Option<&Measurement>,
     ) -> CargoResult<Option<Verdict>> {
-        let evidence = match watch.finish(started) {
+        let evidence = match watch.finish(started, &[]) {
             Ok(evidence) => evidence,
             Err(Unshared { reason, .. }) => {
                 tracing::debug!(%reason, "discarding the folder of a build script");
@@ -1094,6 +1198,15 @@ impl Request {
     /// Copy the files of a run to the storage.
     fn store(&self, directory: &Path) -> CargoResult<(Tree, BTreeMap<PathBuf, StoredFile>)> {
         let store = &self.recipe.surroundings.cache.store;
+        Self::collect_files(directory, |path, digest| {
+            Ok(store.store_object(path, digest)?.file)
+        })
+    }
+
+    fn collect_files(
+        directory: &Path,
+        mut record: impl FnMut(&Path, ContentHash) -> CargoResult<StoredFile>,
+    ) -> CargoResult<(Tree, BTreeMap<PathBuf, StoredFile>)> {
         let mut tree = Tree::default();
         let mut files = BTreeMap::new();
         for entry in walkdir::WalkDir::new(directory).min_depth(1) {
@@ -1108,8 +1221,7 @@ impl Request {
             } else {
                 ensure!(kind.is_file(), "unsupported type of file");
                 let digest = super::file_digest(entry.path()).context("unreadable file")?;
-                let object = store.store_object(entry.path(), digest)?;
-                files.insert(name, object.file);
+                files.insert(name, record(entry.path(), digest)?);
             }
         }
         Ok((tree, files))
@@ -1142,7 +1254,7 @@ impl Request {
         let (entry, status) = self.publish(&manifest, measurement)?;
         Ok(match self.resolve(entry, manifest)? {
             Match::Finished(run) => Verdict::Shared(run, status),
-            Match::RequiresFolder(_) | Match::Local => Verdict::Local,
+            Match::RequiresFolder(_) | Match::Local | Match::Directory(_) => Verdict::Local,
         })
     }
 
@@ -1154,6 +1266,7 @@ impl Request {
         let cache = &self.recipe.surroundings.cache;
         let domain = match &manifest.result {
             RunResult::Finished { .. } => SCRIPT_FINISHED_DOMAIN,
+            RunResult::BuildDirectory { .. } => SCRIPT_DIRECTORY_DOMAIN,
             RunResult::RequiresFolder {} => SCRIPT_REQUIRES_FOLDER_DOMAIN,
             RunResult::Local {} => SCRIPT_LOCAL_DOMAIN,
         };
@@ -1177,6 +1290,7 @@ impl Request {
 
 enum Match {
     Finished(Finished),
+    Directory(Box<directory::Saved>),
     RequiresFolder(Conditions),
     Local,
 }

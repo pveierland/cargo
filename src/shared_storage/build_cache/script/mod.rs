@@ -8,6 +8,9 @@ mod generator;
 mod inputs;
 mod stage;
 
+pub(crate) use stage::Staged;
+pub(super) use stage::declared_path;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -352,7 +355,7 @@ fn location_specific(name: &str) -> bool {
     ) || name == paths::dylib_path_envvar()
 }
 
-fn empty_directory(path: &Path) -> bool {
+pub(super) fn empty_directory(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
         && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
@@ -385,8 +388,23 @@ struct Tree {
     files: Vec<PathBuf>,
 }
 
+pub(super) fn matches_tree(
+    root: &Path,
+    directories: &BTreeSet<PathBuf>,
+    files: &BTreeMap<PathBuf, StoredFile>,
+) -> bool {
+    // The caller has already bounded the declared tree. Stop immediately
+    // if staging contains more entries than the manifest can account for.
+    Tree::read_bounded(root, directories.len() + files.len())
+        .is_some_and(|tree| tree.dirs.iter().eq(directories) && tree.files.iter().eq(files.keys()))
+}
+
 impl Tree {
     fn read(root: &Path) -> Option<Self> {
+        Self::read_bounded(root, MAX_ENTRIES)
+    }
+
+    fn read_bounded(root: &Path, limit: usize) -> Option<Self> {
         let mut tree = Self::default();
         if !root.symlink_metadata().ok()?.is_dir() {
             return None;
@@ -394,7 +412,7 @@ impl Tree {
         for entry in walkdir::WalkDir::new(root).min_depth(1) {
             let entry = entry.ok()?;
             let path = entry.path().strip_prefix(root).ok()?;
-            if !relative(path) || tree.files.len() + tree.dirs.len() >= MAX_ENTRIES {
+            if !relative(path) || tree.files.len() + tree.dirs.len() >= limit {
                 return None;
             }
             if entry.file_type().is_dir() {

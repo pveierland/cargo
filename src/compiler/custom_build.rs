@@ -865,6 +865,32 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 .insert(id, metadata_hash, parsed);
             Ok(())
         };
+        let show = |stdout: &str, stderr: &[u8]| -> CargoResult<()> {
+            if extra_verbose {
+                for line in stdout.lines() {
+                    state.stdout(format!("{prefix}{line}"))?;
+                }
+                for line in String::from_utf8_lossy(stderr).lines() {
+                    state.stderr(format!("{prefix}{line}"))?;
+                }
+            }
+            Ok(())
+        };
+        let install_staged =
+            |staged: &crate::shared_storage::build_cache::script::Staged| -> CargoResult<()> {
+                BuildScriptRunFiles::new(staged.run_dir()).write(
+                    staged.stdout.as_bytes(),
+                    &staged.stderr,
+                    &script_out_dir,
+                    timestamp,
+                )?;
+                staged.install(&script_out_dir, &run_files.root)?;
+                if let Some(report) = &state.measurement {
+                    report.entry.set(Some(staged.entry));
+                    report.restored_bytes.set(staged.bytes);
+                }
+                Ok(())
+            };
         if let Some(request) = &request {
             let _restore = state
                 .measurement
@@ -875,27 +901,10 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     if planned.is_some_and(|expected| expected != staged.entry) {
                         return Err(GeneratorChanged.into());
                     }
-                    BuildScriptRunFiles::new(staged.run_dir()).write(
-                        staged.stdout.as_bytes(),
-                        staged.stderr.as_bytes(),
-                        &script_out_dir,
-                        timestamp,
-                    )?;
-                    staged.install(&script_out_dir, &run_files.root)?;
-                    if let Some(report) = &state.measurement {
-                        report.entry.set(Some(staged.entry));
-                        report.restored_bytes.set(staged.bytes);
-                    }
+                    install_staged(&staged)?;
                     request.outcomes().hit(state.measurement.as_deref());
                     tracing::trace!(%id, "restored cached build script");
-                    if extra_verbose {
-                        for line in staged.stdout.lines() {
-                            state.stdout(format!("{prefix}{line}"))?;
-                        }
-                        for line in staged.stderr.lines() {
-                            state.stderr(format!("{prefix}{line}"))?;
-                        }
-                    }
+                    show(&staged.stdout, &staged.stderr)?;
                     return finish(staged.parsed);
                 }
                 Ok(None) => Miss::NoMatch,
@@ -937,17 +946,6 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             }
             Ok(parsed)
         };
-        let show = |stdout: &str, stderr: &str| -> CargoResult<()> {
-            if extra_verbose {
-                for line in stdout.lines() {
-                    state.stdout(format!("{prefix}{line}"))?;
-                }
-                for line in stderr.lines() {
-                    state.stderr(format!("{prefix}{line}"))?;
-                }
-            }
-            Ok(())
-        };
         let mut rerun = None;
         let mut initial = None;
         let mut turn = None;
@@ -976,7 +974,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                                 shared.outcomes().hit(state.measurement.as_deref());
                                 environment.request_programs(&id.name(), &run.missing_programs);
                                 tracing::trace!(%id, "reused the run of a build script");
-                                show(&run.output.stdout, &run.output.stderr)?;
+                                show(&run.output.stdout, run.output.stderr.as_bytes())?;
                                 return finish(parsed);
                             }
                             Err(error) => {
@@ -996,6 +994,34 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                                 }
                                 break Miss::StageError;
                             }
+                        }
+                    }
+                }
+                Plan::RestoreDirectory(saved) => {
+                    let checked = |bytes: &[u8]| {
+                        let parsed = parse(bytes)?;
+                        anyhow::ensure!(
+                            !parsed
+                                .log_messages
+                                .iter()
+                                .any(|(level, _)| *level == Severity::Error),
+                            "cached build script reported an error"
+                        );
+                        Ok(parsed)
+                    };
+                    match shared.stage_directory(*saved, &cmd, checked) {
+                        Ok((staged, missing)) => {
+                            // Once installation begins the script must not run
+                            // on top of a partially installed result.
+                            install_staged(&staged)?;
+                            shared.outcomes().hit(state.measurement.as_deref());
+                            environment.request_programs(&id.name(), &missing);
+                            show(&staged.stdout, &staged.stderr)?;
+                            return finish(staged.parsed);
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "ignoring cached native build directory");
+                            Miss::StageError
                         }
                     }
                 }
@@ -1045,7 +1071,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                         report.publication.set(Some(status));
                     }
                     let parsed = install(shared, &run.output, Some(rerun))?;
-                    show(&run.output.stdout, &run.output.stderr)?;
+                    show(&run.output.stdout, run.output.stderr.as_bytes())?;
                     return finish(parsed);
                 }
                 Ok(_) => {}
@@ -1189,7 +1215,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 measurement,
             );
             if let Some(turn) = turn
-                && !matches!(verdict, Ok(Verdict::Shared(..)))
+                && !matches!(verdict, Ok(Verdict::Shared(..) | Verdict::Recorded(..)))
                 && let Err(error) = turn.forgo()
             {
                 tracing::debug!(%error, "failed to release a build script");
@@ -1201,6 +1227,13 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                         report.publication.set(Some(status));
                     }
                     Some(run.output)
+                }
+                Ok(Verdict::Recorded(entry, status)) => {
+                    if let Some(report) = &state.measurement {
+                        report.entry.set(Some(entry));
+                        report.publication.set(Some(status));
+                    }
+                    None
                 }
                 Ok(Verdict::Local) => {
                     tracing::trace!(%id, "build script not shared yet");

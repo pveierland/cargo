@@ -42,6 +42,22 @@ pub(crate) struct StoredFile {
     pub(crate) mode: Option<u32>,
 }
 
+impl StoredFile {
+    pub(super) fn new(hash: ContentHash, metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(metadata.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let mode = {
+            let _ = metadata;
+            None
+        };
+        Self { hash, mode }
+    }
+}
+
 /// The part of every manifest that garbage collection follows.
 #[derive(Deserialize)]
 pub(crate) struct ManifestFiles {
@@ -90,6 +106,10 @@ struct ManifestOutput {
     // A local storage recipe has no effect on the verified output.
     #[serde(default, rename = "local_rlib_v1", skip_serializing)]
     _local_rlib_v1: IgnoredAny,
+    // Independent native builds can write identical files in different
+    // orders. Keep explicitly preserved timestamps in the conflict check.
+    #[serde(default, rename = "native_mtime_order_v1", skip_serializing)]
+    _native_mtime_order_v1: IgnoredAny,
     #[serde(default, rename = "diagnostics", skip_serializing)]
     _diagnostics: IgnoredAny,
     #[serde(default, rename = "stderr", skip_serializing)]
@@ -107,13 +127,22 @@ struct ManifestOutput {
 
 impl ManifestOutput {
     fn digest(&self) -> CargoResult<OutputDigest> {
-        let bytes = serde_json::to_vec(self)?;
+        let bytes = if self.result.contains_key("build-directory") {
+            // Native runs bind the directory mode in the request and restore
+            // exact permissions. Two scripts producing the same bytes can
+            // disagree on whether the next tool may modify a generated file.
+            // Use the same sorted order as the files in the normalized output.
+            let modes: Vec<_> = self.files.values().map(|file| file.mode).collect();
+            serde_json::to_vec(&(self, modes))?
+        } else {
+            serde_json::to_vec(self)?
+        };
         Ok(OutputDigest(ContentHash::of_bytes(&bytes)))
     }
 }
 
-/// Of the permissions, only the right to execute a file has an effect. The
-/// others depend on the umask of the build.
+/// Ignore umask differences on ordinary artifacts. Native build directories
+/// also compare the exact modes in `ManifestOutput::digest`.
 fn contents<S: Serializer>(
     files: &BTreeMap<PathBuf, StoredFile>,
     serializer: S,
@@ -612,13 +641,6 @@ impl Store {
     fn install_object(&self, src: &Path, hash: ContentHash) -> CargoResult<StoredObject> {
         let metadata = src.symlink_metadata()?;
         ensure!(metadata.is_file(), "expected regular file");
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            Some(metadata.permissions().mode() & 0o777)
-        };
-        #[cfg(not(unix))]
-        let mode = None;
         self.insert_object(hash, || {
             let mut staged = self.stage()?;
             // These files may have just been written. A kernel copy can
@@ -638,7 +660,7 @@ impl Store {
             Ok(staged)
         })?;
         Ok(StoredObject {
-            file: StoredFile { hash, mode },
+            file: StoredFile::new(hash, &metadata),
             pin: self.pin.clone(),
         })
     }
@@ -1730,6 +1752,31 @@ mod tests {
     }
 
     #[test]
+    fn native_write_order_does_not_withdraw_identical_results() -> CargoResult<()> {
+        let output = |order: [usize; 3], seconds: i64| {
+            let manifest = serde_json::json!({
+                "result": {"build-directory": {
+                    "native_mtime_order_v1": order, "preserved": [[0, seconds, 0]]
+                }},
+                "files": {}
+            });
+            OutputDigest::of_manifest(&encode_manifest(&manifest)?)
+        };
+        let a = output([0, 0, 0], 42)?;
+        let b = output([0, 0, 1], 42)?;
+        assert_ne!(a, output([0, 0, 0], 43)?);
+        let first = candidate(1, 2);
+        let second = candidate(1, 3);
+        let index = Index::new(vec![first.clone()]);
+        let merged =
+            index.merge_newer_with_limit(Index::new(vec![second.clone()]), 2, &mut |entry| {
+                Ok(Some(if entry == first.entry { a } else { b }))
+            })?;
+        assert_eq!(merged.candidates, [second]);
+        Ok(())
+    }
+
+    #[test]
     fn manifests_with_one_output_do_not_conflict() {
         // Two manifests form a pair with the same output.
         let mut pairs = |entry| {
@@ -1813,6 +1860,24 @@ mod tests {
         // The order survives a round trip.
         let bytes = serde_json::to_vec(&known).unwrap();
         assert_eq!(decode_index(&bytes).unwrap(), known);
+    }
+
+    #[test]
+    fn native_output_conflicts_include_write_permissions() -> CargoResult<()> {
+        let output = |mode| {
+            let file = StoredFile {
+                hash: ContentHash::of_bytes(b"generated"),
+                mode: Some(mode),
+            };
+            let manifest = serde_json::json!({
+                "result": {"build-directory": {"native_mtime_order_v1": [0], "preserved": []}},
+                "files": {"config.h": file}
+            });
+            OutputDigest::of_manifest(&encode_manifest(&manifest)?)
+        };
+        assert_ne!(output(0o444)?, output(0o644)?);
+        assert_ne!(output(0o640)?, output(0o660)?);
+        Ok(())
     }
 
     #[test]

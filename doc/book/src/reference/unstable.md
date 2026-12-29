@@ -4090,11 +4090,37 @@ variables forwards a scheduling hint without revealing the paths.
 
 Pass `-v` or run `cargo report cache` to learn why a script is not shared.
 
+#### Native output at stable virtual paths
+
+On Linux, combining `-Zvirtual-paths` and `-Zbuild-cache` can reuse files
+that contain their own `OUT_DIR` without changing its name. This applies to
+observed registry build scripts that declare `links`. The path must be the
+same in both builds. A script can also embed the logical output path of a
+direct dependency that supplies it through Cargo metadata. Cargo checks the
+observed inputs on each use.
+
+The first run keeps its ordinary build directory. Another worktree with
+empty output and run directories can receive private copies there. Cargo
+checks each object before installing the tree. An edit to a restored file
+affects only that worktree. A rerun with existing output sees those files.
+Programs that use an embedded virtual path still need that layout at runtime.
+
+Cargo preserves file modes, internal hard links and chains of relative
+symlinks to sibling files or directories. Restoration keeps older timestamps
+and the order and ties of newly generated timestamps for tools such as Make.
+Each symlink target must be a bare sibling name. A missing target, a cycle,
+any other symlink form or an external hard link keeps the run local.
+Cargo also runs the script locally if the build directory resolves through
+a symlink, the inventory or serialized manifest exceeds its budget or
+reuse would grant wider permissions. These cases can lose sharing compared
+with a permanent folder. The explicit native first-run option below still
+takes precedence.
+
 #### Permanent folders
 
 Generated code, native libraries and debug information can contain the path of
-`OUT_DIR`. To make them the same in every worktree, Cargo gives the files of a
-shared result a permanent folder in `$CARGO_HOME/storage`. `OUT_DIR` contains its
+`OUT_DIR`. For results shared through a permanent folder, Cargo stores the
+files in `$CARGO_HOME/storage`. `OUT_DIR` contains its
 path when Cargo compiles the package, and when it runs its programs and tests.
 With `trim-paths`, messages and debug information show the folder as
 `/cargo/out/<name>` for ordinary results and `/cargo/native-out/<name>/out`
@@ -4104,8 +4130,8 @@ reuses the script output without `-Zbuild-cache`.
 Usually Cargo moves the files there after the first run. The name of the folder
 then depends on their contents, so a script that generates the same files again
 does not cause a compilation. If the files contain the path of `OUT_DIR` itself,
-the first run stays in the worktree. The next worktree runs the script in the
-permanent folder and shares that result.
+the first run stays in the worktree. Outside the stable virtual case above,
+the next worktree runs the script in the permanent folder and shares that result.
 
 For native registry packages on x86-64 Linux, set
 `storage.build-cache-native-folders = true` in your personal Cargo
@@ -4168,8 +4194,8 @@ matching installation if a damaged object prevents restoration before
 the build record is written.
 
 With virtual paths, a configure log can also contain the stable logical
-temporary directory derived from `OUT_DIR`. The same permanent folder rules
-apply. Cargo still removes temporary files after the run. It keeps results
+temporary directory derived from `OUT_DIR`. Cargo still removes temporary
+files after the run. It keeps results
 local if a log contains a randomly chosen temporary directory.
 For a tool that searches parent directories for configuration, Cargo compares
 the files and missing names at the same logical paths in each worktree.

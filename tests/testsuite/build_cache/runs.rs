@@ -1117,6 +1117,385 @@ fn virtual_native_folder_policy() {
         .run();
 }
 
+const VIRTUAL_RUN: &str = "[RUNNING] `/cargo/build/[..]/build_script_build`";
+
+fn virtual_native(p: &Project, value: &str) -> Execs {
+    let mut cmd = crate::virtual_paths::virtual_cargo(p, "run -v -Zbuild-cache");
+    cmd.env("NATIVE_INPUT", value);
+    cmd
+}
+
+#[cargo_test]
+fn virtual_native_output_in_build_directory() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        let value = std::env::var("NATIVE_INPUT").unwrap();
+        let dir = out.join("lib/pkgconfig");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pc = dir.join("native.pc");
+        if !pc.exists() {
+            std::fs::write(pc, format!("prefix={}\n{value}", out.display())).unwrap();
+        }
+    "#,
+    );
+    let first = native_worktree("first");
+    let output = virtual_native(&first, "one")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .with_stdout_contains("/cargo/build/debug/[..]/out")
+        .run()
+        .stdout;
+    let logical = std::str::from_utf8(&output).unwrap().trim();
+    let relative = logical.strip_prefix("/cargo/build/").unwrap();
+    let pc = |p: &Project| p.build_dir().join(relative).join("lib/pkgconfig/native.pc");
+    let expected = format!("prefix={logical}\none");
+    assert_eq!(std::fs::read_to_string(pc(&first)).unwrap(), expected);
+    first.cargo("clean").run();
+    assert!(!pc(&first).exists());
+
+    // Each checkout gets a writable copy. Editing a restored file must not
+    // change the stored object or the next installation.
+    let restore = |p: &Project| {
+        assert_eq!(
+            virtual_native(p, "one")
+                .with_stderr_does_not_contain(VIRTUAL_RUN)
+                .run()
+                .stdout,
+            output
+        );
+        assert_eq!(std::fs::read_to_string(pc(p)).unwrap(), expected);
+    };
+    let second = native_worktree("second");
+    restore(&second);
+    std::fs::write(pc(&second), "edited").unwrap();
+    restore(&first);
+    assert_eq!(std::fs::read_to_string(pc(&second)).unwrap(), "edited");
+
+    let changed = native_worktree("changed");
+    virtual_native(&changed, "two")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .run();
+    assert_eq!(
+        std::fs::read_to_string(pc(&changed)).unwrap(),
+        format!("prefix={logical}\ntwo")
+    );
+
+    // A matching cached result must not replace a script's previous files.
+    let existing = native_worktree("existing");
+    std::fs::create_dir_all(pc(&existing).parent().unwrap()).unwrap();
+    std::fs::write(pc(&existing), "private").unwrap();
+    virtual_native(&existing, "one")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .run();
+    assert_eq!(std::fs::read_to_string(pc(&existing)).unwrap(), "private");
+}
+
+#[cargo_test]
+fn virtual_native_output_lists_its_parent() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        let names = std::fs::read_dir(out.parent().unwrap()).unwrap();
+        let extra = names.map(|e| e.unwrap().file_name()).any(|n| n == ".tmp-input");
+        std::fs::write(out.join("extra"), extra.to_string()).unwrap();
+    "#,
+    );
+    let first = native_worktree("first");
+    let output = virtual_native(&first, "one")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .run()
+        .stdout;
+    let logical = std::str::from_utf8(&output).unwrap().trim();
+    let relative = logical.strip_prefix("/cargo/build/").unwrap();
+    let second = native_worktree("second");
+    virtual_native(&second, "one")
+        .with_stderr_does_not_contain(VIRTUAL_RUN)
+        .run();
+    assert_eq!(
+        std::fs::read(second.build_dir().join(relative).join("extra")).unwrap(),
+        b"false"
+    );
+
+    // A real sibling, even with a temporary-looking name, changes the listing.
+    let third = native_worktree("third");
+    let out = third.build_dir().join(relative);
+    std::fs::create_dir_all(out.parent().unwrap().join(".tmp-input")).unwrap();
+    virtual_native(&third, "one")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .run();
+    assert_eq!(std::fs::read(out.join("extra")).unwrap(), b"true");
+}
+
+#[cargo_test]
+fn virtual_native_output_retains_stderr_bytes() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        use std::io::Write as _;
+        std::io::stderr().write_all(b"native diagnostic \xff\n").unwrap();
+    "#,
+    );
+    let first = native_worktree("first");
+    let output = virtual_native(&first, "one")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .run()
+        .stdout;
+    let logical = std::str::from_utf8(&output).unwrap().trim();
+    let relative = logical.strip_prefix("/cargo/build/").unwrap();
+    let stderr = |p: &Project| p.build_dir().join(relative).with_file_name("run/stderr");
+    assert_eq!(
+        std::fs::read(stderr(&first)).unwrap(),
+        b"native diagnostic \xff\n"
+    );
+    let second = native_worktree("second");
+    virtual_native(&second, "one")
+        .with_stderr_does_not_contain(VIRTUAL_RUN)
+        .run();
+    assert_eq!(
+        std::fs::read(stderr(&second)).unwrap(),
+        b"native diagnostic \xff\n"
+    );
+}
+
+#[cargo_test]
+fn virtual_native_output_preserves_modes_and_internal_links() {
+    use std::os::unix::fs::MetadataExt;
+
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        use std::os::unix::fs::PermissionsExt;
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        let file = out.join("location");
+        match std::env::var("NATIVE_INPUT").unwrap().as_str() {
+            "readonly" => std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o400)),
+            "hardlink" => {
+                std::fs::hard_link(file, out.join("alias")).unwrap();
+                // The symlink names the second hard link in sorted order.
+                std::os::unix::fs::symlink("location", out.join("points"))
+            }
+            "symlink" => std::os::unix::fs::symlink("location", out.join("alias")),
+            "cycle" => std::os::unix::fs::symlink(".", out.join("alias")),
+            "special" => std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o1600)),
+            _ => unreachable!(),
+        }.unwrap();
+    "#,
+    );
+    for kind in ["readonly", "hardlink", "symlink", "cycle", "special"] {
+        for i in 0..2 {
+            let p = native_worktree(&format!("{kind}-{i}"));
+            let mut cargo = virtual_native(&p, kind);
+            if i == 0 || matches!(kind, "cycle" | "special") {
+                cargo.with_stderr_contains(VIRTUAL_RUN);
+            } else {
+                cargo.with_stderr_does_not_contain(VIRTUAL_RUN);
+            }
+            let output = cargo.run().stdout;
+            let logical = std::str::from_utf8(&output).unwrap().trim();
+            let out = p
+                .build_dir()
+                .join(logical.strip_prefix("/cargo/build/").unwrap());
+            let file = out.join("location").metadata().unwrap();
+            match kind {
+                "readonly" => assert_eq!(file.mode() & 0o777, 0o400),
+                "special" => assert_eq!(file.mode() & 0o7777, 0o1600),
+                "cycle" => assert_eq!(
+                    out.join("alias").read_link().unwrap(),
+                    std::path::Path::new(".")
+                ),
+                "hardlink" => {
+                    assert_eq!(file.nlink(), 2);
+                    assert_eq!(
+                        out.join("points").read_link().unwrap(),
+                        std::path::Path::new("location")
+                    );
+                    assert_eq!(file.ino(), out.join("points").metadata().unwrap().ino());
+                    assert_eq!(
+                        file.ino(),
+                        out.join("alias").symlink_metadata().unwrap().ino()
+                    );
+                }
+                "symlink" => assert_eq!(
+                    out.join("alias").read_link().unwrap(),
+                    std::path::Path::new("location")
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+    assert!(folders().is_empty());
+}
+
+#[cargo_test]
+fn virtual_native_output_restores_large_tree_and_sibling_links() {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let lib = out.join("lib64");
+        std::fs::create_dir(&lib).unwrap();
+        let file = lib.join("libdemo.so.1.2");
+        std::fs::write(&file, b"library").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o500)).unwrap();
+        symlink("libdemo.so.1.2", lib.join("libdemo.so.1")).unwrap();
+        symlink("libdemo.so.1", lib.join("libdemo.so")).unwrap();
+        symlink("lib64", out.join("lib")).unwrap();
+        std::fs::hard_link(&file, lib.join("other")).unwrap();
+        // These directories are already present when Cargo verifies the
+        // staged tree, before it adds the hard links and symlinks.
+        for i in 0..4100 {
+            std::fs::create_dir(lib.join(format!("part-{i}"))).unwrap();
+        }
+    "#,
+    );
+    let first = native_worktree("first");
+    let output = virtual_native(&first, "one")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .with_stdout_contains("/cargo/build/debug/[..]/out")
+        .run()
+        .stdout;
+    first.build_dir().rm_rf();
+    let second = native_worktree("second");
+    assert_eq!(
+        virtual_native(&second, "one")
+            .with_stderr_does_not_contain(VIRTUAL_RUN)
+            .run()
+            .stdout,
+        output
+    );
+    assert!(folders().is_empty());
+
+    let logical = std::str::from_utf8(&output).unwrap().trim();
+    let out = second
+        .build_dir()
+        .join(logical.strip_prefix("/cargo/build/").unwrap());
+    for (name, target) in [
+        ("lib", "lib64"),
+        ("lib64/libdemo.so", "libdemo.so.1"),
+        ("lib64/libdemo.so.1", "libdemo.so.1.2"),
+    ] {
+        assert_eq!(out.join(name).read_link().unwrap(), Path::new(target));
+    }
+    assert_eq!(
+        std::fs::read(out.join("lib/libdemo.so")).unwrap(),
+        b"library"
+    );
+    let file = out.join("lib64/libdemo.so.1.2").symlink_metadata().unwrap();
+    assert!(file.is_file());
+    assert_eq!(file.mode() & 0o7777, 0o500);
+    assert_eq!(file.nlink(), 2);
+    let alias = out.join("lib64/other").symlink_metadata().unwrap();
+    assert_eq!(file.ino(), alias.ino());
+    assert!(out.join("lib64/part-4099").is_dir());
+}
+
+#[cargo_test]
+fn virtual_native_output_rejects_large_manifest_before_storing_files() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        std::fs::write(out.join("marker"), b"unpublished native data").unwrap();
+        // These three MiB expand to eighteen MiB after JSON escaping.
+        eprintln!("{}", "\x01".repeat(3 * 1024 * 1024));
+    "#,
+    );
+    let digest = blake3::hash(b"unpublished native data").to_hex();
+    let object = paths::cargo_home()
+        .join("storage/v2/objects")
+        .join(&digest[..2])
+        .join(&digest[2..]);
+    for name in ["first", "second"] {
+        virtual_native(&native_worktree(name), "one")
+            .env(
+                "CARGO_LOG",
+                "cargo::shared_storage::build_cache::runs=debug",
+            )
+            .with_stderr_contains(VIRTUAL_RUN)
+            .with_stderr_contains("[..]native script output exceeds the manifest limit[..]")
+            .run();
+        assert!(!object.exists());
+    }
+}
+
+#[cargo_test]
+fn virtual_native_output_survives_corruption_and_collection() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        // An observed native run may have a large configure log.
+        eprintln!("{}", "configure".repeat(120_000));
+        // This file sorts before the damaged object. A failed restore must
+        // discard it before falling back to the script.
+        let marker = out.join("first");
+        assert!(!marker.exists());
+        std::fs::write(marker, "marker").unwrap();
+    "#,
+    );
+    let first = native_worktree("first");
+    let output = virtual_native(&first, "one")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .run()
+        .stdout;
+    let logical = std::str::from_utf8(&output).unwrap().trim();
+    let relative = logical.strip_prefix("/cargo/build/").unwrap();
+    let second = native_worktree("second");
+    virtual_native(&second, "one")
+        .with_stderr_does_not_contain(VIRTUAL_RUN)
+        .run();
+    let restored = second.build_dir().join(relative);
+    let stored = |bytes: &[u8]| {
+        first
+            .glob(paths::cargo_home().join("storage/v2/objects/*/*"))
+            .map(Result::unwrap)
+            .find(|path| std::fs::read(path).unwrap() == bytes)
+            .unwrap()
+    };
+    let object = stored(logical.as_bytes());
+    std::fs::remove_file(&object).unwrap();
+    std::fs::write(&object, vec![b'x'; logical.len()]).unwrap();
+    let third = native_worktree("third");
+    virtual_native(&third, "one")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .run();
+    let recovered = third.build_dir().join(relative);
+    assert_eq!(
+        std::fs::read(recovered.join("location")).unwrap(),
+        logical.as_bytes()
+    );
+
+    let marker = stored(b"marker");
+    first
+        .cargo("clean gc -Zgc --max-shared-storage-size=0")
+        .args(&["-Zbuild-cache", "-Zshared-object-storage"])
+        .masquerade_as_nightly_cargo(&["gc", "build-cache", "shared-object-storage"])
+        .run();
+    assert!(!marker.exists());
+    assert_eq!(
+        std::fs::read(restored.join("location")).unwrap(),
+        logical.as_bytes()
+    );
+    std::fs::write(restored.join("first"), "edited").unwrap();
+    assert_eq!(std::fs::read(recovered.join("first")).unwrap(), b"marker");
+}
+
 #[cargo_test]
 fn virtual_native_folder_first_run() {
     if !crate::virtual_paths::supported() {
@@ -2188,4 +2567,112 @@ fn native_folders_survive_collection_by_another_client() {
         .env("PRIVATE", "1")
         .with_stderr_does_not_contain(RUN)
         .run();
+}
+#[cargo_test]
+fn virtual_native_output_reuses_relocatable_reruns() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        std::fs::write(out.join("location"), std::env::var("NATIVE_INPUT").unwrap()).unwrap();
+    "#,
+    );
+    let p = native_worktree("member");
+    // Relocatable files move to permanent folders. The ordinary OUT_DIR is
+    // empty again but the adjacent run directory contains the last result.
+    for value in ["one", "two"] {
+        virtual_native(&p, value)
+            .with_stderr_contains(VIRTUAL_RUN)
+            .with_stdout_data(format!("{value}\n"))
+            .run();
+    }
+    assert_eq!(folders().len(), 2);
+    virtual_native(&p, "one")
+        .with_stderr_does_not_contain(VIRTUAL_RUN)
+        .with_stdout_data("one\n")
+        .run();
+}
+
+#[cargo_test]
+fn virtual_native_output_restores_dependency_metadata_from_provider() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(r#"println!("cargo::metadata=root={}", out.display());"#);
+    Package::new("binding", "1.0.0")
+        .links("binding")
+        .dep("generated", "1")
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "binding"
+                version = "1.0.0"
+                edition = "2021"
+                links = "binding"
+                [dependencies]
+                generated = "1"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let out = std::env::var("OUT_DIR").unwrap();
+                let dep = std::env::var("DEP_NATIVE_ROOT").unwrap();
+                std::fs::create_dir_all(format!("{out}/lib/pkgconfig")).unwrap();
+                std::fs::write(
+                    format!("{out}/lib/pkgconfig/binding.pc"),
+                    format!("prefix={out}\nrequires={dep}"),
+                ).unwrap();
+            }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub const OUT: &str = env!("OUT_DIR"); pub use generated::DIR;"#,
+        )
+        .publish();
+    let shared = paths::root().join("provider");
+    let run = |root: &str, expected: usize| {
+        let p = project()
+            .at(root)
+            .file("Cargo.toml", &format!("{MANIFEST}\n[dependencies]\nbinding = '1'"))
+            .file(
+                "src/main.rs",
+                r#"
+                fn main() {
+                    use binding::{DIR, OUT};
+                    assert_ne!(OUT, DIR);
+                    for path in [OUT, DIR] {
+                        assert!(path.starts_with("/cargo/build/debug/") && path.ends_with("/out"));
+                    }
+                    // Read both installed trees, even if every Rust artifact was restored.
+                    let pc = std::fs::read_to_string(format!("{OUT}/lib/pkgconfig/binding.pc")).unwrap();
+                    assert_eq!(pc, format!("prefix={OUT}\nrequires={DIR}"));
+                    assert_eq!(std::fs::read_to_string(format!("{DIR}/location")).unwrap(), DIR);
+                    println!("{pc}");
+                }
+                "#,
+            )
+            .build();
+        let output = virtual_native(&p, "one")
+            .env("CARGO_STORAGE_DIR", &shared)
+            .args(&["--config", "storage.build-cache-wait=15"])
+            .run();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr.matches("/build_script_build`").count(),
+            expected,
+            "{stderr}"
+        );
+        assert!(folders().is_empty());
+        p.build_dir().rm_rf();
+        output.stdout
+    };
+    let original = run("first", 2);
+    paths::cargo_home().join("storage").rm_rf();
+    assert_eq!(run("second", 0), original);
 }

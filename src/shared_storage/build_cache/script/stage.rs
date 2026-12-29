@@ -10,16 +10,19 @@ use crate::shared_storage::store::LoadedManifest;
 pub(crate) struct Staged {
     pub(crate) entry: ContentHash,
     pub(crate) bytes: u64,
-    root: TempDir,
+    pub(in crate::shared_storage::build_cache) root: TempDir,
     pub(crate) stdout: String,
-    pub(crate) stderr: String,
+    pub(crate) stderr: Vec<u8>,
     pub(crate) parsed: BuildOutput,
 }
 
 // A producer records every directory. Require its exact spelling before
 // materialization can create a parent implicitly. The filesystem still
 // checks aliases between two declared names when we create them.
-fn declared_path(path: &Path, dirs: &BTreeSet<PathBuf>) -> bool {
+pub(in crate::shared_storage::build_cache) fn declared_path(
+    path: &Path,
+    dirs: &BTreeSet<PathBuf>,
+) -> bool {
     relative(path)
         && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
         && path
@@ -97,8 +100,7 @@ impl Request {
             // Check the actual tree as well, e.g. for aliases introduced by
             // moving a result onto a case-insensitive filesystem.
             ensure!(
-                Tree::read(&out).is_some_and(|tree| tree.dirs.iter().eq(&manifest.dirs)
-                    && tree.files.iter().eq(manifest.files.keys())),
+                matches_tree(&out, &manifest.dirs, &manifest.files),
                 "incomplete cached script output"
             );
             if recipe.command_digest(cmd) != Some(self.digest) {
@@ -110,7 +112,7 @@ impl Request {
                 bytes,
                 root,
                 stdout: manifest.stdout,
-                stderr: manifest.stderr,
+                stderr: manifest.stderr.into_bytes(),
                 parsed,
             }));
         }
