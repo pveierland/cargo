@@ -95,6 +95,153 @@ fn test_programs() {
         .run();
 }
 
+/// The integration test must relink after each edit, but rustc should
+/// still be able to reuse work products from its preceding local session.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn incremental_test_objects_survive_dependency_edits() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::{self, File};
+    use std::io::ErrorKind::{CrossesDevices, PermissionDenied, Unsupported};
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt;
+
+    // Look for the literal printed only by the test body. A hard-linked
+    // object containing unrelated generic code alone does not prove reuse.
+    const MARKER: &str = "integration observed dependency value";
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "member"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            leaf = { path = "leaf" }
+            probe = { path = "probe" }
+            [profile.dev]
+            trim-paths = "all"
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn value() -> u32 { 1 + leaf::value() + probe::value!() }",
+        )
+        .file(
+            "leaf/Cargo.toml",
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'",
+        )
+        .file("leaf/src/lib.rs", "pub fn value() -> u32 { 0 }")
+        .file(
+            "probe/Cargo.toml",
+            "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true",
+        )
+        .file(
+            "probe/src/lib.rs",
+            r#"#[proc_macro] pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream { "0".parse().unwrap() }"#,
+        )
+        .file(
+            "tests/check.rs",
+            &format!(r#"#[test] fn current() {{ println!("{MARKER} {{}}", member::value()); }}"#),
+        )
+        .build();
+
+    // Probe the incremental filesystem itself. rustc can fall back to
+    // copying on filesystems without hard links, which loses inode evidence.
+    let incremental = p.root().join("target/debug/incremental");
+    fs::create_dir_all(&incremental).unwrap();
+    let hard_links = {
+        let from = tempfile::tempdir_in(&incremental).unwrap();
+        let to = tempfile::tempdir_in(&incremental).unwrap();
+        let source = from.path().join("source");
+        fs::write(&source, b"probe").unwrap();
+        match fs::hard_link(source, to.path().join("link")) {
+            Ok(()) => true,
+            Err(e) if matches!(e.kind(), Unsupported | PermissionDenied | CrossesDevices) => {
+                eprintln!(
+                    "skipping object reuse assertion: cannot hard-link in {incremental:?}: {e}"
+                );
+                false
+            }
+            Err(e) => panic!("could not probe hard links: {e}"),
+        }
+    };
+    let mut sessions = BTreeSet::<std::path::PathBuf>::new();
+    let mut previous = BTreeMap::new();
+    let mut previous_test = BTreeSet::new();
+    let mut run = |expected: u32, changed: &str| {
+        p.cargo("test -v --test check -Zbuild-cache -Zfine-grain-locking -- --show-output")
+            .masquerade_as_nightly_cargo(&["build-cache", "fine-grain-locking"])
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .with_stderr_contains(format!("[RUNNING] [..]rustc --crate-name {changed} [..]"))
+            .with_stderr_contains(TEST)
+            .with_stdout_contains(format!("{MARKER} {expected}"))
+            .run();
+
+        // Exclude any older sessions rustc has not collected. Keep the
+        // previous objects open so unlinking cannot recycle their inodes.
+        let mut current = BTreeMap::new();
+        let mut current_test = BTreeSet::new();
+        let mut new_sessions = BTreeSet::new();
+        let mut bytes = Vec::new();
+        for path in p.glob("target/debug/incremental/check-*/s-*/*.o") {
+            let path = path.unwrap();
+            let session = path.parent().unwrap();
+            if sessions.contains(session) {
+                continue;
+            }
+            new_sessions.insert(session.to_owned());
+            let mut file = File::open(&path).unwrap();
+            let meta = file.metadata().unwrap();
+            let id = (meta.dev(), meta.ino());
+            bytes.clear();
+            file.read_to_end(&mut bytes).unwrap();
+            if memchr::memmem::find(&bytes, MARKER.as_bytes()).is_some() {
+                current_test.insert(id);
+            }
+            current.insert(id, file);
+        }
+        let reused = current
+            .keys()
+            .filter(|id| previous.contains_key(*id))
+            .count();
+        eprintln!(
+            "value={expected} compiled={changed} reused_inodes={reused}/{} test_body_inodes={}/{}",
+            current.len(),
+            current_test.intersection(&previous_test).count(),
+            current_test.len(),
+        );
+        assert!(
+            !current_test.is_empty(),
+            "no new object containing the test body marker after compiling {changed}"
+        );
+        if hard_links && !previous.is_empty() {
+            assert_eq!(
+                current_test, previous_test,
+                "test body object was not reused after editing {changed}"
+            );
+        }
+        sessions.extend(new_sessions);
+        previous = current;
+        previous_test = current_test;
+    };
+    run(1, "member");
+    p.change_file(
+        "src/lib.rs",
+        "pub fn value() -> u32 { 2 + leaf::value() + probe::value!() }",
+    );
+    run(2, "member");
+    p.change_file("leaf/src/lib.rs", "pub fn value() -> u32 { 1 }");
+    run(3, "leaf");
+    p.change_file(
+        "probe/src/lib.rs",
+        r#"#[proc_macro] pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream { "1".parse().unwrap() }"#,
+    );
+    run(4, "probe");
+}
+
 /// The location of a worktree must not reach another one.
 #[cargo_test]
 fn locations_in_a_program() {
