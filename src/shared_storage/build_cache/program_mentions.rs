@@ -74,8 +74,9 @@ pub(super) fn scan(
     };
     // Simultaneous builds often scan the same compiler and linker. Hold
     // the reservation through publication, but scan independently on a
-    // timeout or lock error. Different tools can share the same slot.
-    let (hit, _reservation) = memo.read_or_reserve(Duration::from_secs(1), |memo| {
+    // timeout or lock error. Bound the wait even if another tool in the
+    // same slot is slow or the process holding the lock is suspended.
+    let (hit, _reservation) = memo.read_or_reserve(Duration::from_millis(250), |memo| {
         decode(&memo.read_text(names.len())?, names.len())
     });
     let cached = hit.is_some();
