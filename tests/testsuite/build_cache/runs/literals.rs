@@ -149,6 +149,22 @@ fn relative_and_absolute_reads_of_the_same_file() {
 }
 
 #[cargo_test]
+fn repeated_inspection_keeps_a_later_content_read() {
+    let script = r#"
+        let path = first.join("input");
+        for _ in 0..3 {
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 2);
+        }
+        let value = std::fs::read_to_string(&path).unwrap();
+    "#;
+    let original = probe("first", script, "42", false);
+    probe("retained", script, "42", true);
+    // The file still has the same size, type and permissions.
+    original.change_file("input", "43");
+    probe("modified", script, "43", false);
+}
+
+#[cargo_test]
 fn negative_metadata_in_the_original_checkout() {
     let script = r#"
         let value = std::fs::metadata(first.join("optional")).is_ok().to_string();

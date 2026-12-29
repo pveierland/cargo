@@ -514,6 +514,7 @@ impl Surroundings {
         started: FileTime,
     ) -> Result<Inputs, UncoveredInput> {
         let mut changes = HashSet::default();
+        let mut reads = HashSet::default();
         let mut used = Uses::new();
         let mut programs = BTreeSet::new();
         let mut inputs = BTreeMap::new();
@@ -521,6 +522,19 @@ impl Surroundings {
         let mut launcher = watch.program.strip_prefix(&self.build).ok();
         for (index, access) in accesses.iter().enumerate() {
             let origin = origins.get(index).copied().unwrap_or_default();
+            // Native tools repeatedly probe the same names. Only skip an
+            // identical contribution to the ordered map, after checking
+            // the individual request. Keep raw spellings and origins apart.
+            let mut first_read = |path: &'a Path| {
+                if reads.len() == MAX_INPUTS {
+                    reads.clear();
+                }
+                reads.insert((
+                    path.as_os_str(),
+                    std::mem::discriminant(access),
+                    std::mem::discriminant(&origin),
+                ))
+            };
             // A relative and an absolute open can resolve to the same path
             // only in this worktree. Preserve both regardless of their order.
             let mut record = |path: &'a Path, aspect| {
@@ -564,6 +578,9 @@ impl Surroundings {
                     if origin == ReadOrigin::LibrarySearch && path.is_dir() {
                         continue;
                     }
+                    if !first_read(path) {
+                        continue;
+                    }
                     // A shell looks for a program without trying to run it.
                     if path
                         .parent()
@@ -579,6 +596,9 @@ impl Surroundings {
                     let is_compared = self.cache.environment.is_closed() && is_process_state(path);
                     if reveals_environment(path) && !is_compared {
                         return Err(UncoveredInput::File(path.clone()));
+                    }
+                    if !first_read(path) {
+                        continue;
                     }
                     (path, Aspect::Contents)
                 }
