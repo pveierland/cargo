@@ -12,12 +12,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use cargo_util::paths;
 
 use crate::shared_storage::folders::Folders;
 use crate::{CargoResult, GlobalContext};
+
+#[cfg(unix)]
+use super::ContentHash;
+
+#[cfg(unix)]
+type LinkerDigest = Arc<Mutex<Option<ContentHash>>>;
 
 #[derive(Default)]
 pub(super) struct ImmutableRoots {
@@ -32,6 +40,9 @@ pub(super) struct ImmutableRoots {
     entries: Mutex<BTreeSet<PathBuf>>,
     /// The location of directories that contain nothing mutable.
     libraries: Mutex<BTreeMap<PathBuf, Option<PathBuf>>>,
+    /// First successful read of each immutable host tool in this build.
+    #[cfg(unix)]
+    linkers: Mutex<BTreeMap<PathBuf, LinkerDigest>>,
 }
 
 /// A location that cannot change, and how to verify it.
@@ -129,6 +140,48 @@ impl ImmutableRoots {
     pub(super) fn resolve(&self, path: &Path) -> Option<PathBuf> {
         let (location, _) = self.canonical(path)?;
         self.is_protected(&location).then_some(location)
+    }
+
+    /// The explicit host link ID doesn't confer immutability. Reopen the
+    /// selected tool each time and only share bytes from a protected entry.
+    #[cfg(unix)]
+    pub(super) fn linker_digest(&self, path: &Path) -> Option<ContentHash> {
+        let file = std::fs::File::open(path).ok()?;
+        let target = self.immutable_linker(path, &file);
+        let read = || super::digest_with_buffer(file, &mut [0; 64 * 1024]);
+        let Some(target) = target else {
+            return read();
+        };
+        let entry = self
+            .linkers
+            .lock()
+            .unwrap()
+            .entry(target)
+            .or_default()
+            .clone();
+        let mut digest = entry.lock().unwrap();
+        if digest.is_none() {
+            *digest = read();
+        }
+        *digest
+    }
+
+    #[cfg(unix)]
+    fn immutable_linker(&self, path: &Path, file: &std::fs::File) -> Option<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+
+        let opened = file.metadata().ok()?;
+        if !opened.is_file() || !opened.permissions().readonly() {
+            return None;
+        }
+        // Require a real, canonical entry. A changed symlink must never
+        // associate the opened file's bytes with a different tool.
+        let target = path.canonicalize().ok()?;
+        if !self.is_protected(&target) {
+            return None;
+        }
+        let current = target.symlink_metadata().ok()?;
+        (opened.dev() == current.dev() && opened.ino() == current.ino()).then_some(target)
     }
 
     /// For recorded inputs only. The caller must retain the returned host
@@ -310,6 +363,48 @@ mod tests {
         fn drop(&mut self) {
             protect(self.0, 0o755);
         }
+    }
+
+    #[test]
+    fn linker_digests_follow_immutable_targets_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let tools = store.join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        let first = tools.join("first");
+        let second = tools.join("second");
+        let outside = dir.path().join("outside");
+        let link = dir.path().join("ld");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"other").unwrap();
+        fs::write(&outside, b"other").unwrap();
+        protect(&first, 0o555);
+        protect(&second, 0o555);
+        protect(&outside, 0o555);
+        let roots = ImmutableRoots::new([store]);
+        symlink(&first, &link).unwrap();
+        let check = |n| {
+            assert_eq!(roots.linker_digest(&link), super::super::file_digest(&link));
+            assert_eq!(roots.linkers.lock().unwrap().len(), n);
+        };
+        check(0); // still a writable store entry
+        let _writable = Writable(&tools);
+        protect(&tools, 0o555);
+        check(1);
+        check(1);
+        let opened = fs::File::open(&link).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&second, &link).unwrap();
+        assert!(roots.immutable_linker(&link, &opened).is_none());
+        check(2);
+        fs::remove_file(&link).unwrap();
+        symlink(&outside, &link).unwrap();
+        check(2);
+        protect(&outside, 0o755);
+        fs::write(&outside, b"again").unwrap();
+        check(2);
+        fs::remove_file(&link).unwrap();
+        assert!(roots.linker_digest(&link).is_none());
     }
 
     #[test]

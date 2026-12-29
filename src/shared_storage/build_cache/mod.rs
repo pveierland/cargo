@@ -1751,11 +1751,11 @@ fn hash_linker(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> O
             hash.field("linker", tool.as_os_str().as_encoded_bytes());
             hash.field("immutable-linker", real.as_os_str().as_encoded_bytes());
         } else {
-            hash.hash_field(
-                "linker",
-                tool.as_os_str().as_encoded_bytes(),
-                file_digest(&tool)?,
-            );
+            #[cfg(unix)]
+            let digest = recipe.cache.immutable.linker_digest(&tool)?;
+            #[cfg(not(unix))]
+            let digest = file_digest(&tool)?;
+            hash.hash_field("linker", tool.as_os_str().as_encoded_bytes(), digest);
         }
     }
     Some(())
