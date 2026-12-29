@@ -1063,6 +1063,22 @@ fn check_cycles(resolve: &Resolve) -> CargoResult<()> {
 /// particular, we don't store paths of path dependencies. That means that
 /// *different* packages may collide in the lock file, hence this check.
 fn check_duplicate_pkgs_in_lockfile(resolve: &Resolve) -> CargoResult<()> {
+    // An encoded reference always includes the name, and includes the
+    // complete version when the name has multiple versions. Strict order
+    // proves uniqueness without formatting the IDs or counting sources.
+    // If the graph ever yields a different order, or two sources share a
+    // name and version, retain the original check and first-error order.
+    // Uniqueness also holds for older formats. Keep their normal encoding
+    // path to preserve the legacy Git master source interning step.
+    if resolve.version() >= ResolveVersion::V3
+        && resolve
+            .iter()
+            .map(|id| (id.name(), id.version()))
+            .is_sorted_by(|a, b| a < b)
+    {
+        return Ok(());
+    }
+
     let mut unique_pkg_ids = HashMap::default();
     let state = encode::EncodeState::new(resolve);
     for pkg_id in resolve.iter() {
@@ -1077,4 +1093,70 @@ fn check_duplicate_pkgs_in_lockfile(resolve: &Resolve) -> CargoResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lockfile_collisions {
+    use super::*;
+    use crate::util::Graph;
+    use crate::workspace::{GitReference, SourceId};
+
+    fn check(version: ResolveVersion, ids: &[PackageId], unused: &[PackageId]) -> CargoResult<()> {
+        let mut graph = Graph::new();
+        for &id in ids {
+            graph.add(id);
+        }
+        check_duplicate_pkgs_in_lockfile(&Resolve::new(
+            graph,
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            BTreeMap::new(),
+            unused.to_vec(),
+            version,
+            HashMap::default(),
+        ))
+    }
+
+    #[test]
+    fn path_sources_and_complete_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = |path: &str, name: &str, version: &str| {
+            let source = SourceId::for_path(&dir.path().join(path)).unwrap();
+            PackageId::try_new(name, version, source).unwrap()
+        };
+        let a = pkg("a", "common", "1.0.0+one");
+        let b = pkg("b", "common", "1.0.0+one");
+        let other = pkg("b", "common", "1.0.0+two");
+        let c = pkg("c", "later", "1.0.0");
+        let d = pkg("d", "later", "1.0.0");
+        check(ResolveVersion::V4, &[c, other, a], &[b]).unwrap();
+        let error = check(ResolveVersion::V4, &[d, b, other, c, a], &[]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("packages {a} and {b} are different"))
+        );
+    }
+
+    #[test]
+    fn git_master_and_default_branch() {
+        let url = "https://example.invalid/repo".parse().unwrap();
+        let pkg = |branch, rev: &str| {
+            let source = SourceId::for_git(&url, branch)
+                .unwrap()
+                .with_git_precise(Some(rev.repeat(40)));
+            PackageId::try_new("common", "1.0.0", source).unwrap()
+        };
+        let ids = [
+            pkg(GitReference::DefaultBranch, "1"),
+            pkg(GitReference::Branch("master".into()), "2"),
+        ];
+        for version in [ResolveVersion::V1, ResolveVersion::V2] {
+            assert!(check(version, &ids, &[]).is_err());
+        }
+        for version in [ResolveVersion::V3, ResolveVersion::V4, ResolveVersion::V5] {
+            check(version, &ids, &[]).unwrap();
+        }
+    }
 }
