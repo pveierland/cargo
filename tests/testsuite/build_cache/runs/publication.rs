@@ -600,9 +600,51 @@ fn waiters_fall_back_after_a_trial_input_changes() {
 
 #[cargo_test]
 fn unchanged_parent_listing_allows_rejection_of_a_trial() {
-    let script = r#"
+    parent_probe_trial(
+        r#"
         let parent = Path::new("target/debug/build");
         assert!(std::fs::read_dir(parent).unwrap().count() > 0);
+    "#,
+        false,
+    );
+}
+
+#[cargo_test]
+fn unchanged_absolute_listing_allows_rejection_of_a_trial() {
+    parent_probe_trial(
+        r#"
+        let parent = std::env::current_dir().unwrap().join("target/debug/build");
+        assert!(std::fs::read_dir(&parent).unwrap().count() > 0);
+    "#,
+        false,
+    );
+}
+
+#[cargo_test]
+fn unchanged_link_probe_allows_rejection_of_a_trial() {
+    parent_probe_trial(
+        r#"
+        let parent = std::env::current_dir().unwrap().join("target/debug/build");
+        assert!(std::fs::read_link(&parent).is_err());
+    "#,
+        false,
+    );
+}
+
+#[cargo_test]
+fn relative_stat_keeps_the_guard_on_an_absolute_listing() {
+    parent_probe_trial(
+        r#"
+        let parent = std::env::current_dir().unwrap().join("target/debug/build");
+        assert!(std::fs::read_dir(&parent).unwrap().count() > 0);
+        assert!(std::fs::metadata("target/debug/build/").unwrap().is_dir());
+    "#,
+        true,
+    );
+}
+
+fn parent_probe_trial(probe: &str, retry: bool) {
+    let fail = r#"
         std::fs::write(out.join("path"), out.to_str().unwrap()).unwrap();
         if !out.ends_with("out") {
             // Advance ctime without changing the names or permissions.
@@ -612,8 +654,9 @@ fn unchanged_parent_listing_allows_rejection_of_a_trial() {
             panic!("requires an ordinary OUT_DIR");
         }
     "#;
+    let script = format!("{probe} {fail}");
     let check = |name| {
-        let mut cmd = cargo(&worktree(name, script, ""), "check");
+        let mut cmd = cargo(&worktree(name, &script, ""), "check");
         cmd.env(
             "CARGO_LOG",
             "cargo::shared_storage::build_cache::runs=debug",
@@ -626,10 +669,13 @@ fn unchanged_parent_listing_allows_rejection_of_a_trial() {
         .with_stderr_contains(trial)
         .with_stderr_contains(RUN)
         .run();
-    check("third")
-        .with_stderr_does_not_contain(trial)
-        .with_stderr_contains(RUN)
-        .run();
+    let mut third = check("third");
+    if retry {
+        third.with_stderr_contains(trial);
+    } else {
+        third.with_stderr_does_not_contain(trial);
+    }
+    third.with_stderr_contains(RUN).run();
 }
 
 #[cargo_test]

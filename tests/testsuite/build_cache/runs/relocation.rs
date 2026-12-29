@@ -439,7 +439,7 @@ fn observed_intermediate_directory_modes() {
     }
 }
 
-fn vendor_app(name: &str) -> Project {
+fn registry_app(name: &str) -> Project {
     let app = MANIFEST.replace("member", "app");
     project()
         .at(name)
@@ -451,15 +451,19 @@ fn vendor_app(name: &str) -> Project {
             "src/main.rs",
             r#"fn main() { print!("{}", member::VALUE); }"#,
         )
-        .file(
-            ".cargo/config.toml",
-            "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='vendor'",
-        )
         .build()
 }
 
-/// Install the same package with different files alongside it.
-fn vendor_member(body: &str) -> impl Fn(&str, &str) {
+fn vendor_app(name: &str) -> Project {
+    let p = registry_app(name);
+    p.change_file(
+        ".cargo/config.toml",
+        "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='vendor'",
+    );
+    p
+}
+
+fn publish_member(body: &str) -> (String, String) {
     let script = format!(
         r#"
         fn main() {{
@@ -474,6 +478,12 @@ fn vendor_member(body: &str) -> impl Fn(&str, &str) {
         .file("build.rs", &script)
         .file("src/lib.rs", INCLUDE)
         .publish();
+    (script, checksum)
+}
+
+/// Install the same package with different files alongside it.
+fn vendor_member(body: &str) -> impl Fn(&str, &str) {
+    let (script, checksum) = publish_member(body);
     move |dir, value| {
         project()
             .at(dir)
@@ -532,6 +542,294 @@ fn observed_old_checkout_name_from_a_vendored_package() {
         if name == "before" {
             std::fs::remove_file(paths::root().join("linked/vendor")).unwrap();
         }
+    }
+}
+
+#[cargo_test]
+fn observed_fixed_vendor_package_reaches_a_sibling_workspace() {
+    fixed_vendor_package_reaches_a_sibling_workspace("deps/one");
+}
+
+#[cargo_test]
+fn observed_linked_fixed_vendor_package_reaches_a_sibling_workspace() {
+    std::os::unix::fs::symlink(paths::root().join("deps/one"), paths::root().join("shared"))
+        .unwrap();
+    fixed_vendor_package_reaches_a_sibling_workspace("shared");
+}
+
+fn fixed_vendor_package_reaches_a_sibling_workspace(directory: &str) {
+    let install = vendor_member(
+        r#"
+        let cwd = std::env::current_dir().unwrap();
+        let path = cwd.ancestors().nth(3).unwrap().join("first/local.toml");
+        let value = if path.exists() { 43 } else { 42 };
+        "#,
+    );
+    install("deps/one", "42");
+    let vendor = paths::root().join(directory);
+    for (name, value, hit) in [
+        ("first", "42", false),
+        ("before", "42", true),
+        ("second", "43", false),
+        ("again", "43", true),
+    ] {
+        let p = vendor_app(name);
+        let mut cmd = cargo(&p, "run");
+        cmd.arg("--config")
+            .arg(format!("source.local.directory={vendor:?}"));
+        assert_script_output(&mut cmd, value, hit);
+        if name == "before" {
+            p.change_file("../first/local.toml", "changed");
+        }
+    }
+}
+
+#[cargo_test]
+fn observed_fixed_vendor_unlisted_file() {
+    unlisted_vendor_input("deps/one", false);
+}
+
+#[cargo_test]
+fn observed_linked_fixed_vendor_unlisted_file() {
+    unlisted_vendor_input("shared", false);
+}
+
+#[cargo_test]
+fn observed_fixed_vendor_unlisted_mode() {
+    unlisted_vendor_input("deps/one", true);
+}
+
+#[cargo_test]
+fn observed_linked_fixed_vendor_unlisted_mode() {
+    unlisted_vendor_input("shared", true);
+}
+
+fn unlisted_vendor_input(directory: &str, mode: bool) {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // Inspect metadata separately so a content read cannot supply evidence
+    // for a script which only checks the executable bits.
+    let read = if mode {
+        r#"
+        use std::os::unix::fs::PermissionsExt;
+        let value = if path.metadata().unwrap().permissions().mode() & 0o111 != 0 { 43 } else { 42 };
+        "#
+    } else {
+        "let value = std::fs::read_to_string(path).unwrap();"
+    };
+    let script = format!(
+        r#"
+        let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("local.cfg");
+        {read}
+        "#
+    );
+    let install = vendor_member(&script);
+    install("deps/one", "42");
+    let real = paths::root().join("deps/one");
+    let vendor = paths::root().join(directory);
+    if vendor != real {
+        symlink(&real, &vendor).unwrap();
+    }
+    let input = real.join("member/local.cfg");
+    std::fs::write(&input, "42").unwrap();
+    std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Only the unlisted input changes. Keep the package checksum, directory
+    // listing, vendor path and file length identical across all four clients.
+    for (name, value, hit) in [
+        ("first", "42", false),
+        ("same", "42", true),
+        ("changed", "43", false),
+        ("again", "43", true),
+    ] {
+        if name == "changed" {
+            if mode {
+                std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o755)).unwrap();
+            } else {
+                std::fs::write(&input, "43").unwrap();
+            }
+        }
+        let p = vendor_app(name);
+        let mut cmd = cargo(&p, "run");
+        cmd.arg("--config")
+            .arg(format!("source.local.directory={vendor:?}"));
+        assert_script_output(&mut cmd, value, hit);
+    }
+}
+
+#[cargo_test]
+fn observed_fixed_vendor_root_mode() {
+    fixed_vendor_root_mode("deps/one", false);
+}
+
+#[cargo_test]
+fn observed_linked_fixed_vendor_root_mode() {
+    fixed_vendor_root_mode("shared", false);
+}
+
+#[cargo_test]
+fn observed_linked_fixed_vendor_root_mode_from_cwd() {
+    fixed_vendor_root_mode("shared", true);
+}
+
+fn fixed_vendor_root_mode(directory: &str, from_cwd: bool) {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // Keep the two spellings in separate scripts. An observation of the real
+    // working directory must not hide a dropped stat of the manifest path.
+    let lookup = if from_cwd {
+        "std::env::current_dir().unwrap()"
+    } else {
+        r#"std::env::var_os("CARGO_MANIFEST_DIR").unwrap()"#
+    };
+    let script = format!(
+        r#"
+        use std::os::unix::fs::PermissionsExt;
+        let value = std::fs::metadata({lookup}).unwrap().permissions().mode() & 0o777;
+        "#
+    );
+    let install = vendor_member(&script);
+    install("deps/one", "42");
+    let real = paths::root().join("deps/one");
+    let vendor = paths::root().join(directory);
+    if vendor != real {
+        symlink(&real, &vendor).unwrap();
+    }
+    let package = real.join("member");
+    let original = package.metadata().unwrap().permissions();
+    for (name, mode, hit) in [
+        ("first", 0o700, false),
+        ("same", 0o700, true),
+        ("changed", 0o750, false),
+        ("again", 0o750, true),
+    ] {
+        if !hit {
+            std::fs::set_permissions(&package, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let p = vendor_app(name);
+        let mut cmd = cargo(&p, "run");
+        cmd.arg("--config")
+            .arg(format!("source.local.directory={vendor:?}"));
+        assert_script_output(&mut cmd, &mode.to_string(), hit);
+    }
+    std::fs::set_permissions(package, original).unwrap();
+}
+
+fn linked_workspace(install: &impl Fn(&str, &str)) -> impl Fn(&str, &str, bool) {
+    let p = vendor_app("linked");
+    install("linked/vendor", "42");
+    for name in ["current", "other"] {
+        std::os::unix::fs::symlink(p.root(), paths::root().join(name)).unwrap();
+    }
+    move |name, expected, hit| {
+        let link = paths::root().join(name);
+        p.build_dir().rm_rf();
+        let mut cmd = cargo(&p, "run");
+        cmd.arg("--manifest-path").arg(link.join("Cargo.toml"));
+        // Resolve the directory source using the same workspace name.
+        cmd.arg("--config")
+            .arg(format!("source.local.directory={:?}", link.join("vendor")));
+        assert_script_output(&mut cmd, expected, hit);
+    }
+}
+
+#[cargo_test]
+fn observed_package_under_a_link_to_the_workspace() {
+    let install = vendor_member(
+        r#"
+        let dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+        assert!(dir.join("build.rs").is_file());
+        let value = 42;
+        "#,
+    );
+    let run = linked_workspace(&install);
+    run("current", "42", false);
+    run("current", "42", true);
+
+    // Switching to ordinary compiler paths can also change the script binary.
+    let ordinary = vendor_app("ordinary");
+    install("ordinary/vendor", "42");
+    cargo(&ordinary, "run").with_stdout_data("42").run();
+    let sibling = vendor_app("sibling");
+    install("sibling/vendor", "42");
+    assert_script_output(&mut cargo(&sibling, "run"), "42", true);
+}
+
+#[cargo_test]
+fn observed_old_link_to_the_workspace_from_a_vendored_package() {
+    let install = vendor_member(
+        r#"
+        let real = std::env::current_dir().unwrap();
+        let old = real.ancestors().nth(3).unwrap().join("current/vendor/member/build.rs");
+        let value = if old.is_file() { 42 } else { 43 };
+        "#,
+    );
+    let run = linked_workspace(&install);
+    run("current", "42", false);
+    run("other", "42", true);
+    // Keep the second request and the real package unchanged. Only
+    // the original absolute lookup now fails.
+    std::fs::remove_file(paths::root().join("current")).unwrap();
+    run("other", "43", false);
+    run("other", "43", true);
+}
+
+#[cargo_test]
+fn registry_script_reuses_a_permanent_folder_after_target_removal() {
+    publish_member(
+        r#"
+        let out = std::env::var("OUT_DIR").unwrap();
+        std::fs::write(std::path::Path::new(&out).join("location"), &out).unwrap();
+        let value = 42;
+        "#,
+    );
+    // The first run discovers the embedded path. The next run publishes
+    // a permanent folder outside the target directories searched by the loader.
+    for name in ["initial", "producer"] {
+        let p = registry_app(name);
+        assert_script_output(&mut cargo(&p, "run"), "42", false);
+        p.build_dir().rm_rf();
+    }
+    assert_eq!(folders().len(), 1);
+    assert_script_output(&mut cargo(&registry_app("consumer"), "run"), "42", true);
+}
+
+#[cargo_test]
+fn observed_registry_package_under_a_link_to_cargo_home() {
+    use std::os::unix::fs::symlink;
+
+    publish_member(
+        r#"
+        let dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+        assert!(dir.ancestors().any(|p| p.ends_with("linked-home")));
+        assert!(dir.join("build.rs").is_file());
+        let real = std::env::current_dir().unwrap();
+        let value = if real.ancestors().any(|p| p.ends_with("other-home")) { 43 } else { 42 };
+        "#,
+    );
+    let home = paths::cargo_home();
+    let link = home.with_file_name("linked-home");
+    let other = home.with_file_name("other-home");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::copy(home.join("config.toml"), other.join("config.toml")).unwrap();
+    // Independent registry extractions, but exactly the same stored results.
+    symlink(home.join("storage"), other.join("storage")).unwrap();
+    symlink(&home, &link).unwrap();
+    for (name, expected, hit) in [
+        ("first", "42", false),
+        ("same", "42", true),
+        ("changed", "43", false),
+        ("again", "43", true),
+        ("back", "42", true),
+    ] {
+        if name == "changed" || name == "back" {
+            std::fs::remove_file(&link).unwrap();
+            symlink(if name == "changed" { &other } else { &home }, &link).unwrap();
+        }
+        let p = registry_app(name);
+        assert_script_output(cargo(&p, "run").env("CARGO_HOME", &link), expected, hit);
+        p.build_dir().rm_rf();
     }
 }
 
@@ -861,5 +1159,24 @@ fn observed_build_root_through_its_real_path() {
             cmd.with_stderr_contains(RUN);
         }
         cmd.run();
+    }
+}
+
+#[cargo_test]
+fn relative_listing_inside_a_vendored_package() {
+    let install = vendor_member(r#"let value = std::fs::read_dir("src").unwrap().count();"#);
+    // The source checksum does not cover the extra directory entry.
+    for (name, value, hit) in [
+        ("first", "1", false),
+        ("same", "1", true),
+        ("changed", "2", false),
+        ("again", "2", true),
+    ] {
+        let p = vendor_app(name);
+        install(&format!("{name}/vendor"), "42");
+        if value == "2" {
+            p.change_file("vendor/member/src/extra", "");
+        }
+        assert_script_output(&mut cargo(&p, "run"), value, hit);
     }
 }

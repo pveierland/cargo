@@ -6,6 +6,7 @@ use crate::prelude::*;
 use cargo_test_support::registry::Package;
 use cargo_test_support::{Execs, Project, execs, paths, project};
 
+mod literals;
 mod publication;
 mod relocation;
 
@@ -294,6 +295,25 @@ fn changed_input() {
 #[cfg(unix)]
 #[cargo_test]
 fn compiler_projections_stay_below_the_unit_fingerprint() {
+    concurrent_workspace_units("check", "target/debug/build/viewer/*/out/*.rmeta", false);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn resolving_out_dir_during_sibling_artifact_publication() {
+    // Linking the sibling into the profile changes the ctime of an ancestor
+    // probed by canonicalize, even though its mode and location are unchanged.
+    concurrent_workspace_units("build", "target/debug/viewer", false);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn resolving_linked_out_dir_during_sibling_artifact_publication() {
+    concurrent_workspace_units("build", "target/debug/viewer", true);
+}
+
+#[cfg(unix)]
+fn concurrent_workspace_units(command: &str, sibling_artifact: &str, linked: bool) {
     // Cargo only passes -Ldependency for indirect dependencies.
     Package::new("indirect", "1.0.0").publish();
     Package::new("direct", "1.0.0")
@@ -328,7 +348,16 @@ fn compiler_projections_stay_below_the_unit_fingerprint() {
             direct = "1"
         "#,
         );
-        p.change_file("viewer/src/lib.rs", "");
+        if linked {
+            std::fs::create_dir(p.root().join("real")).unwrap();
+            std::os::unix::fs::symlink("real", p.root().join("target")).unwrap();
+        }
+        if command == "build" {
+            // Only final artifacts are linked into the profile by default.
+            p.change_file("viewer/src/main.rs", "fn main() {}");
+        } else {
+            p.change_file("viewer/src/lib.rs", "");
+        }
         p.change_file(
             "viewer/build.rs",
             &format!(
@@ -342,7 +371,7 @@ fn compiler_projections_stay_below_the_unit_fingerprint() {
     };
     let first = tree("first");
     let log = first.root().with_extension("log");
-    let mut child = cargo(&first, "check --workspace -j2")
+    let mut child = cargo(&first, &format!("{command} --workspace -j2"))
         .build_command()
         .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
@@ -362,14 +391,21 @@ fn compiler_projections_stay_below_the_unit_fingerprint() {
     let observer = wait_for("target/debug/build/member/*/out/waiting");
     let viewer = wait_for("target/debug/build/viewer/*/out/waiting");
     std::fs::remove_file(viewer).unwrap();
-    wait_for("target/debug/build/viewer/*/out/*.rmeta");
+    wait_for(sibling_artifact);
     std::fs::remove_file(observer).unwrap();
     let mut output = child.wait_with_output().unwrap();
     output.stderr = std::fs::read(log).unwrap();
+    // Metadata consumers use a temporary projection. A linked binary
+    // searches the object directory and publishes into the shared profile.
+    let dependency = if command == "check" {
+        "fingerprint/.tmp[..]"
+    } else {
+        "indirect/[HASH]/out [..]"
+    };
     execs()
-        .with_stderr_contains(
-            "[RUNNING] `rustc --crate-name viewer [..] -L [..]dependency=[..]/fingerprint/.tmp[..]",
-        )
+        .with_stderr_contains(&format!(
+            "[RUNNING] `rustc --crate-name viewer [..] -L [..]dependency=[..]/{dependency}"
+        ))
         .run_output(&output);
     assert!(
         first
@@ -377,7 +413,15 @@ fn compiler_projections_stay_below_the_unit_fingerprint() {
             .next()
             .is_none()
     );
-    reuses(&tree("second"));
+    let second = tree("second");
+    if command == "check" {
+        reuses(&second);
+    } else {
+        cargo(&second, "build")
+            .with_stderr_does_not_contain(RUN)
+            .with_stderr_does_not_contain(COMPILE)
+            .run();
+    }
 }
 
 #[cfg(unix)]

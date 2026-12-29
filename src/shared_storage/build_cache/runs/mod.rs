@@ -53,7 +53,7 @@ const SCRIPT_FOLDER_INPUTS_DOMAIN: &str = "script-folder-inputs-v1";
 const SCRIPT_LOCAL_DOMAIN: &str = "script-local-v1";
 const SCRIPT_REQUIRES_FOLDER_DOMAIN: &str = "script-requires-folder-v1";
 const SCRIPT_NATIVE_OUTPUT_DOMAIN: &str = "script-native-container-v1";
-const SCRIPT_OBSERVED_METADATA: &[u8] = b"modes-probes-ancestors-and-root-aliases";
+const SCRIPT_OBSERVED_METADATA: &[u8] = b"script-directory-probes-and-original-names-v1";
 const SCRIPT_RUN_DOMAIN: &str = "cargo-script-run-v1";
 const SCRIPT_RUN_REQUEST_DOMAIN: &str = "script-run-request-v1";
 const SCRIPT_TURN_DOMAIN: &str = "script-turn-v1";
@@ -202,8 +202,9 @@ impl Recipe {
         let relocation = self.surroundings.relocation(None);
         let mut hash = KeyHasher::new(SCRIPT_RUN_REQUEST_DOMAIN);
         hash.hash_field("index", b"", self.key.as_hash());
-        // Older records can omit directory probes or name a build input
-        // only by its package path. No per-file check can recover that.
+        // Older records can omit the producer's spelling or a directory
+        // inspection, including in fixed layouts. Checking just the files
+        // they list cannot recover the missing evidence.
         hash.field("observed-metadata", SCRIPT_OBSERVED_METADATA);
         // Profiles with identical settings can share a unit ID and PROFILE,
         // but a script can walk up from OUT_DIR to a different profile tree.
@@ -862,11 +863,14 @@ impl Request {
         {
             return Err(FailedCheck::Environment);
         }
+        let intermediate = conditions
+            .parents
+            .intermediate_roots(&self.relocation)
+            .ok_or(FailedCheck::Inputs)?;
         if !conditions.parents.matches(&self.relocation)
-            || conditions
-                .inputs
-                .iter()
-                .any(|input| !surroundings.has_state(input, staging, started, &self.out))
+            || conditions.inputs.iter().any(|input| {
+                !surroundings.has_state(input, &intermediate, staging, started, &self.out)
+            })
         {
             return Err(FailedCheck::Inputs);
         }

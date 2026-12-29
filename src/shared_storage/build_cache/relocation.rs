@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use cargo_util::paths;
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 
@@ -44,9 +45,9 @@ pub(super) struct Relocation {
     directories: Vec<(Role, PathBuf)>,
     /// Every way to write a directory, the most specific ones first.
     spellings: Vec<(Role, PathBuf)>,
-    /// A linked registry or Git package anchors parent lookups even
+    /// A registry or Git package anchors parent lookups even
     /// though its location in script output must not be rewritten.
-    linked_package: Option<[PathBuf; 2]>,
+    package_anchor: Option<[PathBuf; 2]>,
 }
 
 impl Relocation {
@@ -63,13 +64,25 @@ impl Relocation {
         Self {
             directories,
             spellings,
-            linked_package: None,
+            package_anchor: None,
         }
     }
 
-    pub(super) fn observe_package_link(&mut self, logical: &Path, real: &Path) {
+    /// Even a fixed package can reach the original workspace by climbing
+    /// from its cwd. Keep both spellings even when they coincide.
+    pub(super) fn anchor_package(&mut self, logical: &Path, real: &Path) {
         debug_assert!(self.roots(Role::Package).is_none());
-        self.linked_package = Some([logical.to_owned(), real.to_owned()]);
+        self.package_anchor = Some([logical.to_owned(), real.to_owned()]);
+    }
+
+    /// The request binds both absolute package names only outside movable roots.
+    pub(super) fn fixed_package(&self) -> bool {
+        self.package_anchor.as_ref().is_some_and(|[logical, real]| {
+            !self.spellings().any(|(role, root)| {
+                matches!(role, Role::Build | Role::Workspace)
+                    && (logical.starts_with(root) || real.starts_with(root))
+            })
+        })
     }
 
     /// Only accept the random digest inside a complete OUT_DIR spelling.
@@ -203,7 +216,7 @@ impl Relocation {
     /// to coincide here. They may differ in another worktree.
     pub(super) fn roots(&self, role: Role) -> Option<[&Path; 2]> {
         if role == Role::Package
-            && let Some([logical, real]) = &self.linked_package
+            && let Some([logical, real]) = &self.package_anchor
         {
             return Some([logical, real]);
         }
@@ -216,6 +229,17 @@ impl Relocation {
         Some([logical, real])
     }
 
+    /// Anchored packages have observable directory metadata even though
+    /// their names in script output are never relocated.
+    pub(super) fn is_root(&self, path: &Path) -> bool {
+        self.spellings()
+            .any(|(role, dir)| role != Role::Out && dir == path)
+            || self
+                .package_anchor
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|name| name == path))
+    }
+
     pub(super) fn spellings(&self) -> impl Iterator<Item = (Role, &Path)> {
         (self.spellings.iter()).map(|(role, path)| (*role, path.as_path()))
     }
@@ -224,7 +248,9 @@ impl Relocation {
 /// A script can discard components before opening a file. Its absolute
 /// name alone no longer identifies which directory it started from.
 #[derive(Default, Serialize, Deserialize)]
-pub(super) struct Parents(BTreeMap<Role, Bindings>);
+pub(super) struct Parents {
+    bindings: BTreeMap<Role, Bindings>,
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct Bindings {
@@ -233,6 +259,10 @@ struct Bindings {
     /// One per spelling in Relocation::roots, logical then resolved.
     external: [Option<Ancestor>; 2],
     below: [Option<Prefix>; 2],
+    /// Original logical and resolved spellings enclosing absolute lookups.
+    /// Store bytes like RootedPath::Absolute, including non-UTF-8 names.
+    #[serde(default)]
+    original: [Option<Vec<u8>>; 2],
 }
 
 /// A name below a movable root has two checked aliases. It can be looked
@@ -290,28 +320,34 @@ impl Ancestor {
 
 impl Parents {
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.bindings.is_empty()
     }
 
-    /// Return whether some root can reach this input through an ancestor
-    /// outside the workspace. That lookup needs the original absolute name
-    /// as well as any alias under a different, independently movable root.
-    pub(super) fn observe(&mut self, path: &Path, relocation: &Relocation) -> bool {
+    /// Return whether a lookup needs its original absolute name in
+    /// addition to the aliases under independently movable roots.
+    pub(super) fn observe(&mut self, path: &Path, relocation: &Relocation, literal: bool) -> bool {
         let workspace = relocation.roots(Role::Workspace).unwrap();
         let mut absolute = false;
         for role in [Role::Workspace, Role::Build, Role::Package] {
             let Some(roots) = relocation.roots(role) else {
                 continue;
             };
+            let below = roots.iter().any(|dir| path.starts_with(dir));
+            if literal && below {
+                absolute = true;
+                let bindings = self.bindings.entry(role).or_default();
+                for (name, dir) in bindings.original.iter_mut().zip(roots) {
+                    if path.starts_with(dir) {
+                        name.get_or_insert_with(|| dir.as_os_str().as_encoded_bytes().to_vec());
+                    }
+                }
+            }
             // An editable package at the workspace root is already bound
             // there. A build root at the workspace can still move away.
-            if role != Role::Build
-                && roots == workspace
-                && roots.iter().any(|dir| path.starts_with(dir))
-            {
+            if role != Role::Build && roots == workspace && below {
                 continue;
             }
-            let bindings = self.0.entry(role).or_default();
+            let bindings = self.bindings.entry(role).or_default();
             for (index, dir) in roots.into_iter().enumerate() {
                 // A read below the resolved root can be a sibling of the
                 // link. Check the two paths independently.
@@ -355,7 +391,7 @@ impl Parents {
         let Some(workspace) = relocation.roots(Role::Workspace) else {
             return self.is_empty();
         };
-        self.0.iter().all(|(&role, bindings)| {
+        self.bindings.iter().all(|(&role, bindings)| {
             let Some(roots) = relocation.roots(role) else {
                 return false;
             };
@@ -373,6 +409,64 @@ impl Parents {
                         .is_none_or(|proof| proof.matches(root, workspace[i]))
             })
         })
+    }
+
+    /// A literal parent and a computed basename can give the same name
+    /// as a computed parent and a literal basename. Moving /a/first to
+    /// /b/second requires checking both /a/second and /b/first. Include
+    /// independently moving package and build directories in this proof.
+    pub(super) fn intermediate_roots(
+        &self,
+        relocation: &Relocation,
+    ) -> Option<Vec<(PathBuf, PathBuf)>> {
+        let mut extra = Vec::new();
+        for (&role, bindings) in &self.bindings {
+            let roots = relocation.roots(role)?;
+            for (name, new) in bindings.original.iter().zip(roots) {
+                let Some(name) = name else { continue };
+                let old = paths::bytes2path(name).ok()?;
+                if old == new {
+                    continue;
+                }
+                if !old.is_absolute() || old.components().count() != new.components().count() {
+                    return None;
+                }
+                let components = || old.components().zip(new.components());
+                let differences = components().filter(|(a, b)| a != b).count();
+                // Siblings need no extra lookups. Bound the expansion at
+                // six other names per root and run the script on larger moves.
+                if differences > 3 {
+                    return None;
+                }
+                for bits in 1..(1 << differences) - 1 {
+                    let mut mask = bits;
+                    let mut alias = PathBuf::new();
+                    for (a, b) in components() {
+                        alias.push(if a == b || mask & 1 == 0 { a } else { b });
+                        if a != b {
+                            mask >>= 1;
+                        }
+                    }
+                    let pair = (old.clone(), alias);
+                    if !extra.contains(&pair) {
+                        extra.push(pair);
+                    }
+                }
+            }
+        }
+        // A workspace replacement also covers a nested package or
+        // build root when the same suffix survives on both sides.
+        extra.sort_by_key(|(old, _)| old.as_os_str().len());
+        let mut distinct: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (old, new) in extra {
+            if !distinct.iter().any(|(from, to)| {
+                old.strip_prefix(from)
+                    .is_ok_and(|suffix| new.strip_prefix(to).ok() == Some(suffix))
+            }) {
+                distinct.push((old, new));
+            }
+        }
+        Some(distinct)
     }
 }
 
@@ -466,6 +560,54 @@ mod tests {
     }
 
     #[test]
+    fn fixed_registry_packages_also_anchor_parent_lookups() -> CargoResult<()> {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        for dir in [
+            "first/vendor/pkg",
+            "second/vendor/pkg",
+            "home/registry/pkg",
+            "target/pkg",
+        ] {
+            std::fs::create_dir_all(base.join(dir))?;
+        }
+        symlink("home", base.join("cargo-home"))?;
+        symlink("first", base.join("current"))?;
+        symlink("../home/registry", base.join("first/dep"))?;
+        let tree = |ws: &str, build: &str, package: &str| -> CargoResult<Relocation> {
+            let mut relocation = Relocation::new([
+                (Role::Workspace, base.join(ws)),
+                (Role::Build, base.join(build)),
+            ]);
+            let logical = base.join(package);
+            relocation.anchor_package(&logical, &logical.canonicalize()?);
+            Ok(relocation)
+        };
+        for package in ["home/registry/pkg", "cargo-home/registry/pkg"] {
+            let fixed = tree("first", "first/target", package)?;
+            assert!(fixed.fixed_package());
+            let mut parents = Parents::default();
+            assert!(parents.observe(&base.join("first/local.toml"), &fixed, false));
+            assert!(parents.matches(&tree("second", "second/target", package)?));
+        }
+        assert!(!tree("first", "target", "first/dep/pkg")?.fixed_package());
+        assert!(!tree("first", "target", "target/pkg")?.fixed_package());
+
+        // A logical read through the workspace link also needs the old
+        // absolute lookup from the real package's parent. Once rechecked,
+        // its parent bindings can match an ordinary sibling checkout.
+        let linked = tree("current", "target", "current/vendor/pkg")?;
+        assert!(!linked.fixed_package());
+        let ordinary = tree("second", "target", "second/vendor/pkg")?;
+        let mut parents = Parents::default();
+        assert!(parents.observe(&base.join("current/vendor/pkg/input"), &linked, false));
+        assert!(parents.matches(&ordinary));
+        Ok(())
+    }
+
+    #[test]
     fn a_resolved_input_can_be_a_sibling_of_the_link() -> CargoResult<()> {
         use std::os::unix::fs::symlink;
 
@@ -483,10 +625,63 @@ mod tests {
             ])
         };
         let mut parents = Parents::default();
-        parents.observe(&workspace.join("a/target/input"), &tree("a/link"));
+        parents.observe(&workspace.join("a/target/input"), &tree("a/link"), false);
         assert!(parents.matches(&tree("a/link")));
         assert!(!parents.matches(&tree("b/link")));
         Ok(())
+    }
+
+    #[test]
+    fn literal_inputs_follow_each_changed_component() {
+        let layout = |ws: &str, build: &str| {
+            Relocation::new([
+                (Role::Workspace, PathBuf::from(ws)),
+                (Role::Build, Path::new(ws).join(build)),
+            ])
+        };
+        let first = layout("/a/first", "target");
+        let mut parents = Parents::default();
+        parents.observe(Path::new("/a/first/target/input"), &first, true);
+        assert!(
+            parents
+                .intermediate_roots(&layout("/a/next", "target"))
+                .unwrap()
+                .is_empty()
+        );
+        let other = parents
+            .intermediate_roots(&layout("/b/next", "build"))
+            .unwrap();
+        let mut aliases: Vec<_> = other
+            .iter()
+            .map(|(old, new)| {
+                let rest = Path::new("/a/first/target/input")
+                    .strip_prefix(old)
+                    .unwrap();
+                new.join(rest)
+                    .parent()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        aliases.sort();
+        assert_eq!(
+            aliases,
+            [
+                "/a/first/build",
+                "/a/next/build",
+                "/a/next/target",
+                "/b/first/build",
+                "/b/first/target",
+                "/b/next/target",
+            ]
+        );
+        assert!(
+            parents
+                .intermediate_roots(&layout("/other/b/next", "target"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -502,20 +697,20 @@ mod tests {
         let first = tree("/checkout/user/main");
         let nested = tree("/checkout/user/main/.worktrees/next");
         let mut parents = Parents::default();
-        parents.observe(Path::new("/checkout/user/main/input"), &first);
+        parents.observe(Path::new("/checkout/user/main/input"), &first, false);
         assert!(parents.matches(&nested));
 
         let mut top = Parents::default();
-        top.observe(Path::new("/config"), &tree("/app"));
+        top.observe(Path::new("/config"), &tree("/app"), false);
         assert!(top.matches(&tree("/other")));
         assert!(!top.matches(&tree("/srv/app")));
 
         // A name alone cannot distinguish a tool's absolute input from a
         // workspace-relative search for the same file.
-        parents.observe(Path::new("/usr/bin/tool"), &first);
+        parents.observe(Path::new("/usr/bin/tool"), &first, false);
         assert!(!parents.matches(&nested));
-        parents.observe(Path::new("/checkout/user/.gitconfig"), &first);
-        parents.observe(Path::new("/checkout/other"), &first);
+        parents.observe(Path::new("/checkout/user/.gitconfig"), &first, false);
+        parents.observe(Path::new("/checkout/other"), &first, false);
         assert!(parents.matches(&tree("/checkout/user/sibling")));
         assert!(!parents.matches(&nested));
         assert!(!parents.matches(&tree("/checkout/elsewhere/main")));
