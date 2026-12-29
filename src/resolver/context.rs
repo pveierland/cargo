@@ -262,8 +262,9 @@ fn parent_deps_preserve_order_and_backtracking() -> crate::CargoResult<()> {
     let mut snapshots = Vec::new();
     assert_eq!(ParentDeps::default().iter().len(), 0);
     for dep in [normal.clone(), duplicate, build, target, normal] {
-        let edge = cx.parents.link(child, parent);
-        assert_eq!(edge.insert(dep.clone()), reference.insert(dep));
+        cx.parents.update_edge(child, parent, |edge| {
+            assert_eq!(edge.insert(dep.clone()), reference.insert(dep));
+        });
         snapshots.push((cx.clone(), reference.clone()));
     }
 

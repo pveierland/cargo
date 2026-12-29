@@ -118,6 +118,23 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
         self.nodes.entry_or_default(node).link(child)
     }
 
+    /// Like link, but the caller can finish updating the edge in place.
+    /// This avoids a second lookup for persistent nodes and lets us
+    /// insert a new node with its first edge already populated.
+    pub(crate) fn update_edge(&mut self, node: N, child: N, update: impl FnOnce(&mut E)) {
+        if let OrderedMap::Persistent(nodes) = &mut self.nodes {
+            if let Some(edges) = nodes.get_mut(&node) {
+                update(edges.link(child));
+            } else {
+                let mut edges = OrderedMap::default();
+                update(edges.link(child));
+                nodes.insert(node, edges);
+            }
+        } else {
+            update(self.link(node, child));
+        }
+    }
+
     /// Add a node and link its children with a single lookup of the parent.
     /// On error, the node and all preceding links remain in the graph.
     pub(crate) fn try_add_edges<Err>(
@@ -405,6 +422,26 @@ fn completed_graph_preserves_order_and_snapshot() {
     assert_eq!(snapshot.edge(&0, &1), Some(&42));
     assert_eq!(snapshot, persistent);
     assert_ne!(completed, snapshot);
+}
+
+#[test]
+fn updating_edges_preserves_shared_nodes() {
+    for mut graph in [Graph::new(), Graph::for_resolve()] {
+        let mut reference = Graph::new();
+        for i in 0..128 {
+            graph.update_edge(i, 0, |edge| *edge = i);
+            *reference.link(i, 0) = i;
+        }
+        let snapshot = graph.clone();
+        graph.update_edge(128, 0, |edge| *edge = 128);
+        graph.update_edge(64, 1, |edge| *edge = 1);
+        graph.update_edge(64, 0, |edge| *edge += 1);
+        assert_eq!(snapshot, reference);
+        *reference.link(128, 0) = 128;
+        *reference.link(64, 1) = 1;
+        *reference.link(64, 0) += 1;
+        assert_eq!(graph, reference);
+    }
 }
 
 #[test]

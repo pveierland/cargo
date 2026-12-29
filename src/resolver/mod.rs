@@ -632,11 +632,9 @@ fn activate(
     cx.age += 1;
     if let Some((parent, dep)) = parent {
         let parent_pid = parent.package_id();
-        // add an edge from candidate to parent in the parents graph
-        cx.parents
-            .link(candidate_pid, parent_pid)
-            // and associate dep with that edge
-            .insert(dep.clone());
+        cx.parents.update_edge(candidate_pid, parent_pid, |edge| {
+            edge.insert(dep.clone());
+        });
     }
 
     let activated = cx.flag_activated(&candidate, opts, parent)?;
