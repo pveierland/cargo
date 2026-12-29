@@ -25,6 +25,10 @@ pub struct PackageId {
 
 #[derive(PartialOrd, Eq, Ord)]
 struct PackageIdInner {
+    // Most comparisons of package IDs in the resolver graph are decided by
+    // the first few bytes. Keep them next to the ID to avoid chasing both
+    // interned names. Equal prefixes still compare the complete names.
+    name_prefix: u64,
     name: InternedString,
     version: semver::Version,
     source_id: SourceId,
@@ -118,6 +122,13 @@ impl Hash for PackageId {
     }
 }
 
+fn name_prefix(name: &str) -> u64 {
+    let mut prefix = [0; 8];
+    let n = name.len().min(prefix.len());
+    prefix[..n].copy_from_slice(&name.as_bytes()[..n]);
+    u64::from_be_bytes(prefix)
+}
+
 impl PackageId {
     pub fn try_new(
         name: impl Into<InternedString>,
@@ -130,6 +141,7 @@ impl PackageId {
 
     pub fn new(name: InternedString, version: semver::Version, source_id: SourceId) -> PackageId {
         let inner = PackageIdInner {
+            name_prefix: name_prefix(&name),
             name,
             version,
             source_id,
@@ -283,5 +295,24 @@ mod tests {
         let second = PackageId::try_new("foo", "0.0.1+second", repo).unwrap();
         assert_ne!(first, second);
         assert_ne!(first.inner, second.inner);
+    }
+}
+
+#[test]
+fn short_name_key_preserves_order() {
+    let names = [
+        "",
+        "a",
+        "a\0",
+        "a0",
+        "abcdefgh",
+        "abcdefgh1",
+        "abcdefg🦀",
+        "áb",
+    ];
+    for a in names {
+        for b in names {
+            assert_eq!((name_prefix(a), a).cmp(&(name_prefix(b), b)), a.cmp(b));
+        }
     }
 }

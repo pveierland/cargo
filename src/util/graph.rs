@@ -1,9 +1,69 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::rc::Rc;
 
 pub struct Graph<N: Clone, E: Clone> {
-    nodes: im_rc::OrdMap<N, im_rc::OrdMap<N, E>>,
+    nodes: im_rc::OrdMap<N, Edges<N, E>>,
+}
+
+/// Most nodes have few neighbors. A small sorted tree reduces allocation
+/// for them, but copying a large tree per live resolver backtrack frame
+/// would cost quadratic time and memory. Switch to persistent subtrees
+/// before that happens.
+#[derive(Clone)]
+enum Edges<N: Clone, E: Clone> {
+    Small(Rc<BTreeMap<N, E>>),
+    Large(im_rc::OrdMap<N, E>),
+}
+
+impl<N: Clone + Ord, E: Clone + Eq> PartialEq for Edges<N, E> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl<N: Clone + Ord, E: Clone + Eq> Eq for Edges<N, E> {}
+
+impl<N: Clone + Ord, E: Clone> Default for Edges<N, E> {
+    fn default() -> Self {
+        Self::Small(Rc::default())
+    }
+}
+
+impl<N: Clone + Ord, E: Clone> Edges<N, E> {
+    fn link(&mut self, key: N) -> &mut E
+    where
+        E: Default,
+    {
+        if let Self::Small(edges) = self
+            && edges.len() >= 32
+        {
+            *self = Self::Large(edges.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        }
+        match self {
+            Self::Small(edges) => Rc::make_mut(edges).entry(key).or_default(),
+            Self::Large(edges) => edges.entry(key).or_default(),
+        }
+    }
+
+    fn get(&self, key: &N) -> Option<&E> {
+        match self {
+            Self::Small(edges) => edges.get(key),
+            Self::Large(edges) => edges.get(key),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&N, &E)> {
+        match self {
+            Self::Small(edges) => itertools::Either::Left(edges.iter()),
+            Self::Large(edges) => itertools::Either::Right(edges.iter()),
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &N> {
+        self.iter().map(|(key, _)| key)
+    }
 }
 
 impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
@@ -14,15 +74,11 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
     }
 
     pub fn add(&mut self, node: N) {
-        self.nodes.entry(node).or_insert_with(im_rc::OrdMap::new);
+        self.nodes.entry(node).or_default();
     }
 
     pub fn link(&mut self, node: N, child: N) -> &mut E {
-        self.nodes
-            .entry(node)
-            .or_insert_with(im_rc::OrdMap::new)
-            .entry(child)
-            .or_default()
+        self.nodes.entry(node).or_default().link(child)
     }
 
     /// Returns the graph obtained by reversing all edges.
@@ -218,6 +274,46 @@ fn path_to_self() {
     let mut new: Graph<i32, ()> = Graph::new();
     new.link(0, 0);
     assert_eq!(new.path_to_bottom(&0), vec![(&0, Some(&()))]);
+}
+
+#[test]
+fn backtracking_preserves_edges_and_order() {
+    let mut initial = Graph::new();
+    *initial.link(1, 3) = 1;
+    *initial.link(1, 2) = 2;
+    let mut alternate = initial.clone();
+    *alternate.link(1, 2) = 3;
+    *alternate.link(1, 4) = 4;
+    assert_eq!(initial.edges(&1).collect::<Vec<_>>(), [(&2, &2), (&3, &1)]);
+    assert_eq!(
+        alternate.edges(&1).collect::<Vec<_>>(),
+        [(&2, &3), (&3, &1), (&4, &4)]
+    );
+}
+
+#[test]
+fn backtracking_over_large_fan_in() {
+    let mut graph = Graph::new();
+    let mut frames = Vec::new();
+    for child in 1..=256 {
+        frames.push(graph.clone());
+        *graph.link(0, child) = child;
+    }
+    assert!(matches!(frames[32].nodes[&0], Edges::Small(_)));
+    assert!(matches!(frames[33].nodes[&0], Edges::Large(_)));
+    let mut alternate = frames[33].clone();
+    *alternate.link(0, 12) = 100;
+    assert_eq!(alternate.edge(&0, &12), Some(&100));
+    assert_eq!(frames[33].edge(&0, &12), Some(&12));
+    for (count, frame) in frames.iter().enumerate() {
+        assert!(frame.edges(&0).map(|(_, v)| *v).eq(1..=count));
+    }
+    let mut other = Graph::new();
+    for child in (1..=256).rev() {
+        *other.link(0, child) = child;
+        *other.link(0, child) = child;
+    }
+    assert_eq!(graph, other);
 }
 
 #[test]
