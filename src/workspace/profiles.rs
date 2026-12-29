@@ -40,7 +40,7 @@ use crate::context;
 use crate::resolver::Resolve;
 use crate::resolver::features::FeaturesFor;
 use crate::util::interning::InternedString;
-use crate::util::{CargoResult, GlobalContext, closest_msg};
+use crate::util::{CargoResult, GlobalContext, Rustc, closest_msg};
 use crate::workspace::dependency::Artifact;
 use crate::workspace::features;
 use crate::workspace::parser::validate_profile;
@@ -77,6 +77,14 @@ pub struct Profiles {
 
 impl Profiles {
     pub fn new(ws: &Workspace<'_>, requested_profile: InternedString) -> CargoResult<Profiles> {
+        Self::new_with_rustc(ws, requested_profile, None)
+    }
+
+    pub(crate) fn new_with_rustc(
+        ws: &Workspace<'_>,
+        requested_profile: InternedString,
+        rustc: Option<&Rustc>,
+    ) -> CargoResult<Profiles> {
         let gctx = ws.gctx();
         let incremental = match gctx.get_env_os("CARGO_INCREMENTAL") {
             Some(v) => Some(v == "1"),
@@ -86,7 +94,16 @@ impl Profiles {
                 .or_else(|| is_ci().then_some(false)),
         };
         let mut profiles = merge_config_profiles(ws, requested_profile)?;
-        let rustc = ws.gctx().load_global_rustc(Some(ws))?;
+        // During compilation target discovery already queried this compiler.
+        // Its on-disk cache may not exist until the target directory is created.
+        let loaded;
+        let rustc = match rustc {
+            Some(rustc) => rustc,
+            None => {
+                loaded = gctx.load_global_rustc(Some(ws))?;
+                &loaded
+            }
+        };
         let rustc_host = rustc.host;
 
         let mut profile_makers = Profiles {

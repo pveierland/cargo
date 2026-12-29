@@ -17,13 +17,16 @@ fn rustc_info_cache() {
         .file("src/main.rs", r#"fn main() { println!("hello"); }"#)
         .build();
 
-    p.cargo("build")
+    let cold = p
+        .cargo("build")
         .env("CARGO_LOG", "cargo::util::rustc=debug")
         .with_stderr_contains("[..]failed to read rustc info cache[..]")
         .with_stderr_contains(MISS)
         .with_stderr_does_not_contain(HIT)
         .with_stderr_contains(UPDATE)
         .run();
+    let stderr = String::from_utf8(cold.stderr).unwrap();
+    assert_eq!(stderr.matches(" -vV`").count(), 1, "{stderr}");
 
     p.cargo("build")
         .env("CARGO_LOG", "cargo::util::rustc=debug")

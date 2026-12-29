@@ -442,7 +442,8 @@ pub fn create_bcx<'a, 'gctx>(
         );
     }
 
-    let profiles = Profiles::new(ws, build_config.requested_profile)?;
+    let profiles =
+        Profiles::new_with_rustc(ws, build_config.requested_profile, Some(&target_data.rustc))?;
     profiles.validate_packages(
         ws.profiles(),
         &mut gctx.shell(),
