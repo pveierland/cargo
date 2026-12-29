@@ -127,24 +127,26 @@ impl ImmutableRoots {
     /// absence can change. A logical mount alone is insufficient here.
     /// In particular an output symlink is stored without target evidence.
     pub(super) fn resolve(&self, path: &Path) -> Option<PathBuf> {
-        let location = self.canonical(path)?;
+        let (location, _) = self.canonical(path)?;
         self.is_protected(&location).then_some(location)
     }
 
     /// For recorded inputs only. The caller must retain the returned host
     /// identity and compare it on every hit, since the mount can change.
     pub(super) fn recorded(&self, path: &Path) -> Option<PathBuf> {
-        let location = self.translate(self.canonical(path)?);
+        let (location, _) = self.canonical(path)?;
+        let location = self.translate(location);
         self.is_protected(&location).then_some(location)
     }
 
-    fn canonical(&self, path: &Path) -> Option<PathBuf> {
+    /// Distinguish an existing path from a literal suffix inferred by missing().
+    fn canonical(&self, path: &Path) -> Option<(PathBuf, bool)> {
         if self.roots.is_empty() {
             return None;
         }
         match path.canonicalize() {
-            Ok(location) => Some(location),
-            Err(error) if error.kind() == ErrorKind::NotFound => missing(path),
+            Ok(location) => Some((location, true)),
+            Err(error) if error.kind() == ErrorKind::NotFound => missing(path).map(|p| (p, false)),
             Err(_) => None,
         }
     }
@@ -152,7 +154,38 @@ impl ImmutableRoots {
     /// Reduce a path to the part that determines its location, so that many
     /// files of an entry have the same evidence.
     pub(super) fn locate(&self, path: &Path) -> Option<ImmutableLocation> {
-        let location = self.recorded(path)?;
+        let (resolved, exists) = self.canonical(path)?;
+        let direct = exists && path.as_os_str() == resolved.as_os_str();
+        let location = self.translate(resolved);
+        let entry = self.protected_entry(&location)?;
+        // A literal Linux path under a single root has exactly one possible
+        // first protected ancestor. Recheck that entry independently. Never
+        // infer a direct spelling from a previous lookup or from Path equality,
+        // which normalizes separators and dot components.
+        if cfg!(target_os = "linux")
+            && direct
+            && self
+                .toolchain
+                .as_ref()
+                .is_none_or(|(logical, _)| !path.starts_with(logical))
+            && self
+                .roots()
+                .filter(|root| path.starts_with(root))
+                .nth(1)
+                .is_none()
+            && entry
+                .canonicalize()
+                .is_ok_and(|actual| actual.as_os_str() == entry.as_os_str())
+        {
+            return Some(ImmutableLocation {
+                path: entry.clone(),
+                target: entry,
+            });
+        }
+        Some(self.reduce(path, location))
+    }
+
+    fn reduce(&self, path: &Path, location: PathBuf) -> ImmutableLocation {
         let mut ancestors: Vec<_> = path.ancestors().collect();
         ancestors.reverse();
         for ancestor in ancestors {
@@ -163,19 +196,19 @@ impl ImmutableRoots {
             if self.is_protected(&target) {
                 let rest = path.strip_prefix(ancestor).unwrap();
                 if join(&target, rest) == location {
-                    return Some(ImmutableLocation {
+                    return ImmutableLocation {
                         path: ancestor.to_owned(),
                         target,
-                    });
+                    };
                 }
                 // Another link follows. The complete path covers all of them.
                 break;
             }
         }
-        Some(ImmutableLocation {
+        ImmutableLocation {
             path: path.to_owned(),
             target: location,
-        })
+        }
     }
 
     /// Return the location of a directory if neither the directory nor any
@@ -204,15 +237,19 @@ impl ImmutableRoots {
 
     /// Whether a location without links is inside a complete entry.
     fn is_protected(&self, location: &Path) -> bool {
-        self.roots.iter().any(|root| {
+        self.protected_entry(location).is_some()
+    }
+
+    fn protected_entry(&self, location: &Path) -> Option<PathBuf> {
+        self.roots.iter().find_map(|root| {
             let Some(Component::Normal(name)) = (location.strip_prefix(root).ok())
                 .and_then(|relative| relative.components().next())
             else {
-                return false;
+                return None;
             };
             let entry = root.join(name);
             if self.entries.lock().unwrap().contains(&entry) {
-                return true;
+                return Some(entry);
             }
             let is_read_only =
                 (entry.symlink_metadata()).is_ok_and(|meta| meta.permissions().readonly());
@@ -221,11 +258,11 @@ impl ImmutableRoots {
                     && root == directory
                     && folders.is_private(&folders.native_root().join(name))
                 {
-                    return false;
+                    return None;
                 }
-                self.entries.lock().unwrap().insert(entry);
+                self.entries.lock().unwrap().insert(entry.clone());
             }
-            is_read_only
+            is_read_only.then_some(entry)
         })
     }
 }
@@ -360,6 +397,68 @@ mod tests {
             assert_eq!(locate(join(&root, Path::new(path))), None, "{path}");
         }
         assert!(ImmutableRoots::default().locate(&entry).is_none());
+    }
+
+    #[test]
+    fn direct_entries_match_the_ancestor_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let root = dir.join("store");
+        let entry = root.join("one");
+        let lib = entry.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("file"), "").unwrap();
+        symlink("lib", entry.join("inside")).unwrap();
+        protect(&entry, 0o555);
+        let _entry = Writable(&entry);
+        protect(&lib, 0o555);
+        let _lib = Writable(&lib);
+        let alias = dir.join("alias");
+        symlink(&entry, &alias).unwrap();
+
+        for roots in [
+            ImmutableRoots::new([root.clone()]),
+            // The inner root finds a protected entry first, but the outer
+            // root supplies the shortest evidence.
+            ImmutableRoots::new([entry.clone(), root.clone()]),
+        ] {
+            for path in [
+                entry.clone(),
+                lib.join("file"),
+                lib.join("missing"),
+                entry.join("inside/file"),
+                entry.join("lib/../lib/file"),
+                entry.join("./lib//file"),
+                alias.join("lib/file"),
+            ] {
+                let location = roots.recorded(&path).unwrap();
+                let expected = roots.reduce(&path, location);
+                let actual = roots.locate(&path).unwrap();
+                assert_eq!(actual.path.as_os_str(), expected.path.as_os_str());
+                assert_eq!(actual.target.as_os_str(), expected.target.as_os_str());
+            }
+            assert_eq!(roots.locate(&lib.join("file")).unwrap().path, entry);
+        }
+    }
+
+    #[test]
+    fn locating_a_mutable_alias_rechecks_its_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let root = dir.join("store");
+        let entry = root.join("package");
+        let alias = dir.join("alias");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("tool"), "").unwrap();
+        fs::write(dir.join("tool"), "").unwrap();
+        protect(&entry, 0o555);
+        let _entry = Writable(&entry);
+        let roots = ImmutableRoots::new([root]);
+        symlink(&entry, &alias).unwrap();
+        assert_eq!(roots.locate(&alias.join("tool")).unwrap().path, alias);
+        fs::remove_file(&alias).unwrap();
+        symlink(&dir, &alias).unwrap();
+        assert!(roots.locate(&alias.join("tool")).is_none());
     }
 
     #[test]
