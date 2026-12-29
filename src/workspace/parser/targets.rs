@@ -954,22 +954,31 @@ fn configure(
     target_kind_human: &str,
     warnings: &mut Vec<String>,
 ) -> CargoResult<()> {
-    let t2 = target.clone();
-    target
-        .set_tested(toml.test.unwrap_or_else(|| t2.tested()))
-        .set_doc(toml.doc.unwrap_or_else(|| t2.documented()))
-        .set_doctest(toml.doctest.unwrap_or_else(|| t2.doctested()))
-        .set_benched(toml.bench.unwrap_or_else(|| t2.benched()))
-        .set_harness(toml.harness.unwrap_or_else(|| t2.harness()))
-        .set_proc_macro(toml.proc_macro().unwrap_or_else(|| t2.proc_macro()))
-        .set_doc_scrape_examples(match toml.doc_scrape_examples {
-            None => RustdocScrapeExamples::Unset,
-            Some(false) => RustdocScrapeExamples::Disabled,
-            Some(true) => RustdocScrapeExamples::Enabled,
-        })
-        .set_for_host(toml.proc_macro().unwrap_or_else(|| t2.for_host()));
+    if let Some(test) = toml.test {
+        target.set_tested(test);
+    }
+    if let Some(doc) = toml.doc {
+        target.set_doc(doc);
+    }
+    if let Some(doctest) = toml.doctest {
+        target.set_doctest(doctest);
+    }
+    if let Some(bench) = toml.bench {
+        target.set_benched(bench);
+    }
+    if let Some(harness) = toml.harness {
+        target.set_harness(harness);
+    }
+    if let Some(proc_macro) = toml.proc_macro() {
+        target.set_proc_macro(proc_macro).set_for_host(proc_macro);
+    }
+    target.set_doc_scrape_examples(match toml.doc_scrape_examples {
+        None => RustdocScrapeExamples::Unset,
+        Some(false) => RustdocScrapeExamples::Disabled,
+        Some(true) => RustdocScrapeExamples::Enabled,
+    });
 
-    if let Some(edition) = toml.edition.clone() {
+    if let Some(edition) = &toml.edition {
         let name = target.name();
         warnings.push(format!(
             "`edition` is set on {target_kind_human} `{name}` which is deprecated"

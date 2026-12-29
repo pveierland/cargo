@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, bail};
 use cargo_platform::Platform;
-use cargo_util::collections::HashMap;
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util::paths;
 use cargo_util_schemas::manifest::{
     self, FeatureDefinition, FeatureMetadata, FeatureName, PackageName, PathBaseName,
@@ -1618,7 +1618,7 @@ fn to_real_manifest_at(
         )
     }
 
-    if let Err(conflict_targets) = unique_build_targets(&targets, package_root) {
+    if let Err(conflict_targets) = unique_build_targets(&targets) {
         conflict_targets
             .iter()
             .for_each(|(target_path, conflicts)| {
@@ -2710,18 +2710,31 @@ impl ResolveToPath for ConfigRootRelativePath {
     }
 }
 
-/// Checks a list of build targets, and ensures the target names are unique within a vector.
-/// If not, the name of the offending build target is returned.
+/// Groups build targets that share a source path.
 #[tracing::instrument(skip_all)]
-fn unique_build_targets(
-    targets: &[Target],
-    package_root: &Path,
-) -> Result<(), HashMap<PathBuf, Vec<Target>>> {
+fn unique_build_targets(targets: &[Target]) -> Result<(), HashMap<PathBuf, Vec<Target>>> {
+    if targets.len() < 2 {
+        return Ok(());
+    }
+
+    // Target construction already resolved paths against the package root.
+    // Only group targets for diagnostics if two share the same source.
+    let mut seen = HashSet::default();
+    if targets
+        .iter()
+        .filter_map(|t| t.src_path().path())
+        .all(|path| seen.insert(path))
+    {
+        return Ok(());
+    }
+
     let mut source_targets = HashMap::<_, Vec<_>>::default();
     for target in targets {
         if let TargetSourcePath::Path(path) = target.src_path() {
-            let full = package_root.join(path);
-            source_targets.entry(full).or_default().push(target.clone());
+            source_targets
+                .entry(path.clone())
+                .or_default()
+                .push(target.clone());
         }
     }
 
