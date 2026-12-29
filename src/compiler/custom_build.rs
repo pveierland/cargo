@@ -1029,9 +1029,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     rerun = Some(folder);
                     Miss::NoMatch
                 }
-                Plan::RunLocally(owned) => {
+                Plan::RunLocally(owned, reason) => {
                     turn = owned;
-                    Miss::NoMatch
+                    reason
                 }
             };
             // A damaged shared object also reaches the local run. Give it

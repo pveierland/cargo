@@ -958,7 +958,10 @@ impl Request {
         }
         times.install(&out, directories.iter().chain(files.keys()))?;
         ensure!(
-            destination.recheck(self).is_ok() && self.is_met(&manifest.evidence, cmd, Some(&root)),
+            destination.recheck(self).is_ok()
+                && self
+                    .check_inputs(&manifest.evidence, cmd, Some(&root))
+                    .is_ok(),
             "native script inputs or output changed during restore"
         );
         let staged = script::Staged {

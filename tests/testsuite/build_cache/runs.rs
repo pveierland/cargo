@@ -349,7 +349,11 @@ fn inspection_distinguishes_plain_and_missing_paths_from_links() {
 fn same_files_from_another_script() {
     executes(&worktree("first", GENERATE, INCLUDE));
     let script = format!("{GENERATE} eprintln!(\"message\");");
-    executes(&worktree("second", &script, INCLUDE));
+    let second = worktree("second", &script, INCLUDE);
+    assert_member_miss(
+        cargo(&second, "check").with_stderr_contains(COMPILE),
+        "request-mismatch",
+    );
     assert_eq!(folders().len(), 1);
 }
 
@@ -387,7 +391,10 @@ fn files_with_the_output_directory() {
     assert!(folders().is_empty());
     // The files are created again in a place that remains.
     let second = worktree("second", EMBED, EMBEDDED);
-    executes(&second);
+    assert_member_miss(
+        cargo(&second, "check").with_stderr_contains(COMPILE),
+        "no-match",
+    );
     assert_eq!(folders().len(), 1);
     reuses(&worktree("third", EMBED, EMBEDDED));
     // The first worktree keeps its own files.
@@ -402,38 +409,135 @@ fn script_that_needs_the_build_directory() {
         std::fs::write(out.join("path"), out.to_str().unwrap()).unwrap();
         assert!(out.components().any(|part| part.as_os_str() == "debug"));
     "#;
-    let count = |p: &Project| {
-        cargo(p, "check").with_stderr_contains(RUN).run();
+    let count = |p: &Project, reason| {
+        assert_member_miss(&mut cargo(p, "check"), reason);
         assert!(folders().is_empty());
     };
-    count(&worktree("first", script, ""));
-    count(&worktree("second", script, ""));
-    count(&worktree("third", script, ""));
+    count(&worktree("first", script, ""), "empty-index");
+    // The failed permanent folder attempt records a local-only result.
+    count(&worktree("second", script, ""), "no-match");
+    count(&worktree("third", script, ""), "no-match");
+}
+
+fn member_script_record(stderr: &str) -> serde_json::Value {
+    stderr
+        .lines()
+        .filter_map(|line| line.split_once("build-cache-unit-v1 "))
+        .map(|(_, json)| serde_json::from_str::<serde_json::Value>(json).unwrap())
+        .find(|unit| {
+            unit["identity"]["mode"] == "run-custom-build"
+                && unit["identity"]["package"] == "member"
+        })
+        .unwrap_or_else(|| panic!("no build script record for member in {stderr}"))
+}
+
+fn assert_member_miss(cmd: &mut Execs, reason: &str) {
+    let output = cmd
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stderr_contains(RUN)
+        .run();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        member_script_record(&stderr)["decision"],
+        serde_json::json!({"outcome":"miss","reason":reason}),
+        "{stderr}"
+    );
+}
+
+#[cargo_test]
+fn missing_script_manifest() {
+    let first = worktree("first", GENERATE, INCLUDE);
+    executes(&first);
+    // Leave the lookup index and compiler manifests intact.
+    let script = first
+        .glob(paths::cargo_home().join("storage/v2/manifests/*/*"))
+        .map(Result::unwrap)
+        .find(|path| {
+            let bytes = std::fs::read(path).unwrap();
+            let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            manifest["payload"]["evidence"].is_object()
+        })
+        .unwrap();
+    std::fs::remove_file(script).unwrap();
+    let second = worktree("second", GENERATE, INCLUDE);
+    assert_member_miss(&mut cargo(&second, "check"), "manifest-unavailable");
+    reuses(&worktree("third", GENERATE, INCLUDE));
+}
+
+#[cargo_test]
+fn report_observed_script_lookups() {
+    let script = format!(
+        r#"println!("cargo::rerun-if-env-changed=PRIVATE_SCRIPT_OPTION");
+           {GENERATE}"#
+    );
+    let run = |root: &str, input: &str, option: &str, reason: Option<&str>| {
+        let p = worktree(root, &script, INCLUDE);
+        p.change_file("input", input);
+        let output = cargo(&p, "check")
+            .env("CARGO_LOG", "cargo::build_cache_report=debug")
+            .env("PRIVATE_SCRIPT_OPTION", option)
+            .run();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let script = member_script_record(&stderr);
+        let record = script.to_string();
+        assert!(!record.contains("PRIVATE_SCRIPT_OPTION"));
+        assert!(!record.contains(option));
+        assert!(!record.contains(root));
+        let expected = match reason {
+            Some(reason) => serde_json::json!({"outcome": "miss", "reason": reason}),
+            None => serde_json::json!({"outcome": "installed"}),
+        };
+        assert_eq!(script["decision"], expected, "{stderr}");
+    };
+    run("private-cold", "42", "private-a", Some("empty-index"));
+    run("private-hit", "42", "private-a", None);
+    run(
+        "private-env",
+        "42",
+        "private-b",
+        Some("environment-mismatch"),
+    );
+    // Only one candidate matches the environment. Check both orders.
+    run("private-file-a", "43", "private-a", Some("changed-inputs"));
+    run("private-file-b", "43", "private-b", Some("changed-inputs"));
+    run("private-fallback", "42", "private-a", None);
 }
 
 #[cargo_test]
 fn environment() {
     let script = r#"
+        let _input = std::fs::read("input").unwrap();
         if let Ok(value) = std::env::var("SCRIPT_OPTION") {
             std::fs::write(out.join("option"), value).unwrap();
         }
     "#;
-    let check = |root: &str, value: Option<&str>| {
-        let mut cmd = cargo(&worktree(root, script, ""), "check");
-        cmd.env("UNRELATED_OPTION", root);
+    let check = |root: &str, input: &str, value: Option<&str>| {
+        let p = worktree(root, script, "");
+        p.change_file("input", input);
+        let mut cmd = cargo(&p, "check");
+        cmd.env("UNRELATED_OPTION", root)
+            .env("CARGO_LOG", "cargo::build_cache_report=debug");
         if let Some(value) = value {
             cmd.env("SCRIPT_OPTION", value);
+        } else {
+            cmd.env_remove("SCRIPT_OPTION");
         }
         cmd
     };
-    check("first", None).with_stderr_contains(RUN).run();
-    check("same", None).with_stderr_does_not_contain(RUN).run();
-    // The script never told Cargo about the variable.
-    check("new", Some("1")).with_stderr_contains(RUN).run();
-    check("same-value", Some("1"))
+    check("first", "42", None).with_stderr_contains(RUN).run();
+    check("same", "42", None)
         .with_stderr_does_not_contain(RUN)
         .run();
-    check("other-value", Some("2"))
+    check("different", "43", None)
+        .with_stderr_contains(RUN)
+        .run();
+    // The script never declared the variable. The candidate with matching
+    // files gets as far as the scan for new names, regardless of index order.
+    assert_member_miss(&mut check("new", "42", Some("1")), "environment-mismatch");
+    check("same-value", "42", Some("1"))
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    check("other-value", "42", Some("2"))
         .with_stderr_contains(RUN)
         .run();
 }
@@ -1821,6 +1925,8 @@ fn virtual_native_output_survives_corruption_and_collection() {
     std::fs::write(&object, vec![b'x'; logical.len()]).unwrap();
     let third = native_worktree("third");
     virtual_native(&third, "one")
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stderr_contains(r#"[..]"reason":"stage-error"[..]"mode":"run-custom-build"[..]"#)
         .with_stderr_contains(VIRTUAL_RUN)
         .run();
     let recovered = third.build_dir().join(relative);
@@ -3062,6 +3168,43 @@ fn virtual_native_output_explains_occupied_consumer_run() {
         )
         .with_stderr_does_not_contain("[..]wrote the location `/cargo/build`[..]")
         .run();
+}
+
+#[cargo_test]
+fn virtual_native_output_reports_unavailable_destination() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(r#"println!("cargo::metadata=root={}", out.display());"#);
+    let consumer = |name| {
+        let p = native_worktree(name);
+        p.change_file(
+            "build.rs",
+            r#"fn main() {
+                println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+                let out = std::env::var("OUT_DIR").unwrap();
+                let root = std::env::var("DEP_NATIVE_ROOT").unwrap();
+                std::fs::write(format!("{out}/root"), root).unwrap();
+            }"#,
+        );
+        p
+    };
+    let decision = |p: &Project, value: &str| {
+        let output = virtual_native(p, value)
+            .env("CARGO_LOG", "cargo::build_cache_report=debug")
+            .run();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        member_script_record(&stderr)["decision"].clone()
+    };
+    let first = consumer("first");
+    assert_eq!(decision(&first, "one")["reason"], "empty-index");
+    assert_eq!(decision(&consumer("other"), "one")["outcome"], "installed");
+    // The stored tree is valid. The first checkout already has outputs,
+    // so Cargo cannot recompute the destination-bound request there.
+    assert_eq!(
+        decision(&first, "two"),
+        serde_json::json!({"outcome":"miss","reason":"no-match"})
+    );
 }
 
 #[cargo_test]

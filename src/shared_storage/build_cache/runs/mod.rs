@@ -32,7 +32,7 @@ use super::environment::SEARCH_PATH;
 use super::lease::Turn;
 use super::macros::{NativeOutput, Program, UncoveredInput, Withheld};
 use super::relocation::Relocation;
-use super::report::{Measurement, PublicationStatus};
+use super::report::{Measurement, Miss, PublicationStatus};
 use super::{
     Admission, BuildRunner, Candidate, CandidateEnv, ContentHash, KeyHasher, LookupKey,
     Publication, RootedPath, StoredFile, Unit, valid_env_name, within_root,
@@ -288,7 +288,7 @@ pub(crate) enum Plan<'a> {
     RunInFolder(Rerun<'a>),
     /// Run the script in the ordinary `OUT_DIR`. Other builds can wait for the
     /// result.
-    RunLocally(Option<Turn>),
+    RunLocally(Option<Turn>, Miss),
 }
 
 /// Exclusive access to a permanent folder until it is complete.
@@ -516,9 +516,9 @@ impl Request {
         notify: impl FnOnce(),
     ) -> Plan<'_> {
         if self.previous_native_output() {
-            return Plan::RunLocally(None);
+            return Plan::RunLocally(None, Miss::NoMatch);
         }
-        if let Some(found) = self.find(cmd) {
+        if let Ok(found) = self.find(cmd) {
             return self.follow(found, cmd);
         }
         let started = Instant::now();
@@ -528,11 +528,11 @@ impl Request {
         }
         // Another build can have shared its result in the meantime.
         match self.find(cmd) {
-            Some(found) => {
+            Ok(found) => {
                 drop(turn);
                 self.follow(found, cmd)
             }
-            None => Plan::RunLocally(turn),
+            Err(reason) => Plan::RunLocally(turn, reason),
         }
     }
 
@@ -549,14 +549,15 @@ impl Request {
                     });
                 // Another build can have finished the folder in the meantime.
                 match (self.find(cmd), claim) {
-                    (Some(Match::Finished(run)), _) => Plan::Restore(run),
-                    (Some(Match::RequiresFolder(_)), Some(claim)) => {
+                    (Ok(Match::Finished(run)), _) => Plan::Restore(run),
+                    (Ok(Match::RequiresFolder(_)), Some(claim)) => {
                         Plan::RunInFolder(Rerun { claim, conditions })
                     }
-                    _ => Plan::RunLocally(None),
+                    (Err(reason), _) => Plan::RunLocally(None, reason),
+                    _ => Plan::RunLocally(None, Miss::NoMatch),
                 }
             }
-            Match::Local => Plan::RunLocally(None),
+            Match::Local => Plan::RunLocally(None, Miss::NoMatch),
         }
     }
 
@@ -623,7 +624,7 @@ impl Request {
         if self.previous != PreviousFiles::Absent {
             return false;
         }
-        let Some(Match::Finished(run)) = self.find(cmd) else {
+        let Ok(Match::Finished(run)) = self.find(cmd) else {
             return false;
         };
         let output = run.output;
@@ -636,7 +637,7 @@ impl Request {
             && output.tree.links.is_empty()
     }
 
-    fn find(&self, cmd: &ProcessBuilder) -> Option<Match> {
+    fn find(&self, cmd: &ProcessBuilder) -> Result<Match, Miss> {
         self.find_excluding(cmd, &BTreeSet::new())
     }
 
@@ -648,8 +649,8 @@ impl Request {
         if !self.recipe.native_folder {
             return None;
         }
-        match self.find_excluding(cmd, failed)? {
-            Match::Finished(run) => Some(run),
+        match self.find_excluding(cmd, failed) {
+            Ok(Match::Finished(run)) => Some(run),
             _ => None,
         }
     }
@@ -658,9 +659,10 @@ impl Request {
         &self,
         cmd: &ProcessBuilder,
         failed: &BTreeSet<ContentHash>,
-    ) -> Option<Match> {
+    ) -> Result<Match, Miss> {
         let store = &self.recipe.surroundings.cache.store;
         let mut requires_folder = None;
+        let mut closest = FailedCheck::Index;
         for candidate in store.read_index(self.recipe.key).candidates {
             if failed.contains(&candidate.entry) {
                 continue;
@@ -668,23 +670,31 @@ impl Request {
             let LoadedManifest::Found(_pin, manifest) =
                 store.load_manifest::<Manifest>(candidate.entry)
             else {
+                closest = closest.max(FailedCheck::Manifest);
                 continue;
             };
             let request = if matches!(manifest.result, RunResult::BuildDirectory { .. }) {
                 let Some(destination) = self.destination() else {
+                    closest = closest.max(FailedCheck::Destination);
                     continue;
                 };
                 destination.request_hash(self)
             } else {
                 self.digest
             };
-            if manifest.evidence.request != request
-                || (requires_folder.is_some()
-                    && matches!(manifest.result, RunResult::RequiresFolder {}))
-                || !self.is_met(&manifest.evidence, cmd, None)
+            if manifest.evidence.request != request {
+                closest = closest.max(FailedCheck::Request);
+                continue;
+            }
+            if requires_folder.is_some() && matches!(manifest.result, RunResult::RequiresFolder {})
             {
                 continue;
             }
+            if let Err(check) = self.check_inputs(&manifest.evidence, cmd, None) {
+                closest = closest.max(check);
+                continue;
+            }
+            closest = FailedCheck::Output;
             if matches!(manifest.result, RunResult::BuildDirectory { .. })
                 && (candidate.request.is_none()
                     || candidate.request != manifest.evidence.digest(SCRIPT_DIRECTORY_DOMAIN).ok()
@@ -697,12 +707,14 @@ impl Request {
                 Ok(Match::RequiresFolder(conditions)) => requires_folder = Some(conditions),
                 Ok(run) => {
                     store.touch_index(self.recipe.key);
-                    return Some(run);
+                    return Ok(run);
                 }
                 Err(error) => tracing::debug!(%error, "invalid result of a build script"),
             }
         }
-        requires_folder.map(Match::RequiresFolder)
+        requires_folder
+            .map(Match::RequiresFolder)
+            .ok_or(closest.reason())
     }
 
     fn resolve(&self, entry: ContentHash, manifest: Manifest) -> CargoResult<Match> {
@@ -780,21 +792,32 @@ impl Request {
     }
 
     /// Whether this worktree has the same inputs as an earlier run.
-    fn is_met(
+    fn check_inputs(
         &self,
         conditions: &Conditions,
         cmd: &ProcessBuilder,
         staging: Option<&tempfile::TempDir>,
-    ) -> bool {
+    ) -> Result<(), FailedCheck> {
         let surroundings = &self.recipe.surroundings;
         // The environment is much faster to compare than files.
-        (conditions.env.iter())
-            .all(|variable| self.value_digest(cmd, &variable.name) == variable.value_hash)
-            && conditions
-                .inputs
-                .iter()
-                .all(|input| surroundings.has_state(input, staging))
-            && self.uses_no_other_variable(conditions, cmd)
+        if conditions
+            .env
+            .iter()
+            .any(|variable| self.value_digest(cmd, &variable.name) != variable.value_hash)
+        {
+            return Err(FailedCheck::Environment);
+        }
+        if conditions
+            .inputs
+            .iter()
+            .any(|input| !surroundings.has_state(input, staging))
+        {
+            return Err(FailedCheck::Inputs);
+        }
+        if !self.uses_no_other_variable(conditions, cmd) {
+            return Err(FailedCheck::NewVariable);
+        }
+        Ok(())
     }
 
     /// Check variables that the earlier run did not have.
@@ -1355,6 +1378,36 @@ enum Match {
     Local,
 }
 
+/// Ordered by how far a candidate got. Script inputs live in the manifest,
+/// and checking for new variables can require scanning programs after files.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum FailedCheck {
+    Index,
+    Manifest,
+    /// The private directory cannot be installed here. We don't yet know
+    /// whether the request would match.
+    Destination,
+    Request,
+    Environment,
+    Inputs,
+    NewVariable,
+    Output,
+}
+
+impl FailedCheck {
+    fn reason(self) -> Miss {
+        match self {
+            Self::Index => Miss::EmptyIndex,
+            Self::Manifest => Miss::ManifestUnavailable,
+            Self::Destination => Miss::NoMatch,
+            Self::Request => Miss::RequestMismatch,
+            Self::Environment | Self::NewVariable => Miss::EnvironmentMismatch,
+            Self::Inputs => Miss::ChangedInputs,
+            Self::Output => Miss::StageError,
+        }
+    }
+}
+
 /// Whether a name from a manifest stays inside of the folder.
 fn is_plain(name: &Path) -> bool {
     within_root(name)
@@ -1376,6 +1429,24 @@ fn symlink(_: &Path, _: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::shared_storage::store::{OutputDigest, encode_manifest};
+
+    #[test]
+    fn script_misses_follow_lookup_order() {
+        let checks = [
+            (FailedCheck::Index, "empty-index"),
+            (FailedCheck::Manifest, "manifest-unavailable"),
+            (FailedCheck::Destination, "no-match"),
+            (FailedCheck::Request, "request-mismatch"),
+            (FailedCheck::Environment, "environment-mismatch"),
+            (FailedCheck::Inputs, "changed-inputs"),
+            (FailedCheck::NewVariable, "environment-mismatch"),
+            (FailedCheck::Output, "stage-error"),
+        ];
+        assert!(checks.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for (check, label) in checks {
+            assert_eq!(serde_json::to_value(check.reason()).unwrap(), label);
+        }
+    }
 
     #[test]
     fn independent_fixed_folders_survive_provider_merge() -> CargoResult<()> {

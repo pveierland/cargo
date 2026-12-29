@@ -3854,9 +3854,16 @@ include private information.
 * `miss` runs an eligible command. For compiler candidates Cargo reports
   the furthest match, from `empty-index` through `request-mismatch`,
   `environment-mismatch` and `manifest-unavailable`. A request includes
-  compiler, arguments, dependencies and source snapshots. Other reasons
-  include `changed-inputs`, `stage-error`, `no-match` for scripts and
-  `pipelined` when dependencies are still producing objects.
+  compiler, arguments, dependencies and source snapshots. For observed
+  build scripts Cargo reports the closest candidate in the last lookup.
+  It loads the manifest before comparing the request. A failed check of
+  observed files gives `changed-inputs`, and a failed check of inherited
+  variables gives `environment-mismatch`. Cargo reports `no-match` if the
+  destination is unavailable or a script needs a local run or a permanent
+  folder. The separate lookup for explicitly trusted `build-cache-script`
+  generators also uses `no-match` for an ordinary miss. Other reasons include
+  `stage-error` for unusable outputs and `pipelined` when dependencies are
+  still producing objects.
 * `installed` replaces one compiler or build script command.
 * `undecided` includes other jobs and failures before a decision.
 

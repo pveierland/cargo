@@ -87,6 +87,11 @@ fn trusted_script_ignores_cargos_private_scheduling_hint() {
 fn trusted_scripts() {
     let seed = fixture("seed", SCRIPT);
     build(&seed)
+        .env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::script=trace,cargo::build_cache_report=debug",
+        )
+        .with_stderr_contains(r#"[..]"reason":"no-match"[..]"mode":"run-custom-build"[..]"#)
         .with_stderr_contains(RUN)
         .with_stderr_contains(RECORDED)
         .run();
