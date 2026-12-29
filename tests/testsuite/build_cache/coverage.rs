@@ -100,6 +100,85 @@ fn prefetch_starts_with_runnable_dependencies() {
 }
 
 #[cargo_test]
+#[cfg(unix)]
+fn workspace_file_alias_in_path_dependency() {
+    let make = |name: &str, target: &str, contents: &str| {
+        let p = fixture(name, r#"include!("value.rs");"#);
+        p.change_file("data.rs", contents);
+        p.change_file("alternate.rs", contents);
+        std::os::unix::fs::symlink(target, p.root().join("leaf/src/value.rs")).unwrap();
+        p
+    };
+    check(&make("first", "../../data.rs", SOURCE))
+        .with_stderr_contains(LEAF)
+        .run();
+    check(&make("second", "../../data.rs", SOURCE))
+        .with_stderr_does_not_contain(LEAF)
+        .run();
+    check(&make(
+        "changed",
+        "../../data.rs",
+        "pub fn value()->u32 {39}",
+    ))
+    .with_stderr_contains(LEAF)
+    .run();
+    check(&make("retargeted", "../../alternate.rs", SOURCE))
+        .with_stderr_contains(LEAF)
+        .run();
+}
+
+#[cargo_test]
+#[cfg(unix)]
+fn directory_alias_in_path_dependency() {
+    let make = |name: &str, target: &str| {
+        let p = fixture(name, SOURCE);
+        std::fs::create_dir_all(p.root().join("leaf/pkg/sub")).unwrap();
+        std::os::unix::fs::symlink(target, p.root().join("leaf/alias")).unwrap();
+        p
+    };
+    check(&make("one", "pkg/sub"))
+        .with_stderr_contains(LEAF)
+        .run();
+    check(&make("two", "pkg/sub"))
+        .with_stderr_does_not_contain(LEAF)
+        .run();
+    check(&make("three", "pkg"))
+        .with_stderr_contains(LEAF)
+        .run();
+}
+
+#[cargo_test]
+#[cfg(unix)]
+fn nested_directory_alias_changes_resolution() {
+    let make = |name: &str, target: &str, exists: bool| {
+        let p = fixture(name, SOURCE);
+        let root = p.root().join("leaf");
+        std::fs::create_dir_all(root.join("web/docs")).unwrap();
+        if exists {
+            std::fs::create_dir_all(root.join("book/html")).unwrap();
+        }
+        std::os::unix::fs::symlink(target, root.join("web/docs/book")).unwrap();
+        p
+    };
+    let target = "../../book/html/";
+    check(&make("one", target, false))
+        .with_stderr_contains(LEAF)
+        .run();
+    check(&make("two", target, false))
+        .with_stderr_does_not_contain(LEAF)
+        .run();
+    check(&make("changed", "../../alternate", false))
+        .with_stderr_contains(LEAF)
+        .run();
+    check(&make("exists", target, true))
+        .with_stderr_contains(LEAF)
+        .run();
+    check(&make("final", target, true))
+        .with_stderr_does_not_contain(LEAF)
+        .run();
+}
+
+#[cargo_test]
 fn path_and_finished_dependency_inputs() {
     check(&fixture("one", SOURCE))
         .with_stderr_contains(LEAF)

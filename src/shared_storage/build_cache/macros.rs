@@ -429,9 +429,17 @@ impl<'a> Known<'a> {
             // A packaged toolchain can link each library into the sysroot.
             .chain(toolchain_storage(&recipe.target_libdir))
             .collect();
-        let external: Vec<_> = (external.iter())
+        let mut external: Vec<_> = (external.iter())
             .filter_map(|path| recipe.recorded_path(path))
             .collect();
+        if matches!(recipe.links, Some(super::SourceLinks::Workspace { .. })) {
+            // Each target is a plain file validated by the source walk.
+            // A macro can resolve the link and then read the target under
+            // its own name. Cover that path and inspections of its parents.
+            external.extend(request.sources.links.iter().map(|(link, payload)| {
+                paths::normalize_path(&recipe.package.join(link).parent().unwrap().join(payload))
+            }));
+        }
         let unresolved = (locations.into_iter())
             .chain(recipe.dependencies.artifacts().filter_map(Path::parent))
             .chain([recipe.package.as_path()])

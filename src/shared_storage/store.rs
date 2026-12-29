@@ -754,6 +754,26 @@ impl Store {
         dst: &Path,
         modified: std::time::SystemTime,
     ) -> CargoResult<(u64, bool)> {
+        self.populate_private(file, dst, Some(modified))
+    }
+
+    /// Compiler outputs are also staged as a unit. Preserve their ordinary
+    /// creation timestamps, and retain the portable path for modeless files.
+    pub(super) fn populate_output(&self, file: &StoredFile, dst: &Path) -> CargoResult<u64> {
+        #[cfg(target_os = "linux")]
+        if file.mode.is_some() {
+            return self.populate_private(file, dst, None).map(|(len, _)| len);
+        }
+        self.materialize_object(file, dst)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn populate_private(
+        &self,
+        file: &StoredFile,
+        dst: &Path,
+        modified: Option<std::time::SystemTime>,
+    ) -> CargoResult<(u64, bool)> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         let mode = file
@@ -775,7 +795,9 @@ impl Store {
             self.matches_object(file.hash, ContentHash::from_blake3(hash.finalize())),
             "invalid stored object"
         );
-        output.set_modified(modified)?;
+        if let Some(modified) = modified {
+            output.set_modified(modified)?;
+        }
         // Respect the exact snapshot mode even when a umask or an
         // inherited ACL filtered it at creation.
         if output.metadata()?.permissions().mode() & 0o7777 != mode {
@@ -1071,7 +1093,9 @@ impl Copies {
         destination: &mut File,
     ) -> io::Result<(blake3::Hasher, bool)> {
         #[cfg(target_os = "linux")]
-        let cloned = len >= 128 * 1024 && self.clone_contents(&source, destination, len)?;
+        let cloned = len >= 128 * 1024
+            && !recent_zfs_write(&source)
+            && self.clone_contents(&source, destination, len)?;
         #[cfg(not(target_os = "linux"))]
         let cloned = false;
         let hash = if cloned {
@@ -1149,6 +1173,34 @@ impl Copies {
             }
         }
     }
+}
+
+/// Sharing dirty blocks on ZFS can force synchronous writeback on the
+/// critical path, even for small files. Prefer the single-pass stream for
+/// roughly one transaction group after a write. Age is only a performance
+/// hint. Both paths verify the bytes before publishing the private file.
+#[cfg(target_os = "linux")]
+fn recent_zfs_write(source: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(modified) = source.metadata().and_then(|meta| meta.modified()) else {
+        return false;
+    };
+    if !recent_write(modified, std::time::SystemTime::now()) {
+        return false;
+    }
+    const ZFS: u32 = 0x2fc12fc1;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: source stays open and fstatfs initializes stat on success.
+    unsafe {
+        libc::fstatfs(source.as_raw_fd(), stat.as_mut_ptr()) == 0
+            && stat.assume_init().f_type as u32 == ZFS
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn recent_write(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age < std::time::Duration::from_secs(5))
 }
 
 /// Stop after one extra byte, so growth can be detected without chasing a
@@ -1325,6 +1377,13 @@ mod tests {
             let bytes = vec![7; len];
             let path = dir.path().join("source");
             fs::write(&path, &bytes).unwrap();
+            // Exercise kernel copies even on filesystems where a recent
+            // write would otherwise select the streaming path.
+            #[cfg(target_os = "linux")]
+            File::open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
             let mut destination = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
             let (hash, kernel_copy) = Copies::default()
                 .materialize_and_hash(
@@ -1357,12 +1416,26 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn recent_write_window() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let now = UNIX_EPOCH + Duration::from_secs(10);
+        assert!(recent_write(now, now));
+        assert!(recent_write(now - Duration::from_secs(4), now));
+        assert!(!recent_write(now - Duration::from_secs(5), now));
+        assert!(!recent_write(now + Duration::from_secs(1), now));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn incomplete_range_restarts_stream_at_zero() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("source");
         let bytes = vec![9; 128 * 1024];
         fs::write(&path, &bytes)?;
         let source = File::open(&path)?;
+        source.set_modified(std::time::UNIX_EPOCH)?;
+        assert!(!recent_zfs_write(&source));
         let mut output = tempfile::tempfile_in(dir.path())?;
         let Some(pair) = mount_id(&source).zip(mount_id(&output)) else {
             return Ok(());
@@ -1502,6 +1575,35 @@ mod tests {
         let other = dir.path().join("other");
         assert!(store.materialize_object(&object.file, &other).is_err());
         assert!(!other.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_outputs_are_verified_and_independent() -> CargoResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path())?;
+        let bytes = vec![7; 256 * 1024];
+        let hash = ContentHash::of_bytes(&bytes);
+        store.store_buffer(hash, &bytes)?;
+        let file = StoredFile {
+            hash,
+            mode: Some(0o755),
+        };
+        let private = tempfile::tempdir_in(root.path())?;
+        let output = private.path().join("output");
+        assert_eq!(store.populate_output(&file, &output)?, bytes.len() as u64);
+        assert_eq!(output.metadata()?.permissions().mode() & 0o7777, 0o755);
+        assert!(store.populate_output(&file, &output).is_err());
+        fs::write(store.layout.object_path(hash), vec![8; bytes.len()])?;
+        assert_eq!(fs::read(output)?, bytes);
+        assert!(
+            store
+                .populate_output(&file, &private.path().join("bad"))
+                .is_err()
+        );
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

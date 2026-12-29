@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,7 +17,7 @@ use serde::Deserialize;
 
 use super::environment::COMPILER_ENVIRONMENT;
 use super::stage::Staged;
-use super::{Recipe, Recipient, Request, RootedPath, within_root};
+use super::{Recipe, Recipient, Request, RootedPath};
 use crate::workspace::PackageId;
 use crate::{CargoResult, GlobalContext};
 
@@ -201,7 +201,7 @@ impl Request {
 
     fn prepare_sources(&self, copy: &Copy, restored: &Staged) -> CargoResult<()> {
         let recipe = &self.recipe;
-        self.copy_package(&copy.package)?;
+        self.copy_package(copy)?;
         // The compiler reads the source of some macros of a dependency. An
         // incremental compilation can skip this, so don't rely on the files
         // recorded with the result.
@@ -212,25 +212,100 @@ impl Request {
         }
         // An absolute path leads to the same file.
         for path in &restored.external {
-            if let RootedPath::Cwd(relative) = path
-                && let relative = paths::bytes2path(relative)?
-                && within_root(&relative)
-            {
-                let relative = paths::normalize_path(&relative);
-                self.link_dependency(&recipe.cwd.join(&relative), &copy.cwd.join(relative))?;
+            let RootedPath::Cwd(relative) = path else {
+                continue;
+            };
+            let relative = paths::bytes2path(relative)?;
+            self.stage_external(copy, &relative)?;
+        }
+        Ok(())
+    }
+
+    /// Walk the paths that rustc will follow, including parents after
+    /// links. A dependency can already point to the real workspace.
+    /// Never write through such a link. At the first missing component
+    /// make the corresponding source available as for a dependency.
+    fn stage_external(&self, copy: &Copy, relative: &Path) -> CargoResult<()> {
+        let root = copy.cwd.canonicalize()?;
+        let mut destination = root.clone();
+        let mut source = self.recipe.cwd.clone();
+        for component in relative.components() {
+            match component {
+                Component::Normal(_) => {}
+                Component::CurDir => continue,
+                Component::ParentDir if destination != root => {}
+                _ => return Ok(()),
+            }
+            destination.push(component);
+            source.push(component);
+            match destination.symlink_metadata() {
+                Ok(_) => {
+                    destination = destination.canonicalize()?;
+                    if !destination.starts_with(&root) {
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let source = source.canonicalize()?;
+                    if source == self.recipe.package.canonicalize()? {
+                        // A workspace alias can point back at the package.
+                        return paths::link_or_copy(&copy.package, &destination);
+                    }
+                    return self.link_dependency(&source, &destination);
+                }
+                Err(e) => return Err(e.into()),
             }
         }
-
         Ok(())
     }
 
     /// Recreate exactly the files that the request covers.
-    fn copy_package(&self, destination: &Path) -> CargoResult<()> {
+    fn copy_package(&self, copy: &Copy) -> CargoResult<()> {
+        let destination = &copy.package;
         paths::create_dir_all(destination)?;
+        let workspace = matches!(
+            self.recipe.links,
+            Some(super::SourceLinks::Workspace { .. })
+        );
         for file in self.sources.files.keys() {
             let copy = destination.join(file);
             paths::create_dir_all(copy.parent().unwrap())?;
-            paths::copy(self.recipe.package.join(file), copy)?;
+            if !workspace || !self.sources.links.contains_key(file) {
+                paths::copy(self.recipe.package.join(file), copy)?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            if workspace {
+                // Stage private files before creating any links. Unlike a
+                // dependency, a link target must never share writable bytes
+                // with the original workspace, even outside the package.
+                let mut staged = BTreeSet::new();
+                for (link, target) in &self.sources.links {
+                    let path = paths::normalize_path(
+                        &destination.join(link).parent().unwrap().join(target),
+                    );
+                    anyhow::ensure!(
+                        path.starts_with(&copy.cwd),
+                        "workspace link leaves verification copy"
+                    );
+                    if !path.starts_with(destination) && staged.insert(path.clone()) {
+                        paths::create_dir_all(path.parent().unwrap())?;
+                        paths::copy(self.recipe.package.join(link), &path)?;
+                    }
+                }
+                for (link, target) in &self.sources.links {
+                    std::os::unix::fs::symlink(target, destination.join(link))?;
+                }
+            }
+            for alias in self.sources.directory_links.values() {
+                for dir in &alias.directories {
+                    paths::create_dir_all(destination.join(dir))?;
+                }
+            }
+            for (link, alias) in &self.sources.directory_links {
+                std::os::unix::fs::symlink(&alias.target, destination.join(link))?;
+            }
         }
         Ok(())
     }
@@ -240,12 +315,31 @@ impl Request {
         if source == self.recipe.package || source.starts_with(&self.recipe.build) {
             return Ok(());
         }
-        if !destination.exists() {
-            paths::create_dir_all(destination.parent().unwrap())?;
-            return paths::link_or_copy(source, destination);
-        }
+        // An already staged link can be dangling. Following it would
+        // mistake it for a missing entry, and a cross-device copy would
+        // then try to read a non-existent target.
+        let entry = match destination.symlink_metadata() {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                paths::create_dir_all(destination.parent().unwrap())?;
+                #[cfg(unix)]
+                if source.symlink_metadata()?.is_symlink() {
+                    if !source.exists() {
+                        std::os::unix::fs::symlink(source.read_link()?, destination)?;
+                        return Ok(());
+                    }
+                    if source.is_file() {
+                        // A relative symlink may lead outside this merged
+                        // dependency, to a file we did not need to stage.
+                        return paths::link_or_copy(source.canonicalize()?, destination);
+                    }
+                }
+                return paths::link_or_copy(source, destination);
+            }
+            Err(error) => return Err(error.into()),
+        };
         // One package can contain another.
-        if destination.is_dir() && !destination.is_symlink() {
+        if entry.is_dir() {
             for entry in std::fs::read_dir(source)? {
                 let entry = entry?;
                 self.link_dependency(&entry.path(), &destination.join(entry.file_name()))?;

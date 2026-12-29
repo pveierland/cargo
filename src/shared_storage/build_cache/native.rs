@@ -98,7 +98,7 @@ impl Directories {
                 Coverage::Contents => {
                     let identity = directory.identity.as_os_str().as_encoded_bytes();
                     hash.field("native-directory", identity);
-                    for (file, digest) in snapshot(path, |_| true)? {
+                    for (file, digest) in snapshot(path)? {
                         hash.hash_field("native", file.as_os_str().as_encoded_bytes(), digest);
                     }
                 }

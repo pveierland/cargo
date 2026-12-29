@@ -465,6 +465,33 @@ fn local_archives_preserve_library_bytes_through_collection_and_repair() {
 }
 
 #[cargo_test]
+#[cfg(unix)]
+fn workspace_file_alias_to_untagged_output_is_not_shared() {
+    if !supported() {
+        return;
+    }
+    for root in ["first", "second"] {
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                "[workspace]\nmembers=['member']\nresolver='3'",
+            )
+            .file(
+                "member/Cargo.toml",
+                "[package]\nname='member'\nversion='0.1.0'\nedition='2024'",
+            )
+            .file("member/src/lib.rs", "pub fn member() {}")
+            .file("target/untagged", "data")
+            .build();
+        std::os::unix::fs::symlink("../target/untagged", p.root().join("member/alias")).unwrap();
+        virtual_cargo(&p, "check -v -Zbuild-cache")
+            .with_stderr_contains("[RUNNING] [..]rustc --crate-name member [..]")
+            .run();
+    }
+}
+
+#[cargo_test]
 fn untrimmed_library_is_shared_only_with_matching_virtual_builds() {
     if !supported() {
         return;

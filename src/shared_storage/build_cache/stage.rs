@@ -96,7 +96,7 @@ impl Request {
             let store = &recipe.cache.store;
             bytes += match manifest.local_rlib_v1.get(name) {
                 Some(archive) => archive.restore(store, file, &dst)?,
-                None => store.materialize_object(file, &dst)?,
+                None => store.populate_output(file, &dst)?,
             };
         }
         let contents = self.dep_info(&manifest, cmd, dep_info, metadata_only)?;

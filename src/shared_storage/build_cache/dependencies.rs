@@ -418,7 +418,7 @@ impl Inputs {
                 hash.field("shared-out-dir", folder.as_os_str().as_encoded_bytes());
                 continue;
             }
-            for (path, digest) in snapshot(&generated.out_dir, |_| true)? {
+            for (path, digest) in snapshot(&generated.out_dir)? {
                 hash.hash_field("generated", path.as_os_str().as_encoded_bytes(), digest);
                 files.insert(relative.join(path), digest);
             }

@@ -35,7 +35,7 @@ pub(super) struct Validation {
     digest: ContentHash,
     package: PathBuf,
     excluded: Vec<PathBuf>,
-    checkout: Option<PathBuf>,
+    links: Option<SourceLinks>,
     sources: PackageSources,
 }
 
@@ -48,7 +48,7 @@ impl Validation {
             digest: request.dependencies.digest,
             package: recipe.package,
             excluded: recipe.excluded,
-            checkout: recipe.checkout,
+            links: recipe.links,
             sources: request.sources,
         })
     }
@@ -60,7 +60,7 @@ impl Validation {
             && unchanged_inputs(
                 &self.package,
                 &self.excluded,
-                self.checkout.as_deref(),
+                self.links.as_ref(),
                 &self.sources,
             )
     }
@@ -232,7 +232,7 @@ mod tests {
                 sources: package_snapshot(&package, &[], None).unwrap(),
                 package,
                 excluded: vec![],
-                checkout: None,
+                links: None,
             });
             let publish = |validation| {
                 Publication {

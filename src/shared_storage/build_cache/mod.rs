@@ -776,7 +776,7 @@ pub(crate) struct Recipe {
     package: PathBuf,
     /// The location of the package without links, which rustc can record.
     resolved_package: PathBuf,
-    checkout: Option<PathBuf>,
+    links: Option<SourceLinks>,
     /// The workspace, or the package itself if it is outside.
     cwd: PathBuf,
     dependencies: dependencies::Inputs,
@@ -862,10 +862,21 @@ impl Recipe {
         }
         // A Git package may be nested below the checkout. Resolve
         // relative links against the repository, not the package root.
-        let checkout = if unit.pkg.package_id().source_id().is_git() {
+        let links = if unit.pkg.package_id().source_id().is_git() {
             let base = runner.bcx.gctx.git_checkouts_path().into_path_unlocked();
             let mut parts = unit.pkg.root().strip_prefix(&base).ok()?.iter();
-            Some(base.join(parts.next()?).join(parts.next()?))
+            Some(SourceLinks::Git(
+                base.join(parts.next()?).join(parts.next()?),
+            ))
+        } else if cfg!(unix) && unit.is_local() && unit.pkg.root().starts_with(workspace) {
+            let gctx = runner.bcx.gctx;
+            let source_path =
+                |path: PathBuf| gctx.workspace_path(&gctx.host_path(&path)).into_owned();
+            Some(SourceLinks::Workspace {
+                root: workspace.to_owned(),
+                build: source_path(runner.bcx.ws.build_dir().into_path_unlocked()),
+                target: source_path(runner.bcx.ws.target_dir().into_path_unlocked()),
+            })
         } else {
             None
         };
@@ -875,7 +886,7 @@ impl Recipe {
                 .virtual_paths
                 .as_ref()
                 .and_then(|paths| paths.isolated_check(runner, unit)),
-            checkout,
+            links,
             incremental: unit
                 .profile
                 .incremental
@@ -1028,8 +1039,7 @@ impl Recipe {
                 ..Default::default()
             }
         } else {
-            let sources =
-                package_snapshot(&self.package, &self.excluded, self.checkout.as_deref())?;
+            let sources = package_snapshot(&self.package, &self.excluded, self.links.as_ref())?;
             if let Some(observed) = &self.isolated {
                 for (path, digest) in &observed.files {
                     if sources.files.get(path) != Some(digest) || sources.links.contains_key(path) {
@@ -1052,6 +1062,13 @@ impl Recipe {
         for (path, target) in &sources.links {
             hash.field("symlink", path.as_os_str().as_encoded_bytes());
             hash.field("target", target.as_encoded_bytes());
+        }
+        for (path, alias) in &sources.directory_links {
+            hash.field("directory-link", path.as_os_str().as_encoded_bytes());
+            hash.field("target", alias.target.as_encoded_bytes());
+            if let Some(missing) = &alias.missing {
+                hash.field("first-missing", missing.as_os_str().as_encoded_bytes());
+            }
         }
         for (path, digest) in &sources.files {
             hash.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
@@ -1383,6 +1400,7 @@ pub(crate) struct PackageSources {
     files: BTreeMap<PathBuf, ContentHash>,
     large_files: BTreeMap<PathBuf, u64>,
     links: BTreeMap<PathBuf, OsString>,
+    directory_links: BTreeMap<PathBuf, DirectoryAlias>,
 }
 
 /// Capture the entire unpacked package before invoking rustc. This covers
@@ -1390,7 +1408,7 @@ pub(crate) struct PackageSources {
 fn package_snapshot(
     root: &Path,
     excluded: &[PathBuf],
-    checkout: Option<&Path>,
+    link_root: Option<&SourceLinks>,
 ) -> Option<PackageSources> {
     // The checkout's administrative files contain machine-local data. A
     // compiler read there cannot be recorded because it won't have a digest.
@@ -1398,10 +1416,10 @@ fn package_snapshot(
         return None;
     }
     let mut sources = PackageSources::default();
-    visit_inputs(
+    let (_, directory_links) = visit_inputs(
         root,
-        checkout,
-        |entry| package_entry(entry, excluded),
+        link_root,
+        Some(excluded),
         |relative, file, link, buffer| {
             if let Some(link) = link {
                 sources.links.insert(relative.to_owned(), link.to_owned());
@@ -1418,6 +1436,7 @@ fn package_snapshot(
             Some(())
         },
     )?;
+    sources.directory_links = directory_links;
     Some(sources)
 }
 
@@ -1453,12 +1472,9 @@ fn package_entry(entry: &walkdir::DirEntry, excluded: &[PathBuf]) -> bool {
             && !(entry.file_type().is_dir() && excluded.iter().any(|path| entry.path() == path)))
 }
 
-fn snapshot(
-    root: &Path,
-    include: impl FnMut(&walkdir::DirEntry) -> bool,
-) -> Option<BTreeMap<PathBuf, ContentHash>> {
+fn snapshot(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
     let mut sources = BTreeMap::new();
-    visit_inputs(root, None, include, |relative, file, _, buffer| {
+    visit_inputs(root, None, None, |relative, file, _, buffer| {
         let digest = digest_with_buffer(file, buffer)?;
         sources.insert(relative.to_owned(), digest);
         Some(())
@@ -1471,7 +1487,7 @@ fn snapshot(
 fn unchanged_inputs(
     root: &Path,
     excluded: &[PathBuf],
-    checkout: Option<&Path>,
+    link_root: Option<&SourceLinks>,
     expected: &PackageSources,
 ) -> bool {
     if !unambiguous_modules(excluded) {
@@ -1483,8 +1499,8 @@ fn unchanged_inputs(
     }
     visit_inputs(
         root,
-        checkout,
-        |entry| package_entry(entry, excluded),
+        link_root,
+        Some(excluded),
         |relative, file, link, buffer| {
             if expected.links.get(relative).map(OsString::as_os_str) != link {
                 return None;
@@ -1501,33 +1517,179 @@ fn unchanged_inputs(
             }
             (*digest == digest_with_buffer(file, buffer)?).then_some(())
         },
-    ) == Some(expected.files.len())
+    )
+    .is_some_and(|(files, links)| {
+        files == expected.files.len() && links == expected.directory_links
+    })
+}
+
+/// Keep the raw target and the exact point at which resolution stops.
+/// A dangling link can become usable without any regular file changing.
+#[derive(Debug, Eq, PartialEq)]
+struct DirectoryAlias {
+    target: OsString,
+    missing: Option<PathBuf>,
+    /// Empty directories needed by a verification copy, including those
+    /// traversed before `..`. Each path is confined and link-free.
+    directories: BTreeSet<PathBuf>,
+}
+
+/// Walk relative to the real parent of the link. Do not lexically collapse
+/// `..` across a symlink, missing component, or an excluded subtree.
+fn directory_alias(
+    root: &Path,
+    relative: &Path,
+    target: PathBuf,
+    excluded: &[PathBuf],
+) -> Option<DirectoryAlias> {
+    use std::path::Component;
+
+    if !cfg!(unix) || target.as_os_str().is_empty() || excluded.contains(&root.join(relative)) {
+        return None;
+    }
+    let mut path = relative.parent()?.to_owned();
+    let mut directories = BTreeSet::from([path.clone()]);
+    let mut missing = None;
+    for component in target.components() {
+        match component {
+            Component::Normal(name) => path.push(name),
+            Component::CurDir => continue,
+            Component::ParentDir if missing.is_none() && path.pop() => continue,
+            _ => return None,
+        }
+        if path.starts_with(".git") || excluded.contains(&root.join(&path)) {
+            return None;
+        }
+        if missing.is_some() {
+            continue;
+        }
+        match root.join(&path).symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => {
+                directories.insert(path.clone());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing = Some(path.clone());
+            }
+            _ => return None,
+        }
+    }
+    if relative.starts_with(&path) {
+        return None;
+    }
+    Some(DirectoryAlias {
+        target: target.into_os_string(),
+        missing,
+        directories,
+    })
+}
+
+enum SourceLinks {
+    Git(PathBuf),
+    Workspace {
+        root: PathBuf,
+        build: PathBuf,
+        target: PathBuf,
+    },
+}
+
+impl SourceLinks {
+    /// Accept a relative link to a plain workspace file. Validate the whole
+    /// walk including parents of the package, so neither side can redirect
+    /// through another link. Hash the raw link and file bytes independently.
+    fn workspace_file(
+        &self,
+        link: &Path,
+        payload: &Path,
+        excluded: &[PathBuf],
+    ) -> Option<fs::File> {
+        use std::path::Component;
+        let Self::Workspace {
+            root,
+            build,
+            target,
+        } = self
+        else {
+            return None;
+        };
+        if excluded.iter().any(|p| p == link)
+            || payload.as_os_str().as_encoded_bytes().ends_with(b"/")
+        {
+            return None;
+        }
+        // The private verification copy only stages the target's ancestors.
+        // Do not require it to recreate e.g. a missing `scratch/../data`.
+        if payload
+            .components()
+            .skip_while(|part| matches!(part, Component::CurDir | Component::ParentDir))
+            .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return None;
+        }
+        let mut path = root.clone();
+        let mut parts = link
+            .parent()?
+            .strip_prefix(root)
+            .ok()?
+            .components()
+            .chain(payload.components())
+            .peekable();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::Normal(name) if name != ".git" => path.push(name),
+                Component::ParentDir if path != *root && path.pop() => continue,
+                Component::CurDir => continue,
+                _ => return None,
+            }
+            if path == *build || path == *target || excluded.contains(&path) {
+                return None;
+            }
+            let meta = path.symlink_metadata().ok()?;
+            if parts.peek().is_none() {
+                if !meta.is_file() || link.canonicalize().ok()? != path.canonicalize().ok()? {
+                    return None;
+                }
+                let mut open = fs::OpenOptions::new();
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::custom_flags(
+                    &mut open,
+                    libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                );
+                let file = open.read(true).open(path).ok()?;
+                return file.metadata().ok()?.is_file().then_some(file);
+            }
+            if !meta.is_dir() || path.join("CACHEDIR.TAG").try_exists().ok()? {
+                return None;
+            }
+        }
+        None
+    }
 }
 
 fn visit_inputs(
     root: &Path,
-    checkout: Option<&Path>,
-    include: impl FnMut(&walkdir::DirEntry) -> bool,
+    link_root: Option<&SourceLinks>,
+    package_exclusions: Option<&[PathBuf]>,
     mut visit: impl FnMut(&Path, fs::File, Option<&OsStr>, &mut [u8]) -> Option<()>,
-) -> Option<usize> {
+) -> Option<(usize, BTreeMap<PathBuf, DirectoryAlias>)> {
     // Avoid clearing a large buffer for each file in packages with many
     // small modules.
     let mut buffer = vec![0; 64 * 1024];
     let mut count = 0;
+    let mut directory_links = BTreeMap::new();
     let links = std::cell::OnceCell::new();
     // A link that is part of a checkout has to stay inside. Any other link to
     // the package is only a part of its location.
-    let follow_root = checkout.is_none();
+    let follow_root = !matches!(link_root, Some(SourceLinks::Git(_)));
     for entry in walkdir::WalkDir::new(root)
         .follow_root_links(follow_root)
         .into_iter()
-        .filter_entry(include)
+        .filter_entry(|entry| package_exclusions.is_none_or(|dirs| package_entry(entry, dirs)))
     {
         let entry = entry.ok()?;
         if entry.file_type().is_dir() || (entry.depth() == 0 && follow_root) {
             continue;
         }
-        if count >= 4096 {
+        if count + directory_links.len() >= 4096 {
             return None;
         }
         let relative = entry.path().strip_prefix(root).ok()?;
@@ -1543,15 +1705,28 @@ fn visit_inputs(
             )?;
         } else if entry.file_type().is_symlink() {
             let target = fs::read_link(entry.path()).ok()?;
-            let links = links.get_or_init(|| crate::sources::git::CheckoutLinks::new(checkout?));
-            let file = links.as_ref()?.open(entry.path(), &target)?;
+            let file = match link_root {
+                Some(SourceLinks::Git(checkout)) => {
+                    let links =
+                        links.get_or_init(|| crate::sources::git::CheckoutLinks::new(checkout));
+                    links.as_ref()?.open(entry.path(), &target)?
+                }
+                _ => {
+                    let excluded = package_exclusions?;
+                    if let Some(alias) = directory_alias(root, relative, target.clone(), excluded) {
+                        directory_links.insert(relative.to_owned(), alias);
+                        continue;
+                    }
+                    link_root?.workspace_file(entry.path(), &target, excluded)?
+                }
+            };
             visit(relative, file, Some(target.as_os_str()), &mut buffer)?;
         } else {
             return None;
         }
         count += 1;
     }
-    Some(count)
+    Some((count, directory_links))
 }
 
 pub(crate) enum Restore<T> {
@@ -1666,7 +1841,7 @@ impl Request {
             && unchanged_inputs(
                 &self.recipe.package,
                 &self.recipe.excluded,
-                self.recipe.checkout.as_deref(),
+                self.recipe.links.as_ref(),
                 &self.sources,
             )
     }
@@ -2341,6 +2516,126 @@ mod tests {
         assert!(!unchanged_inputs(root, &[], None, &expected));
         fs::remove_file(module).unwrap();
         assert!(!unchanged_inputs(root, &[], None, &expected));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn directory_aliases_require_a_fully_covered_target() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("pkg/sub");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data"), "original").unwrap();
+        let link = root.join("alias");
+        symlink("pkg/sub", &link).unwrap();
+        let expected = package_snapshot(root, &[], None).unwrap();
+        assert!(unchanged_inputs(root, &[], None, &expected));
+        assert!(package_snapshot(root, &[root.join("pkg")], None).is_none());
+        assert!(package_snapshot(root, std::slice::from_ref(&link), None).is_none());
+        assert!(snapshot(root).is_none());
+        fs::write(dir.join("data"), "changed").unwrap();
+        assert!(!unchanged_inputs(root, &[], None, &expected));
+        fs::write(dir.join("data"), "original").unwrap();
+        fs::remove_file(&link).unwrap();
+        assert!(!unchanged_inputs(root, &[], None, &expected));
+        symlink("pkg", &link).unwrap();
+        assert!(!unchanged_inputs(root, &[], None, &expected));
+
+        fs::create_dir(root.join(".git")).unwrap();
+        symlink("pkg", root.join("other")).unwrap();
+        for target in [
+            "..",
+            ".",
+            "missing/../pkg",
+            "pkg/sub/data",
+            ".git",
+            "other/sub",
+            "alias",
+        ] {
+            fs::remove_file(&link).unwrap();
+            symlink(target, &link).unwrap();
+            assert!(package_snapshot(root, &[], None).is_none(), "{target}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn workspace_file_links_require_plain_components_and_matching_contents() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let package = root.join("member");
+        fs::create_dir(&package).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(root.join("target")).unwrap();
+        for name in ["data", "other", ".git/data", "target/data"] {
+            fs::write(root.join(name), "before").unwrap();
+        }
+        symlink("data", root.join("alias")).unwrap();
+        let links = SourceLinks::Workspace {
+            root: root.to_owned(),
+            build: root.join("build"),
+            target: root.join("target"),
+        };
+        let link = package.join("link");
+        symlink("../data", &link).unwrap();
+        let snapshot = || package_snapshot(&package, &[], Some(&links));
+        let expected = snapshot().unwrap();
+        let unchanged = || unchanged_inputs(&package, &[], Some(&links), &expected);
+        assert!(unchanged());
+        fs::write(root.join("data"), "after").unwrap();
+        assert!(!unchanged());
+        fs::remove_file(&link).unwrap();
+        symlink("../other", &link).unwrap();
+        assert!(!unchanged());
+        for target in [
+            "../alias",
+            "../.git/data",
+            "../target/data",
+            "../../escape",
+            "../data/",
+        ] {
+            fs::remove_file(&link).unwrap();
+            symlink(target, &link).unwrap();
+            assert!(snapshot().is_none(), "{target}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nested_links_track_missing_ancestors_without_escaping() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let web = root.join("web/docs");
+        fs::create_dir_all(&web).unwrap();
+        let link = web.join("book");
+        symlink("../../book/html/", &link).unwrap();
+        let missing = package_snapshot(root, &[], None).unwrap();
+        assert!(unchanged_inputs(root, &[], None, &missing));
+        assert!(package_snapshot(root, &[root.join("book")], None).is_none());
+        fs::create_dir(root.join("book")).unwrap();
+        assert!(!unchanged_inputs(root, &[], None, &missing));
+        let partial = package_snapshot(root, &[], None).unwrap();
+        fs::create_dir(root.join("book/html")).unwrap();
+        assert!(!unchanged_inputs(root, &[], None, &partial));
+        let present = package_snapshot(root, &[], None).unwrap();
+        assert!(unchanged_inputs(root, &[], None, &present));
+        symlink("../book", root.join("web/alias")).unwrap();
+        for target in [
+            "../../..",
+            "../../.git",
+            "../alias/html",
+            "../docs",
+            "/book",
+            "../../book/missing/..",
+        ] {
+            fs::remove_file(&link).unwrap();
+            symlink(target, &link).unwrap();
+            assert!(package_snapshot(root, &[], None).is_none(), "{target}");
+        }
     }
 
     #[test]

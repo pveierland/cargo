@@ -339,6 +339,213 @@ mod macros {
     }
 
     #[cargo_test]
+    fn verification_recreates_workspace_file_links() {
+        const BODY: &str = r##"
+            let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            let local = Path::new(&dir).join("src/local");
+            let shared = Path::new(&dir).join("src/shared");
+            assert_eq!(std::fs::read_link(local).unwrap(), Path::new("../value"));
+            assert_eq!(std::fs::read_link(&shared).unwrap(), Path::new("../../data"));
+            let target = shared.canonicalize().unwrap();
+            assert!(!std::fs::read_to_string(target).unwrap().is_empty());
+            String::from(r#"concat!(include_str!("local"), include_str!("shared"))"#)
+        "##;
+        let make = |root: &str, value: &str| {
+            let p = with_macro(root, BODY);
+            p.change_file("member/value", "4");
+            p.change_file("data", value);
+            std::os::unix::fs::symlink("../value", p.root().join("member/src/local")).unwrap();
+            std::os::unix::fs::symlink("../../data", p.root().join("member/src/shared")).unwrap();
+            std::os::unix::fs::symlink("../../data", p.root().join("member/src/also")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                p.root().join("data"),
+                std::fs::Permissions::from_mode(0o444),
+            )
+            .unwrap();
+            p
+        };
+        compiles(&make("first", "2"));
+        let same = make("same", "2");
+        cargo(&same, "build")
+            .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+            )
+            .run();
+        assert_value(&same, "42");
+        let changed = make("changed", "3");
+        compiles(&changed);
+        assert_value(&changed, "43");
+    }
+
+    #[cargo_test]
+    fn verification_follows_package_directory_aliases() {
+        const BODY: &str = r##"String::from(r#"include_str!("../alias/../data")"#)"##;
+        let make = |root: &str, value: &str| {
+            let p = with_macro(root, BODY);
+            std::fs::create_dir_all(p.root().join("member/pkg/sub")).unwrap();
+            p.change_file("member/pkg/data", value);
+            std::os::unix::fs::symlink("pkg/sub", p.root().join("member/alias")).unwrap();
+            p
+        };
+        compiles(&make("first", "42"));
+        let same = make("same", "42");
+        cargo(&same, "build")
+            .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+            )
+            .run();
+        assert_value(&same, "42");
+        let changed = make("changed", "17");
+        compiles(&changed);
+        assert_value(&changed, "17");
+    }
+
+    #[cargo_test]
+    fn verification_follows_alias_to_workspace_file() {
+        const BODY: &str = r##"String::from(r#"include_str!("../alias/../../../notes")"#)"##;
+        let make = |root: &str| {
+            let p = with_macro(root, BODY);
+            std::fs::create_dir_all(p.root().join("member/pkg/sub")).unwrap();
+            p.change_file("notes", "42");
+            std::os::unix::fs::symlink("pkg/sub", p.root().join("member/alias")).unwrap();
+            p
+        };
+        compiles(&make("first"));
+        let same = make("second");
+        cargo(&same, "build")
+            .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+            )
+            .run();
+        assert_value(&same, "42");
+    }
+
+    #[cargo_test]
+    fn verification_keeps_workspace_links_next_to_package_aliases() {
+        const BODY: &str = r##"String::from(r#"concat!(include_str!("../../shared/notes"), include_str!("../../result"), include_str!("../../back/extra"))"#)"##;
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("answer");
+        std::fs::write(&file, "2").unwrap();
+        let make = |root: &str| {
+            let p = with_macro(root, BODY);
+            p.change_file("real/notes", "4");
+            p.change_file("member/extra", "");
+            std::os::unix::fs::symlink("member", p.root().join("back")).unwrap();
+            std::os::unix::fs::symlink("missing", p.root().join("member/docs")).unwrap();
+            std::os::unix::fs::symlink("real", p.root().join("shared")).unwrap();
+            std::os::unix::fs::symlink(&file, p.root().join("result")).unwrap();
+            p
+        };
+        compiles(&make("first"));
+        let same = make("second");
+        cargo(&same, "build")
+            .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+            )
+            .run();
+        assert_value(&same, "42");
+    }
+
+    #[cargo_test]
+    fn verification_merges_dependency_with_a_relative_file_link() {
+        const BODY: &str = r##"String::from(r#"concat!(include_str!("inside"), include_str!("../../probe/notes"))"#)"##;
+        let make = |root: &str| {
+            let p = with_macro(root, BODY);
+            p.change_file("probe/data", "4");
+            p.change_file("notes", "2");
+            std::os::unix::fs::symlink("../../probe/data", p.root().join("member/src/inside"))
+                .unwrap();
+            std::os::unix::fs::symlink("../notes", p.root().join("probe/notes")).unwrap();
+            p
+        };
+        compiles(&make("first"));
+        let same = make("second");
+        cargo(&same, "build")
+            .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+            )
+            .run();
+        assert_value(&same, "42");
+    }
+
+    #[cargo_test]
+    fn verification_never_writes_through_dependency_links() {
+        const BODY: &str = r##"String::from(r#"concat!(include_str!("../../probe/alias/../data"), include_str!("../../shared/../tail"))"#)"##;
+        let make = |root: &str| {
+            let p = with_macro(root, BODY);
+            p.change_file("probe/pkg/data", "4");
+            p.change_file("real/tail", "2");
+            std::fs::create_dir_all(p.root().join("probe/pkg/sub")).unwrap();
+            std::fs::create_dir_all(p.root().join("real/sub")).unwrap();
+            std::os::unix::fs::symlink("missing", p.root().join("member/docs")).unwrap();
+            std::os::unix::fs::symlink("pkg/sub", p.root().join("probe/alias")).unwrap();
+            std::os::unix::fs::symlink("real/sub", p.root().join("shared")).unwrap();
+            p
+        };
+        compiles(&make("first"));
+        let same = make("second");
+        cargo(&same, "build")
+            .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+            )
+            .run();
+        assert!(!same.root().join("probe/data").exists());
+        assert!(!same.root().join("tail").exists());
+        assert_value(&same, "42");
+    }
+
+    #[cargo_test]
+    fn verification_stages_nested_and_missing_aliases() {
+        const BODY: &str = r##"String::from(r#"include_str!("../docs/ref/../data")"#)"##;
+        let make = |root: &str| {
+            let p = with_macro(root, BODY);
+            let member = p.root().join("member");
+            p.change_file(
+                "member/Cargo.toml",
+                &format!(
+                    "{}\npart = {{ path = 'part' }}\n",
+                    p.read_file("member/Cargo.toml")
+                ),
+            );
+            p.change_file(
+                "member/part/Cargo.toml",
+                "[package]\nname='part'\nversion='1.0.0'\nedition='2021'\n",
+            );
+            p.change_file("member/part/src/lib.rs", "");
+            for dir in ["docs", "pkg/empty", "pkg/sub"] {
+                std::fs::create_dir_all(member.join(dir)).unwrap();
+            }
+            p.change_file("member/pkg/data", "42");
+            std::os::unix::fs::symlink("../pkg/empty/../sub", member.join("docs/ref")).unwrap();
+            std::os::unix::fs::symlink("generated/html", member.join("part/manual")).unwrap();
+            p
+        };
+        compiles(&make("first"));
+        let same = make("second");
+        cargo(&same, "build")
+            .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+            )
+            .run();
+        assert_value(&same, "42");
+    }
+
+    #[cargo_test]
     fn verification_finds_the_file() {
         const BODY: &str = r##"String::from(r#"include_str!("../../notes")"#)"##;
         let make = |root: &str| {
