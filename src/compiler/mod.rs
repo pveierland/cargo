@@ -2397,19 +2397,24 @@ fn add_custom_flags(
     Ok(())
 }
 
+fn prefixed_path(prefix: &OsStr, path: &Path) -> OsString {
+    let mut arg = OsString::with_capacity(prefix.len() + path.as_os_str().len());
+    arg.push(prefix);
+    arg.push(path);
+    arg
+}
+
 /// Generate a list of `-L` arguments
 #[tracing::instrument(skip_all)]
 pub fn lib_search_paths(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> CargoResult<Vec<OsString>> {
-    let mut lib_search_paths = Vec::new();
-    // Add all dependency args to rustc process
     let paths = dep_paths_for_args(unit, build_runner);
+    let mut lib_search_paths = Vec::with_capacity(paths.len() * 2);
 
     for path in paths {
-        let mut deps = OsString::from("dependency=");
-        deps.push(path);
+        let deps = prefixed_path(OsStr::new("dependency="), &path);
         lib_search_paths.extend(["-L".into(), deps]);
     }
 
@@ -2583,11 +2588,9 @@ pub fn extern_args(
         value.push(extern_crate_name.as_str());
         value.push("=");
 
-        let mut pass = |file| {
-            let mut value = value.clone();
-            value.push(file);
+        let mut pass = |file: &Path| {
             result.push(OsString::from("--extern"));
-            result.push(value);
+            result.push(prefixed_path(&value, file));
         };
 
         let outputs = build_runner.outputs(&dep.unit)?;
