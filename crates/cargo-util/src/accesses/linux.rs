@@ -2,7 +2,7 @@
 //!
 //! The child installs a filter between fork and exec, and sends the listener
 //! to a thread of this process. The kernel then suspends each selected call
-//! until that thread has recorded it and let it continue. A tracer could do
+//! until that thread has decoded it and let it continue. A tracer could do
 //! the same, but would stop the child at every call and signal.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -455,16 +455,12 @@ impl Supervisor {
                 // The caller was killed before the request could be received.
                 continue;
             }
-            self.record(&request);
-            let mut response = libc::seccomp_notif_resp {
-                id: request.id,
-                val: 0,
-                error: 0,
-                flags: libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32,
-            };
-            // SAFETY: `response` matches the type encoded in the operation. A
-            // failure means that the caller no longer waits for an answer.
-            unsafe { libc::ioctl(listener, SEND, &mut response) };
+            let decoded = self.prepare(&request);
+            if self.respond(&request, decoded).is_err() {
+                // The task may still be blocked. Close the listener instead
+                // of waiting for another request that might never come.
+                return Observation::Unavailable(Unavailable::Undecodable);
+            }
         }
         match self.accesses {
             Ok(accesses) => Observation::Complete(accesses),
@@ -472,12 +468,12 @@ impl Supervisor {
         }
     }
 
-    fn record(&mut self, request: &libc::seccomp_notif) {
+    fn prepare(&mut self, request: &libc::seccomp_notif) -> Option<Vec<Access>> {
         if self.accesses.is_err() {
-            return;
+            return None;
         }
         let task = request.pid as libc::pid_t;
-        let decoded = match self.is_delegated(task) {
+        match self.is_delegated(task) {
             // A setup wrapper can enter the compiler's cwd. Once the
             // compiler starts even an untracked macro can lose the
             // symlink used to reach a subsequent relative input.
@@ -498,12 +494,33 @@ impl Supervisor {
             None if self.delegates.track => None,
             _ if self.scope == Scope::Changes => self.decode_streams(request),
             _ => self.decode(request),
-        };
-        if self.valid(request.id) == Some(false) {
-            // The kernel cancelled this notification before the system
-            // call could run. Its argument memory may already be gone.
-            return;
         }
+    }
+
+    fn respond(
+        &mut self,
+        request: &libc::seccomp_notif,
+        decoded: Option<Vec<Access>>,
+    ) -> io::Result<()> {
+        let mut response = libc::seccomp_notif_resp {
+            id: request.id,
+            val: 0,
+            error: 0,
+            flags: libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32,
+        };
+        // SEND checks the same pending ID as ID_VALID before waking the
+        // caller. On cancellation discard even a decoding error, since the
+        // argument memory may already belong to another task.
+        // SAFETY: `response` matches the type encoded in the operation.
+        match retry(|| unsafe { libc::ioctl(self.listener.as_raw_fd(), SEND, &mut response) }) {
+            Ok(_) => self.record(request, decoded),
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, request: &libc::seccomp_notif, decoded: Option<Vec<Access>>) {
         match (decoded, &mut self.accesses) {
             (Some(decoded), Ok(accesses)) => accesses.extend(decoded),
             (_, Err(_)) => {}
@@ -1626,25 +1643,54 @@ mod tests {
         // SAFETY: request has the buffer type expected by RECEIVE.
         retry(|| unsafe { libc::ioctl(supervisor.listener.as_raw_fd(), RECEIVE, &mut request) })
             .unwrap();
+        let decoded = supervisor.prepare(&request);
+        assert!(decoded.is_some());
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(supervisor.valid(request.id), Some(false));
-        supervisor.record(&request);
+        supervisor.respond(&request, decoded).unwrap();
+        assert_eq!(supervisor.accesses, Ok(Vec::new()));
+
+        // Cancellation before decoding also invalidates a failed read.
+        request.data.args[1] = 1;
+        let decoded = supervisor.prepare(&request);
+        assert!(decoded.is_none());
+        supervisor.respond(&request, decoded).unwrap();
+        assert_eq!(supervisor.accesses, Ok(Vec::new()));
 
         // Model the same numeric task now exposing a valid, different
         // argument. The old notification ID must still be discarded.
         request.pid = std::process::id();
         request.data.args[1] = c"/dev/null".as_ptr() as u64;
         request.data.args[2] = 0;
-        assert!(supervisor.decode(&request).is_some());
-        supervisor.record(&request);
+        let decoded = supervisor.prepare(&request);
+        assert!(decoded.is_some());
+        supervisor.respond(&request, decoded).unwrap();
         request.data.nr = libc::SYS_execve as c_int;
         request.data.args[0] = c"/bin/sh".as_ptr() as u64;
         supervisor.delegates.programs.push("/bin/sh".into());
-        supervisor.record(&request);
+        let decoded = supervisor.prepare(&request);
+        supervisor.respond(&request, decoded).unwrap();
         assert!(!supervisor.had_delegate);
         assert!(supervisor.delegated.is_empty());
         assert_eq!(supervisor.accesses, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn interrupted_ioctl_is_retried() {
+        let mut calls = 0;
+        let result = retry(|| {
+            calls += 1;
+            if calls == 1 {
+                // SAFETY: errno is writable thread-local storage on Linux.
+                unsafe { *libc::__errno_location() = libc::EINTR };
+                -1
+            } else {
+                0
+            }
+        });
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(calls, 2);
     }
 
     #[test]
@@ -1655,7 +1701,13 @@ mod tests {
         let mut request: libc::seccomp_notif = unsafe { zeroed() };
         request.data.arch = NATIVE_ARCH;
         request.data.nr = libc::SYS_io_uring_setup as c_int;
-        supervisor.record(&request);
+        let decoded = supervisor.prepare(&request);
+        supervisor.record(&request, decoded);
+        assert_eq!(supervisor.accesses, Err(Unavailable::IoUring));
+        // Even after recording has stopped we must attempt every reply.
+        // A socket cannot accept SEND, and this is not a cancellation.
+        let decoded = supervisor.prepare(&request);
+        assert!(supervisor.respond(&request, decoded).is_err());
         assert_eq!(supervisor.accesses, Err(Unavailable::IoUring));
     }
 
