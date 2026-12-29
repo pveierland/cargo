@@ -8,9 +8,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{bail, ensure};
+use anyhow::{Context as _, bail, ensure};
 
 use crate::config::{Definition, Scope, Value};
+use crate::workspace::{PackageId, PackageIdSpec, PackageIdSpecQuery};
 use crate::{CargoResult, GlobalContext};
 
 pub(crate) enum Destination {
@@ -64,29 +65,83 @@ pub(crate) fn check_native_mount(gctx: &GlobalContext) -> CargoResult<()> {
     Ok(())
 }
 
+/// Which eligible native producers may start in permanent output folders.
+#[derive(Default)]
+pub(crate) enum NativeFolders {
+    #[default]
+    Disabled,
+    All,
+    Packages(Vec<PackageIdSpec>),
+}
+
+impl NativeFolders {
+    pub(crate) fn enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub(crate) fn selects(&self, id: PackageId) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::All => true,
+            Self::Packages(specs) => specs.iter().any(|spec| spec.matches(id)),
+        }
+    }
+}
+
 /// Only the user can move a script's first run outside the build tree.
-pub(crate) fn native_folders(gctx: &GlobalContext) -> CargoResult<bool> {
-    let key = "build-cache-native-folders";
-    let Some(value) = gctx.get::<Option<Value<bool>>>(["storage", key])? else {
-        return Ok(false);
+pub(crate) fn native_folders(gctx: &GlobalContext) -> CargoResult<NativeFolders> {
+    let enabled = gctx.get::<Option<Value<bool>>>(["storage", "build-cache-native-folders"])?;
+    if let Some(value) = &enabled {
+        ensure!(
+            trusted(gctx, &value.definition),
+            "storage.build-cache-native-folders must be configured by the user"
+        );
+        if !value.val {
+            return Ok(NativeFolders::Disabled);
+        }
+    }
+    let key = "build-cache-native-packages";
+    let packages = gctx.get::<Option<Value<Vec<Value<String>>>>>(["storage", key])?;
+    let selection = match packages {
+        Some(packages) => {
+            // Cargo merges lists. Check the list itself (including an empty
+            // one) and every entry so a project cannot extend the user's list.
+            ensure!(
+                trusted(gctx, &packages.definition)
+                    && packages.val.iter().all(|v| trusted(gctx, &v.definition)),
+                "storage.{key} must be configured by the user"
+            );
+            if packages.val.is_empty() {
+                return Ok(NativeFolders::Disabled);
+            }
+            let mut specs = Vec::with_capacity(packages.val.len());
+            for entry in packages.val {
+                let spec = entry.val;
+                specs.push(PackageIdSpec::parse(&spec).with_context(|| {
+                    format!("invalid package ID specification `{spec}` in storage.{key}")
+                })?);
+            }
+            NativeFolders::Packages(specs)
+        }
+        None if enabled.is_some() => NativeFolders::All,
+        None => return Ok(NativeFolders::Disabled),
     };
-    ensure!(
-        trusted(gctx, &value.definition),
-        "storage.{key} must be configured by the user"
-    );
     // A nested Cargo can inherit the namespace without adopting its
     // layout. Its apparent record path cannot pin host storage.
     #[cfg(target_os = "linux")]
-    if value.val
-        && gctx
-            .virtual_paths
-            .as_ref()
-            .is_none_or(|p| p.native().is_none())
+    if gctx
+        .virtual_paths
+        .as_ref()
+        .is_none_or(|p| p.native().is_none())
         && (super::in_virtual_paths(gctx) || crate::context::VirtualPaths::may_be_mounted())
     {
-        return Ok(false);
+        return Ok(NativeFolders::Disabled);
     }
-    Ok(value.val && cfg!(all(target_os = "linux", target_arch = "x86_64")))
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Ok(selection)
+    } else {
+        Ok(NativeFolders::Disabled)
+    }
 }
 
 /// Selecting the trust model for native tools is a user decision.

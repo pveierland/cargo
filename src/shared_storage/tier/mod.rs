@@ -16,8 +16,9 @@ pub(super) use persistence::{collect_obsolete_intents, pending_uploads};
 #[cfg(unix)]
 mod protocol;
 pub(crate) use config::{
-    Destination, EnvironmentSelection, environment_selection, history_project, history_settings,
-    host_link_id, immutable_roots, native_folders, observe_links, publication_wait, seed_budget,
+    Destination, EnvironmentSelection, NativeFolders, environment_selection, history_project,
+    history_settings, host_link_id, immutable_roots, native_folders, observe_links,
+    publication_wait, seed_budget,
 };
 pub(crate) use persistence::{Persistence, ReadPhase};
 #[cfg(test)]

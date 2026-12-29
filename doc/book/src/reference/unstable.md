@@ -4179,14 +4179,36 @@ this option. It applies to registry
 packages declaring `links` with no previous files in the ordinary output
 directory.
 
+To opt in only specific producers, set `storage.build-cache-native-packages`
+to a list of [package ID specifications](../reference/pkgid-spec.md). This
+example selects all registry versions of `libz-sys` and only version 0.2.3 of
+`example-sys`.
+
+```toml
+[storage]
+build-cache-native-packages = ["libz-sys", "example-sys@0.2.3"]
+```
+
+An unqualified name matches across registries. Use a source-qualified
+specification to narrow it further. Unselected packages keep their usual
+placement even if they consume metadata from a selected producer.
+
+Cargo combines lists from personal configuration, the command line and
+`CARGO_STORAGE_BUILD_CACHE_NATIVE_PACKAGES` (space-separated). Projects
+cannot add entries. When a list is configured, only matching eligible
+packages can receive new folders, even if `build-cache-native-folders`
+is true. An empty combined list selects none. Set
+`storage.build-cache-native-folders = false` to disable new allocations
+regardless of the list. Existing builds keep their files in place.
+
 Virtual builds use their own output locations by default. To enable
 permanent native folders inside a live, unrestricted layout, also set
 `virtual-paths.native-folders = true` in user configuration or pass
 `CARGO_VIRTUAL_PATHS_NATIVE_FOLDERS=true`. This binds the user's native
 output storage at `/cargo/native-out` (or under the selected virtual root).
-The mount is part of the layout and changes compiler identity. Both settings
-are required to allocate new folders. Commands adopting the same layout can
-use it. Cargo omits the mount for nested remounts, snapshots, restricted
+The mount is part of the layout and changes compiler identity. New folders
+require this mount and either storage opt-in. Commands adopting the same
+layout can use it. Cargo omits the mount for nested remounts, snapshots, restricted
 layouts and host-only commands. Each retains its usual output policy. Keep the host build directory accessible and
 stable until its private outputs are no longer needed. Cargo validates
 the physical build record before pinning a private result.

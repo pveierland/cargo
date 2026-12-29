@@ -2110,6 +2110,99 @@ fn virtual_native_folder_first_run() {
 }
 
 #[cargo_test]
+fn virtual_native_folder_selection_tracks_unselected_search_directory() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package("");
+    Package::new("ordinary", "1.0.0")
+        .links("other")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='ordinary'\nversion='1.0.0'\nlinks='other'\nedition='2021'",
+        )
+        .file(
+            "build.rs",
+            r#"fn main() {
+                use std::{env, fs, path::PathBuf};
+                let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+                fs::write(out.join("location"), out.as_os_str().as_encoded_bytes()).unwrap();
+                println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+                let lib = out.join("lib64");
+                fs::create_dir(&lib).unwrap();
+                fs::write(lib.join("libdemo.so"), env::var("NATIVE_INPUT").unwrap()).unwrap();
+                std::os::unix::fs::symlink("lib64", out.join("lib")).unwrap();
+                println!("cargo::rustc-link-search=native={}", out.join("lib").display());
+            }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub const DIR: &str = include_str!(concat!(env!("OUT_DIR"), "/location"));"#,
+        )
+        .publish();
+    Package::new("downstream", "1.0.0")
+        .edition("2021")
+        .dep("generated", "1")
+        .dep("ordinary", "1")
+        .file(
+            "src/lib.rs",
+            "pub use generated::DIR as SELECTED; pub use ordinary::DIR as ORDINARY;",
+        )
+        .publish();
+
+    // Only bytes behind the unselected producer's search path change.
+    // Both producers expose the same Rust metadata across all four roots.
+    for (name, input, hit) in [
+        ("first", "one", false),
+        ("peer", "one", true),
+        ("changed", "two", false),
+        ("repeat", "two", true),
+    ] {
+        let p = project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                &format!("{MANIFEST}\n[dependencies]\ndownstream='1'"),
+            )
+            .file(
+                "src/main.rs",
+                r#"fn main() {
+                    println!("selected={}", downstream::SELECTED);
+                    println!("ordinary={}", downstream::ORDINARY);
+                }"#,
+            )
+            .build();
+        let mut cmd = virtual_native(&p, input);
+        cmd.env("CARGO_VIRTUAL_PATHS_NATIVE_FOLDERS", "true")
+            .args(&[
+                "--config",
+                "storage.build-cache-native-packages=['generated@1.0.0']",
+            ]);
+        if hit {
+            cmd.with_stderr_does_not_contain(VIRTUAL_RUN)
+                .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name downstream [..]");
+        } else {
+            cmd.with_stderr_contains(VIRTUAL_RUN)
+                .with_stderr_contains(
+                    "[RUNNING] [..]rustc --crate-name downstream [..]-L native=/cargo/build/[..]/out/lib[..]",
+                );
+        }
+        let output = cmd
+            .with_stdout_contains("selected=/cargo/native-out/[..]/out")
+            .with_stdout_contains("ordinary=/cargo/build/debug/[..]/out")
+            .run()
+            .stdout;
+        let relative = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("ordinary=/cargo/build/"))
+            .unwrap();
+        let library = p.build_dir().join(relative).join("lib/libdemo.so");
+        assert_eq!(std::fs::read_to_string(library).unwrap(), input);
+    }
+}
+
+#[cargo_test]
 fn native_folder_first_run() {
     native_package(
         r#"
@@ -2151,6 +2244,89 @@ fn native_folder_first_run() {
         )
         .with_stderr_contains(RUN)
         .run();
+}
+
+#[cargo_test]
+fn native_folder_selects_only_matching_registry_versions() {
+    native_package(
+        r#"
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        println!("cargo::metadata=root={}", out.display());
+    "#,
+    );
+    Package::new("relay", "1.0.0")
+        .links("bridge")
+        .dep("generated", "1")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='relay'\nversion='1.0.0'\nlinks='bridge'\nedition='2021'\n\
+             [dependencies]\ngenerated='1'",
+        )
+        .file(
+            "build.rs",
+            r#"fn main() {
+                use std::hash::{DefaultHasher, Hasher};
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                assert!(out.ancestors().any(|p| p.ends_with("debug/build")), "{out:?}");
+                let root = std::env::var("DEP_NATIVE_ROOT").unwrap();
+                let mut digest = DefaultHasher::new();
+                digest.write(root.as_bytes());
+                println!("cargo::rustc-env=ROOT_DIGEST={}", digest.finish());
+            }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+            pub use generated::DIR;
+            pub const DIGEST: &str = env!("ROOT_DIGEST");
+        "#,
+        )
+        .publish();
+
+    let build = |root: &str, value: &str, reuse: bool| {
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                &format!("{MANIFEST}\n[dependencies]\nrelay='1'"),
+            )
+            .file(
+                "src/main.rs",
+                r#"fn main() {
+                use std::hash::{DefaultHasher, Hasher};
+                let mut digest = DefaultHasher::new();
+                digest.write(relay::DIR.as_bytes());
+                assert_eq!(digest.finish().to_string(), relay::DIGEST);
+                println!("{}", relay::DIR);
+            }"#,
+            )
+            .build();
+        let mut cmd = cargo(&p, "build");
+        cmd.arg("--config")
+            .arg("storage.build-cache-native-packages=['generated@1.0.0','relay@2.0.0']")
+            .env("NATIVE_INPUT", value);
+        if reuse {
+            cmd.with_stderr_does_not_contain(RUN);
+        } else {
+            cmd.with_stderr_contains(RUN);
+        }
+        cmd.run();
+        let output = p.process(p.bin("member")).run().stdout;
+        let dir = std::path::PathBuf::from(std::str::from_utf8(&output).unwrap().trim_end());
+        assert!(
+            dir.starts_with(paths::cargo_home().join("storage/v2/native-out")),
+            "{dir:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("location")).unwrap(),
+            dir.as_os_str().as_encoded_bytes()
+        );
+        dir
+    };
+    let first = build("first", "one", false);
+    assert_eq!(build("peer", "one", true), first);
+    // The forwarded path changes, even though the relay emits only a digest.
+    assert_ne!(build("changed", "two", false), first);
 }
 
 #[cargo_test]
@@ -2387,6 +2563,102 @@ fn native_folder_policy_is_trusted() {
         .with_status(101)
         .with_stderr_contains(
             "[ERROR] storage.build-cache-native-folders must be configured by the user",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn native_folder_selector_combines_trusted_settings() {
+    native_package(r#"println!("cargo::rerun-if-env-changed=NATIVE_INPUT");"#);
+    let packages = "CARGO_STORAGE_BUILD_CACHE_NATIVE_PACKAGES";
+    let build = |name: &str| {
+        let p = native_worktree(name);
+        let mut cmd = cargo(&p, "build");
+        cmd.env("NATIVE_INPUT", name);
+        (p, cmd)
+    };
+    let check = |p: &Project, selected: bool| {
+        let output = p.process(p.bin("member")).run().stdout;
+        let dir = std::path::Path::new(std::str::from_utf8(&output).unwrap().trim());
+        let root = if selected {
+            paths::cargo_home().join("storage/v2/native-out")
+        } else {
+            p.build_dir()
+        };
+        assert!(dir.starts_with(&root), "{dir:?} outside {root:?}");
+    };
+
+    // A list narrows the boolean opt-in, including when it is empty.
+    for (name, list) in [
+        ("empty", "[]"),
+        (
+            "other",
+            "['registry+https://example.org/index#generated@1.0.0']",
+        ),
+    ] {
+        let (p, mut cmd) = build(name);
+        cmd.env(NATIVE, "true")
+            .arg("--config")
+            .arg(&format!("storage.build-cache-native-packages={list}"))
+            .run();
+        check(&p, false);
+    }
+    let (p, mut cmd) = build("env");
+    cmd.env(packages, "unrelated generated@1").run();
+    check(&p, true);
+
+    cargo_util::paths::append(
+        &paths::cargo_home().join("config.toml"),
+        b"\n[storage]\nbuild-cache-native-packages = ['generated']\n",
+    )
+    .unwrap();
+    let (p, mut cmd) = build("disabled");
+    cmd.env(NATIVE, "true")
+        .args(&["--config", "storage.build-cache-native-folders=false"])
+        .run();
+    check(&p, false);
+    let (p, mut cmd) = build("merged");
+    cmd.env(packages, "unrelated")
+        .env(NATIVE, "false")
+        .args(&["--config", "storage.build-cache-native-folders=true"])
+        .run();
+    check(&p, true);
+}
+
+#[cargo_test]
+fn native_folder_selector_rejects_project_entries_in_trusted_list() {
+    let p = worktree("untrusted", "", "");
+    std::fs::create_dir_all(paths::cargo_home()).unwrap();
+    std::fs::write(
+        paths::cargo_home().join("config.toml"),
+        "[storage]\nbuild-cache-native-packages = ['trusted']",
+    )
+    .unwrap();
+    p.change_file(
+        ".cargo/config.toml",
+        "[storage]\nbuild-cache-native-packages = ['injected']",
+    );
+    // The project entry is between two trusted sources. Checking just the
+    // definition of the merged list would allow the project to add packages.
+    cargo(&p, "check")
+        .arg("--config")
+        .arg("storage.build-cache-native-packages=['also-trusted']")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-native-packages must be configured by the user",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn native_folder_selector_rejects_wildcards() {
+    let p = worktree("invalid", "", "");
+    cargo(&p, "check")
+        .arg("--config")
+        .arg("storage.build-cache-native-packages=['generated@*']")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]invalid package ID specification `generated@*` in storage.build-cache-native-packages[..]",
         )
         .run();
 }

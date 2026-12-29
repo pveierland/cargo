@@ -2,6 +2,7 @@
 //! Include indirect libraries that rustc can find on its dependency search path.
 
 use crate::compiler::{BuildScriptOutputs, UnitHash};
+use crate::workspace::PackageId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -156,10 +157,28 @@ struct Generated {
     outputs: Arc<Mutex<BuildScriptOutputs>>,
     unit: UnitHash,
     out_dir: PathBuf,
-    native: bool,
+    native_package: Option<PackageId>,
 }
 
 impl Generated {
+    fn new(runner: &BuildRunner<'_, '_>, dep: &Unit, out_dir: PathBuf) -> Self {
+        Self {
+            outputs: runner.build_script_outputs.clone(),
+            unit: runner.get_run_build_script_metadata(dep),
+            out_dir,
+            native_package: runs::native_output_candidate(dep).then(|| dep.pkg.package_id()),
+        }
+    }
+
+    // A different producer in the same graph can use a permanent folder.
+    // Always fingerprint this producer according to its own selection.
+    fn virtual_native(&self, cache: &UnitCache) -> bool {
+        cache.virtual_paths.is_some()
+            && self
+                .native_package
+                .is_some_and(|id| !cache.native_folders.selects(id))
+    }
+
     /// The permanent folder, possibly private to this build.
     fn shared_folder(&self) -> Option<PathBuf> {
         let outputs = self.outputs.lock().unwrap();
@@ -243,15 +262,9 @@ impl Inputs {
                 && dep.pkg != unit.pkg
             {
                 let out_dir = runner.files().out_dir(dep);
-                inputs.script_outputs.insert(
-                    out_dir.clone(),
-                    Generated {
-                        outputs: runner.build_script_outputs.clone(),
-                        unit: runner.get_run_build_script_metadata(dep),
-                        out_dir,
-                        native: runs::native_output_candidate(dep),
-                    },
-                );
+                inputs
+                    .script_outputs
+                    .insert(out_dir.clone(), Generated::new(runner, dep, out_dir));
                 continue;
             }
             // External path packages also have an absolute /cargo/deps
@@ -289,12 +302,7 @@ impl Inputs {
                 if runner.unit_deps(dep).is_empty() {
                     return None;
                 }
-                let generated = Generated {
-                    outputs: runner.build_script_outputs.clone(),
-                    unit: runner.get_run_build_script_metadata(dep),
-                    out_dir,
-                    native: runs::native_output_candidate(dep),
-                };
+                let generated = Generated::new(runner, dep, out_dir);
                 if inputs.generated.insert(relative, generated).is_some() {
                     return None;
                 }
@@ -566,7 +574,7 @@ impl Inputs {
                 if *folder != generated.out_dir {
                     return None;
                 }
-            } else if generated.native && cache.virtual_paths.is_some() && !cache.native_folders {
+            } else if generated.virtual_native(cache) {
                 compiled = None;
                 let tree =
                     runs::Tree::fingerprint(&generated.out_dir, &mut hash, |path, digest| {
@@ -585,11 +593,9 @@ impl Inputs {
         // when it otherwise consumes only the dependency's metadata. Do
         // not expose that tree as generated Rust sources or macro evidence.
         let mut foreign = BTreeSet::new();
-        if let Some(layout) = &cache.virtual_paths
-            && !cache.native_folders
-        {
+        if let Some(layout) = &cache.virtual_paths {
             for script in self.script_outputs.values() {
-                if script.native
+                if script.virtual_native(cache)
                     && self.native.needs_contents(&script.out_dir)
                     && script.shared_folder().is_none()
                 {

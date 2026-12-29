@@ -166,7 +166,7 @@ pub(crate) struct UnitCache {
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
     observe_links: bool,
-    pub(crate) native_folders: bool,
+    native_folders: super::tier::NativeFolders,
     immutable: immutable::ImmutableRoots,
     folders: Folders,
     virtual_paths: Option<Arc<crate::context::VirtualPaths>>,
@@ -249,8 +249,12 @@ impl UnitCache {
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
             observe_links: super::tier::observe_links(gctx)?,
+            immutable: immutable::ImmutableRoots::configured(
+                gctx,
+                &folders,
+                native_folders.enabled(),
+            )?,
             native_folders,
-            immutable: immutable::ImmutableRoots::configured(gctx, &folders, native_folders)?,
             folders,
             virtual_paths: gctx.virtual_paths.clone(),
             #[cfg(target_os = "linux")]

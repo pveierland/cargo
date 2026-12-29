@@ -87,6 +87,11 @@ pub(crate) fn native_output_candidate(unit: &Unit) -> bool {
 }
 
 impl super::UnitCache {
+    /// The script's remapping and run key must agree on its output policy.
+    pub(crate) fn uses_native_folder(&self, unit: &Unit) -> bool {
+        native_output_candidate(unit) && self.native_folders.selects(unit.pkg.package_id())
+    }
+
     /// Translating an inherited variable only changes its spelling. Keep the
     /// usual conditions on declared and observed names for such values.
     pub(super) fn translated_output(&self, name: &str, value: Option<&OsStr>) -> bool {
@@ -112,7 +117,7 @@ impl Recipe {
         let surroundings = Surroundings::new(runner, unit)?;
         let id = unit.pkg.package_id();
         let source = id.source_id();
-        let native_folder = surroundings.cache.native_folders && native_output_candidate(unit);
+        let native_folder = surroundings.cache.uses_native_folder(unit);
         let fixed_run =
             if cfg!(target_os = "linux") && !native_folder && surroundings.fixed_locations() {
                 directory::Layout::new(runner, unit)

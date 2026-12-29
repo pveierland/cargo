@@ -353,8 +353,7 @@ fn shared_out_remap(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Vec<Rema
     let native_run = build_runner
         .unit_cache
         .as_ref()
-        .is_some_and(|cache| cache.native_folders)
-        && crate::shared_storage::build_cache::runs::native_output_candidate(unit);
+        .is_some_and(|cache| cache.uses_native_folder(unit));
     let native_input = build_runner
         .build_scripts
         .get(unit)
