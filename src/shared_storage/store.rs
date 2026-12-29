@@ -1394,10 +1394,12 @@ fn copy_range(source: &File, destination: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+const LARGE_READ_SIZE: usize = 256 * 1024;
+
 /// Reduce read calls on large files without growing the worker stack
 /// or sizing an allocation from an untrusted file length.
 pub(super) fn large_read_buffer(size: u64) -> Option<Vec<u8>> {
-    (size > 128 * 1024).then(|| vec![0; 256 * 1024])
+    (size > 128 * 1024).then(|| vec![0; LARGE_READ_SIZE])
 }
 
 /// Read at most one byte past the expected size. The caller must check the
@@ -1434,14 +1436,61 @@ pub(super) fn copy_and_hash(
 }
 
 pub(super) fn file_hash(path: &Path) -> io::Result<ContentHash> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(open_regular(path)?)?;
+    let (file, len) = super::open_regular_with_len(path)?;
+    hash_to_eof(file, len)
+}
+
+/// A file can grow after opening. Use its initial length only to decide
+/// whether enough reads remain to justify allocating a larger buffer.
+fn hash_to_eof(source: impl io::Read, len: u64) -> io::Result<ContentHash> {
+    let hasher = if len > 2 * LARGE_READ_SIZE as u64 {
+        copy_and_hash(source, io::sink(), &mut vec![0; LARGE_READ_SIZE])?
+    } else {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(source)?;
+        hasher
+    };
     Ok(hasher.finalize().into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_hash_reads_to_eof_despite_length_changes() -> io::Result<()> {
+        let boundary = 2 * LARGE_READ_SIZE;
+        let bytes = vec![17; boundary + 37];
+        let expected = ContentHash::of_bytes(&bytes);
+        for hint in [0, boundary - 1, boundary, boundary + 1, usize::MAX] {
+            assert_eq!(hash_to_eof(&bytes[..], hint as u64)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_hash_checks_tail_bytes_and_rejects_nonfiles() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("object");
+        assert!(file_hash(&path).is_err());
+        assert!(file_hash(dir.path()).is_err());
+
+        let boundary = 2 * LARGE_READ_SIZE;
+        let mut bytes = vec![17; boundary + 1];
+        fs::write(&path, &bytes)?;
+        let expected = ContentHash::of_bytes(&bytes);
+        assert_eq!(file_hash(&path)?, expected);
+        bytes[boundary] ^= 1;
+        fs::write(&path, &bytes)?;
+        assert_ne!(file_hash(&path)?, expected);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&path, &link)?;
+            assert!(file_hash(&link).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn verification_bounds_reads_and_retries_interruptions() -> io::Result<()> {

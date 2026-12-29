@@ -445,6 +445,10 @@ fn check_partition(path: &Path) -> io::Result<()> {
 }
 
 fn open_regular(path: &Path) -> io::Result<File> {
+    open_regular_with_len(path).map(|(file, _)| file)
+}
+
+fn open_regular_with_len(path: &Path) -> io::Result<(File, u64)> {
     if !path.symlink_metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -459,13 +463,14 @@ fn open_regular(path: &Path) -> io::Result<File> {
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected regular storage file",
         ));
     }
-    Ok(file)
+    Ok((file, metadata.len()))
 }
 
 fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
