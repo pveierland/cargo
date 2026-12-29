@@ -633,9 +633,7 @@ impl Store {
     pub(super) fn verify_object(&self, hash: ContentHash) -> io::Result<bool> {
         self.open_object(hash)
             .and_then(|(file, size)| {
-                let mut hasher = blake3::Hasher::new();
-                hasher
-                    .update_reader(file.take(size.saturating_add(1)))
+                let hasher = hash_for_verification(file, size)
                     .inspect_err(|err| self.object_read_error(err))?;
                 if hasher.count() != size {
                     return Err(io::ErrorKind::InvalidData.into());
@@ -1396,6 +1394,20 @@ fn copy_range(source: &File, destination: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Read at most one byte past the expected size. The caller must check the
+/// count as well as the digest to detect growth and truncation.
+fn hash_for_verification(source: impl io::Read, size: u64) -> io::Result<blake3::Hasher> {
+    let source = source.take(size.saturating_add(1));
+    // Reduce read calls on large objects without growing the worker stack
+    // or sizing an allocation from an untrusted file length.
+    if size > 128 * 1024 {
+        return copy_and_hash(source, io::sink(), &mut vec![0; 256 * 1024]);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(source)?;
+    Ok(hasher)
+}
+
 /// Hash the bytes written to a private file in the same pass that copies
 /// them. Never reopen the source between verification and materialization.
 pub(super) fn copy_and_hash(
@@ -1426,6 +1438,69 @@ pub(super) fn file_hash(path: &Path) -> io::Result<ContentHash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_bounds_reads_and_retries_interruptions() -> io::Result<()> {
+        struct Reader<'a> {
+            bytes: &'a [u8],
+            error: Option<io::ErrorKind>,
+        }
+
+        impl io::Read for Reader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if let Some(kind) = self.error.take() {
+                    return Err(kind.into());
+                }
+                let n = buf.len().min(10_007);
+                self.bytes.read(&mut buf[..n])
+            }
+        }
+
+        let bytes: Vec<_> = (0..300_000).map(|n| n as u8).collect();
+        for size in [
+            0,
+            131_071,
+            131_072,
+            131_073,
+            262_144,
+            300_000,
+            300_001,
+            u64::MAX,
+        ] {
+            let mut input = Reader {
+                bytes: &bytes,
+                error: Some(io::ErrorKind::Interrupted),
+            };
+            let hash = hash_for_verification(&mut input, size)?;
+            let n = size.saturating_add(1).min(bytes.len() as u64) as usize;
+            assert_eq!(input.bytes.len(), bytes.len() - n);
+            assert_eq!(hash.count(), n as u64);
+            assert_eq!(hash.finalize(), blake3::hash(&bytes[..n]));
+
+            input.error = Some(io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                hash_for_verification(input, size).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verification_detects_large_object_corruption() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let mut bytes = vec![17; 300_000];
+        let hash = ContentHash::of_bytes(&bytes);
+        let path = store.layout.object_path(hash);
+        create_partition(&path)?;
+        fs::write(&path, &bytes)?;
+        assert!(store.verify_object(hash)?);
+        bytes[280_000] ^= 1;
+        fs::write(&path, bytes)?;
+        assert!(!store.verify_object(hash)?);
+        Ok(())
+    }
 
     #[test]
     fn stream_file_hashes_only_the_bounded_copy() -> io::Result<()> {
