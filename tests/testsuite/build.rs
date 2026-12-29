@@ -5167,6 +5167,44 @@ fn same_metadata_different_directory() {
 }
 
 #[cargo_test]
+fn invalid_edition_in_registry_manifest() {
+    Package::new("bad-edition", "0.1.0")
+        .file(
+            "Cargo.toml",
+            r#"[package]
+name = "bad-edition"
+version = "0.1.0"
+edition = 2021
+"#,
+        )
+        .file("src/lib.rs", "")
+        .publish();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\nbad-edition = '0.1'",
+                basic_manifest("foo", "0.1.0")
+            ),
+        )
+        .file("src/lib.rs", "")
+        .build();
+    p.cargo("check")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+...
+[ERROR] invalid type: integer `2021`, expected a string or workspace
+ --> ../home/.cargo/registry/src/-[HASH]/bad-edition-0.1.0/Cargo.toml:4:11
+  |
+4 | edition = 2021
+  |           ^^^^
+...
+"#]])
+        .run();
+}
+
+#[cargo_test]
 fn building_a_dependent_crate_without_bin_should_fail() {
     Package::new("testless", "0.1.0")
         .file(

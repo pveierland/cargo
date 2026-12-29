@@ -84,14 +84,11 @@ pub(super) fn read_manifest_at(
     let contents = read_toml_string(path, is_embedded, gctx, reference)?;
     let document = parse_document(&contents)
         .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx, reference))?;
-    let original_toml = deserialize_toml(&document)
+    // Only path packages retain the document for source-annotated diagnostics.
+    let retained = source_id.is_path().then(|| document.clone());
+    let original_toml = deserialize_toml(document)
         .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx, reference))?;
-
-    let document = if source_id.is_path() {
-        Some(make_document_owned(document))
-    } else {
-        None
-    };
+    let document = retained.map(make_document_owned);
 
     let mut manifest = (|| {
         let empty = Vec::new();
@@ -221,10 +218,10 @@ fn parse_document(contents: &str) -> Result<toml::Spanned<toml::de::DeTable<'_>>
 
 #[tracing::instrument(skip_all)]
 fn deserialize_toml(
-    document: &toml::Spanned<toml::de::DeTable<'_>>,
+    document: toml::Spanned<toml::de::DeTable<'_>>,
 ) -> Result<manifest::TomlManifest, toml::de::Error> {
     let mut unused = BTreeSet::new();
-    let deserializer = toml::de::Deserializer::from(document.clone());
+    let deserializer = toml::de::Deserializer::from(document);
     let mut document: manifest::TomlManifest = serde_ignored::deserialize(deserializer, |path| {
         let mut key = String::new();
         stringify(&mut key, &path);
