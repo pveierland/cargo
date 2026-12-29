@@ -3226,6 +3226,11 @@ the expanded paths of relative settings. Overrides of `PATH`, `MAKEFLAGS`,
 compiler selection, library loading and flags apply to configured and
 inherited settings.
 
+Cargo shares these queries only when every `PATH` entry through the
+compiler's directory is absolute. Earlier entries must contain nothing
+named `rustc`. If Cargo cannot tell whether a candidate is absent, it
+runs the ordinary command so that lookup errors reach the user.
+
 An explicit compiler, a local `./rustc`, rustup toolchain selection,
 `RUST_TARGET_PATH`, nonempty `LD_*` variables, rustflags from the environment
 or `build.rustflags`, or an inherited jobserver disable this optimization. A virtual layout can

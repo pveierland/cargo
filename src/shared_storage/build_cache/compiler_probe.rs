@@ -8,7 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
 
-use cargo_util::{ProcessBuilder, paths};
+use cargo_util::ProcessBuilder;
 
 use super::{ContentHash, KeyHasher, can_execute, immutable::ImmutableRoots, memo::Memo};
 use crate::{CargoResult, GlobalContext};
@@ -53,6 +53,24 @@ fn unsupported_environment(name: &str, value: &OsStr) -> bool {
             || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))))
 }
 
+// A shared probe bypasses the normal PATH search, even on a memo miss.
+// Only skip absent candidates. A symlink loop can stop the normal search
+// before it reaches a later compiler.
+fn probe_compiler(search: &OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(search) {
+        if !dir.is_absolute() {
+            return None;
+        }
+        let candidate = dir.join("rustc");
+        match candidate.symlink_metadata() {
+            Ok(meta) => return meta.is_file().then_some(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 impl Shared {
     pub(crate) fn new(gctx: &GlobalContext, rustc: &Path) -> Option<Self> {
         if !gctx.cli_unstable().build_cache
@@ -75,7 +93,7 @@ impl Shared {
             return None;
         }
         let roots = ImmutableRoots::new(crate::shared_storage::tier::immutable_roots(gctx).ok()?);
-        let compiler = paths::resolve_executable(rustc).ok()?;
+        let compiler = probe_compiler(gctx.get_env_os("PATH")?)?;
         let mut hash = KeyHasher::new(COMPILER_DOMAIN);
         if let Some(layout) = &gctx.virtual_paths {
             let physical = compiler.parent()?.parent()?;
@@ -128,7 +146,7 @@ impl Shared {
             || cmd.get_cwd().is_some()
             // A local spelling of argv[0] can affect sysroot inference.
             || !matches!(Path::new("rustc").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            || paths::resolve_executable(Path::new("rustc")).ok()? != self.compiler
+            || probe_compiler(&cmd.get_env("PATH")?)?.as_os_str() != self.compiler.as_os_str()
         {
             return None;
         }
@@ -304,6 +322,28 @@ fn dependency(roots: &ImmutableRoots, exe: &Path, lib: &Path, prefix: &str) -> O
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn probe_compiler_requires_unambiguous_path_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let compiler = bin.join("rustc");
+        fs::write(&compiler, b"compiler").unwrap();
+        let find = |first: &Path| probe_compiler(&std::env::join_paths([first, &bin]).unwrap());
+        assert_eq!(find(tmp.path()), Some(compiler));
+        assert_eq!(find(Path::new("relative")), None);
+        assert_eq!(find(Path::new("")), None);
+        let loop_dir = tmp.path().join("loop");
+        symlink("loop", &loop_dir).unwrap();
+        assert_eq!(find(&loop_dir), None);
+        let earlier = tmp.path().join("rustc");
+        symlink("missing", &earlier).unwrap();
+        assert_eq!(find(tmp.path()), None);
+        fs::remove_file(&earlier).unwrap();
+        fs::create_dir(&earlier).unwrap();
+        assert_eq!(find(tmp.path()), None);
+    }
 
     fn elf(lib: &Path, dependency: &str) -> Vec<u8> {
         let mut data = vec![0; 1024];

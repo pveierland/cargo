@@ -579,6 +579,22 @@ fn immutable_host_probes_across_build_directories() {
 
     // Each distinct configuration can evict an earlier probe in the
     // bounded memo. Finish all checks on the original configuration first.
+    // Keep PATH identical while turning a missing candidate into a loop.
+    // The normal search fails before it reaches the immutable compiler.
+    let earlier = paths::root().join("earlier");
+    std::fs::create_dir(&earlier).unwrap();
+    let search =
+        env::join_paths(std::iter::once(earlier.clone()).chain(env::split_paths(&path))).unwrap();
+    hits(check("path-missing").env("PATH", &search), "cold");
+    hits(check("path-reuse").env("PATH", &search), "warm");
+    symlink("rustc", earlier.join("rustc")).unwrap();
+    check("path-loop")
+        .env("PATH", &search)
+        .with_status(101)
+        .with_stderr_contains("[..]could not execute process `rustc -vV` (never executed)[..]")
+        .with_stderr_does_not_contain("[..]reused immutable compiler probe[..]")
+        .run();
+
     for (dir, value, expected) in [
         ("configured", "one", "cold"),
         ("same-value", "one", "warm"),
