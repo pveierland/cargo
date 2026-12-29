@@ -901,6 +901,10 @@ impl<'gctx> Source for RegistrySource<'gctx> {
         self.source_id
     }
 
+    fn preload_locked(&self, names: &[&str], jobs: usize) {
+        self.index.preload_locked(names, jobs)
+    }
+
     fn invalidate_cache(&self) {
         self.index.clear_summaries_cache();
         self.ops.invalidate_cache();

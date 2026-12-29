@@ -65,6 +65,10 @@ pub trait Source {
             .map(|()| ret)
     }
 
+    /// Read local index bytes speculatively under the package cache lock.
+    /// An empty slice discards any unused data before releasing the lock.
+    fn preload_locked(&self, _names: &[&str], _jobs: usize) {}
+
     /// Ensure that the source is fully up-to-date for the current session on the next query.
     fn invalidate_cache(&self);
 
@@ -196,6 +200,10 @@ impl<'a, T: Source + ?Sized + 'a> Source for &'a mut T {
         f: &mut dyn FnMut(IndexSummary),
     ) -> CargoResult<()> {
         (**self).query(dep, kind, f).await
+    }
+
+    fn preload_locked(&self, names: &[&str], jobs: usize) {
+        (**self).preload_locked(names, jobs)
     }
 
     fn invalidate_cache(&self) {

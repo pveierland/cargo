@@ -88,6 +88,10 @@ impl<'gctx> Source for ReplacedSource<'gctx> {
             })
     }
 
+    fn preload_locked(&self, names: &[&str], jobs: usize) {
+        self.inner.preload_locked(names, jobs)
+    }
+
     fn invalidate_cache(&self) {
         self.inner.invalidate_cache()
     }

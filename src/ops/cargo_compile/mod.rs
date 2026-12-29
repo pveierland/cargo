@@ -363,7 +363,7 @@ pub fn create_bcx<'a, 'gctx>(
         logger.log(LogMessage::ResolutionStarted { elapsed });
     }
 
-    let resolve = ops::resolve_ws_with_opts(
+    let resolve = ops::resolve::resolve_ws_with_jobs(
         ws,
         &mut target_data,
         &build_config.requested_kinds,
@@ -372,6 +372,7 @@ pub fn create_bcx<'a, 'gctx>(
         has_dev_units,
         ForceAllTargets::No,
         dry_run,
+        build_config.jobs,
     )?;
     let WorkspaceResolve {
         mut pkg_set,

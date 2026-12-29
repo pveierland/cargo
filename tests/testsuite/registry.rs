@@ -5836,3 +5836,49 @@ Caused by:
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn locked_sparse_index_preload() {
+    let _server = setup_http();
+    let mut manifest = basic_manifest("client", "1.0.0");
+    manifest.push_str("\n[dependencies]\n");
+    for i in 0..128 {
+        Package::new(&format!("dep{i}"), "1.0.0").publish();
+        writeln!(manifest, "dep{i} = {{ version = '1', optional = true }}").unwrap();
+    }
+    let p = project()
+        .file("Cargo.toml", &manifest)
+        .file("src/lib.rs", "")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let lock = p.read_file("Cargo.lock");
+    let run = |args: &str| {
+        let mut cmd = p.cargo(args);
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_LOG", "cargo::sources::registry::index::cache=debug");
+        cmd
+    };
+    let preloaded = "[..]preloaded 128 registry index entries";
+    run("check -Zbuild-cache --locked -j 4")
+        .with_stderr_contains(preloaded)
+        .run();
+    run("check -Zbuild-cache --locked -j 1")
+        .with_stderr_does_not_contain(preloaded)
+        .run();
+    run("check --locked -j 4")
+        .with_stderr_does_not_contain(preloaded)
+        .run();
+    let path = p
+        .glob(paths::cargo_home().join("registry/index/*/.cache/**/dep0"))
+        .next()
+        .unwrap()
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, b"malformed").unwrap();
+    run("check -Zbuild-cache --locked -j 4")
+        .with_stderr_contains(preloaded)
+        .run();
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_eq!(p.read_file("Cargo.lock"), lock);
+}

@@ -9,7 +9,7 @@
 //! The former is just one kind of source,
 //! while the latter involves operations on the registry Web API.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use anyhow::Context as _;
 use cargo_util::collections::{HashMap, HashSet};
@@ -82,6 +82,9 @@ pub trait Registry {
 /// [`Package`]: crate::workspace::Package
 pub struct PackageRegistry<'gctx> {
     gctx: &'gctx GlobalContext,
+    /// Budget one sparse registry batch for a full workspace resolution.
+    pub(crate) index_jobs: usize,
+    preloading: Cell<Option<SourceId>>,
     sources: RefCell<SourceMap<'gctx>>,
 
     /// A list of sources which are considered "path-overrides" which take
@@ -198,6 +201,8 @@ impl<'gctx> PackageRegistry<'gctx> {
     ) -> CargoResult<PackageRegistry<'gctx>> {
         Ok(PackageRegistry {
             gctx,
+            index_jobs: 1,
+            preloading: Cell::new(None),
             sources: RefCell::new(SourceMap::new()),
             overrides: RefCell::new(Vec::new()),
             source_ids: RefCell::new(HashMap::default()),
@@ -521,6 +526,15 @@ impl<'gctx> PackageRegistry<'gctx> {
         &self.patches
     }
 
+    pub(crate) fn finish_preload(&mut self) {
+        self.index_jobs = 1;
+        if let Some(id) = self.preloading.take()
+            && let Some(source) = self.sources.borrow().get(id)
+        {
+            source.preload_locked(&[], 1);
+        }
+    }
+
     /// Loads the [`Source`] for a given [`SourceId`] to this registry, making
     /// them available to resolution.
     fn load(&self, source_id: SourceId, kind: Kind) -> CargoResult<()> {
@@ -530,6 +544,28 @@ impl<'gctx> PackageRegistry<'gctx> {
             .load(source_id)
             .with_context(|| format!("unable to update {}", source_id))?;
         assert_eq!(source.source_id(), source_id);
+        // Small graphs cost less to read on demand. Do not load another
+        // source just to anticipate a query, or preload an update.
+        const MIN: usize = 128;
+        if cfg!(target_os = "linux")
+            && self.index_jobs > 1
+            && self.preloading.get().is_none()
+            && source_id.has_locked_precise()
+            && source.replaced_source_id().is_sparse()
+            && self.locked.len() >= MIN
+        {
+            let names: Vec<_> = self
+                .locked
+                .keys()
+                .filter(|(id, _)| *id == source_id)
+                .map(|(_, n)| n.as_str())
+                .take(2048)
+                .collect();
+            if names.len() >= MIN {
+                self.preloading.set(Some(source_id));
+                source.preload_locked(&names, self.index_jobs);
+            }
+        }
 
         if kind == Kind::Override {
             self.overrides.borrow_mut().push(source_id);

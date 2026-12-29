@@ -231,6 +231,8 @@ pub struct CacheManager<'gctx> {
     /// Keeps track of if we have sent a warning message if there was an error updating the cache.
     /// The motivation is to avoid warning spam if the cache is not writable.
     has_warned: RefCell<bool>,
+    #[cfg(target_os = "linux")]
+    pending: RefCell<super::HashMap<String, (fs::Metadata, Vec<u8>)>>,
 }
 
 impl<'gctx> CacheManager<'gctx> {
@@ -242,12 +244,78 @@ impl<'gctx> CacheManager<'gctx> {
             cache_root,
             gctx,
             has_warned: Default::default(),
+            #[cfg(target_os = "linux")]
+            pending: Default::default(),
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn preload(&self, _names: &[&str], _jobs: usize) {}
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn preload(&self, names: &[&str], jobs: usize) {
+        let mut pending = self.pending.borrow_mut();
+        pending.clear();
+        if names.is_empty() || jobs < 2 {
+            return;
+        }
+        self.gctx
+            .assert_package_cache_locked(CacheLockMode::DownloadExclusive, &self.cache_root);
+        let mut entries: Vec<_> = names
+            .iter()
+            .take(2048)
+            .filter(|name| {
+                (1..=255).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            })
+            .map(|name| {
+                let key = name.to_ascii_lowercase();
+                (self.cache_path(&key), key, None)
+            })
+            .collect();
+        let jobs = jobs.min(4).min(entries.len());
+        if jobs < 2 {
+            return;
+        }
+        let chunk_size = entries.len().div_ceil(jobs);
+        let read = |chunk: &mut [(PathBuf, String, Option<(fs::Metadata, Vec<u8>)>)]| {
+            let mut budget = 64 * 1024 * 1024 / jobs;
+            for (path, _, slot) in chunk {
+                if let Ok((meta, bytes)) = preload_file(path, budget) {
+                    budget -= bytes.len();
+                    *slot = Some((meta, bytes));
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            let (first, rest) = entries.split_at_mut(chunk_size);
+            for chunk in rest.chunks_mut(chunk_size) {
+                // A failed spawn simply leaves these queries on demand.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, move || read(chunk));
+            }
+            read(first);
+        });
+        pending.extend(
+            entries
+                .into_iter()
+                .filter_map(|(_, name, value)| Some((name, value?))),
+        );
+        tracing::debug!("preloaded {} registry index entries", pending.len());
     }
 
     /// Gets the cache associated with the key.
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let cache_path = &self.cache_path(key);
+        #[cfg(target_os = "linux")]
+        if let Some((before, bytes)) = self.pending.borrow_mut().remove(key)
+            && cache_path
+                .symlink_metadata()
+                .is_ok_and(|after| unchanged(&before, &after))
+        {
+            return Some(bytes);
+        }
         match fs::read(cache_path) {
             Ok(contents) => Some(contents),
             Err(e) => {
@@ -259,6 +327,8 @@ impl<'gctx> CacheManager<'gctx> {
 
     /// Associates the value with the key.
     pub fn put(&self, key: &str, value: &[u8]) {
+        #[cfg(target_os = "linux")]
+        self.pending.borrow_mut().remove(key);
         let cache_path = &self.cache_path(key);
         if let Err(e) = self.put_inner(cache_path, value) {
             tracing::info!(?cache_path, "failed to write cache: {e}");
@@ -284,6 +354,8 @@ impl<'gctx> CacheManager<'gctx> {
 
     /// Invalidates the cache associated with the key.
     pub fn invalidate(&self, key: &str) {
+        #[cfg(target_os = "linux")]
+        self.pending.borrow_mut().remove(key);
         let cache_path = &self.cache_path(key);
         if let Err(e) = fs::remove_file(cache_path) {
             if e.kind() != io::ErrorKind::NotFound {
@@ -299,4 +371,59 @@ impl<'gctx> CacheManager<'gctx> {
         // the way it is.
         self.cache_root.join(relative).into_path_unlocked()
     }
+}
+
+#[cfg(target_os = "linux")]
+fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && before.len() == after.len()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec()
+}
+
+// Only read bounded ordinary cache files. Never wait on a pipe or follow
+// an unexpected final link during speculative work. Parsing, registry
+// validation and diagnostics stay on the normal serial query path.
+#[cfg(target_os = "linux")]
+fn preload_file(path: &std::path::Path, budget: usize) -> io::Result<(fs::Metadata, Vec<u8>)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > budget as u64 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = vec![0; meta.len() as usize];
+    file.read_exact(&mut bytes)?;
+    Ok((meta, bytes))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn speculative_reads_are_one_shot_and_checked() -> CargoResult<()> {
+    use cargo_util_terminal::Shell;
+    let home = tempfile::tempdir()?;
+    let gctx = GlobalContext::new(Shell::new(), home.path().into(), home.path().into());
+    let _lock = gctx.acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;
+    let cache = CacheManager::new(gctx.cargo_home().join("index"), &gctx);
+    cache.put("first", b"abc");
+    cache.put("second", b"abc");
+    let link = cache.cache_path("link");
+    fs::create_dir_all(link.parent().unwrap())?;
+    std::os::unix::fs::symlink(cache.cache_path("first"), link)?;
+    cache.preload(&["first", "second", "link", "../escape", ""], 4);
+    assert_eq!(cache.pending.borrow().len(), 2);
+    assert_eq!(cache.get("first").unwrap(), b"abc");
+    assert_eq!(cache.pending.borrow().len(), 1);
+    fs::rename(cache.cache_path("first"), cache.cache_path("second"))?;
+    fs::write(cache.cache_path("second"), b"xyz")?;
+    assert_eq!(cache.get("second").unwrap(), b"xyz");
+    assert!(cache.pending.borrow().is_empty());
+    assert!(preload_file(&cache.cache_path("second"), 2).is_err());
+    Ok(())
 }

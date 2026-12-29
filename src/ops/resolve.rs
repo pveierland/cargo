@@ -161,12 +161,39 @@ pub fn resolve_ws_with_opts<'gctx>(
     force_all_targets: ForceAllTargets,
     dry_run: bool,
 ) -> CargoResult<WorkspaceResolve<'gctx>> {
+    resolve_ws_with_jobs(
+        ws,
+        target_data,
+        requested_targets,
+        cli_features,
+        specs,
+        has_dev_units,
+        force_all_targets,
+        dry_run,
+        1,
+    )
+}
+
+pub(super) fn resolve_ws_with_jobs<'gctx>(
+    ws: &Workspace<'gctx>,
+    target_data: &mut RustcTargetData<'gctx>,
+    requested_targets: &[CompileKind],
+    cli_features: &CliFeatures,
+    specs: &[PackageIdSpec],
+    has_dev_units: HasDevUnits,
+    force_all_targets: ForceAllTargets,
+    dry_run: bool,
+    jobs: u32,
+) -> CargoResult<WorkspaceResolve<'gctx>> {
     let feature_unification = ws.resolve_feature_unification();
     let specs_to_resolve = match feature_unification {
         FeatureUnification::Workspace => &ops::Packages::All(Vec::new()).to_package_id_specs(ws)?,
         FeatureUnification::Selected | FeatureUnification::Package => specs,
     };
     let mut registry = ws.package_registry()?;
+    if ws.gctx().cli_unstable().build_cache && ws.gctx().jobserver_from_env().is_none() {
+        registry.index_jobs = jobs.min(4) as usize;
+    }
     let (resolve, resolved_with_overrides) = if ws.require_optional_deps() {
         // First, resolve the root_package's *listed* dependencies, as well as
         // downloading and updating all remotes and such.
@@ -514,14 +541,17 @@ pub fn resolve_with_previous<'gctx>(
 
     let replace = lock_replacements(ws, previous, &keep);
 
-    let mut resolved = resolver::resolve(
+    let result = resolver::resolve(
         &summaries,
         &replace,
         registry,
         &version_prefs,
         ResolveVersion::with_rust_version(ws.lowest_rust_version()),
         ws.gctx(),
-    )?;
+    );
+    // Keep speculative index reads within this DownloadExclusive lock.
+    registry.finish_preload();
+    let mut resolved = result?;
 
     let patches = registry.patches().values().flat_map(|v| v.iter());
     resolved.register_used_patches(patches);

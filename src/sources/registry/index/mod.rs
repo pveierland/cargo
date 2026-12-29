@@ -477,9 +477,14 @@ impl<'gctx> RegistryIndex<'gctx> {
         Some(result)
     }
 
+    pub(super) fn preload_locked(&self, names: &[&str], jobs: usize) {
+        self.cache_manager.preload(names, jobs);
+    }
+
     /// Clears the in-memory summaries cache.
     pub fn clear_summaries_cache(&self) {
         self.summaries_cache.borrow_mut().clear();
+        self.cache_manager.preload(&[], 1);
     }
 
     pub async fn query_inner(
