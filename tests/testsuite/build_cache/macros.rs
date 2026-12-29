@@ -1415,29 +1415,75 @@ fn macro_declared_outside_the_workspace() {
     build_twice("42", input, Reuse::Shared);
 }
 
+fn generated_rules(p: &Project, source: &str) {
+    p.change_file("rules/Cargo.toml", RULES_MANIFEST);
+    p.change_file(
+        "rules/build.rs",
+        &format!(
+            r##"
+            fn main() {{
+                println!("cargo:rerun-if-changed=build.rs");
+                let dir = std::env::var_os("OUT_DIR").unwrap();
+                std::fs::write(std::path::Path::new(&dir).join("rules.rs"), r#"{}"#).unwrap();
+            }}
+            "##,
+            RULES.replace("{:#x}", "{:x}")
+        ),
+    );
+    p.change_file(
+        "rules/src/lib.rs",
+        r#"include!(concat!(env!("OUT_DIR"), "/rules.rs"));"#,
+    );
+    use_declared_macro(p, "../rules", source);
+}
+
 #[cargo_test]
 fn macro_declared_in_generated_code() {
-    let input = |p: &Project, _: &str| {
-        p.change_file("rules/Cargo.toml", RULES_MANIFEST);
+    build_twice("42", |p, _| generated_rules(p, EXPAND_LAST), Reuse::Shared);
+}
+
+#[cargo_test]
+fn generated_declaration_before_macro_load() {
+    let build = |name, reuse| {
+        let p = worktree(name, "42");
+        // Opt this member into script caching in its ordinary OUT_DIR.
+        // The default permanent folder is a different, immutable input.
+        let manifest = p.read_file("Cargo.toml");
         p.change_file(
-            "rules/build.rs",
-            &format!(
-                r##"
-                fn main() {{
-                    let dir = std::env::var_os("OUT_DIR").unwrap();
-                    std::fs::write(std::path::Path::new(&dir).join("rules.rs"), r#"{}"#).unwrap();
-                }}
-                "##,
-                RULES.replace("{:#x}", "{:x}")
-            ),
+            "Cargo.toml",
+            &format!("{manifest}\n[workspace]\nmembers = ['rules']\n"),
         );
-        p.change_file(
-            "rules/src/lib.rs",
-            r#"include!(concat!(env!("OUT_DIR"), "/rules.rs"));"#,
-        );
-        use_declared_macro(p, "../rules", EXPAND_LAST);
+        generated_rules(&p, EXPAND_FIRST);
+        let mut cmd = p.cargo("build -v -Zbuild-cache -Zbuild-cache-script=rules");
+        cmd.masquerade_as_nightly_cargo(&["build-cache", "build-cache-script"])
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, 42);
+        p
     };
-    build_twice("42", input, Reuse::Shared);
+    let producer = build("producer", Reuse::Local);
+    // A hit alone would also pass if review silently lost the source.
+    // Only the consumer expands the generated declaration.
+    let generated = serde_json::json!({"index": 0, "rel": b"rules.rs"});
+    let pattern = paths::home().join(".cargo/storage/v2/index/*/*.json");
+    assert!(producer.glob(pattern).any(|file| {
+        let index: serde_json::Value =
+            serde_json::from_str(&producer.read_file(file.unwrap())).unwrap();
+        index["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|candidate| {
+                candidate["files"].as_array().is_some_and(|files| {
+                    files.iter().any(|input| {
+                        input["path"]["BuildScriptOut"] == generated
+                            && input["digest"].get("Blake3").is_some()
+                    })
+                })
+            })
+    }));
+    build("other", Reuse::Shared);
 }
 
 /// The operating system cannot tell whether the compiler or a macro reads a

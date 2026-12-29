@@ -355,12 +355,23 @@ impl Request {
                 _ => false,
             })
             .unwrap_or(accesses.len());
+        let deps = &self.recipe.dependencies;
+        let roots = DependencyRoots::new(deps.script_outputs().chain(deps.mutable_sources()));
         let mut accesses = accesses.into_iter();
         for access in accesses.by_ref().take(loaded) {
             if self
                 .recipe
                 .remap_probe(&access, &mut reviewed)
                 .map_err(withheld)?
+            {
+                continue;
+            }
+            // Before a macro loads, only dependency_file can add evidence
+            // for these compiler reads. It requires a literal prefix even
+            // when the rest of the path follows links. Check remap probes
+            // above first, since a missing prefix is itself an input.
+            if let Access::Open(path) | Access::Inspect(path) = &access
+                && !roots.contains(path)
             {
                 continue;
             }
@@ -593,6 +604,29 @@ impl Location {
             path: path.to_owned(),
             kind: Kind::Unknown,
         }
+    }
+}
+
+/// Literal prefixes that can supply a dependency file before a macro loads.
+/// Only membership matters here. Keep the original script order and nested
+/// package roots in `dependency_file` when recording the actual input.
+struct DependencyRoots<'a>(Vec<&'a Path>);
+
+impl<'a> DependencyRoots<'a> {
+    fn new(roots: impl Iterator<Item = &'a Path>) -> Self {
+        let mut roots: Vec<_> = roots.collect();
+        roots.sort_unstable();
+        // Path components order a directory immediately before its subtree.
+        // Discard nested prefixes so one predecessor lookup is sufficient.
+        roots.dedup_by(|child, parent| child.starts_with(*parent));
+        Self(roots)
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        let end = self.0.partition_point(|root| *root <= path);
+        self.0[..end]
+            .last()
+            .is_some_and(|root| path.starts_with(root))
     }
 }
 
@@ -1214,6 +1248,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dependency_roots_preserve_literal_prefixes() {
+        let outputs = ["target/other", "target/out", "target/out/./", "dep/out"];
+        let packages = ["dep/nested", "dep", "dep/another", "dependency", "pkg"];
+        let roots = outputs.into_iter().chain(packages).map(Path::new);
+        let index = DependencyRoots::new(roots.clone());
+        for name in [
+            "",
+            "dep",
+            "dep/another/src",
+            "dep/lib.rs",
+            "dep/z",
+            "dep/../x",
+            "dep2",
+            "dependency",
+            "pkg/./src",
+            "target",
+            "target/out/rules.rs",
+            "target/other/../out",
+            "target/output",
+            "target/z",
+        ] {
+            let path = Path::new(name);
+            assert_eq!(
+                index.contains(path),
+                roots.clone().any(|root| path.starts_with(root)),
+                "{name}"
+            );
+        }
+        assert!(!DependencyRoots::new(std::iter::empty()).contains(Path::new("dep")));
     }
 
     #[test]
