@@ -144,7 +144,6 @@ enum LibraryKey {
 struct Library {
     mentioned: BTreeSet<OsString>,
     absent: BTreeSet<OsString>,
-    reader: Option<Reader>,
 }
 
 /// How a library reads environment variables.
@@ -157,21 +156,29 @@ enum Reader {
 }
 
 impl Reader {
+    const GETENV: &str = "3std3sys3env4unix6getenv";
+    const CALLS: [&str; 3] = [
+        // The end of the name with each of the two manglings.
+        "3std3sys3env4unix6getenv\0",
+        "3std3sys3env4unix6getenv17h",
+        "3std3env7vars_os",
+    ];
+
+    /// Search for symbols in the same bounded pass as variable names.
+    /// Both kinds of patterns use the same digest-keyed byte search.
+    fn patterns(names: &BTreeSet<OsString>) -> BTreeSet<OsString> {
+        let mut patterns = names.clone();
+        patterns.insert(Self::GETENV.into());
+        patterns.extend(Self::CALLS.map(OsString::from));
+        patterns
+    }
+
     /// Linkers drop the general functions of the standard library if nothing
     /// calls them. Their symbols remain, unless the library is stripped. Code
     /// that calls the C library itself goes unnoticed.
-    fn of(library: &[u8]) -> Self {
-        let has = |name: &[u8]| memchr::memmem::find(library, name).is_some();
-        let has_symbols = has(b"3std3sys3env4unix6getenv");
-        let is_called = [
-            // The end of the name with each of the two manglings.
-            &b"3std3sys3env4unix6getenv\0"[..],
-            b"3std3sys3env4unix6getenv17h",
-            b"3std3env7vars_os",
-        ]
-        .into_iter()
-        .any(has);
-        if has_symbols && !is_called {
+    fn of(found: &BTreeSet<OsString>) -> Self {
+        let has = |name: &str| found.contains(OsStr::new(name));
+        if has(Self::GETENV) && !Self::CALLS.into_iter().any(has) {
             Self::Panics
         } else {
             Self::General
@@ -247,15 +254,6 @@ impl Mentions {
         Some(names & &library.mentioned)
     }
 
-    fn reader(&self, path: &Path, digest: ContentHash) -> Option<Reader> {
-        let library = self.library(LibraryKey::Digest(digest));
-        let mut library = library.lock().unwrap();
-        if library.reader.is_none() {
-            library.reader = Some(Reader::of(&paths::read_bytes(path).ok()?));
-        }
-        library.reader
-    }
-
     fn library(&self, key: LibraryKey) -> Arc<Mutex<Library>> {
         let mut libraries = self.libraries.lock().unwrap();
         libraries.entry(key).or_default().clone()
@@ -270,6 +268,47 @@ pub(super) enum Mention {
 
 const SEARCH_BLOCK: usize = 256 * 1024;
 
+/// A negative prefix search rules out all long names. Keep short names
+/// separate so a common two-byte name cannot trigger a full scan.
+struct Prefilter<'a> {
+    short: Vec<(usize, memchr::memmem::Finder<'a>)>,
+    packed: Vec<aho_corasick::packed::Searcher>,
+}
+
+impl<'a> Prefilter<'a> {
+    fn new(names: &'a [OsString]) -> Option<Self> {
+        if names.len() < 4 {
+            return None;
+        }
+        let mut short = Vec::new();
+        let mut prefixes = BTreeSet::new();
+        for (index, name) in names.iter().enumerate() {
+            let bytes = name.as_encoded_bytes();
+            if bytes.len() < 4 {
+                if short.len() == 8 {
+                    return None;
+                }
+                short.push((index, memchr::memmem::Finder::new(bytes)));
+            } else {
+                // Related variables and alternate symbol manglings often
+                // share a prefix. Only exact checks can establish presence.
+                prefixes.insert(&bytes[..bytes.len().min(8)]);
+                if prefixes.len() > 4 * 64 {
+                    return None;
+                }
+            }
+        }
+        // Teddy accepts at most 64 patterns. Bound the number of passes,
+        // falling back to the exact search if any group is unsupported.
+        let prefixes: Vec<_> = prefixes.into_iter().collect();
+        let packed = prefixes
+            .chunks(64)
+            .map(aho_corasick::packed::Searcher::new)
+            .collect::<Option<_>>()?;
+        Some(Self { short, packed })
+    }
+}
+
 /// Compiler libraries can be hundreds of MiB. Search one block at a time,
 /// retaining enough of the previous block to cover a name spanning both.
 /// Return no evidence if a read fails, even after earlier matches.
@@ -282,16 +321,7 @@ pub(super) fn find_mentions(
     let overlap = names.iter().map(|name| name.len()).max()?.saturating_sub(1);
     let block = SEARCH_BLOCK.max(overlap);
     let patterns = names.iter().map(|name| name.as_encoded_bytes());
-    // Most blocks of a compiler library contain no environment names. A
-    // packed SIMD search can rule out all names in one pass. A positive
-    // match still needs the searches below to include overlapping names.
-    // Short prefixes share too many buckets at larger pattern counts.
-    let shortest = names.iter().map(|name| name.len()).min()?;
-    let prefilter = if (8..=16 * shortest.min(4)).contains(&names.len()) {
-        aho_corasick::packed::Searcher::new(patterns.clone())
-    } else {
-        None
-    };
+    let prefilter = Prefilter::new(names);
     // Only existence matters. For small environments independent vectorized
     // substring searches are faster than a state machine over every byte.
     // Bound the number of passes when the environment is large.
@@ -310,15 +340,38 @@ pub(super) fn find_mentions(
             .take(block as u64)
             .read_to_end(&mut bytes)
             .ok()?;
-        if prefilter.as_ref().is_none_or(|p| p.find(&bytes).is_some()) {
+        if let Some(filter) = &prefilter {
+            for (index, finder) in &filter.short {
+                if matches!(found[*index], Mention::Absent) && finder.find(&bytes).is_some() {
+                    found[*index] = Mention::Present;
+                }
+            }
+        }
+        // Confirm sparse hits in small windows. Cover starts at the end of
+        // each window and keep the overlap at most as large as the stride.
+        let stride = if prefilter.is_some() {
+            (4 * 1024).max(overlap)
+        } else {
+            bytes.len().max(1)
+        };
+        for start in (0..bytes.len().max(1)).step_by(stride) {
+            let bytes = &bytes[start..bytes.len().min(start + stride + overlap)];
+            if let Some(filter) = &prefilter
+                && !filter
+                    .packed
+                    .iter()
+                    .any(|searcher| searcher.find(bytes).is_some())
+            {
+                continue;
+            }
             if let Some(automaton) = &automaton {
                 // A name can be part of a longer one.
-                for occurrence in automaton.try_find_overlapping_iter(&bytes).ok()? {
+                for occurrence in automaton.try_find_overlapping_iter(bytes).ok()? {
                     found[occurrence.pattern().as_usize()] = Mention::Present;
                 }
             } else {
                 for (finder, mention) in finders.iter().zip(&mut found) {
-                    if matches!(mention, Mention::Absent) && finder.find(&bytes).is_some() {
+                    if matches!(mention, Mention::Absent) && finder.find(bytes).is_some() {
                         *mention = Mention::Present;
                     }
                 }
@@ -459,10 +512,12 @@ impl Recipe {
             .map(OsString::from)
             .filter(|name| !compared.contains(name))
             .collect();
+        let patterns = Reader::patterns(&names);
         for path in macros.libraries() {
-            let digest = digest(path)?;
-            compared.append(&mut self.cache.mentions.find(path, digest, &names)?);
-            if self.cache.mentions.reader(path, digest)? == Reader::General {
+            let found = self.cache.mentions.find(path, digest(path)?, &patterns)?;
+            // A valid variable name can also occur among the symbol probes.
+            compared.extend(found.intersection(&names).cloned());
+            if Reader::of(&found) == Reader::General {
                 compared.insert(SEARCH_PATH.into());
             }
         }
@@ -492,7 +547,16 @@ mod tests {
 
     #[test]
     fn readers() {
-        let of = |symbols: &str| Reader::of(symbols.as_bytes());
+        let of = |symbols: &str| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), symbols).unwrap();
+            let digest = ContentHash::of_bytes(symbols.as_bytes());
+            let patterns = Reader::patterns(&BTreeSet::new());
+            let found = Mentions::default()
+                .find(file.path(), digest, &patterns)
+                .unwrap();
+            Reader::of(&found)
+        };
         let panics = "_RNCNvNtNtNtCs1_3std3sys3env4unix6getenv0B9_\0";
         let general = "_RNvNtNtNtCs1_3std3sys3env4unix6getenv\0";
         assert_eq!(of(panics), Reader::Panics);
@@ -511,6 +575,95 @@ mod tests {
         );
         // Nothing is known about a library without symbols.
         assert_eq!(of(""), Reader::General);
+    }
+
+    #[test]
+    fn macro_probes_and_names_match_whole_file_search_at_prefilter_limits() {
+        for count in [0, 16, 28, 29, 32, 33, 40, 60, 61, 64, 95, 128, 270] {
+            for short in [false, true] {
+                // Include two different names with the same prefix and
+                // one overlapping a probe. The rest use distinct prefixes.
+                let names: BTreeSet<OsString> = [
+                    if short { "CC" } else { "CARGO_HOME" },
+                    "CARGO_PKG_NAME",
+                    "CARGO_PKG_VERSION",
+                    "3std3sys3env4unix6getenv17",
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .chain((0..).map(|n| OsString::from(format!("KEY_{n:04}_ABSENT"))))
+                .take(count)
+                .collect();
+                let patterns: Vec<_> = Reader::patterns(&names).into_iter().collect();
+                for suffix in ["0B9_", "17h123", "\0", "0B9_3std3env7vars_os"] {
+                    let mut bytes = vec![0; 4096 - 4];
+                    bytes.extend_from_slice(b"CARGO_PKG_NAME");
+                    bytes.resize(8192 - 6, 0);
+                    bytes.extend_from_slice(b"3std3sys3env4unix6getenv");
+                    bytes.extend_from_slice(suffix.as_bytes());
+                    bytes.resize(16384, 0);
+                    bytes.extend_from_slice(b"CC");
+                    let has = |name: &[u8]| memchr::memmem::find(&bytes, name).is_some();
+                    let expected: BTreeSet<_> = patterns
+                        .iter()
+                        .filter(|name| has(name.as_encoded_bytes()))
+                        .cloned()
+                        .collect();
+                    let found = find_mentions(bytes.as_slice(), &patterns).unwrap();
+                    let actual = patterns
+                        .iter()
+                        .zip(found)
+                        .filter(|(_, state)| matches!(state, Mention::Present))
+                        .map(|(name, _)| name.clone())
+                        .collect::<BTreeSet<_>>();
+                    assert_eq!(actual, expected, "{count} {short} {suffix:?}");
+                    let reader = if suffix == "0B9_" {
+                        Reader::Panics
+                    } else {
+                        Reader::General
+                    };
+                    assert_eq!(Reader::of(&actual), reader, "{count} {short} {suffix:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn macro_symbols_crossing_blocks_remain_distinct_from_variable_names() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut bytes = vec![0; SEARCH_BLOCK - Reader::GETENV.len()];
+        bytes.extend_from_slice(b"3std3sys3env4unix6getenv17h0123\0CARGO_PKG_NAME\0");
+        let digest = ContentHash::of_bytes(&bytes);
+        std::fs::write(file.path(), bytes).unwrap();
+        let mentions = Mentions::default();
+        let mut names = BTreeSet::from([OsString::from("CARGO_PKG_NAME")]);
+        for count in [0, 16, 40, 64] {
+            names.extend((0..count).map(|i| OsString::from(format!("ABSENT_{i}"))));
+            let patterns = Reader::patterns(&names);
+            let found = Mentions::default()
+                .find(file.path(), digest, &patterns)
+                .unwrap();
+            assert_eq!(Reader::of(&found), Reader::General);
+            assert_eq!(
+                &found & &names,
+                BTreeSet::from([OsString::from("CARGO_PKG_NAME")])
+            );
+        }
+        // Adding the probes to a partial search must still read the library.
+        mentions.find(file.path(), digest, &names).unwrap();
+        let patterns = Reader::patterns(&names);
+        let found = mentions.find(file.path(), digest, &patterns).unwrap();
+        std::fs::remove_file(file.path()).unwrap();
+        names.insert(Reader::GETENV.into());
+        let again = mentions
+            .find(file.path(), digest, &Reader::patterns(&names))
+            .unwrap();
+        assert_eq!(again, found);
+        assert_eq!(Reader::of(&again), Reader::General);
+        assert_eq!(
+            &again & &names,
+            BTreeSet::from([Reader::GETENV.into(), "CARGO_PKG_NAME".into()])
+        );
     }
 
     #[test]
