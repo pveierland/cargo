@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::super::file_identity::identity;
 use super::super::memo::Memo;
@@ -24,7 +25,10 @@ pub(super) fn digest(root: &Path, tools: &Toolchain, libraries: &[PathBuf]) -> O
     let Some(memo) = Memo::open(root.join(".toolchains"), name.to_hex().as_str(), before) else {
         return tools.hash_inputs(libraries);
     };
-    let hit = memo.read();
+    // A cold scan can hash hundreds of megabytes of compiler and library
+    // files. Let simultaneous builds share it, but always allow independent
+    // progress if a writer stalls or the filesystem cannot take a lock.
+    let (hit, _reservation) = memo.read_or_reserve(Duration::from_secs(1));
     let digest = hit.or_else(|| tools.hash_inputs(libraries))?;
     // A replacement, addition or removal while checking invalidates both
     // the memo and this lookup. Avoid publishing an unstable observation.

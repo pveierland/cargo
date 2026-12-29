@@ -5,8 +5,10 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::{ContentHash, KeyHasher};
+use crate::shared_storage::locking::{self, StorageLock};
 
 const TOOLCHAIN_RECORD_DOMAIN: &str = "toolchain-record-v1";
 const TEXT_RECORD_DOMAIN: &str = "rustc-probe-record-v1";
@@ -110,6 +112,35 @@ impl Memo {
             .then_some(digest)
     }
 
+    /// For expensive misses only. Hold the returned lock through publication.
+    /// The lock is on the old record (or an empty placeholder). Publishing by
+    /// rename makes a complete new record immediately available to readers.
+    /// Neither the lock nor an empty record supplies evidence.
+    pub(super) fn read_or_reserve(
+        &self,
+        max_wait: Duration,
+    ) -> (Option<ContentHash>, Option<StorageLock>) {
+        let start = std::time::Instant::now();
+        let mut delay = Duration::from_millis(1);
+        loop {
+            if let Some(hit) = self.read() {
+                return (Some(hit), None);
+            }
+            match locking::try_lock_exclusive(&self.record) {
+                // Another writer could have published since the first read.
+                Ok(Some(lock)) => return (self.read(), Some(lock)),
+                Err(_) => return (None, None),
+                Ok(None) => {}
+            }
+            let remaining = max_wait.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return (None, None);
+            }
+            std::thread::sleep(delay.min(remaining));
+            delay = (delay * 2).min(Duration::from_millis(16));
+        }
+    }
+
     pub(super) fn write(&self, digest: ContentHash) -> io::Result<()> {
         let mut tmp = tempfile::NamedTempFile::new_in(self.record.parent().unwrap())?;
         tmp.write_all(digest.to_hex().as_str().as_bytes())?;
@@ -121,5 +152,50 @@ impl Memo {
         )?;
         tmp.persist(&self.record)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_replaces_the_locked_record_without_relaxing_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = |input| Memo::open(tmp.path().join("records"), "slot", input).unwrap();
+        let input = ContentHash::of_bytes(b"input");
+        let digest = ContentHash::of_bytes(b"digest");
+        let writer = open(input);
+        let reader = open(input);
+        let (hit, lock) = writer.read_or_reserve(Duration::ZERO);
+        assert_eq!(hit, None);
+        let lock = lock.unwrap();
+        assert!(matches!(
+            reader.read_or_reserve(Duration::ZERO),
+            (None, None)
+        ));
+        writer.write(digest).unwrap();
+        let (hit, second) = reader.read_or_reserve(Duration::ZERO);
+        assert_eq!(hit, Some(digest));
+        assert!(second.is_none());
+        let changed = open(ContentHash::of_bytes(b"other input"));
+        let (hit, replacement) = changed.read_or_reserve(Duration::ZERO);
+        assert_eq!(hit, None);
+        assert!(replacement.is_some());
+        drop(lock);
+        assert_eq!(reader.read(), Some(digest));
+    }
+
+    #[test]
+    fn abandoned_reservation_allows_a_new_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = ContentHash::of_bytes(b"input");
+        let memo = Memo::open(tmp.path().join("records"), "slot", input).unwrap();
+        let (hit, lock) = memo.read_or_reserve(Duration::ZERO);
+        assert_eq!(hit, None);
+        drop(lock.unwrap());
+        let (hit, lock) = memo.read_or_reserve(Duration::ZERO);
+        assert_eq!(hit, None);
+        assert!(lock.is_some());
     }
 }
