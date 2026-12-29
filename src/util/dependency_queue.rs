@@ -104,53 +104,79 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
 
     /// Add a bounded priority adjustment for a node and its complete set
     /// of transitive consumers. The set includes the node itself.
-    pub(crate) fn queue_finished_with(&mut self, bonus: impl Fn(&N, &HashSet<N>) -> usize) {
-        let mut out = HashMap::default();
-        for key in self.dep_map.keys() {
-            depth(key, &self.reverse_dep_map, &mut out);
-        }
-        self.priority = out
-            .into_iter()
-            .map(|(n, set)| {
-                let total_cost =
-                    self.cost[&n] + set.iter().map(|key| self.cost[key]).sum::<usize>();
-                let priority = total_cost + bonus(&n, &set);
-                (n, priority)
-            })
+    pub(crate) fn queue_finished_with(&mut self, bonus: impl Fn(&N, &[&N]) -> usize) {
+        // Number nodes for this pass so that unions need no hashing or key
+        // clones. Count each output separately, just as in dep_map.
+        let nodes: Vec<_> = self
+            .dep_map
+            .iter()
+            .map(|(key, (deps, _))| (key, self.cost[key], deps))
             .collect();
-
-        /// Creates a flattened reverse dependency list. For a given key, finds the
-        /// set of nodes which depend on it, including transitively. This is different
-        /// from `self.reverse_dep_map` because `self.reverse_dep_map` only maps one level
-        /// of reverse dependencies.
-        fn depth<'a, N: Hash + Eq + Clone, E: Hash + Eq + Clone>(
-            key: &N,
-            map: &HashMap<N, HashMap<E, HashSet<N>>>,
-            results: &'a mut HashMap<N, HashSet<N>>,
-        ) -> &'a HashSet<N> {
-            if results.contains_key(key) {
-                let depth = &results[key];
-                assert!(!depth.is_empty(), "cycle in DependencyQueue");
-                return depth;
-            }
-            results.insert(key.clone(), HashSet::default());
-
-            let mut set = HashSet::default();
-            set.insert(key.clone());
-
-            for dep in map
+        let indices: HashMap<_, _> = nodes.iter().map(|&(key, _, _)| key).zip(0..).collect();
+        let mut ready = Vec::new();
+        let mut remaining = Vec::with_capacity(nodes.len());
+        for (i, &(key, _, _)) in nodes.iter().enumerate() {
+            let count: usize = self
+                .reverse_dep_map
                 .get(key)
                 .into_iter()
-                .flat_map(|it| it.values())
-                .flatten()
-            {
-                set.extend(depth(dep, map, results).iter().cloned())
+                .flat_map(|outputs| outputs.values())
+                .map(|units| units.len())
+                .sum();
+            remaining.push(count);
+            if count == 0 {
+                ready.push(i);
             }
-
-            let slot = results.get_mut(key).unwrap();
-            *slot = set;
-            &*slot
         }
+
+        // Work from consumers back to producers. Store the inclusive sets
+        // consecutively so each direct consumer's set can be reused without
+        // walking all its downstream edges again.
+        let mut ranges = vec![0..0; nodes.len()];
+        let mut members = Vec::with_capacity(nodes.len());
+        let mut seen = vec![usize::MAX; nodes.len()];
+        let mut consumers = Vec::new();
+        self.priority.clear();
+        self.priority.reserve(nodes.len());
+        while let Some(root) = ready.pop() {
+            let (key, cost, deps) = nodes[root];
+            let start = members.len();
+            members.push(root);
+            consumers.clear();
+            consumers.push(key);
+            // The producer contributes both separately and in its own set.
+            let mut total = cost + cost;
+            let outputs = self
+                .reverse_dep_map
+                .get(key)
+                .into_iter()
+                .flat_map(|outputs| outputs.values());
+            for next in outputs.flatten() {
+                for pos in ranges[indices[next]].clone() {
+                    let i = members[pos];
+                    // A unique stamp per producer deduplicates overlapping
+                    // paths and consumers waiting on multiple outputs.
+                    if seen[i] != root {
+                        seen[i] = root;
+                        members.push(i);
+                        consumers.push(nodes[i].0);
+                        total += nodes[i].1;
+                    }
+                }
+            }
+            ranges[root] = start..members.len();
+            self.priority
+                .insert(key.clone(), total + bonus(key, &consumers));
+            for (dep, _) in deps {
+                if let Some(&i) = indices.get(dep) {
+                    remaining[i] -= 1;
+                    if remaining[i] == 0 {
+                        ready.push(i);
+                    }
+                }
+            }
+        }
+        assert_eq!(self.priority.len(), nodes.len(), "cycle in DependencyQueue");
     }
 
     /// Reuse the transitive cost computed by `queue_finished` before
@@ -214,6 +240,64 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
 #[cfg(test)]
 mod test {
     use super::DependencyQueue;
+
+    #[test]
+    fn distinct_consumers_across_outputs_and_diamonds() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 3);
+        q.queue(1, (), [(0, "metadata")], 5);
+        q.queue(2, (), [(0, "objects"), (0, "metadata")], 7);
+        q.queue(3, (), [(0, "objects"), (1, "objects"), (2, "objects")], 11);
+        q.queue(4, (), [], 0);
+        let expected: &[&[usize]] = &[&[0, 1, 2, 3], &[1, 3], &[2, 3], &[3], &[4]];
+        q.queue_finished_with(|&key, consumers| {
+            let mut ids: Vec<_> = consumers.iter().map(|&&id| id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected[key]);
+            ids.len()
+        });
+        for (id, priority) in [33, 23, 27, 23, 1].into_iter().enumerate() {
+            assert_eq!(q.priority(&id), priority);
+        }
+        assert_eq!(q.dequeue(), Some((0, (), 33)));
+        q.finish(&0, &"metadata");
+        assert_eq!(q.dequeue(), Some((1, (), 23)));
+        assert_eq!(q.dequeue(), Some((4, (), 1)));
+        assert_eq!(q.dequeue(), None);
+        q.finish(&0, &"objects");
+        assert_eq!(q.dequeue(), Some((2, (), 27)));
+    }
+
+    #[test]
+    fn linked_consumers_of_a_metadata_chain() {
+        let mut q = DependencyQueue::new();
+        let depth = 16;
+        let targets = 8;
+        q.queue(0, (), [], 1);
+        for i in 1..depth {
+            q.queue(i, (), [(i - 1, "metadata")], 1);
+        }
+        for i in depth..depth + targets {
+            q.queue(i, (), (0..depth).map(|j| (j, "objects")), 2);
+        }
+        q.queue_finished();
+        for i in 0..depth {
+            assert_eq!(q.priority(&i), 1 + depth - i + 2 * targets);
+        }
+        for i in depth..depth + targets {
+            assert_eq!(q.priority(&i), 4);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "cycle in DependencyQueue")]
+    fn cycle_below_an_acyclic_root() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 1);
+        q.queue(1, (), [(0, ()), (2, ())], 1);
+        q.queue(2, (), [(1, ())], 1);
+        q.queue_finished();
+    }
 
     #[test]
     fn deep_first_equal_cost() {

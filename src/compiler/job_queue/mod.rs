@@ -548,7 +548,7 @@ impl<N: Clone + Eq + std::hash::Hash> CheckSuites<N> {
 /// bonus stays below one unit cost.
 fn check_bonus<N: Eq + std::hash::Hash>(
     unit: &N,
-    consumers: &HashSet<N>,
+    consumers: &[&N],
     suites: &CheckSuites<N>,
     terminal: impl Fn(&N) -> bool,
     compiled_macro: impl Fn(&N) -> bool,
@@ -556,14 +556,15 @@ fn check_bonus<N: Eq + std::hash::Hash>(
     if consumers.len() > 1 {
         let width = consumers
             .iter()
-            .filter_map(|u| suites.widths.get(u))
+            .filter_map(|&u| suites.widths.get(u))
             .max()
             .copied()
             .unwrap_or(0);
         let bonus = (consumers.len() - 1).min(7) * UNIT_COST;
         // Break ties in favor of compiled procedural macros. A check
         // needs their linked library to start expanding macros.
-        bonus * width / suites.maximum.max(1) + usize::from(consumers.iter().any(compiled_macro))
+        bonus * width / suites.maximum.max(1)
+            + usize::from(consumers.iter().copied().any(compiled_macro))
     } else if suites.widths.contains_key(unit) {
         if suites.leader.as_ref() == Some(unit) {
             UNIT_COST / 2 + 1
@@ -2186,13 +2187,7 @@ mod tests {
         suites.record(&2, true, 4);
         assert_eq!(suites.leader, Some(2));
         let score = |suites: &CheckSuites<i32>, id| {
-            check_bonus(
-                &0,
-                &HashSet::from_iter([0, id]),
-                suites,
-                |_| false,
-                |_| false,
-            )
+            check_bonus(&0, &[&0, &id], suites, |_| false, |_| false)
         };
         assert_eq!(score(&suites, 1), 0);
         assert_eq!(score(&suites, 2), UNIT_COST);
@@ -2261,7 +2256,8 @@ mod tests {
         for id in 2..32 {
             suites.record(&id, true, 2);
         }
-        let capped = HashSet::from_iter(std::iter::once(0).chain(2..32));
+        let units: Vec<_> = std::iter::once(0).chain(2..32).collect();
+        let capped: Vec<_> = units.iter().collect();
         assert_eq!(
             check_bonus(&0, &capped, &suites, |_| false, |_| false),
             7 * UNIT_COST
