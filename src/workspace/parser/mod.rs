@@ -18,7 +18,6 @@ use cargo_util_schemas::manifest::{
 use cargo_util_schemas::manifest::{RustVersion, StringOrBool};
 use cargo_util_terminal::report::{AnnotationKind, Group, Level, Snippet};
 use itertools::Itertools;
-use pathdiff::diff_paths;
 use url::Url;
 
 use crate::AlreadyPrintedError;
@@ -144,7 +143,10 @@ pub fn read_manifest(
     })()
     .map_err(|err| {
         ManifestError::new(
-            err.context(format!("failed to parse manifest at `{}`", path.display())),
+            err.context(format!(
+                "failed to parse manifest at `{}`",
+                gctx.host_path(path).display()
+            )),
             path.into(),
         )
     })?;
@@ -1565,7 +1567,7 @@ pub fn to_real_manifest(
                 warnings.push(format!(
                     "file `{}` found to be present in multiple \
                  build targets:\n{}",
-                    target_path.display(),
+                    gctx.host_path(target_path).display(),
                     conflicts
                         .iter()
                         .map(|t| format!("  * `{}` target `{}`", t.kind().description(), t.name(),))
@@ -1600,7 +1602,7 @@ pub fn to_real_manifest(
     for (name, platform) in original_toml.target.iter().flatten() {
         let platform_kind: Platform = name.parse()?;
         platform_kind.check_cfg_attributes(warnings);
-        platform_kind.check_cfg_keywords(warnings, manifest_file);
+        platform_kind.check_cfg_keywords(warnings, &gctx.host_path(manifest_file));
         let platform_kind = Some(platform_kind);
         validate_dependencies(
             platform.dependencies.as_ref(),
@@ -2936,10 +2938,7 @@ fn emit_frontmatter_diagnostic(
     let primary_span = e.primary_span();
 
     // Get the path to the manifest, relative to the cwd
-    let manifest_path = diff_paths(manifest_file, gctx.cwd())
-        .unwrap_or_else(|| manifest_file.to_path_buf())
-        .display()
-        .to_string();
+    let manifest_path = cwd_rel_path(manifest_file, gctx);
     let group = Group::with_title(Level::ERROR.primary_title(e.message())).element(
         Snippet::source(contents)
             .path(manifest_path)
@@ -2968,10 +2967,7 @@ fn emit_toml_diagnostic(
     };
 
     // Get the path to the manifest, relative to the cwd
-    let manifest_path = diff_paths(manifest_file, gctx.cwd())
-        .unwrap_or_else(|| manifest_file.to_path_buf())
-        .display()
-        .to_string();
+    let manifest_path = cwd_rel_path(manifest_file, gctx);
     let group = Group::with_title(Level::ERROR.primary_title(e.message())).element(
         Snippet::source(contents)
             .path(manifest_path)

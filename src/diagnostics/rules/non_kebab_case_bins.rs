@@ -106,7 +106,9 @@ fn lint_package_inner(
         let level = lint_level.to_diagnostic_level();
         let emitted_source = LINT.emitted_source(lint_level, source, gctx);
 
-        let mut primary_source = ws.target_dir().as_path_unlocked().to_owned();
+        let mut primary_source = gctx
+            .host_path(ws.target_dir().as_path_unlocked())
+            .into_owned();
         // Elide profile/platform as we don't have that context
         primary_source.push("...");
         primary_source.push("");

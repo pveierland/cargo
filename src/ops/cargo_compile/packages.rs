@@ -113,7 +113,7 @@ impl Packages {
                 bail!(
                     "manifest path `{}` contains no package: The manifest is virtual, \
                      and the workspace has no members.",
-                    ws.root().display()
+                    ws.gctx().host_path(ws.root()).display()
                 )
             }
             bail!("no packages to compile")
@@ -196,7 +196,7 @@ fn emit_package_not_found(
             "{}package(s) `{}` not found in workspace `{}`",
             if opt_out { "excluded " } else { "" },
             opt_names.into_iter().collect::<Vec<_>>().join(", "),
-            ws.root().display(),
+            ws.gctx().host_path(ws.root()).display(),
         )
     }
     Ok(())
@@ -218,7 +218,7 @@ fn emit_pattern_not_found(
             "{}package pattern(s) `{}` not found in workspace `{}`",
             if opt_out { "excluded " } else { "" },
             not_matched.join(", "),
-            ws.root().display(),
+            ws.gctx().host_path(ws.root()).display(),
         )
     }
     Ok(())

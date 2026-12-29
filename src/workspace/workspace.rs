@@ -228,7 +228,15 @@ impl<'gctx> Workspace<'gctx> {
         Self::locate(manifest_path, gctx)?.load_members()
     }
 
-    pub(crate) fn load_members(mut self) -> CargoResult<Self> {
+    pub(crate) fn load_members(self) -> CargoResult<Self> {
+        let mut ws = self.discover_members()?;
+        ws.validate_manifest()?;
+        Ok(ws)
+    }
+
+    /// Run structural checks during input discovery. The command which
+    /// actually loads the workspace emits the manifest warnings once.
+    pub(crate) fn discover_members(mut self) -> CargoResult<Self> {
         self.find_members()?;
         self.set_resolve_behavior()?;
         self.validate()?;
@@ -914,9 +922,9 @@ impl<'gctx> Workspace<'gctx> {
                     format!(
                         "failed to load manifest for workspace member `{}`\n\
                         referenced{} by workspace at `{}`",
-                        path.display(),
+                        self.gctx.host_path(path).display(),
                         glob.map(|g| format!(" via `{g}`")).unwrap_or_default(),
-                        root_manifest_path.display(),
+                        self.gctx.host_path(&root_manifest_path).display(),
                     )
                 })?;
         }
@@ -942,11 +950,11 @@ impl<'gctx> Workspace<'gctx> {
                     bail!(
                         "package `{}` is listed in default-members{} but is not a member\n\
                         for workspace at `{}`.",
-                        path.display(),
+                        self.gctx.host_path(&path).display(),
                         default_member_glob
                             .map(|g| format!(" via `{g}`"))
                             .unwrap_or_default(),
-                        root_manifest_path.display(),
+                        self.gctx.host_path(&root_manifest_path).display(),
                     )
                 }
                 self.default_members.push(manifest_path)
@@ -1055,8 +1063,7 @@ impl<'gctx> Workspace<'gctx> {
         self.validate_unique_names()?;
         self.validate_workspace_roots()?;
         self.validate_members()?;
-        self.error_if_manifest_not_in_members()?;
-        self.validate_manifest()
+        self.error_if_manifest_not_in_members()
     }
 
     fn validate_unique_names(&self) -> CargoResult<()> {
@@ -1073,8 +1080,8 @@ impl<'gctx> Workspace<'gctx> {
                          - {}\n\
                          - {}",
                     name,
-                    prev.display(),
-                    member.display()
+                    self.gctx.host_path(prev).display(),
+                    self.gctx.host_path(member).display()
                 );
             }
         }
@@ -1225,8 +1232,8 @@ impl<'gctx> Workspace<'gctx> {
                          workspace: {}",
                         what,
                         what,
-                        pkg.manifest_path().display(),
-                        root_manifest.display(),
+                        self.gctx.host_path(pkg.manifest_path()).display(),
+                        self.gctx.host_path(root_manifest).display(),
                     );
                     self.gctx.shell().warn(&msg)
                 };

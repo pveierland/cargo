@@ -678,6 +678,78 @@ fn immutable_identity(gctx: &GlobalContext, path: &Path) -> CargoResult<String> 
     Ok(format!("immutable:{digest}"))
 }
 
+/// Can live namespace setup leave the full member load to the inner Cargo?
+/// Read current manifests every time. A path edge to anything other than
+/// a literal, direct member requires the ordinary recursive discovery pass.
+/// The root's patches (including configuration) and replacements still run
+/// through `discover` regardless.
+pub(super) fn members_are_local(ws: &Workspace<'_>) -> Option<()> {
+    use cargo_util_schemas::manifest::{TomlDependency, TomlManifest};
+
+    let root = ws.root();
+    let manifest = ws.root_maybe().original_toml()?;
+    let workspace = manifest.workspace.as_ref()?;
+    if manifest.package().is_some()
+        || workspace.exclude.is_some()
+        || workspace.dependencies.is_some()
+        || workspace
+            .default_members
+            .iter()
+            .flatten()
+            .any(|name| !valid_name(name))
+        || root.to_str()?.contains(['*', '?', '[', ']'])
+        || ws.root_manifest().canonicalize().ok()? != ws.root_manifest()
+    {
+        return None;
+    }
+    let members = workspace.members.as_ref()?;
+    if members.is_empty() || !members.iter().all(|name| valid_name(name)) {
+        return None;
+    }
+    let names = members.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    for name in &names {
+        let package = root.join(name);
+        let path = package.join("Cargo.toml");
+        if !package.symlink_metadata().ok()?.is_dir() || !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let member: TomlManifest = toml::from_str(&text).ok()?;
+        if member.package()?.workspace.is_some()
+            || member.workspace.is_some()
+            || member.cargo_features.is_some()
+            || member.target.is_some()
+            || member.dev_dependencies2.is_some()
+            || member.build_dependencies2.is_some()
+        {
+            return None;
+        }
+        for deps in [
+            &member.dependencies,
+            &member.build_dependencies,
+            &member.dev_dependencies,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for dep in deps.values() {
+                if let TomlDependency::Detailed(dep) = dep.normalized().ok()? {
+                    if dep.base.is_some() || dep.builtin {
+                        return None;
+                    }
+                    if let Some(path) = &dep.path {
+                        let sibling = path.strip_prefix("../")?;
+                        if !names.contains(sibling) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
 /// Start with manifest-declared path dependencies, including the path
 /// dependencies of external packages. No arbitrary parent tree is imported.
 pub(super) fn discover(

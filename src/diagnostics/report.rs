@@ -16,15 +16,15 @@ pub fn workspace_rel_path(ws: &Workspace<'_>, path: &Path) -> String {
     // but this can be overwritten with a `-Z` flag.
     let root = match &ws.gctx().cli_unstable().root_dir {
         None => ws.root().to_owned(),
-        Some(root_dir) => normalize_path(&ws.gctx().cwd().join(root_dir)),
+        Some(root_dir) => ws
+            .gctx()
+            .workspace_path(&normalize_path(&ws.gctx().cwd().join(root_dir)))
+            .into_owned(),
     };
-    if let Ok(path) = path.strip_prefix(&root) {
-        path
-    } else {
-        path
+    match path.strip_prefix(&root) {
+        Ok(path) => path.display().to_string(),
+        Err(_) => ws.gctx().host_path(path).display().to_string(),
     }
-    .display()
-    .to_string()
 }
 
 /// Display path, generally relative to cwd
@@ -32,8 +32,15 @@ pub fn workspace_rel_path(ws: &Workspace<'_>, path: &Path) -> String {
 /// Prefer [`workspace_rel_path`].
 /// This is for when there is no workspace available.
 pub fn cwd_rel_path(path: &Path, gctx: &GlobalContext) -> String {
-    diff_paths(path, gctx.cwd())
-        .unwrap_or_else(|| path.to_path_buf())
+    // A virtual command can keep its host cwd while opening a logical
+    // manifest, or inherit a logical cwd from an active session.
+    let path = gctx.host_path(path);
+    let cwd = match (&gctx.virtual_paths, &gctx.manifest_cwd) {
+        (None, Some(cwd)) => Cow::Borrowed(cwd.as_path()),
+        _ => gctx.host_path(gctx.cwd()),
+    };
+    diff_paths(&path, cwd)
+        .unwrap_or_else(|| path.into_owned())
         .display()
         .to_string()
 }

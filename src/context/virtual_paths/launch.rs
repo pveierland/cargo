@@ -83,6 +83,12 @@ impl GlobalContext {
         let located = frozen
             .filter(|_| !output_fixture)
             .map(|p| p.workspace_path(&physical));
+        // A live parent can supply a logical cwd while discovery still
+        // reads physical manifests. Keep command resolution unchanged.
+        self.manifest_cwd = parent
+            .as_ref()
+            .filter(|_| located.is_none())
+            .map(|p| p.host(self.cwd()).into_owned());
         let ws = Workspace::locate(located.as_deref().unwrap_or(&physical), self)?;
         let ws_root = host(ws.root());
         let workspace = match &self.cli_unstable().root_dir {
@@ -185,6 +191,9 @@ impl GlobalContext {
                 "nested command would replace a frozen virtual session, use matching layout and output settings"
             );
             if excluded && !reuse_inputs {
+                // The command keeps both its logical cwd and its logical
+                // manifest. Host discovery is over.
+                self.manifest_cwd = None;
                 return Ok(());
             }
             ensure!(
@@ -282,7 +291,21 @@ impl GlobalContext {
         layout.add(Role::Temporary, dir.join("tmp"));
         let discovery_start = Instant::now();
         let ws = if !reuse_inputs && options.discover.unwrap_or(true) {
-            ws.load_members()?
+            let live_command = matches!(command, "check" | "build" | "test" | "run" | "bench")
+                && parent.is_none()
+                && !options.snapshot
+                && !options.restricted;
+            if live_command
+                && manifest == ws.root_manifest()
+                && inputs::members_are_local(&ws).is_some()
+            {
+                tracing::debug!("deferred local member loading to the virtual workspace");
+                ws
+            } else if live_command {
+                ws.discover_members()?
+            } else {
+                ws.load_members()?
+            }
         } else {
             ws
         };

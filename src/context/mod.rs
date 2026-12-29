@@ -190,6 +190,8 @@ pub struct GlobalContext {
     /// Cli flags of the form "-Z something" merged with config file values
     unstable_flags: CliUnstable,
     pub(crate) virtual_paths: Option<Arc<VirtualPaths>>,
+    /// Host base for manifest diagnostics before adopting a live session.
+    pub(crate) manifest_cwd: Option<PathBuf>,
     /// Cli flags of the form "-Z something"
     unstable_flags_cli: Option<Vec<String>>,
     /// Cache of the `SourceId` for crates.io
@@ -341,6 +343,7 @@ impl GlobalContext {
             jobserver,
             unstable_flags: CliUnstable::default(),
             virtual_paths: None,
+            manifest_cwd: None,
             unstable_flags_cli: None,
             crates_io_source_id: Default::default(),
             cache_rustc_info,
