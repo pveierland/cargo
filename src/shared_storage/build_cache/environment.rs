@@ -372,17 +372,27 @@ pub(super) fn find_mentions(
 
     let overlap = names.iter().map(|name| name.len()).max()?.saturating_sub(1);
     let block = SEARCH_BLOCK.max(overlap);
-    let patterns = names.iter().map(|name| name.as_encoded_bytes());
+    let patterns = || names.iter().map(|name| name.as_encoded_bytes());
     let prefilter = Prefilter::new(names);
     // Only existence matters. For small environments independent vectorized
     // substring searches are faster than a state machine over every byte.
     // Bound the number of passes when the environment is large.
     let mut finders = Vec::new();
-    let automaton = if names.len() <= 32 {
-        finders.extend(patterns.map(memchr::memmem::Finder::new));
+    let mut automaton = if names.len() <= 32 {
+        finders.extend(patterns().map(memchr::memmem::Finder::new));
+        None
+    } else if names.len() <= 64
+        && overlap < 256
+        && prefilter
+            .as_ref()
+            .is_some_and(|filter| filter.packed.len() == 1)
+    {
+        // A single packed searcher gives us the leftmost possible start.
+        // For at most 64 names of up to 256 bytes, try checking isolated
+        // starts directly before paying to build the automaton.
         None
     } else {
-        Some(AhoCorasick::new(patterns).ok()?)
+        Some(AhoCorasick::new(patterns()).ok()?)
     };
     let mut found = vec![Mention::Absent; names.len()];
     let mut bytes = Vec::with_capacity(block + overlap);
@@ -407,6 +417,9 @@ pub(super) fn find_mentions(
             bytes.len().max(1)
         };
         let packed = prefilter.as_ref().map(|filter| filter.packed.as_slice());
+        // Allow one direct check per ordinary window in a full block.
+        let mut checks_left = SEARCH_BLOCK / stride;
+        let mut close_hits = 0;
         let mut start = 0;
         while start < bytes.len().max(1) {
             if let Some([searcher]) = packed {
@@ -419,6 +432,30 @@ pub(super) fn find_mentions(
                     break;
                 };
                 start += hit.start();
+                if automaton.is_none() && finders.is_empty() {
+                    // Also switch early if five consecutive searches each
+                    // advance at most a cache line, even in a sparse block.
+                    close_hits = if hit.start() < 64 { close_hits + 1 } else { 0 };
+                    if checks_left > 0 && close_hits <= 4 {
+                        checks_left -= 1;
+                        // Several names can match at the same start. The
+                        // next match can start just one byte later. Short
+                        // names were already checked across the whole block.
+                        for (name, mention) in names.iter().zip(&mut found) {
+                            if name.len() >= 4
+                                && matches!(mention, Mention::Absent)
+                                && bytes[start..].starts_with(name.as_encoded_bytes())
+                            {
+                                *mention = Mention::Present;
+                            }
+                        }
+                        start += 1;
+                        continue;
+                    }
+                    // Include this hit in the first ordinary window and
+                    // keep the automaton for the rest of the file.
+                    automaton = Some(AhoCorasick::new(patterns()).ok()?);
+                }
             }
             let bytes = &bytes[start..bytes.len().min(start + stride + overlap)];
             start += stride;
@@ -874,6 +911,33 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_mentions_at_the_switch_to_window_search() {
+        let mut names: Vec<_> = ["PREFIX_A", "PREFIX_AB", "REFIX_AB", "AB", "NEGATIVE_LONG"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        names.extend((names.len()..33).map(|i| OsString::from(format!("ABSENT_{i}"))));
+        // A false prefix counts as a hit. Put the overlapping matches
+        // before and at both the close-hit and per-block limits.
+        for (hits, spacing) in [(0, 8), (3, 8), (4, 8), (63, 256), (64, 256)] {
+            let mut bytes = Vec::new();
+            for _ in 0..hits {
+                bytes.extend_from_slice(b"NEGATIVE");
+                bytes.resize(bytes.len() + spacing - 8, 0);
+            }
+            bytes.extend_from_slice(b"PREFIX_AB");
+            let found = find_mentions(bytes.as_slice(), &names).unwrap();
+            for (name, result) in names.iter().zip(found) {
+                assert_eq!(
+                    matches!(result, Mention::Present),
+                    memchr::memmem::find(&bytes, name.as_encoded_bytes()).is_some(),
+                    "{hits} {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn short_names_use_bounded_searches() {
         // Only the short name matches. A tiny haystack would bypass SIMD
         // even on targets with a packed searcher.
@@ -913,6 +977,17 @@ mod tests {
         assert!(find_mentions(file, &[OsString::from("A")]).is_none());
         let names = ["AA", "BCDE", "CDEF", "DEFG"].map(OsString::from);
         assert!(find_mentions(bytes.as_slice().chain(Fails), &names).is_none());
+
+        // Even after every name matched at isolated starts, a later read
+        // error must discard the entire result.
+        let names: Vec<_> = (0..33)
+            .map(|i| OsString::from(format!("NAME_{i:02}")))
+            .collect();
+        let mut data = vec![0; SEARCH_BLOCK];
+        for (chunk, name) in data.chunks_mut(256).zip(&names) {
+            chunk[..name.len()].copy_from_slice(name.as_encoded_bytes());
+        }
+        assert!(find_mentions(data.as_slice().chain(Fails), &names).is_none());
     }
 
     #[test]
