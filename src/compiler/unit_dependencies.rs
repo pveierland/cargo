@@ -290,12 +290,13 @@ fn deps_of(unit: &Unit, state: &mut State<'_, '_>, unit_for: UnitFor) -> CargoRe
     // affect anything else in the hierarchy.
     if !state.unit_dependencies.contains_key(unit) {
         let unit_deps = compute_deps(unit, state, unit_for)?;
-        state
-            .unit_dependencies
-            .insert(unit.clone(), unit_deps.clone());
-        for unit_dep in unit_deps {
+        // Recursive visits only check for the key. Mark it visited before
+        // descending, then move the edges into place without cloning them.
+        state.unit_dependencies.insert(unit.clone(), Vec::new());
+        for unit_dep in &unit_deps {
             deps_of(&unit_dep.unit, state, unit_dep.unit_for)?;
         }
+        *state.unit_dependencies.get_mut(unit).unwrap() = unit_deps;
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-use cargo_test_support::{project, str};
+use cargo_test_support::{basic_manifest, project, str};
 
 use crate::prelude::*;
 
@@ -63,6 +63,51 @@ fn non_comp_time_dep() {
 
 "#]])
         .run();
+}
+
+#[cargo_test]
+fn root_revisited_as_a_dependency_keeps_its_edges() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "2"
+                members = ["a", "b", "c"]
+            "#,
+        )
+        .file(
+            "a/Cargo.toml",
+            &(basic_manifest("a", "1.0.0")
+                + r#"
+                [dependencies]
+                renamed = { package = "c", path = "../c" }
+            "#),
+        )
+        .file("a/src/lib.rs", "")
+        .file(
+            "b/Cargo.toml",
+            &(basic_manifest("b", "1.0.0") + "\n[dependencies]\na.path = '../a'"),
+        )
+        .file("b/src/lib.rs", "")
+        .file("c/Cargo.toml", &basic_manifest("c", "1.0.0"))
+        .file("c/src/lib.rs", "")
+        .build();
+
+    // The sorted roots visit a before b. With --compile-time-deps, visiting
+    // a as a root does not memoize it for the later visit through b.
+    let graph = p
+        .cargo("build --workspace --compile-time-deps --unit-graph -Zunstable-options")
+        .masquerade_as_nightly_cargo(&["compile-time-deps", "unit-graph"])
+        .run_json();
+    let units = graph["units"].as_array().unwrap();
+    let b = units.iter().find(|u| u["target"]["name"] == "b").unwrap();
+    let a = b["dependencies"][0]["index"].as_u64().unwrap() as usize;
+    assert_eq!(units[a]["target"]["name"], "a");
+    let edge = &units[a]["dependencies"][0];
+    assert_eq!(edge["extern_crate_name"], "renamed");
+    let c = edge["index"].as_u64().unwrap() as usize;
+    assert_eq!(units[c]["target"]["name"], "c");
 }
 
 #[cargo_test]
