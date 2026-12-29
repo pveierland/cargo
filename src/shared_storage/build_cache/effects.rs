@@ -485,7 +485,7 @@ impl Surroundings {
                 .and_then(|target| Some(paths::path2bytes(&target).ok()?.to_vec()))
                 .map(|target| (InputDigest::Immutable(target), None, None)),
             InputDigest::MissingSocket => state(Aspect::Socket),
-            InputDigest::DirTree(_) => None,
+            InputDigest::DirTree(_) | InputDigest::MacroPath { .. } => None,
         };
         input.matches(actual)
     }
@@ -1104,7 +1104,7 @@ fn possibly_changed(time: FileTime, started: FileTime) -> bool {
 /// A chmod updates ctime even when the bytes and mtime stay the same.
 /// For a directory only check the observed entry, never walk its contents.
 #[cfg(unix)]
-fn observed_mode(
+pub(super) fn observed_mode(
     path: &Path,
     metadata: &std::fs::Metadata,
     started: Option<FileTime>,
@@ -1126,7 +1126,7 @@ fn observed_mode(
 }
 
 #[cfg(not(unix))]
-fn observed_mode(
+pub(super) fn observed_mode(
     _: &Path,
     _: &std::fs::Metadata,
     _: Option<FileTime>,
@@ -1273,7 +1273,9 @@ impl Slot {
     fn of(digest: &InputDigest) -> Self {
         match digest {
             InputDigest::Blake3(_) | InputDigest::Immutable(_) => Self::Contents,
-            InputDigest::Absent | InputDigest::Kind(_) => Self::Existence,
+            InputDigest::Absent | InputDigest::Kind(_) | InputDigest::MacroPath { .. } => {
+                Self::Existence
+            }
             InputDigest::Execution(_) => Self::Execution,
             InputDigest::MissingSocket => Self::Socket,
             InputDigest::Link(_) => Self::Link,

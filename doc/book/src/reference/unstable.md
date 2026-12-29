@@ -3595,6 +3595,19 @@ Results also stay local if Cargo cannot observe the compiler, for example
 below a tool that already observes system calls. Cargo compiles macro
 consumers normally on other hosts.
 
+For observed reads of package sources and files reported by rustc, Cargo
+also checks the path used by the macro. A file and a link to that file
+can have identical contents but different link targets, types or permission
+bits. Cargo checks these properties, the size and link count of regular
+files, and whether a directory exists. This includes files opened before
+querying their attributes through a file descriptor. In package sources
+and generated trees such as `OUT_DIR`, listing a directory or opening a
+file for writing (including read-write access) prevents sharing. Exceeding
+the observation budget also prevents sharing.
+These checks do not cover arbitrary file attributes such as timestamps,
+owners, inode numbers, ACLs or the order of directory entries. Disable
+sharing for packages whose macros depend on those attributes.
+
 The request contains the bytes of each macro library. It also contains the
 value of every environment variable with a name that occurs in one of these
 libraries. Every library contains the name `PATH`, so Cargo compares this

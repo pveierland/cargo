@@ -172,7 +172,13 @@ impl Request {
         let raw = dir.path().join(dep_info.file_name().unwrap());
         use std::io::Write as _;
         fs::File::create_new(&raw)?.write_all(contents.as_bytes())?;
-        if !self.unchanged() || !recipe.unambiguous_external_modules(&manifest.inputs) {
+        if !self.unchanged()
+            || !recipe.unambiguous_external_modules(&manifest.inputs)
+            || !manifest
+                .inputs
+                .iter()
+                .all(|input| recipe.macro_path_matches(input, None))
+        {
             return Ok(Restore::Miss(Miss::ChangedInputs));
         }
         let locations = (recipe.message_locations())
@@ -186,6 +192,15 @@ impl Request {
             local_registry: key != recipe.key,
             environment: manifest.env.iter().map(|env| env.name.clone()).collect(),
             external: (manifest.inputs.iter())
+                .filter(|input| {
+                    !matches!(
+                        input.digest,
+                        InputDigest::MacroPath {
+                            input: MacroInput::PathOnly | MacroInput::Immutable(_),
+                            ..
+                        }
+                    )
+                })
                 .map(|input| &input.path)
                 .filter(|path| matches!(path, RootedPath::Cwd(_) | RootedPath::Absolute(_)))
                 .cloned()
@@ -215,9 +230,19 @@ impl Request {
                 continue;
             }
             let digest = match &file.digest {
-                InputDigest::Blake3(digest) => digest,
+                InputDigest::Blake3(digest)
+                | InputDigest::MacroPath {
+                    input: MacroInput::Contents(digest),
+                    ..
+                } => digest,
                 // Additional evidence from a macro or link is not a source input.
-                InputDigest::Immutable(_) => continue,
+                InputDigest::Immutable(_)
+                | InputDigest::MacroPath {
+                    input: MacroInput::PathOnly | MacroInput::Immutable(_),
+                    ..
+                } => {
+                    continue;
+                }
                 // Recheck failed macro and linker probes after
                 // materialization. Neither is a makefile input.
                 InputDigest::Absent

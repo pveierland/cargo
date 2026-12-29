@@ -17,7 +17,8 @@ use cargo_util::{ProcessBuilder, paths};
 use crate::compiler::fingerprint;
 
 use super::{
-    CandidateFile, ContentHash, InputDigest, KeyHasher, Recipe, RootedPath, searches, within_root,
+    CandidateFile, ContentHash, InputDigest, KeyHasher, MacroInput, Recipe, RootedPath, searches,
+    within_root,
 };
 
 const RUSTC_LOCATED_INPUTS_DOMAIN: &str = "rustc-located-inputs-v1";
@@ -100,12 +101,16 @@ impl Recipe {
             (RootedPath::Build(name), InputDigest::Blake3(_)) if name.ends_with(b"mod.rs") => {
                 unambiguous_generated_module(&self.build, name, self.dependencies.generated_trees())
             }
-            (RootedPath::Cwd(name) | RootedPath::Absolute(name), InputDigest::Blake3(_))
-                if name.ends_with(b".rs") =>
-            {
-                self.recorded_path(&file.path)
-                    .is_some_and(|path| unambiguous_module(&path))
-            }
+            (
+                RootedPath::Cwd(name) | RootedPath::Absolute(name),
+                InputDigest::Blake3(_)
+                | InputDigest::MacroPath {
+                    input: MacroInput::Contents(_),
+                    ..
+                },
+            ) if name.ends_with(b".rs") => self
+                .recorded_path(&file.path)
+                .is_some_and(|path| unambiguous_module(&path)),
             _ => true,
         }
     }
@@ -116,6 +121,7 @@ impl Recipe {
             return false;
         }
         match (&file.path, &file.digest) {
+            (_, InputDigest::MacroPath { .. }) => self.macro_path_matches(file, None),
             (RootedPath::Program(_) | RootedPath::SearchPath, _) => searches::is_current(file, cmd),
             (RootedPath::Build(_) | RootedPath::Pkg(_), _) => true,
             (path @ RootedPath::Absolute(_), InputDigest::Absent) => {

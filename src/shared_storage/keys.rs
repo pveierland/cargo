@@ -256,6 +256,21 @@ pub(crate) enum InputDigest {
     Listing(ContentHash),
     /// No process-relative symlink or live Unix service at this path.
     MissingSocket,
+    /// Additional evidence for a compiler observation, independent of the
+    /// content digest of the same path reported in rustc dep-info.
+    MacroPath {
+        observation: ContentHash,
+        input: MacroInput,
+    },
+}
+
+/// Keep the pre-existing condition on a compiler path even if a macro
+/// also observed its attributes. Only Contents belongs in dep-info.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub(crate) enum MacroInput {
+    PathOnly,
+    Contents(ContentHash),
+    Immutable(Vec<u8>),
 }
 
 /// A search for a program skips a file that the user cannot run.

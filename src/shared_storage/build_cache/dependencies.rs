@@ -514,6 +514,9 @@ impl Inputs {
             // Both layouts previously trusted missing remap roots without
             // checking that they were still absent on restoration.
             hash.field("macro-remap-roots", b"");
+            // Earlier reviews assumed file contents covered metadata,
+            // readlink and the existence of empty directories.
+            hash.field(super::MACRO_PATHS, super::MACRO_PATH_POLICY);
             if virtual_layout {
                 // Older virtual clients could follow an untracked remap
                 // alias into an otherwise covered dependency tree.
@@ -776,6 +779,7 @@ mod tests {
             let mut old = KeyHasher::new(RUSTC_METADATA_DEPENDENCIES_DOMAIN);
             old.str_field("macro-inputs", "reviewed-v1");
             old.field("macro-source-spellings", b"");
+            old.field("macro-remap-roots", b"");
             if virtual_layout {
                 old.field("virtual-macro-probes", b"");
             }

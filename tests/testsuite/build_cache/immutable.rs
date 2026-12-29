@@ -21,7 +21,10 @@ struct Store {
 impl Store {
     /// Create the directory and declare it in the configuration of the user.
     fn new() -> Self {
-        let root = paths::root().join("store");
+        Self::at(paths::root().join("store"))
+    }
+
+    fn at(root: PathBuf) -> Self {
         std::fs::create_dir_all(&root).unwrap();
         let config = paths::cargo_home().join("config.toml");
         let mut contents = std::fs::read_to_string(&config).unwrap_or_default();
@@ -53,6 +56,57 @@ impl Drop for Store {
             set_mode(&entry.path(), 0o755);
         }
     }
+}
+
+/// The macro inspects an ancestor of an included file and also reads
+/// the directory. Both observations must fit in a single index entry.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn macro_inspects_and_lists_an_immutable_entry() {
+    use super::macros::{CONSUMER, assert_value, cargo, lock_absolute_fixtures, worktree};
+
+    let _lock = lock_absolute_fixtures();
+    let fixture = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = Store::at(root.join("store"));
+    let entry = store.add("entry", "value");
+    let body = format!(
+        r#"
+        assert!(std::fs::metadata({entry:?}).unwrap().is_dir());
+        let count = std::fs::read_dir({entry:?}).unwrap().count() as u32;
+        let cwd = std::env::current_dir().unwrap();
+        let sibling = cwd.parent().unwrap().join("store");
+        if sibling.is_dir() {{ count }} else {{ count + 1 }}
+        "#
+    );
+    let checkout = |name: &str| {
+        let p = worktree(root.join(name).to_str().unwrap(), &body);
+        p.change_file("consumer/src/lib.rs", &format!(
+            "pub const DATA: &[u8] = include_bytes!({:?}); pub fn value() -> u32 {{ probe::value!() }}",
+            entry.join("value")
+        ));
+        p
+    };
+
+    // These workspaces are outside the usual cit search boundary.
+    let build = |p: &cargo_test_support::Project| {
+        let mut cmd = cargo(p, "build");
+        cmd.env("__CARGO_TEST_ROOT", &root);
+        cmd
+    };
+    let p = checkout("workspace");
+    build(&p).with_stderr_contains(CONSUMER).run();
+    assert_value(&p, 2);
+    // Force a fresh target without changing any input location.
+    std::fs::rename(p.root().join("target"), root.join("saved")).unwrap();
+    build(&p).with_stderr_does_not_contain(CONSUMER).run();
+    assert_value(&p, 2);
+
+    // The absolute include still points to the same immutable entry, but
+    // the macro's computed sibling is no longer its parent.
+    let moved = checkout("other/workspace");
+    build(&moved).with_stderr_contains(CONSUMER).run();
+    assert_value(&moved, 3);
 }
 
 /// Publish a library whose dependency names a native library directory.

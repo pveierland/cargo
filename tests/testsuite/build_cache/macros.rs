@@ -144,6 +144,389 @@ fn file_inside_the_package() {
     assert_value(&changed, 17);
 }
 
+/// The included bytes never change. A macro can also observe the path
+/// itself, including through a file descriptor opened for reading.
+fn changed_observation(body: &str, setup: impl Fn(&Project, bool)) {
+    for (name, changed, reuse) in [
+        ("producer", false, Reuse::Local),
+        ("same", false, Reuse::Shared),
+        ("changed", true, Reuse::Local),
+    ] {
+        let p = worktree(name, body);
+        setup(&p, changed);
+        let mut cmd = cargo(&p, "build");
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, if changed { 23 } else { 17 });
+    }
+}
+
+#[cargo_test]
+fn macro_reads_link_target_of_an_external_include() {
+    changed_observation(
+        r#"std::fs::read_link("consumer/src/../../inputs/current").unwrap().to_str().unwrap().parse().unwrap()"#,
+        |p, changed| {
+            p.change_file(
+                "consumer/src/lib.rs",
+                r#"
+                pub const DATA: &[u8] = include_bytes!("../../inputs/current");
+                pub fn value() -> u32 { probe::value!() }
+            "#,
+            );
+            p.change_file("inputs/17", "same");
+            p.change_file("inputs/23", "same");
+            std::os::unix::fs::symlink(
+                if changed { "23" } else { "17" },
+                p.root().join("inputs/current"),
+            )
+            .unwrap();
+        },
+    );
+}
+
+#[cargo_test]
+fn macro_reads_package_root_link() {
+    changed_observation(
+        r#"std::fs::read_link("consumer").unwrap().to_str().unwrap().parse().unwrap()"#,
+        |p, changed| {
+            let name = if changed { "23" } else { "17" };
+            let member = p.root().join("consumer");
+            std::fs::rename(&member, p.root().join(name)).unwrap();
+            std::os::unix::fs::symlink(name, member).unwrap();
+        },
+    );
+}
+
+#[cargo_test]
+fn macro_queries_permissions_on_an_open_file() {
+    use std::os::unix::fs::PermissionsExt;
+    changed_observation(
+        r#"
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::File::open("consumer/value").unwrap();
+            if file.metadata().unwrap().permissions().mode() & 0o100 == 0 { 17 } else { 23 }
+        "#,
+        |p, changed| {
+            p.change_file("consumer/value", "same");
+            let mode = if changed { 0o744 } else { 0o644 };
+            std::fs::set_permissions(
+                p.root().join("consumer/value"),
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
+        },
+    );
+}
+
+/// An O_RDWR open is classified together with creation and truncation.
+/// Even if this macro only inspects its descriptor, a hit could hide a write.
+#[cargo_test]
+fn macro_opens_a_source_for_reading_and_writing() {
+    use std::os::unix::fs::PermissionsExt;
+    for (name, value) in [("producer", 42), ("same", 42), ("changed", 17)] {
+        let p = worktree(
+            name,
+            r#"
+                use std::os::unix::fs::PermissionsExt;
+                let file = std::fs::OpenOptions::new().read(true).write(true)
+                    .open("consumer/value").unwrap();
+                if file.metadata().unwrap().permissions().mode() & 0o100 == 0 { 42 } else { 17 }
+            "#,
+        );
+        p.change_file("consumer/value", "same");
+        let mode = if value == 42 { 0o644 } else { 0o744 };
+        std::fs::set_permissions(
+            p.root().join("consumer/value"),
+            std::fs::Permissions::from_mode(mode),
+        )
+        .unwrap();
+        cargo(&p, "build").with_stderr_contains(CONSUMER).run();
+        assert_value(&p, value);
+    }
+}
+
+#[cargo_test]
+fn macro_reads_package_sources_inside_the_build_directory() {
+    for (name, reuse, value) in [
+        ("producer", Reuse::Local, 17),
+        ("same", Reuse::Shared, 17),
+        ("changed", Reuse::Local, 23),
+    ] {
+        let p = worktree(
+            &format!("{name}/target/package"),
+            r#"if std::path::Path::new("consumer/feature").is_dir() { 23 } else { 17 }"#,
+        );
+        if value == 23 {
+            std::fs::create_dir(p.root().join("consumer/feature")).unwrap();
+        }
+        let mut cmd = cargo(&p, "build");
+        cmd.env("CARGO_TARGET_DIR", p.root().parent().unwrap());
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        p.process(p.root().parent().unwrap().join("debug/app"))
+            .with_stdout_data(&format!("{value}\n"))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn macro_inspects_spelled_generated_roots() {
+    changed_observation(
+        r#"
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            assert!(out.join("").is_dir());
+            assert!(out.join(".").is_dir());
+            if out.join("feature/..").is_dir() { 17 } else { 23 }
+        "#,
+        |p, changed| {
+            p.change_file("switch", if changed { "off" } else { "on" });
+            p.change_file(
+                "consumer/build.rs",
+                r#"
+                fn main() {
+                    if std::fs::read_to_string("../switch").unwrap() == "on" {
+                        let out = std::env::var_os("OUT_DIR").unwrap();
+                        std::fs::create_dir_all(std::path::Path::new(&out).join("feature")).unwrap();
+                    }
+                }
+            "#,
+            );
+        },
+    );
+}
+
+#[cargo_test]
+fn macro_follows_a_cancelled_directory() {
+    changed_observation(
+        r#"std::fs::read_to_string("consumer/feature/../value").map_or(23, |s| s.parse().unwrap())"#,
+        |p, changed| {
+            p.change_file("consumer/value", "17");
+            if !changed {
+                std::fs::create_dir(p.root().join("consumer/feature")).unwrap();
+            }
+        },
+    );
+}
+
+#[cargo_test]
+fn macro_detects_a_new_empty_directory() {
+    changed_observation(
+        r#"if std::path::Path::new("consumer/feature").is_dir() { 23 } else { 17 }"#,
+        |p, changed| {
+            if changed {
+                std::fs::create_dir(p.root().join("consumer/feature")).unwrap();
+            }
+        },
+    );
+}
+
+/// rustc inspects ancestors of absolute includes. Creating or removing
+/// a sibling fixture changes the parent's ctime and prevents publication.
+/// Lock the existing directory across test processes, before creating a
+/// TempDir, so the directory is still locked when that TempDir is dropped.
+pub(super) fn lock_absolute_fixtures() -> std::fs::File {
+    let directory = std::fs::File::open(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    directory.lock().unwrap();
+    directory
+}
+
+#[cargo_test]
+fn macro_reads_an_ancestor_of_an_absolute_include() {
+    // Keep inputs beside cit, outside the directories where other tests start.
+    let _lock = lock_absolute_fixtures();
+    let fixture = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let inputs = fixture.path().join("inputs");
+    let current = inputs.join("current");
+    let p = worktree(
+        "workspace",
+        &format!("std::fs::read_link({current:?}).unwrap().to_str().unwrap().parse().unwrap()"),
+    );
+    for name in ["17", "23"] {
+        std::fs::create_dir_all(inputs.join(name)).unwrap();
+        std::fs::write(inputs.join(name).join("data"), "same").unwrap();
+    }
+    p.change_file("consumer/src/lib.rs", &format!(
+        "pub const DATA: &[u8] = include_bytes!({:?}); pub fn value() -> u32 {{ probe::value!() }}",
+        current.join("data")
+    ));
+    std::os::unix::fs::symlink("17", &current).unwrap();
+    // Hold every absolute path fixed, including the build directory.
+    for (case, reuse) in [
+        ("producer", Reuse::Local),
+        ("same", Reuse::Shared),
+        ("changed", Reuse::Local),
+    ] {
+        if case == "changed" {
+            std::fs::remove_file(&current).unwrap();
+            std::os::unix::fs::symlink("23", &current).unwrap();
+        }
+        let mut cmd = cargo(&p, "build");
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, if case == "changed" { 23 } else { 17 });
+        std::fs::rename(p.root().join("target"), paths::root().join(case)).unwrap();
+    }
+}
+
+#[cargo_test]
+fn macro_checks_a_generated_directory_without_generated_files() {
+    changed_observation(
+        r#"
+            let out = std::env::var_os("OUT_DIR").unwrap();
+            if std::path::Path::new(&out).join("empty").is_dir() { 23 } else { 17 }
+        "#,
+        |p, changed| {
+            p.change_file("switch", if changed { "on" } else { "off" });
+            p.change_file(
+                "consumer/build.rs",
+                r#"
+                fn main() {
+                    if std::fs::read_to_string("../switch").unwrap() == "on" {
+                        let out = std::env::var_os("OUT_DIR").unwrap();
+                        std::fs::create_dir_all(std::path::Path::new(&out).join("empty")).unwrap();
+                    }
+                }
+            "#,
+            );
+        },
+    );
+}
+
+#[cargo_test]
+fn macro_lists_package_entries() {
+    let p = build_twice(
+        r#"
+            let names = std::fs::read_dir("consumer").unwrap();
+            if names.into_iter().any(|e| e.unwrap().file_name() == "flag") { 17 } else { 42 }
+        "#,
+        |p, value| {
+            if value == "17" {
+                std::fs::create_dir(p.root().join("consumer/flag")).unwrap();
+            }
+        },
+        Reuse::Local,
+    );
+    assert_value(&p, 17);
+}
+
+/// Put the consumer at the workspace root so both the output directory
+/// and the compiler's physical working directory are inside the package.
+fn root_consumer(root: &str, body: &str) -> Project {
+    let p = worktree(root, body);
+    let manifest = p
+        .read_file("Cargo.toml")
+        .replace(r#"name = "app""#, r#"name = "consumer""#)
+        .replace(
+            r#"consumer = { path = "consumer" }"#,
+            r#"probe = { path = "probe" }"#,
+        );
+    p.change_file(
+        "Cargo.toml",
+        &format!("{manifest}\n[[bin]]\nname='app'\npath='src/main.rs'\n"),
+    );
+    p.change_file("src/lib.rs", "pub fn value() -> u32 { probe::value!() }");
+    p
+}
+
+#[cargo_test]
+fn macro_with_incremental_writes_through_a_linked_target() {
+    for (name, reuse, value) in [
+        ("producer", Reuse::Local, 17),
+        ("same", Reuse::Shared, 17),
+        ("changed", Reuse::Local, 23),
+    ] {
+        let p = root_consumer(
+            name,
+            r#"if std::path::Path::new("feature").is_dir() { 23 } else { 17 }"#,
+        );
+        std::fs::create_dir(p.root().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", p.root().join("target")).unwrap();
+        if value == 23 {
+            std::fs::create_dir(p.root().join("feature")).unwrap();
+        }
+        let mut cmd = cargo(&p, "build");
+        cmd.env("CARGO_INCREMENTAL", "1");
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, value);
+    }
+}
+
+/// Only the direct target link is an output alias. Resolving the entire
+/// incremental directory here would hide the macro's listing of src/inputs.
+/// Check the actual rejection because compiler writes under src can also
+/// prevent publication when Cargo rechecks the source snapshot.
+#[cargo_test]
+fn nested_incremental_link_does_not_hide_macro_source_reads() {
+    let p = root_consumer(
+        "redirected",
+        r#"std::fs::read_dir("src/inputs").unwrap().count() as u32"#,
+    );
+    p.change_file("src/inputs/value", "17");
+    std::fs::create_dir_all(p.root().join("real/debug")).unwrap();
+    std::os::unix::fs::symlink("real", p.root().join("target")).unwrap();
+    std::os::unix::fs::symlink("../../src", p.root().join("real/debug/incremental")).unwrap();
+    cargo(&p, "build --lib")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains(CONSUMER)
+        .with_stderr_contains(
+            "[..]is not shared because its macro (probe@0.1.0) used `[ROOT]/redirected/src/inputs`",
+        )
+        .run();
+    assert!(
+        p.glob("src/consumer-*/s-*")
+            .any(|session| session.unwrap().is_dir()),
+        "rustc did not write an incremental session through the nested link"
+    );
+}
+
+#[cargo_test]
+fn macro_observes_only_explicit_workspace_link_reads() {
+    for explicit in [false, true] {
+        let root = if explicit { "explicit" } else { "relative" };
+        let body = if explicit {
+            r#"
+                let root = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+                let name = std::fs::read_link(root).unwrap();
+                if name.as_os_str() == "source" { 17 } else { 23 }
+            "#
+        } else {
+            r#"if std::path::Path::new("feature").is_dir() { 23 } else { 17 }"#
+        };
+        let p = root_consumer(&format!("{root}/source"), body);
+        let dir = paths::root().join(root);
+        let alias = dir.join("view");
+        for (name, reuse, value) in [
+            ("producer", Reuse::Local, 17),
+            ("same", Reuse::Shared, 17),
+            ("changed", Reuse::Local, 23),
+        ] {
+            // Both target strings resolve to the very same checkout.
+            let target = if name == "producer" || (explicit && name == "same") {
+                "source"
+            } else {
+                "./source"
+            };
+            std::os::unix::fs::symlink(target, &alias).unwrap();
+            if !explicit && value == 23 {
+                std::fs::create_dir(p.root().join("feature")).unwrap();
+            }
+            let output = dir.join(name);
+            let mut cmd = cargo(&p, "build");
+            cmd.arg("--manifest-path")
+                .arg(alias.join("Cargo.toml"))
+                .arg("--target-dir")
+                .arg(&output);
+            expect(&mut cmd, CONSUMER, reuse);
+            cmd.run();
+            p.process(output.join("debug/app"))
+                .with_stdout_data(&format!("{value}\n"))
+                .run();
+            std::fs::remove_file(&alias).unwrap();
+        }
+    }
+}
+
 #[cfg(unix)]
 #[cargo_test]
 fn symlinked_workspace_checks_relative_dep_info_spellings() {

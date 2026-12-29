@@ -60,7 +60,7 @@ use self::diagnostics::Diagnostics;
 use self::report::{Miss, PublicationStatus};
 use self::searches::Searches;
 use super::folders::Folders;
-use super::keys::{ContentHash, InputDigest, LookupKey, RootedPath};
+use super::keys::{ContentHash, InputDigest, LookupKey, MacroInput, RootedPath};
 use super::store::{Candidate, CandidateEnv, CandidateFile, LoadedManifest, Store, StoredFile};
 use super::tier::Persistence;
 use crate::compiler::build_environment::{BuildEnvironment, Recipient};
@@ -69,6 +69,8 @@ use crate::workspace::BuildCacheSharing;
 use crate::{CargoResult, GlobalContext};
 
 const GIT_LIBRARY_DOMAIN: &str = "cargo-git-library-v1";
+const MACRO_PATHS: &str = "macro-observed-paths";
+const MACRO_PATH_POLICY: &[u8] = b"read-only-sources";
 const PATH_LIBRARY_DOMAIN: &str = "cargo-path-library-v1";
 const REGISTRY_LIBRARY_DOMAIN: &str = "cargo-registry-library-v1";
 const RUSTC_GENERATED_INPUTS_DOMAIN: &str = "rustc-generated-inputs-v1";
@@ -646,9 +648,27 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     {
         return Err(Bypass::Primary);
     }
-    // A link has already validated every producer in classify.
-    if !product.is_linked() && dependencies::producers(runner, unit).is_none() {
-        return Err(Bypass::Dependencies);
+    let mut loads_macros = false;
+    for dep in dependencies::producers(runner, unit).ok_or(Bypass::Dependencies)? {
+        loads_macros |= dep.target.proc_macro();
+        // Reject native links and custom code generation throughout the graph.
+        // Script directives and generated files are checked at request time.
+        if product.is_linked()
+            && ((dep.mode != CompileMode::Build && !dep.mode.is_run_custom_build())
+                || options::classify(dep).is_none()
+                || dep.profile.codegen_backend.is_some()
+                || (dep.profile.debuginfo.is_turned_on()
+                    && dep
+                        .profile
+                        .split_debuginfo
+                        .is_some_and(|mode| mode.as_str() != "off"))
+                || (dep.profile.debuginfo.is_turned_on()
+                    && !matches!(dep.profile.trim_paths, TomlTrimPaths::All)
+                    && !virtual_source(runner, dep))
+                || runner.bcx.extra_args_for(dep).is_some())
+        {
+            return Err(Bypass::HostDependency);
+        }
     }
     // Cargo runs the workspace wrapper for members only. Clippy uses it, and
     // its dependencies are ordinary compilations.
@@ -803,6 +823,11 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         // A separate local index must never merge with a remote generation.
         key.field("local-unpacked-v1", b"");
     }
+    if loads_macros {
+        // Older clients cannot decode a MacroPath predicate. Keep those
+        // entries out of their indexes as well as their request domain.
+        key.field(MACRO_PATHS, MACRO_PATH_POLICY);
+    }
     key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
     Ok(Lookup {
         key: key.finish_key(),
@@ -924,25 +949,6 @@ impl Product {
         }
         if !matches!(unit.profile.trim_paths, TomlTrimPaths::All) && !virtual_source(runner, unit) {
             return Err(Bypass::UntrimmedPaths);
-        }
-        // Reject native links and custom code generation throughout the graph.
-        // Script directives and generated files are checked at request time.
-        for dep in dependencies::producers(runner, unit).ok_or(Bypass::Dependencies)? {
-            if (dep.mode != CompileMode::Build && !dep.mode.is_run_custom_build())
-                || options::classify(dep).is_none()
-                || dep.profile.codegen_backend.is_some()
-                || (dep.profile.debuginfo.is_turned_on()
-                    && dep
-                        .profile
-                        .split_debuginfo
-                        .is_some_and(|mode| mode.as_str() != "off"))
-                || (dep.profile.debuginfo.is_turned_on()
-                    && !matches!(dep.profile.trim_paths, TomlTrimPaths::All)
-                    && !virtual_source(runner, dep))
-                || runner.bcx.extra_args_for(dep).is_some()
-            {
-                return Err(Bypass::HostDependency);
-            }
         }
         Ok(product)
     }
@@ -1666,16 +1672,21 @@ fn verified_input<'a>(
 /// Only the owning script's tree can be relocated, even when the
 /// compiler also has evidence for a sibling producer in the build root.
 fn within_root(relative: &Path) -> bool {
+    relative_depth(relative).is_some_and(|depth| depth > 0)
+}
+
+/// A directory observation can name the root itself. A file cannot.
+fn relative_depth(relative: &Path) -> Option<usize> {
     let mut depth = 0usize;
     for component in relative.components() {
         match component {
             std::path::Component::Normal(_) => depth += 1,
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir if depth != 0 => depth -= 1,
-            _ => return false,
+            _ => return None,
         }
     }
-    depth > 0
+    Some(depth)
 }
 
 fn file_digest(path: &Path) -> Option<ContentHash> {
@@ -2662,6 +2673,12 @@ impl Request {
         if !recipe.unambiguous_external_modules(&inputs) {
             return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
         }
+        if recipe
+            .record_macro_paths(&mut inputs, reviewed.paths, started)
+            .is_none()
+        {
+            return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
+        }
         let request = self.request_digest(&inputs);
         let mut env = Vec::new();
         for (name, value) in dep.env {
@@ -2727,7 +2744,11 @@ impl Request {
                 files.insert(name.clone(), object.file);
             }
         }
-        if !recipe.unambiguous_external_modules(&inputs) {
+        if !recipe.unambiguous_external_modules(&inputs)
+            || !inputs
+                .iter()
+                .all(|input| recipe.macro_path_matches(input, Some(started)))
+        {
             return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
         }
         let manifest = Manifest {

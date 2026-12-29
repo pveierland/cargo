@@ -4,6 +4,8 @@
 //! neither the request nor dep-info mentions. Observe such a compilation and
 //! keep its result local unless the request already covers everything it used.
 
+mod observations;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -367,8 +369,20 @@ impl Request {
             }
         }
         let mut seen = HashSet::default();
+        let mut budget = 256 * 1024;
         let mut uncovered = accesses
-            .filter(|access| seen.insert(access.clone()))
+            .filter(|access| {
+                // Path equality ignores a trailing slash, but readlink
+                // and lstat follow a directory link with that spelling.
+                let follows = match access {
+                    Access::Open(path) | Access::Inspect(path) | Access::List(path) => {
+                        let raw = path.as_os_str().as_encoded_bytes();
+                        raw.ends_with(b"/") || raw.ends_with(b"/.")
+                    }
+                    _ => false,
+                };
+                seen.insert((access.clone(), follows))
+            })
             .filter_map(|access| {
                 // Check the literal spelling first. A symlink through
                 // the remap prefix can resolve into an immutable tree.
@@ -377,9 +391,19 @@ impl Request {
                     Ok(false) => {}
                     Err(input) => return Some(input),
                 }
-                let input = known.uncovered(access.clone())?;
+                let Some(input) = known.uncovered(access.clone()) else {
+                    return known.observe(&access, &mut reviewed, &mut budget).err();
+                };
                 if let UncoveredInput::File(path) = &input {
                     if let Some(file) = known.dependency_file(path) {
+                        if !matches!(access, Access::Open(_) | Access::Inspect(_)) {
+                            return Some(input);
+                        }
+                        if let Err(reason) =
+                            reviewed.observe(file.clone(), path.as_os_str().len(), &mut budget)
+                        {
+                            return Some(reason);
+                        }
                         reviewed.files.insert(file);
                         return None;
                     }
@@ -414,6 +438,7 @@ impl Request {
 /// Inputs of a compilation with macros that must be the same for its reuse.
 #[derive(Default)]
 pub(super) struct Reviewed {
+    pub(super) paths: BTreeSet<RootedPath>,
     /// Files of dependencies, which can change.
     pub(super) files: BTreeSet<RootedPath>,
     pub(super) remap_probes: BTreeSet<PathBuf>,
@@ -634,6 +659,7 @@ struct Known<'a> {
     /// The spelling of the other locations, which can contain links.
     unresolved: Vec<PathBuf>,
     package: PathBuf,
+    cwd: PathBuf,
     excluded: Vec<PathBuf>,
     /// Trees that are immutable, private to this compilation or recorded in
     /// the request together with their file names.
@@ -649,6 +675,8 @@ struct Known<'a> {
     libraries: BTreeSet<PathBuf>,
     /// Only the spelling recorded by dep-info is checked on restoration.
     external: BTreeSet<PathBuf>,
+    /// Only these dep-info paths have ancestors above the compiler cwd.
+    absolute: BTreeSet<PathBuf>,
 }
 
 impl<'a> Known<'a> {
@@ -689,8 +717,12 @@ impl<'a> Known<'a> {
             )
             .collect();
         let mut external = BTreeSet::new();
+        let mut absolute = BTreeSet::new();
         for file in recorded {
             if let Some(path) = recipe.recorded_path(file) {
+                if matches!(file, RootedPath::Absolute(_)) {
+                    absolute.insert(path.clone());
+                }
                 // The recorder expands a relative access from /proc/<pid>/cwd.
                 // Resolve the working directory alone, keeping every link and
                 // parent component of the reported name intact.
@@ -744,6 +776,7 @@ impl<'a> Known<'a> {
             toolchain,
             unresolved,
             package: real(&recipe.package),
+            cwd: real(&recipe.cwd),
             excluded: recipe
                 .excluded
                 .iter()
@@ -759,6 +792,7 @@ impl<'a> Known<'a> {
                 .collect(),
             artifacts,
             libraries: recipe.dependencies.macros().libraries().map(real).collect(),
+            absolute,
             external,
         }
     }
