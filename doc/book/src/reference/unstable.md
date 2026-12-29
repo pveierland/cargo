@@ -3632,6 +3632,31 @@ Cache reports distinguish the `check-scope` and `check-script-runs`
 bypasses from a `below-threshold` publication decision.
 Regular builds keep their usual cache policy.
 
+### Publishing incremental edits
+
+With a writable provider and automatic link observation, Cargo can keep
+edits to a development executable or test in the current build directory.
+This applies only to unoptimized incremental workspace roots without
+consumers. Cargo still looks up each result. After installing a program or submitting it
+for publication, Cargo tracks its request beside the local fingerprint.
+If changed sources or dependencies cause a miss, Cargo may skip link
+observation and publication. The cache report calls this `private-edit`.
+Cargo still compiles the program normally. It can reuse it while fresh,
+but returning to that edit later or building it in another checkout may
+require recompilation. Cleaning the target also removes the local hint.
+
+To share future edits, set `build-cache.publish-edits = true` in
+`config.toml` or use `--config build-cache.publish-edits=true`. The
+environment variable form can itself change compiler and linker inputs
+and prevent reuse by checkouts without that variable. Neither this
+option nor an explicit publication wait rebuilds a fresh program. To
+share a previously private edit, use `cargo clean -p <package>` to
+remove the package's build outputs, then rebuild with publication enabled.
+Use the same target, profile and target directory for both commands,
+including any `--target`, `--profile` or `--target-dir` options.
+Cold builds, cache verification, explicit publication waits, private
+seed plans and repairs of damaged entries retain the usual admission rules.
+
 ### Concurrent builds
 
 Two builds with a shared Cargo home and separate build directories can

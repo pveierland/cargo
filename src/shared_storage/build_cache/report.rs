@@ -62,6 +62,7 @@ pub(crate) enum PublicationStatus {
     OutputLayout,
     EmbeddedPath,
     PreviouslyEmbeddedPath,
+    PrivateEdit,
     MacroInputs,
     UnsupportedScript,
     PipelineInputs,

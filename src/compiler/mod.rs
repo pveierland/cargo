@@ -440,6 +440,9 @@ fn replay(
     unit: &Unit,
     message_cache_path: PathBuf,
 ) -> CargoResult<Work> {
+    if let Some(cache) = &build_runner.unit_cache {
+        cache.warn_private_edit(build_runner, unit)?;
+    }
     let output_options = OutputOptions::for_fresh(build_runner, unit);
     let manifest = ManifestErrorContext::new(build_runner, unit);
     let work = replay_output_cache(
@@ -792,6 +795,10 @@ fn rustc(
             })
             .ok();
         drop(prepare);
+        let mut edit = request
+            .as_ref()
+            .filter(|_| seed.is_none())
+            .and_then(|request| request.edit_hint(&rustc, &dep_info_loc));
         let mut seed = seed.and_then(|plan| {
             plan.bind(
                 request
@@ -800,6 +807,7 @@ fn rustc(
             )
         });
         let mut lookup_only = false;
+        let mut private_edit = false;
         let mut generated = None;
         if let Some(plan) = &seed
             && plan.codegen()
@@ -862,6 +870,7 @@ fn rustc(
                     } else if let Some(plan) = &generated {
                         plan.restored_without_seed();
                     }
+                    state.cache_edit.set(edit.map(Box::new));
                     restorable.outcomes().hit(state.measurement.as_deref());
                     tracing::trace!(%package_id, "restored cached compilation");
                     return Ok(());
@@ -890,6 +899,8 @@ fn rustc(
                         .set(Some(PublicationStatus::PreviouslyEmbeddedPath));
                 }
                 request = None;
+            } else if edit.as_ref().is_some_and(|hint| hint.private_edit(miss)) {
+                private_edit = true;
             }
         }
         let projection = match request.as_ref().map(|r| r.project(&rustc)).transpose() {
@@ -928,6 +939,23 @@ fn rustc(
             // Keep the validated dependency projection. No recording, local
             // publication or upload for this session or any of its edits.
             request = None;
+        }
+        if private_edit && request.take().is_some() {
+            state
+                .cache_edit
+                .set(edit.take().map(|hint| Box::new(hint.into_private())));
+            // Preserve the validated projection and ordinary compiler command.
+            // No other build should wait for a result we will not publish.
+            state.forgo_cache_lease();
+            if verbosity == Verbosity::Verbose {
+                state.stderr(format!(
+                    "note: keeping the incremental edit to `{package_id}` private. \
+                     Set `build-cache.publish-edits = true` to share edits"
+                ))?;
+            }
+            if let Some(report) = &state.measurement {
+                report.publication.set(Some(PublicationStatus::PrivateEdit));
+            }
         }
         if registry_lease && request.is_none() {
             // The worker rejected this lookup after admission, for example
@@ -1075,6 +1103,7 @@ fn rustc(
                     projection.as_ref(),
                 ) {
                     Ok(Capture::Prepared(publication)) => {
+                        state.cache_edit.set(edit.map(Box::new));
                         if let Some((seed, elapsed)) = seed
                             && let Some(entry) = publication.finalized_entry()
                         {

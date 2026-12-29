@@ -3,6 +3,7 @@
 //! predicates from the compiler's dep-info can authorize reuse.
 
 mod admission;
+pub(crate) use admission::EditHint;
 #[cfg(target_os = "linux")]
 pub(crate) mod compiler_probe;
 mod components;
@@ -179,6 +180,9 @@ pub(crate) struct UnitCache {
     checksum_freshness: bool,
     /// Non-root units for which all local consumers use separate metadata.
     metadata_only: BTreeSet<UnitIndex>,
+    /// Terminal development programs whose edits can stay in this target.
+    edit_roots: BTreeSet<UnitIndex>,
+    publish_edits: bool,
     publication_wait: Option<std::time::Duration>,
     lookups: OnceLock<BTreeMap<UnitIndex, prefetch::Planned>>,
     store: Arc<Store>,
@@ -269,6 +273,10 @@ impl UnitCache {
                 && gctx.build_config()?.fingerprint
                     == Some(crate::context::FingerprintMethod::Content),
             metadata_only: Self::metadata_only_dependencies(runner)?,
+            edit_roots: Self::edit_roots(runner),
+            publish_edits: gctx
+                .get::<Option<bool>>(["build-cache", "publish-edits"])?
+                .unwrap_or(false),
             store,
             toolchains: toolchain::Toolchains::default(),
             admission: Default::default(),

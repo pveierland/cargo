@@ -211,14 +211,24 @@ impl InvalidatedUnit {
             None => None,
         };
         self.fingerprint_publisher.publish()?;
+        let mut edit = state.cache_edit.take();
         if let Some(publication) = state.cache_publication.take() {
             if let Some(report) = &state.measurement {
                 report.entry.set(Some(publication.entry()));
             }
             let status = publication.publish(state.measurement.as_deref());
+            if !matches!(
+                status,
+                crate::shared_storage::build_cache::report::PublicationStatus::Submitted
+            ) {
+                edit = None;
+            }
             if let Some(report) = &state.measurement {
                 report.publication.set(Some(status));
             }
+        }
+        if let Some(edit) = edit {
+            edit.remember();
         }
         Ok(hash)
     }

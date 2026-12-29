@@ -1,3 +1,5 @@
+//! Admission hints for non-portable links and incremental edits.
+//!
 //! A generator can embed its worktree in every executable. After an
 //! actual rejection, avoid observing the same expensive native link when
 //! the same inputs differ only by the spelling of local roots.
@@ -11,6 +13,8 @@ use std::io::{Read as _, Write as _};
 use std::time::Duration;
 
 const DOMAIN: &str = "rustc-embedded-resource-v1";
+const EDIT_SETTINGS_DOMAIN: &str = "rustc-edit-settings-v1";
+const EDIT_EXTENSION: &str = "edit-v1";
 const HINTS: &str = ".rustc-embedded-v1";
 const MAX_RESOURCES: usize = 8;
 const MAX_RESOURCE: u64 = 64 * 1024;
@@ -18,7 +22,169 @@ const MAX_RESOURCE: u64 = 64 * 1024;
 // lifetime of a hint on a suppressed miss. Retry even if no sources change.
 const RETRY_AFTER: Duration = Duration::from_secs(300);
 
+impl UnitCache {
+    /// Find development roots with no consumers, including artifact users.
+    /// Traverse the edges once even with many test and example targets.
+    pub(super) fn edit_roots(runner: &BuildRunner<'_, '_>) -> BTreeSet<UnitIndex> {
+        let bcx = runner.bcx;
+        if bcx.build_config.force_rebuild || bcx.build_config.export_dir.is_some() {
+            return BTreeSet::new();
+        }
+        let mut roots: BTreeSet<_> = bcx
+            .roots
+            .iter()
+            .filter(|unit| {
+                unit.is_local()
+                    && matches!(unit.mode, CompileMode::Build | CompileMode::Test)
+                    && unit.profile.incremental
+                    && unit.profile.opt_level.as_str() == "0"
+                    && bcx.ws.is_member(&unit.pkg)
+            })
+            .map(|unit| bcx.unit_to_index[unit])
+            .collect();
+        if !roots.is_empty() {
+            for dep in bcx.unit_graph.values().flatten() {
+                roots.remove(&bcx.unit_to_index[&dep.unit]);
+            }
+        }
+        roots
+    }
+
+    /// Publication options apply to compilations, not fresh units.
+    pub(crate) fn warn_private_edit(
+        &self,
+        runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+    ) -> CargoResult<()> {
+        if (self.publish_edits || self.publication_wait.is_some())
+            // A previously private root may now have a consumer, such as
+            // an integration test depending on a binary.
+            && unit.is_local()
+            && matches!(unit.mode, CompileMode::Build | CompileMode::Test)
+            && EditRecord::read(&runner.files().fingerprint_file_path(unit, "dep-"))
+                .is_some_and(|record| record.private)
+        {
+            runner.bcx.gctx.shell().warn(format!(
+                "the private edit to `{}` is fresh and will not be published. \
+                 To rebuild and share it, first run `cargo clean -p {}` with the same \
+                 --target, --profile and --target-dir options as the build",
+                unit.target.name(),
+                unit.pkg.name()
+            ))?;
+        }
+        Ok(())
+    }
+}
+
+/// Keep the last successful program separate from the diagnostic table,
+/// which can be empty after an install into a new Cargo home. Match the
+/// translated dep-info to ignore old hints after other kinds of builds.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EditRecord {
+    settings: ContentHash,
+    inputs: ContentHash,
+    private: bool,
+    stamp: (i64, u32),
+}
+
+impl EditRecord {
+    fn stamp(dep_info: &Path) -> CargoResult<(i64, u32)> {
+        let time = paths::mtime(dep_info)?;
+        Ok((time.unix_seconds(), time.nanoseconds()))
+    }
+
+    fn read(dep_info: &Path) -> Option<Self> {
+        let bytes =
+            super::super::read_limited(&dep_info.with_added_extension(EDIT_EXTENSION), 512).ok()?;
+        let record: Self = serde_json::from_slice(&bytes).ok()?;
+        (record.stamp == Self::stamp(dep_info).ok()?).then_some(record)
+    }
+}
+
+pub(crate) struct EditHint {
+    dep_info: PathBuf,
+    settings: ContentHash,
+    inputs: ContentHash,
+    allow_private: bool,
+    private: bool,
+}
+
+impl EditHint {
+    pub(crate) fn into_private(mut self) -> Self {
+        self.private = true;
+        self
+    }
+
+    /// Called only after the local unit and any publication have succeeded.
+    pub(crate) fn remember(&self) {
+        if let Err(error) = self.write() {
+            tracing::trace!(%error, "could not remember incremental program");
+        }
+    }
+
+    fn write(&self) -> CargoResult<()> {
+        let record = EditRecord {
+            settings: self.settings,
+            inputs: self.inputs,
+            private: self.private,
+            stamp: EditRecord::stamp(&self.dep_info)?,
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(self.dep_info.parent().unwrap())?;
+        serde_json::to_writer(&mut temp, &record)?;
+        temp.persist(self.dep_info.with_added_extension(EDIT_EXTENSION))?;
+        Ok(())
+    }
+
+    /// A miss for a damaged entry or an unstable input deserves an
+    /// ordinary capture. The hint can never authorize an installation.
+    pub(crate) fn private_edit(&self, miss: Miss) -> bool {
+        // The more specific reason for a request mismatch can describe a
+        // different candidate. Only use the last program at this target.
+        if !self.allow_private || !can_suppress(miss) || matches!(miss, Miss::EmptyIndex) {
+            return false;
+        }
+        // Undoing an error can rebuild the very same private edit.
+        EditRecord::read(&self.dep_info).is_some_and(|record| {
+            self.settings == record.settings && (record.private || self.inputs != record.inputs)
+        })
+    }
+}
+
 impl Request {
+    pub(crate) fn edit_hint(&self, cmd: &ProcessBuilder, dep_info: &Path) -> Option<EditHint> {
+        let recipe = &self.recipe;
+        if recipe.product != Product::Executable
+            || !recipe.observes_link()
+            || recipe.unpacked
+            || !recipe.cache.edit_roots.contains(&recipe.unit)
+        {
+            return None;
+        }
+        let tier = recipe.cache.persistence.as_ref()?;
+        // Compute settings separately from the request's cumulative prefix
+        // digests. A changed dependency must not hide a simultaneous change
+        // in compiler options, linker or environment.
+        let mut hash = KeyHasher::new(EDIT_SETTINGS_DOMAIN);
+        hash.hash_field("index", b"", recipe.key.as_hash());
+        hash.hash_field("compiler", b"", self.components.compiler);
+        hash_arguments(&mut hash, cmd, recipe)?;
+        hash_linker(&mut hash, cmd, recipe)?;
+        recipe.hash_compiler_environment(&mut hash, cmd)?;
+        for name in &recipe.outputs {
+            hash.field("output", name.as_os_str().as_encoded_bytes());
+        }
+        Some(EditHint {
+            dep_info: dep_info.to_owned(),
+            private: false,
+            settings: hash.finish_hash(),
+            inputs: self.digest,
+            allow_private: tier.writable()
+                && !recipe.cache.verifying()
+                && recipe.cache.publication_wait.is_none()
+                && !recipe.cache.publish_edits,
+        })
+    }
+
     /// A native directory or macro can contribute extra, unreported reads.
     /// Leave those to the regular observation and publication path.
     fn embedding_key(
@@ -147,6 +313,71 @@ fn resource(path: &Path) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_hints_are_local_and_preserve_repairs() {
+        let root = tempfile::tempdir().unwrap();
+        let original = ContentHash::of_bytes(b"original");
+        let changed = ContentHash::of_bytes(b"changed");
+        let mut hint = EditHint {
+            dep_info: root.path().join("dep-app"),
+            private: false,
+            settings: original,
+            inputs: original,
+            allow_private: true,
+        };
+        assert!(hint.write().is_err());
+        fs::write(&hint.dep_info, b"dep-info").unwrap();
+        let path = hint.dep_info.with_added_extension(EDIT_EXTENSION);
+        assert!(!hint.private_edit(Miss::SourceMismatch));
+        hint.write().unwrap();
+        assert!(!hint.private_edit(Miss::SourceMismatch));
+        hint.inputs = changed;
+        for miss in [
+            Miss::SourceMismatch,
+            Miss::RequestMismatch,
+            Miss::DependencyMismatch,
+            Miss::EnvironmentMismatch,
+        ] {
+            assert!(hint.private_edit(miss));
+        }
+        for miss in [
+            Miss::ManifestUnavailable,
+            Miss::StageError,
+            Miss::EmptyIndex,
+            Miss::ChangedInputs,
+            Miss::Pipelined,
+            Miss::RebuildDiffers,
+        ] {
+            assert!(!hint.private_edit(miss));
+        }
+        hint.settings = changed;
+        assert!(!hint.private_edit(Miss::DependencyMismatch));
+        hint.settings = original;
+        hint.allow_private = false;
+        assert!(!hint.private_edit(Miss::SourceMismatch));
+        hint.allow_private = true;
+        let mut record = EditRecord::read(&hint.dep_info).unwrap();
+        assert!(!record.private);
+        record.stamp.0 -= 1;
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(!hint.private_edit(Miss::SourceMismatch));
+        fs::write(&path, b"damaged").unwrap();
+        assert!(!hint.private_edit(Miss::DependencyMismatch));
+        #[cfg(unix)]
+        {
+            let mut hint = hint.into_private();
+            hint.write().unwrap();
+            assert!(EditRecord::read(&hint.dep_info).unwrap().private);
+            assert!(hint.private_edit(Miss::SourceMismatch));
+            hint.inputs = original;
+            assert!(hint.private_edit(Miss::DependencyMismatch));
+            let target = root.path().join("target");
+            fs::rename(&path, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(!hint.private_edit(Miss::DependencyMismatch));
+        }
+    }
 
     #[test]
     fn repair_and_verification_override_admission() {

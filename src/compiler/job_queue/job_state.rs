@@ -65,6 +65,10 @@ pub struct JobState<'a, 'gctx> {
     pub(in crate::compiler) cache_publication:
         Cell<Option<Box<crate::shared_storage::build_cache::Publication>>>,
 
+    /// Only remember programs whose outputs and fingerprint succeeded.
+    pub(in crate::compiler) cache_edit:
+        Cell<Option<Box<crate::shared_storage::build_cache::EditHint>>>,
+
     warning_handling: WarningHandling,
 
     // Historical versions of Cargo made use of the `'a` argument here, so to
@@ -86,6 +90,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             id,
             metadata_only_restore: Cell::new(false),
             cache_publication: Cell::new(None),
+            cache_edit: Cell::new(None),
             measurement: None,
             paths: None,
             metadata: Cell::new(if rmeta_required {

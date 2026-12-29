@@ -1394,6 +1394,10 @@ impl Persistence {
         }
     }
 
+    pub(crate) fn writable(&self) -> bool {
+        self.outbox.get().is_some()
+    }
+
     /// A write-only invocation may have no preceding fetch to establish
     /// the destination. Respect the remaining publication budget.
     pub(crate) fn discover(&self, wait: Option<Duration>) {
@@ -1484,7 +1488,7 @@ impl Persistence {
             serde_json::json!({
                 "pending": pending,
                 "unqueued": unqueued,
-                "writable": self.outbox.get().is_some(),
+                "writable": self.writable(),
                 "totals": totals.as_ref().ok(),
             })
         );
