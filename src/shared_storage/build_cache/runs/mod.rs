@@ -409,7 +409,7 @@ enum RunResult {
     BuildDirectory {
         stdout: String,
         stderr: directory::Stderr,
-        tree: Tree,
+        tree: directory::OutputTree,
         hard_links: BTreeMap<PathBuf, PathBuf>,
         #[serde(flatten)]
         times: timestamps::Times,

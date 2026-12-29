@@ -86,6 +86,37 @@ fn directory_mode(_: &Path) -> Option<u32> {
     None
 }
 
+/// Keep uniform trees byte-compatible. For mixed trees, wrap the entries
+/// so older readers cannot silently ignore a restriction on a directory.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum OutputTree {
+    Uniform {
+        directories: BTreeSet<PathBuf>,
+        links: BTreeMap<PathBuf, PathBuf>,
+    },
+    Mixed {
+        entries: Tree,
+        modes: BTreeMap<String, u32>,
+    },
+}
+
+struct Inventory {
+    hard_links: BTreeMap<PathBuf, PathBuf>,
+    modes: BTreeMap<String, u32>,
+}
+
+fn restricted(root: u32, mode: u32) -> bool {
+    mode != root && mode & !root == 0 && mode & 0o700 == 0o700
+}
+
+fn valid_modes(root: u32, dirs: &BTreeSet<PathBuf>, modes: &BTreeMap<String, u32>) -> bool {
+    modes.iter().all(|(name, &mode)| {
+        let path = Path::new(name);
+        restricted(root, mode) && script::declared_path(path, dirs) && dirs.contains(path)
+    })
+}
+
 impl Destination {
     pub(super) fn capture(
         surroundings: &Surroundings,
@@ -160,9 +191,10 @@ impl Destination {
     /// Reject external hard links. Internal links are recreated exclusively
     /// between verified files in a private staging directory.
     #[cfg(unix)]
-    fn hard_links(&self, root: &Path) -> Option<BTreeMap<PathBuf, PathBuf>> {
+    fn inventory(&self, root: &Path) -> Option<Inventory> {
         use std::os::unix::fs::MetadataExt;
         let mut files = BTreeMap::new();
+        let mut modes = BTreeMap::new();
         let mut budget = MAX_MANIFEST as usize;
         for entry in walkdir::WalkDir::new(root).min_depth(1) {
             let entry = entry.ok()?;
@@ -172,7 +204,11 @@ impl Destination {
             let mode = meta.mode() & 0o7777;
             if meta.is_dir() {
                 if mode != self.mode {
-                    return None;
+                    if !restricted(self.mode, mode) {
+                        return None;
+                    }
+                    budget = remaining_budget(budget, name)?;
+                    modes.insert(name.to_str()?.to_owned(), mode);
                 }
             } else if meta.is_file() {
                 if !self.accepts(Some(mode)) {
@@ -201,11 +237,14 @@ impl Destination {
             let first = names.pop_first()?;
             links.extend(names.into_iter().map(|name| (name, first.clone())));
         }
-        Some(links)
+        Some(Inventory {
+            hard_links: links,
+            modes,
+        })
     }
 
     #[cfg(not(unix))]
-    fn hard_links(&self, _: &Path) -> Option<BTreeMap<PathBuf, PathBuf>> {
+    fn inventory(&self, _: &Path) -> Option<Inventory> {
         None
     }
 
@@ -214,6 +253,7 @@ impl Destination {
         tree: &Tree,
         files: &BTreeMap<PathBuf, StoredFile>,
         hard_links: &BTreeMap<PathBuf, PathBuf>,
+        modes: &BTreeMap<String, u32>,
     ) -> bool {
         let dirs = &tree.directories;
         let links = &tree.links;
@@ -238,6 +278,7 @@ impl Destination {
                     && script::declared_path(source, dirs)
                     && files.contains_key(source)
             })
+            && valid_modes(self.mode, dirs, modes)
             && valid_links(tree, files, hard_links)
     }
 }
@@ -352,7 +393,7 @@ impl Request {
         if !self.usable_streams(stdout, &output.stderr) || !destination.unchanged(self) {
             return Ok(Verdict::Local);
         }
-        let Some(hard_links) = destination.hard_links(&self.out) else {
+        let Some(Inventory { hard_links, modes }) = destination.inventory(&self.out) else {
             return Ok(Verdict::Local);
         };
         let (tree, mut files) = Self::collect_files(&self.out, |path, digest| {
@@ -371,7 +412,7 @@ impl Request {
                 "native hard link changed during capture"
             );
         }
-        if !destination.valid_tree(&tree, &files, &hard_links) {
+        if !destination.valid_tree(&tree, &files, &hard_links, &modes) {
             return Ok(Verdict::Local);
         }
         let manifest = Manifest {
@@ -385,7 +426,17 @@ impl Request {
                     tree.directories.iter().chain(files.keys()),
                     started,
                 )?,
-                tree,
+                tree: if modes.is_empty() {
+                    OutputTree::Uniform {
+                        directories: tree.directories,
+                        links: tree.links,
+                    }
+                } else {
+                    OutputTree::Mixed {
+                        entries: tree,
+                        modes,
+                    }
+                },
                 hard_links,
             },
             files,
@@ -425,11 +476,20 @@ impl Request {
         else {
             anyhow::bail!("unexpected native script result");
         };
+        let (tree, modes) = match tree {
+            OutputTree::Uniform { directories, links } => {
+                (Tree { directories, links }, BTreeMap::new())
+            }
+            OutputTree::Mixed { entries, modes } => {
+                ensure!(!modes.is_empty(), "empty native directory modes");
+                (entries, modes)
+            }
+        };
         let files = manifest.files;
         let stderr = stderr.into_bytes()?;
         ensure!(
             self.usable_streams(&stdout, &stderr)
-                && destination.valid_tree(&tree, &files, &hard_links),
+                && destination.valid_tree(&tree, &files, &hard_links, &modes),
             "invalid cached native output"
         );
         let parsed = parse(stdout.as_bytes())?;
@@ -453,7 +513,22 @@ impl Request {
         );
         let directories = tree.directories;
         for dir in &directories {
-            fs::create_dir(out.join(dir))?;
+            let name = dir.to_str().context("invalid directory name")?;
+            let mode = modes.get(name).copied().unwrap_or(destination.mode);
+            let path = out.join(dir);
+            // Let umask and inherited ACLs restrict creation. Never chmod
+            // through a restriction to make the staged tree match.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(mode).create(&path)?;
+            }
+            #[cfg(not(unix))]
+            fs::create_dir(&path)?;
+            ensure!(
+                directory_mode(&path) == Some(mode),
+                "different native directory permissions"
+            );
         }
         let store = &self.recipe.surroundings.cache.store;
         let mut bytes = 0;
@@ -499,6 +574,46 @@ mod tests {
         assert_eq!(remaining_budget(exact, path), Some(0));
         assert_eq!(remaining_budget(exact - 1, path), None);
         assert_eq!(remaining_budget(0, path), None);
+    }
+
+    #[test]
+    fn directory_modes_only_restrict_declared_directories() {
+        let dirs = BTreeSet::from(["lib".into(), "lib/private".into()]);
+        let valid = |name: &str, mode| {
+            valid_modes(0o750, &dirs, &BTreeMap::from([(name.to_owned(), mode)]))
+        };
+        assert!(valid("lib/private", 0o700));
+        for mode in [0o755, 0o750, 0o500, 0o600, 0o1700, 0o2700, 0o4700] {
+            assert!(!valid("lib/private", mode), "{mode:o}");
+        }
+        for name in ["", "/lib", "../lib", "lib/./private", "lib/", "lib/file"] {
+            assert!(!valid(name, 0o700), "{name}");
+        }
+    }
+
+    #[test]
+    fn mixed_directory_modes_require_new_readers_and_affect_conflicts() -> CargoResult<()> {
+        use crate::shared_storage::store::OutputDigest;
+
+        let mut tree = Tree::default();
+        tree.directories.insert("private".into());
+        let legacy = serde_json::to_vec(&tree)?;
+        let uniform: OutputTree = serde_json::from_slice(&legacy)?;
+        assert_eq!(serde_json::to_vec(&uniform)?, legacy);
+        let mut ambiguous = serde_json::to_value(&tree)?;
+        ambiguous["modes"] = serde_json::json!({"private": 0o700});
+        assert!(serde_json::from_value::<OutputTree>(ambiguous).is_err());
+        let output = |mode| {
+            let mixed = OutputTree::Mixed {
+                entries: tree.clone(),
+                modes: BTreeMap::from([("private".to_owned(), mode)]),
+            };
+            assert!(serde_json::from_slice::<Tree>(&serde_json::to_vec(&mixed)?).is_err());
+            let manifest = serde_json::json!({"result": {"build-directory": {"tree": mixed}}});
+            OutputDigest::of_manifest(&encode_manifest(&manifest)?)
+        };
+        assert_ne!(output(0o700)?, output(0o750)?);
+        Ok(())
     }
 
     #[test]

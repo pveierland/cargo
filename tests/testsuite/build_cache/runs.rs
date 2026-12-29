@@ -1278,6 +1278,12 @@ fn virtual_native_output_preserves_modes_and_internal_links() {
         let file = out.join("location");
         match std::env::var("NATIVE_INPUT").unwrap().as_str() {
             "readonly" => std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o400)),
+            "private" => {
+                let dir = out.join("lib/private");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::fs::write(dir.join("data"), b"generated")
+            }
             "hardlink" => {
                 std::fs::hard_link(file, out.join("alias")).unwrap();
                 // The symlink names the second hard link in sorted order.
@@ -1290,7 +1296,9 @@ fn virtual_native_output_preserves_modes_and_internal_links() {
         }.unwrap();
     "#,
     );
-    for kind in ["readonly", "hardlink", "symlink", "cycle", "special"] {
+    for kind in [
+        "readonly", "private", "hardlink", "symlink", "cycle", "special",
+    ] {
         for i in 0..2 {
             let p = native_worktree(&format!("{kind}-{i}"));
             let mut cargo = virtual_native(&p, kind);
@@ -1307,6 +1315,11 @@ fn virtual_native_output_preserves_modes_and_internal_links() {
             let file = out.join("location").metadata().unwrap();
             match kind {
                 "readonly" => assert_eq!(file.mode() & 0o777, 0o400),
+                "private" => {
+                    let dir = out.join("lib/private");
+                    assert_eq!(dir.metadata().unwrap().mode() & 0o7777, 0o700);
+                    assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"generated");
+                }
                 "special" => assert_eq!(file.mode() & 0o7777, 0o1600),
                 "cycle" => assert_eq!(
                     out.join("alias").read_link().unwrap(),
