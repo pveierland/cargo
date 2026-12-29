@@ -2,6 +2,8 @@
 //! computable without constructing a command. Only the full request and the
 //! predicates from the compiler's dep-info can authorize reuse.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod compiler_probe;
 mod components;
 #[cfg(target_os = "linux")]
 mod compressed;

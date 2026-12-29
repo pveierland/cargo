@@ -256,6 +256,26 @@ impl VirtualPaths {
         self.seed_budget
     }
 
+    #[cfg(target_os = "linux")]
+    fn cache_probes(&self) -> bool {
+        !self.restricted && self.bundle.is_none()
+    }
+
+    /// A layout may supply its own sysroot or a portable bundle. Only a
+    /// direct bind of the compiler's original immutable sysroot is eligible
+    /// for the host compiler memo.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn probe_toolchain(&self, physical: &Path) -> Option<&Path> {
+        let mount = self.find(Role::Toolchain)?;
+        if !self.cache_probes()
+            || mount.host != physical
+            || !same_file::is_same_file(physical, &mount.logical).ok()?
+        {
+            return None;
+        }
+        Some(&mount.logical)
+    }
+
     pub(crate) fn mounts(&self) -> impl Iterator<Item = (&Path, &Path)> {
         self.entries
             .iter()
@@ -575,5 +595,42 @@ impl VirtualPaths {
         if let Ok(result) = RawValue::from_string(updated) {
             *raw = result;
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_the_original_direct_sysroot_mount() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let mut layout = VirtualPaths::new(&inputs::Options::default()).unwrap();
+        layout.add(Role::Toolchain, path.to_owned());
+        let tool = layout
+            .entries
+            .iter_mut()
+            .find(|e| e.role == Role::Toolchain)
+            .unwrap();
+        tool.logical = path.to_owned();
+        assert_eq!(layout.probe_toolchain(path), Some(path));
+        assert_eq!(layout.probe_toolchain(other.path()), None);
+        layout.restricted = true;
+        assert!(!layout.cache_probes());
+        assert_eq!(layout.probe_toolchain(path), None);
+        layout.restricted = false;
+        layout.bundle = Some("portable".to_string());
+        assert!(!layout.cache_probes());
+        assert_eq!(layout.probe_toolchain(path), None);
+        layout.bundle = None;
+        layout
+            .entries
+            .iter_mut()
+            .find(|e| e.role == Role::Toolchain)
+            .unwrap()
+            .logical = other.path().to_owned();
+        assert_eq!(layout.probe_toolchain(path), None);
     }
 }

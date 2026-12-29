@@ -40,7 +40,7 @@ pub(crate) const COMPILER_ENVIRONMENT: [&str; 10] = [
 ];
 
 /// Variables that describe the terminal or the shell of the user.
-const SESSION: [&str; 12] = [
+pub(super) const SESSION: [&str; 12] = [
     "COLORTERM",
     "COLUMNS",
     "LINES",

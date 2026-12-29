@@ -190,3 +190,270 @@ fn rustc_info_cache_with_wrappers() {
             .run();
     }
 }
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn immutable_host_probes_across_build_directories() {
+    use cargo_test_support::{Execs, paths};
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    // Use a real installed read-only toolchain. Mutable compiler builds,
+    // rustup shims and distributions using system LLVM are ineligible.
+    let output = Command::new("rustc")
+        .arg("--print=sysroot")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let root = std::path::Path::new(std::str::from_utf8(&output.stdout).unwrap().trim());
+    let compiler = root.join("bin/rustc");
+    if !root.metadata().unwrap().permissions().readonly()
+        || !compiler.metadata().unwrap().permissions().readonly()
+        || compiler.canonicalize().ok().as_ref() != Some(&compiler)
+        || !std::fs::read_dir(root.join("lib"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().as_encoded_bytes().starts_with(b"libLLVM"))
+    {
+        return;
+    }
+    let path = env::join_paths(
+        std::iter::once(root.join("bin")).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let p = project().file("src/lib.rs", "pub fn f() {}").build();
+    std::fs::create_dir_all(paths::cargo_home()).unwrap();
+    let command = |n: &str, action: &str| {
+        let mut cmd = p.cargo(&format!("{action} -Zbuild-cache"));
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_LOG", "cargo::util::rustc=debug")
+            .env("CARGO_STORAGE_IMMUTABLE_ROOTS", root.parent().unwrap())
+            .env("CARGO_TARGET_DIR", paths::root().join(n))
+            .env("PATH", &path);
+        for key in [
+            "RUSTC",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "RUST_TARGET_PATH",
+            "LD_LIBRARY_PATH",
+            "MAKEFLAGS",
+            "MFLAGS",
+            "CARGO_MAKEFLAGS",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd
+    };
+    let check = |n: &str| command(n, "check");
+    fn hits(cmd: &mut Execs, expected: &str) {
+        let output = cmd.exec_with_output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        let version = log.contains("reused immutable compiler probe cmd=`rustc -vV");
+        let target = log.contains("reused immutable compiler probe cmd=`rustc - ");
+        match expected {
+            "warm" => assert!(
+                version && target && !log.contains("running `rustc "),
+                "{log}"
+            ),
+            "cold" => assert!(log.contains("running `rustc -vV") && !target, "{log}"),
+            "target" => assert!(
+                version
+                    && log
+                        .lines()
+                        .any(|l| l.contains("running `rustc - ") && l.contains("--target")),
+                "{log}"
+            ),
+            "none" => assert!(!version && !target, "{log}"),
+            _ => unreachable!(),
+        }
+    }
+    hits(&mut check("cold"), "cold");
+    hits(
+        check("warm")
+            .env("SHLVL", "8")
+            .env("TMPDIR", paths::root())
+            .env("CARGO_BUILD_TARGET_DIR", paths::root().join("extra")),
+        "warm",
+    );
+    hits(&mut check("warm"), "none");
+    hits(check("disabled").env("CARGO_CACHE_RUSTC_INFO", "0"), "none");
+    hits(check("explicit").env("RUSTC", &compiler), "none");
+    for wrapper in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
+        hits(check(wrapper).env(wrapper, "env"), "none");
+    }
+    hits(
+        check("configured").args(&["--config", "env.FOO='value'"]),
+        "none",
+    );
+    hits(
+        check("loader").env("LD_LIBRARY_PATH", root.join("lib")),
+        "none",
+    );
+    symlink(&compiler, p.root().join("rustc")).unwrap();
+    hits(&mut check("cwd"), "none");
+    std::fs::remove_file(p.root().join("rustc")).unwrap();
+    hits(&mut check("once_more"), "warm");
+    hits(
+        check("target")
+            .arg("--target")
+            .arg(cargo_test_support::rustc_host()),
+        "target",
+    );
+    for (n, key) in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+    ]
+    .iter()
+    .enumerate()
+    {
+        check(&format!("flags-{n}"))
+            .env(key, "-Ctarget-cpu=native")
+            .env(
+                "CARGO_LOG",
+                "cargo::shared_storage::build_cache=trace,cargo::util::rustc=debug",
+            )
+            .with_stderr_does_not_contain("[..]reused immutable compiler probe[..]")
+            .with_stderr_does_not_contain("[..]build cache input hashed[..]")
+            .run();
+    }
+    hits(check("path").env("PATH", root.join("bin")), "cold");
+    if crate::virtual_paths::supported() {
+        let virtual_check = |target: &str| {
+            let mut cmd = check(target);
+            if target.starts_with("existing") {
+                std::fs::create_dir_all(paths::root().join(target)).unwrap();
+            }
+            cmd.arg("-Zvirtual-paths")
+                .env(
+                    "__CARGO_VIRTUAL_PRIVATE",
+                    paths::root().join(format!("private-{target}")),
+                )
+                .env(
+                    "__CARGO_VIRTUAL_CHECK_GENERATION",
+                    paths::root().join(format!("channel-{target}")),
+                )
+                .masquerade_as_nightly_cargo(&["build-cache", "virtual-paths"]);
+            cmd
+        };
+        virtual_check("existing-first").run();
+        let output = virtual_check("existing-second").exec_with_output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            log.contains("reused immutable compiler probe cmd=`rustc --print=sysroot`"),
+            "{log}"
+        );
+        assert!(
+            log.lines()
+                .any(|line| line.contains("reused immutable compiler probe")
+                    && line.contains("--sysroot=/cargo/toolchain")),
+            "{log}"
+        );
+        virtual_check("absent-first").run();
+        let output = virtual_check("absent-second").exec_with_output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            log.matches("reused immutable compiler probe cmd=`rustc -vV`")
+                .count()
+                >= 2,
+            "{log}"
+        );
+        assert!(
+            log.contains("reused immutable compiler probe cmd=`rustc --print=sysroot`"),
+            "{log}"
+        );
+        assert!(
+            log.contains("reused immutable compiler probe cmd=`rustc - "),
+            "{log}"
+        );
+        assert!(!log.contains("running `rustc "), "{log}");
+        let output = virtual_check("virtual-prefix")
+            .args(&["--config", "virtual-paths.root='/other-cargo'"])
+            .exec_with_output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            log.lines().any(|line| line.contains("running `rustc - ")
+                && line.contains("--sysroot=/other-cargo/toolchain")),
+            "{log}"
+        );
+        let session = |target: &str| {
+            let mut cmd = command(target, "vfs --session");
+            cmd.arg("-Zvirtual-paths")
+                .masquerade_as_nightly_cargo(&["build-cache", "virtual-paths"])
+                .args(&["--", "sh", "-ec", r#"exec "$CARGO" check -Zbuild-cache"#]);
+            cmd
+        };
+        session("session-first").run();
+        let output = session("session-second").exec_with_output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            log.matches("reused immutable compiler probe cmd=`rustc --print=sysroot`")
+                .count(),
+            2,
+            "{log}"
+        );
+        let store = paths::root().join("bundle-store");
+        let export = command("export", "vfs --export --bundle --locked --include Cargo.toml --include Cargo.lock --include src")
+            .arg("-Zvirtual-paths")
+            .masquerade_as_nightly_cargo(&["build-cache", "virtual-paths"])
+            .env("CARGO_STORAGE_DIR", &store)
+            .exec_with_output()
+            .unwrap();
+        let id = std::str::from_utf8(&export.stdout).unwrap().trim();
+        for n in ["one", "two"] {
+            command(&format!("bundle-{n}"), "vfs")
+                .arg("-Zvirtual-paths")
+                .masquerade_as_nightly_cargo(&["build-cache", "virtual-paths"])
+                .env("CARGO_STORAGE_DIR", &store)
+                .args(&["--replay", id, "--", "check", "-Zbuild-cache"])
+                .with_stderr_does_not_contain("[..]reused immutable compiler probe[..]")
+                .run();
+            virtual_check(&format!("disabled-{n}"))
+                .env("CARGO_CACHE_RUSTC_INFO", "0")
+                .with_stderr_does_not_contain("[..]reused immutable compiler probe[..]")
+                .with_stderr_does_not_contain("[..]rustc info cache hit[..]")
+                .run();
+            command(&format!("restricted-{n}"), "vfs --session --frozen")
+                .args(&[
+                    "-Zvirtual-paths",
+                    "--config",
+                    "virtual-paths.restricted=true",
+                ])
+                .masquerade_as_nightly_cargo(&["build-cache", "virtual-paths"])
+                .args(&[
+                    "--",
+                    "sh",
+                    "-ec",
+                    r#"
+                    "$CARGO" tree -Zbuild-cache --frozen >/dev/null
+                    (
+                        mkdir /cargo/build/fixture
+                        cp -r Cargo.toml Cargo.lock src /cargo/build/fixture
+                        cd /cargo/build/fixture
+                        # The restricted parent has a read-only home. Give
+                        # these commands a writable one so a leak would hit.
+                        export CARGO_HOME=/cargo/build/nested-home
+                        mkdir "$CARGO_HOME"
+                        for target in /cargo/build/one /cargo/build/two; do
+                            "$CARGO" check -Zbuild-cache -Zvirtual-paths --frozen \
+                                --config "virtual-paths.commands=['build']" --target-dir "$target"
+                            test -s "$target/.rustc_info.json"
+                        done
+                    )
+                    "$CARGO" vfs -Zbuild-cache --frozen >/dev/null
+                    test -s /cargo/build/.rustc_info.json
+                    "$CARGO" vfs -Zbuild-cache --frozen >/dev/null 2>/cargo/build/log
+                    cat /cargo/build/log >&2
+                    grep -q 'rustc info cache hit' /cargo/build/log
+                    ! grep -q 'rustc info cache miss' /cargo/build/log
+                "#,
+                ])
+                .with_stderr_contains("[..]rustc info cache hit[..]")
+                .with_stderr_does_not_contain("[..]reused immutable compiler probe[..]")
+                .run();
+        }
+    }
+}

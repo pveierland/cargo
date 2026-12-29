@@ -51,7 +51,7 @@ impl ImmutableRoots {
         ))
     }
 
-    fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
+    pub(super) fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
             // A shared configuration can name directories of other hosts.
             roots: (roots.into_iter())

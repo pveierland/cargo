@@ -229,7 +229,11 @@ impl TargetInfo {
             process.arg("-Wwarnings");
 
             let (output, error) = rustc
-                .cached_output(&process, extra_fingerprint)
+                .cached_target_output(
+                    &process,
+                    extra_fingerprint,
+                    (kind.is_host() && rustflags.is_empty()).then_some(gctx),
+                )
                 .with_context(
                     || "failed to run `rustc` to learn about target-specific information",
                 )?;

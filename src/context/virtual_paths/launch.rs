@@ -217,12 +217,16 @@ impl GlobalContext {
         let toolchain_start = Instant::now();
         // A portable bundle checks the actual invocation, independently of
         // any cached rustc probe in a pre-existing target directory.
-        let rustc =
-            self.load_global_rustc_for_build_dir(options.bundle_id.is_none().then_some(&build))?;
+        let shared =
+            layout.cache_probes() && parent.as_ref().is_none_or(VirtualPaths::cache_probes);
+        let rustc = self.load_global_rustc_for_build_dir(
+            options.bundle_id.is_none().then_some(&build),
+            shared,
+        )?;
         let mut cmd = rustc.process();
         crate::compiler::apply_env_config(self, &mut cmd)?;
         cmd.arg("--print=sysroot");
-        let (stdout, _) = rustc.cached_output(&cmd, 0)?;
+        let (stdout, _) = rustc.cached_target_output(&cmd, 0, Some(self))?;
         let toolchain = host(Path::new(stdout.trim_end()));
         ensure!(
             toolchain.is_absolute() && toolchain.is_dir(),
@@ -721,11 +725,14 @@ impl VirtualPaths {
     fn check_session(&self, gctx: &GlobalContext, manifest: &Path) -> CargoResult<()> {
         // ws.build_dir() before adoption may point inside a read-only
         // source snapshot. Use the validated writable mount instead.
-        let rustc = gctx.load_global_rustc_for_build_dir(Some(self.build()))?;
+        // During session validation the layout is not adopted yet. Apply
+        // its opt-out before the initial version query as well.
+        let rustc =
+            gctx.load_global_rustc_for_build_dir(Some(self.build()), self.cache_probes())?;
         let mut cmd = rustc.process();
         crate::compiler::apply_env_config(gctx, &mut cmd)?;
         cmd.arg("--print=sysroot");
-        let (stdout, _) = rustc.cached_output(&cmd, 0)?;
+        let (stdout, _) = rustc.cached_target_output(&cmd, 0, Some(gctx))?;
         ensure!(
             same_file::is_same_file(stdout.trim_end(), self.path(Role::Toolchain)).unwrap_or(false),
             "the compiler sysroot changed, start a new virtual session"

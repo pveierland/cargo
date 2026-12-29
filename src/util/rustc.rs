@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::compiler::apply_env_config;
+#[cfg(target_os = "linux")]
+use crate::shared_storage::build_cache::compiler_probe::Shared;
 use crate::util::interning::InternedString;
 use crate::util::{CargoResult, GlobalContext, StableHasher};
 
@@ -41,7 +43,6 @@ impl Rustc {
     ///
     /// If successful this function returns a description of the compiler along
     /// with a list of its capabilities.
-    #[tracing::instrument(skip(gctx))]
     pub fn new(
         path: PathBuf,
         wrapper: Option<PathBuf>,
@@ -50,12 +51,34 @@ impl Rustc {
         cache_location: Option<PathBuf>,
         gctx: &GlobalContext,
     ) -> CargoResult<Rustc> {
+        Self::new_with_probe_cache(
+            path,
+            wrapper,
+            workspace_wrapper,
+            rustup_rustc,
+            cache_location,
+            false,
+            gctx,
+        )
+    }
+
+    #[tracing::instrument(skip(gctx))]
+    pub(crate) fn new_with_probe_cache(
+        path: PathBuf,
+        wrapper: Option<PathBuf>,
+        workspace_wrapper: Option<PathBuf>,
+        rustup_rustc: &Path,
+        cache_location: Option<PathBuf>,
+        shared: bool,
+        gctx: &GlobalContext,
+    ) -> CargoResult<Rustc> {
         let mut cache = Cache::load(
             wrapper.as_deref(),
             workspace_wrapper.as_deref(),
             &path,
             rustup_rustc,
             cache_location,
+            shared,
             gctx,
         );
 
@@ -65,7 +88,7 @@ impl Rustc {
         apply_env_config(gctx, &mut cmd)?;
         cmd.env(crate::CARGO_ENV, gctx.cargo_exe()?);
         cmd.arg("-vV");
-        let verbose_version = cache.cached_output(&cmd, 0)?.0;
+        let verbose_version = cache.cached_output(&cmd, 0, Some(gctx))?.0;
 
         let extract = |field: &str| -> CargoResult<&str> {
             verbose_version
@@ -154,10 +177,19 @@ impl Rustc {
         cmd: &ProcessBuilder,
         extra_fingerprint: u64,
     ) -> CargoResult<(String, String)> {
+        self.cached_target_output(cmd, extra_fingerprint, None)
+    }
+
+    pub(crate) fn cached_target_output(
+        &self,
+        cmd: &ProcessBuilder,
+        extra_fingerprint: u64,
+        bare_host: Option<&GlobalContext>,
+    ) -> CargoResult<(String, String)> {
         self.cache
             .lock()
             .unwrap()
-            .cached_output(cmd, extra_fingerprint)
+            .cached_output(cmd, extra_fingerprint, bare_host)
     }
 }
 
@@ -171,6 +203,8 @@ impl Rustc {
 /// <https://github.com/rust-lang/rust/issues/49761>
 #[derive(Debug)]
 struct Cache {
+    #[cfg(target_os = "linux")]
+    shared: Option<std::cell::OnceCell<Option<Shared>>>,
     cache_location: Option<PathBuf>,
     dirty: bool,
     data: CacheData,
@@ -199,6 +233,7 @@ impl Cache {
         rustc: &Path,
         rustup_rustc: &Path,
         cache_location: Option<PathBuf>,
+        _shared: bool,
         gctx: &GlobalContext,
     ) -> Cache {
         match (
@@ -229,6 +264,12 @@ impl Cache {
                     }
                 };
                 return Cache {
+                    #[cfg(target_os = "linux")]
+                    shared: (_shared
+                        && wrapper.is_none()
+                        && workspace_wrapper.is_none()
+                        && rustc == Path::new("rustc"))
+                    .then(Default::default),
                     cache_location: Some(cache_location),
                     dirty,
                     data,
@@ -245,6 +286,8 @@ impl Cache {
                 }
                 debug!("rustc info cache disabled");
                 Cache {
+                    #[cfg(target_os = "linux")]
+                    shared: None,
                     cache_location: None,
                     dirty: false,
                     data: CacheData::default(),
@@ -257,12 +300,30 @@ impl Cache {
         &mut self,
         cmd: &ProcessBuilder,
         extra_fingerprint: u64,
+        _bare_host: Option<&GlobalContext>,
     ) -> CargoResult<(String, String)> {
         let key = process_fingerprint(cmd, extra_fingerprint);
         if let std::collections::hash_map::Entry::Vacant(e) = self.data.outputs.entry(key) {
             debug!("rustc info cache miss");
-            debug!("running {}", cmd);
-            let output = cmd.output()?;
+            let run = || {
+                debug!("running {}", cmd);
+                cmd.output()
+            };
+            #[cfg(target_os = "linux")]
+            let output = self
+                .shared
+                .as_ref()
+                // The launcher may already have written version information.
+                // Inspect the compiler only for a missing eligible query.
+                .zip(_bare_host)
+                .and_then(|(slot, gctx)| {
+                    slot.get_or_init(|| Shared::new(gctx, Path::new(cmd.get_program())))
+                        .as_ref()
+                })
+                .and_then(|shared| shared.output(cmd, extra_fingerprint))
+                .unwrap_or_else(run)?;
+            #[cfg(not(target_os = "linux"))]
+            let output = run()?;
             let stdout = String::from_utf8(output.stdout)
                 .map_err(|e| anyhow::anyhow!("{}: {:?}", e, e.as_bytes()))
                 .with_context(|| format!("`{}` didn't return utf8 output", cmd))?;

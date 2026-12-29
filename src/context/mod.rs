@@ -488,10 +488,18 @@ impl GlobalContext {
     /// Gets the path to the `rustc` executable.
     pub fn load_global_rustc(&self, ws: Option<&Workspace<'_>>) -> CargoResult<Rustc> {
         let build = ws.map(|ws| ws.build_dir().into_path_unlocked());
-        self.load_global_rustc_for_build_dir(build.as_deref())
+        // A nested command may skip virtual layout adoption entirely. Until
+        // the session has been validated, keep its probes local to the build.
+        let shared =
+            self.virtual_paths.is_some() || self.get_env_os("__CARGO_VIRTUAL_ROOT").is_none();
+        self.load_global_rustc_for_build_dir(build.as_deref(), shared)
     }
 
-    fn load_global_rustc_for_build_dir(&self, build: Option<&Path>) -> CargoResult<Rustc> {
+    fn load_global_rustc_for_build_dir(
+        &self,
+        build: Option<&Path>,
+        shared: bool,
+    ) -> CargoResult<Rustc> {
         let cache_location = build.map(|dir| dir.join(".rustc_info.json"));
         let wrapper = self.maybe_get_tool("rustc_wrapper", &self.build_config()?.rustc_wrapper);
         let rustc_workspace_wrapper = self.maybe_get_tool(
@@ -499,7 +507,7 @@ impl GlobalContext {
             &self.build_config()?.rustc_workspace_wrapper,
         );
 
-        Rustc::new(
+        Rustc::new_with_probe_cache(
             self.get_tool(Tool::Rustc, &self.build_config()?.rustc),
             wrapper,
             rustc_workspace_wrapper,
@@ -514,6 +522,7 @@ impl GlobalContext {
             } else {
                 None
             },
+            shared,
             self,
         )
     }

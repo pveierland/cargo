@@ -3212,6 +3212,30 @@ and removed. A program that a macro starts, or native code that it loads, still
 prevents reuse, because it can use environment variables that Cargo does not
 compare.
 
+On Linux, the build cache can also reuse the compiler version and default
+host information across build directories. Cargo requires an unwrapped
+`rustc` on `PATH` in a read-only entry. It recognizes direct little-endian
+ELF64 installations that search their own immutable library directory first
+for both the compiler driver and LLVM. Use only installations whose answers
+to these queries are independent of the working directory, the shell
+session and temporary and output directories.
+
+An explicit compiler, a local `./rustc`, rustup toolchain selection,
+`RUST_TARGET_PATH`, nonempty `LD_*` variables, `[env]` configuration,
+rustflags from the environment or `build.rustflags`,
+or an inherited jobserver disable this optimization. A virtual layout can
+also reuse the launcher's sysroot query and the host information for the
+same immutable compiler. Cargo requires the original sysroot mounted at
+the same logical path for host information inside the layout. Restricted
+layouts, portable bundles and nested commands that skip layout adoption
+do not share probes across build directories. A validated session can
+still use `.rustc_info.json` in its writable build mount.
+A custom target or additional compiler flags exclude the target query.
+Cargo keeps up to 256 private, disposable records under
+`$CARGO_HOME/.rustc-probes-v1`. Set `CARGO_CACHE_RUSTC_INFO=0` to disable
+both this optimization and the usual per-build-directory compiler information
+cache.
+
 A consumer can restore or compile as soon as its metadata is ready. If it
 finishes before a producer, its candidate remains private until the producers
 succeed and Cargo verifies the inputs again. A failed producer or a retry
