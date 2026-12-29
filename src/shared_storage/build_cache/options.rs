@@ -18,6 +18,14 @@ pub(super) fn classify(unit: &Unit) -> Option<LinkerSelection> {
         .parse(unit.rustflags.iter().map(String::as_str))
 }
 
+/// Compiler queries may use only flags that depend on the arguments
+/// themselves. Even a known linker selector is outside this subset.
+#[cfg(target_os = "linux")]
+pub(super) fn probe_flags(flags: &[String]) -> bool {
+    LinkerSelection::Default.parse(flags.iter().map(String::as_str))
+        == Some(LinkerSelection::Default)
+}
+
 impl LinkerSelection {
     fn parse<'a>(mut self, mut flags: impl Iterator<Item = &'a str>) -> Option<Self> {
         while let Some(flag) = flags.next() {
@@ -115,6 +123,26 @@ fn valid_cfg(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_probe_flags_exclude_linkers_and_external_inputs() {
+        assert!(probe_flags(&[
+            "--cfg=foo".into(),
+            "-C".into(),
+            "panic=abort".into()
+        ]));
+        for flag in [
+            "-Clink-arg=-fuse-ld=lld",
+            "-Ctarget-cpu=native",
+            "@flags",
+            "-Cprofile-use=file",
+            "-Lsearch",
+            "--unknown",
+        ] {
+            assert!(!probe_flags(&["--cfg=foo".into(), flag.into()]), "{flag}");
+        }
+    }
 
     #[test]
     fn cfg_arguments() {

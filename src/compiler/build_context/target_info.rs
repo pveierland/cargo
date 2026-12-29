@@ -228,11 +228,17 @@ impl TargetInfo {
             // so make warnings always emitted as warnings.
             process.arg("-Wwarnings");
 
+            // Only the host's build and target settings can contribute
+            // flags to shared probes. Keep separate [host] flags local.
+            let host_probe =
+                kind.is_host() && (rustflags.is_empty() || !gctx.cli_unstable().host_config);
             let (output, error) = rustc
-                .cached_target_output(
+                .cached_cfg_output(
                     &process,
                     extra_fingerprint,
-                    (kind.is_host() && rustflags.is_empty()).then_some(gctx),
+                    host_probe.then_some(gctx),
+                    &rustflags,
+                    turn != 0,
                 )
                 .with_context(
                     || "failed to run `rustc` to learn about target-specific information",

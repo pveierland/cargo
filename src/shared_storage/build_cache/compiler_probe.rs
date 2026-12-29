@@ -1,4 +1,4 @@
-//! Reuse bare host queries across empty target directories. The
+//! Reuse immutable host queries across empty target directories. The
 //! workspace's .rustc_info.json is never a source for these records.
 
 use std::ffi::OsStr;
@@ -10,7 +10,10 @@ use std::process::{ExitStatus, Output};
 
 use cargo_util::ProcessBuilder;
 
-use super::{ContentHash, KeyHasher, can_execute, immutable::ImmutableRoots, memo::Memo};
+use super::{
+    ContentHash, KeyHasher, can_execute, immutable::ImmutableRoots, memo::Memo,
+    options::probe_flags,
+};
 use crate::{CargoResult, GlobalContext};
 
 const LIMIT: usize = 16 * 1024;
@@ -79,7 +82,7 @@ impl Shared {
             || gctx
                 .get::<Option<crate::context::StringList>>(["build", "rustflags"])
                 .ok()?
-                .is_some_and(|flags| !flags.as_slice().is_empty())
+                .is_some_and(|flags| !probe_flags(flags.as_slice()))
             // apply_env_config puts effective overrides into the command.
             // key() hashes their exact spellings, including relative values
             // resolved against a checkout. PATH is special: executable
@@ -140,8 +143,15 @@ impl Shared {
         })
     }
 
-    pub(crate) fn output(&self, cmd: &ProcessBuilder, extra: u64) -> Option<CargoResult<Output>> {
-        if cmd.get_program() != "rustc"
+    pub(crate) fn output(
+        &self,
+        cmd: &ProcessBuilder,
+        extra: u64,
+        rustflags: &[String],
+        after_cfg: bool,
+    ) -> Option<CargoResult<Output>> {
+        if !probe_flags(rustflags)
+            || cmd.get_program() != "rustc"
             || cmd.get_arg0().is_some()
             || cmd.get_cwd().is_some()
             // A local spelling of argv[0] can affect sysroot inference.
@@ -154,7 +164,8 @@ impl Shared {
         // A direct-mapped table bounds persistent storage to 256 small files.
         // The launcher, pre-adoption session check and mounted command can
         // all run for one checkout. Never let those records evict each other.
-        let partition = match (cmd.get_args().next()?.to_str()?, self.scope) {
+        let query = cmd.get_args().next()?.to_str()?;
+        let partition = match (query, self.scope) {
             ("-vV", Scope::Host) => 0,
             ("-vV", Scope::Session) => 32,
             ("-vV", Scope::Mounted) => 64,
@@ -164,7 +175,14 @@ impl Shared {
             (_, Scope::Host) => 192,
             (_, Scope::Mounted) => 224,
         };
-        let slot = u8::from_str_radix(&key.to_hex().as_str()[..2], 16).ok()? & 31;
+        // Both host queries may have flags, before and after matching cfg.
+        // Give each pass half the partition so they cannot evict each other.
+        let hash = u8::from_str_radix(&key.to_hex().as_str()[..2], 16).ok()?;
+        let slot = if query == "-" {
+            (hash & 15) | (u8::from(after_cfg) << 4)
+        } else {
+            hash & 31
+        };
         let name = format!("{:02x}", slot | partition);
         let memo = Memo::open(self.directory.clone(), &name, key)?;
         if let Some(stdout) = memo.read_text(LIMIT) {

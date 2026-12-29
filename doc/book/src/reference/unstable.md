@@ -3291,14 +3291,20 @@ runs the ordinary command so that lookup errors reach the user.
 
 An explicit compiler, a local `./rustc`, rustup toolchain selection,
 `RUST_TARGET_PATH`, nonempty `LD_*` variables, rustflags from the environment
-or `build.rustflags`, or an inherited jobserver disable this optimization. A virtual layout can
+or an inherited jobserver disable this optimization. A virtual layout can
 also reuse the launcher's sysroot query and the host information for the
 same immutable compiler. Cargo requires the original sysroot mounted at
 the same logical path for host information inside the layout. Restricted
 layouts, portable bundles and nested commands that skip layout adoption
 do not share probes across build directories. A validated session can
 still use `.rustc_info.json` in its writable build mount.
-A custom target or additional compiler flags exclude the target query.
+
+Cargo can share host queries with the simple `--cfg` and `-C` options
+listed above in `build.rustflags` or matching target tables. It compares
+the exact arguments in order on each pass, including after matching
+`cfg` expressions. Other `build.rustflags` disable sharing, including
+linker selections and `-Ctarget-cpu=native`. Cargo skips individual
+queries with unsupported target flags or an explicit `--target`.
 Cargo keeps up to 256 private, disposable records under
 `$CARGO_HOME/.rustc-probes-v1`. Set `CARGO_CACHE_RUSTC_INFO=0` to disable
 both this optimization and the usual per-build-directory compiler information

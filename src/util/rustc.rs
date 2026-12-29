@@ -88,7 +88,7 @@ impl Rustc {
         apply_env_config(gctx, &mut cmd)?;
         cmd.env(crate::CARGO_ENV, gctx.cargo_exe()?);
         cmd.arg("-vV");
-        let verbose_version = cache.cached_output(&cmd, 0, Some(gctx))?.0;
+        let verbose_version = cache.cached_output(&cmd, 0, Some(gctx), &[], false)?.0;
 
         let extract = |field: &str| -> CargoResult<&str> {
             verbose_version
@@ -186,10 +186,21 @@ impl Rustc {
         extra_fingerprint: u64,
         bare_host: Option<&GlobalContext>,
     ) -> CargoResult<(String, String)> {
+        self.cached_cfg_output(cmd, extra_fingerprint, bare_host, &[], false)
+    }
+
+    pub(crate) fn cached_cfg_output(
+        &self,
+        cmd: &ProcessBuilder,
+        extra_fingerprint: u64,
+        host: Option<&GlobalContext>,
+        rustflags: &[String],
+        after_cfg: bool,
+    ) -> CargoResult<(String, String)> {
         self.cache
             .lock()
             .unwrap()
-            .cached_output(cmd, extra_fingerprint, bare_host)
+            .cached_output(cmd, extra_fingerprint, host, rustflags, after_cfg)
     }
 }
 
@@ -300,7 +311,9 @@ impl Cache {
         &mut self,
         cmd: &ProcessBuilder,
         extra_fingerprint: u64,
-        _bare_host: Option<&GlobalContext>,
+        _host: Option<&GlobalContext>,
+        _rustflags: &[String],
+        _after_cfg: bool,
     ) -> CargoResult<(String, String)> {
         let key = process_fingerprint(cmd, extra_fingerprint);
         if let std::collections::hash_map::Entry::Vacant(e) = self.data.outputs.entry(key) {
@@ -315,12 +328,12 @@ impl Cache {
                 .as_ref()
                 // The launcher may already have written version information.
                 // Inspect the compiler only for a missing eligible query.
-                .zip(_bare_host)
+                .zip(_host)
                 .and_then(|(slot, gctx)| {
                     slot.get_or_init(|| Shared::new(gctx, Path::new(cmd.get_program())))
                         .as_ref()
                 })
-                .and_then(|shared| shared.output(cmd, extra_fingerprint))
+                .and_then(|shared| shared.output(cmd, extra_fingerprint, _rustflags, _after_cfg))
                 .unwrap_or_else(run)?;
             #[cfg(not(target_os = "linux"))]
             let output = run()?;

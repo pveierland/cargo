@@ -595,6 +595,85 @@ fn immutable_host_probes_across_build_directories() {
         .with_stderr_does_not_contain("[..]reused immutable compiler probe[..]")
         .run();
 
+    // The initial host flags and the flags after matching cfg(unix)
+    // are both nonempty. Only the latter apply to the compilation.
+    let flagged = |dir: &str, first: [&str; 2], second: &str, warm: bool| {
+        p.change_file(
+            ".cargo/config.toml",
+            &format!(
+                r#"
+            [build]
+            rustflags = {first:?}
+            [target.'cfg(unix)']
+            rustflags = ["--cfg={second}"]
+        "#
+            ),
+        );
+        p.change_file(
+            "src/lib.rs",
+            &format!(
+                r#"
+            #![allow(unexpected_cfgs)]
+            #[cfg(any(initial, not({second})))]
+            compile_error!("wrong final flags");
+        "#
+            ),
+        );
+        let output = check(dir).exec_with_output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        if warm {
+            assert!(
+                log.contains("reused immutable compiler probe cmd=`rustc -vV"),
+                "{log}"
+            );
+        }
+        let probes: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("`rustc - ") && line.contains("--print=cfg"))
+            .collect();
+        assert_eq!(probes.len(), 2, "{log}");
+        let (_, remaining) = probes[0].split_once(first[0]).expect("first rustflag");
+        assert!(remaining.contains(first[1]), "{log}");
+        assert!(probes[1].contains(&format!("--cfg={second}")), "{log}");
+        for line in probes {
+            assert_eq!(
+                line.contains("reused immutable compiler probe"),
+                warm,
+                "{log}"
+            );
+        }
+    };
+    let flags = ["--cfg=initial", "-Copt-level=1"];
+    flagged("flagged-first", flags, "second_a", false);
+    flagged("flagged-repeat", flags, "second_a", true);
+    let reversed = ["-Copt-level=1", "--cfg=initial"];
+    flagged("flagged-changed", reversed, "second_b", false);
+    flagged("flagged-changed-repeat", reversed, "second_b", true);
+    p.change_file("src/lib.rs", "pub fn f() {}");
+    for (i, flag) in ["-Ctarget-cpu=native", "-Clink-arg=-fuse-ld=lld"]
+        .iter()
+        .enumerate()
+    {
+        p.change_file(
+            ".cargo/config.toml",
+            &format!("build.rustflags = ['{flag}']"),
+        );
+        for attempt in 0..2 {
+            hits(&mut check(&format!("unsafe-build-{i}-{attempt}")), "none");
+        }
+    }
+    // A safe first pass must not authorize an unsupported second pass.
+    p.change_file(
+        ".cargo/config.toml",
+        "[target.'cfg(unix)']\nrustflags = ['-Ctarget-cpu=native']",
+    );
+    for attempt in 0..2 {
+        check(&format!("native-target-{attempt}"))
+            .with_stderr_contains("[..]running `rustc - [..]-Ctarget-cpu=native[..]--print=cfg[..]")
+            .run();
+    }
+    p.change_file(".cargo/config.toml", "");
+
     for (dir, value, expected) in [
         ("configured", "one", "cold"),
         ("same-value", "one", "warm"),
