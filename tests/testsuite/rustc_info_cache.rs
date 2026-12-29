@@ -12,6 +12,33 @@ const HIT: &str = "[..]rustc info cache hit[..]";
 const UPDATE: &str = "[..]updated rustc info cache[..]";
 
 #[cargo_test]
+fn resolver_uses_the_compiler_from_target_discovery() {
+    // Resolver 3 falls back to the current compiler when the workspace has
+    // no explicit rust-version. Both passes must use the same compiler.
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "probe"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+    for command in ["tree", "metadata --format-version=1", "check"] {
+        let output = p
+            .cargo(command)
+            .env("CARGO_LOG", "cargo::util::rustc=debug")
+            .env("CARGO_CACHE_RUSTC_INFO", "0")
+            .run();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.matches(" -vV`").count(), 1, "{command}: {stderr}");
+    }
+}
+
+#[cargo_test]
 fn rustc_info_cache() {
     let p = project()
         .file("src/main.rs", r#"fn main() { println!("hello"); }"#)
