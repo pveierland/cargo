@@ -188,6 +188,7 @@ impl Mentions {
         path: &Path,
         names: &BTreeSet<OsString>,
         immutable: &ImmutableRoots,
+        _storage: &Path,
         digest: impl FnOnce() -> Option<ContentHash>,
     ) -> Option<BTreeSet<OsString>> {
         if let Some(target) = immutable.resolve(path) {
@@ -195,7 +196,13 @@ impl Mentions {
                 return None;
             }
             let key = LibraryKey::Immutable(target.clone());
-            let found = self.search(&target, key, names)?;
+            let found = self.search(key, names, |unknown| {
+                let file = std::fs::File::open(&target).ok()?;
+                #[cfg(target_os = "linux")]
+                return super::program_mentions::scan(&target, file, unknown, immutable, _storage);
+                #[cfg(not(target_os = "linux"))]
+                find_mentions(file, unknown)
+            })?;
             return (immutable.resolve(path)? == target).then_some(found);
         }
         self.find(path, digest()?, names)
@@ -208,14 +215,16 @@ impl Mentions {
         digest: ContentHash,
         names: &BTreeSet<OsString>,
     ) -> Option<BTreeSet<OsString>> {
-        self.search(path, LibraryKey::Digest(digest), names)
+        self.search(LibraryKey::Digest(digest), names, |unknown| {
+            find_mentions(std::fs::File::open(path).ok()?, unknown)
+        })
     }
 
     fn search(
         &self,
-        path: &Path,
         key: LibraryKey,
         names: &BTreeSet<OsString>,
+        scan: impl FnOnce(&[OsString]) -> Option<Vec<Mention>>,
     ) -> Option<BTreeSet<OsString>> {
         let library = self.library(key);
         // Another consumer of the same library waits instead of repeating
@@ -227,7 +236,7 @@ impl Mentions {
             .cloned()
             .collect();
         if !unknown.is_empty() {
-            let found = find_mentions(std::fs::File::open(path).ok()?, &unknown)?;
+            let found = scan(&unknown)?;
             for (name, mention) in unknown.into_iter().zip(found) {
                 match mention {
                     Mention::Present => library.mentioned.insert(name),
@@ -254,7 +263,7 @@ impl Mentions {
 }
 
 #[derive(Clone, Copy)]
-enum Mention {
+pub(super) enum Mention {
     Present,
     Absent,
 }
@@ -264,7 +273,10 @@ const SEARCH_BLOCK: usize = 256 * 1024;
 /// Compiler libraries can be hundreds of MiB. Search one block at a time,
 /// retaining enough of the previous block to cover a name spanning both.
 /// Return no evidence if a read fails, even after earlier matches.
-fn find_mentions(mut file: impl std::io::Read, names: &[OsString]) -> Option<Vec<Mention>> {
+pub(super) fn find_mentions(
+    mut file: impl std::io::Read,
+    names: &[OsString],
+) -> Option<Vec<Mention>> {
     use std::io::Read as _;
 
     let overlap = names.iter().map(|name| name.len()).max()?.saturating_sub(1);

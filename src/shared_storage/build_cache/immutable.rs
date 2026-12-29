@@ -404,7 +404,11 @@ mod tests {
         let roots = ImmutableRoots::new([root]);
         let mentions = Mentions::default();
         let names = BTreeSet::from(["FIRST".into(), "SECOND".into()]);
-        let search = || mentions.find_program(&link, &names, &roots, || panic!("unexpected hash"));
+        let search = || {
+            mentions.find_program(&link, &names, &roots, dir.path(), || {
+                panic!("unexpected hash")
+            })
+        };
         symlink(entry.join("first"), &link).unwrap();
         assert_eq!(search().unwrap(), BTreeSet::from(["FIRST".into()]));
         fs::remove_file(&link).unwrap();
@@ -414,7 +418,7 @@ mod tests {
         fs::write(&link, "FIRST").unwrap();
         assert!(
             mentions
-                .find_program(&link, &names, &roots, || None)
+                .find_program(&link, &names, &roots, dir.path(), || None)
                 .is_none()
         );
     }

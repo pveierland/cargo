@@ -932,6 +932,7 @@ impl Request {
                 path,
                 names,
                 &cache.immutable,
+                &cache.store.layout.root,
                 || self.recipe.digest(path),
             )?);
         }

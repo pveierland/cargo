@@ -27,6 +27,8 @@ mod native;
 mod options;
 mod pipeline;
 mod prefetch;
+#[cfg(target_os = "linux")]
+mod program_mentions;
 mod relocation;
 pub(crate) mod report;
 #[cfg(target_os = "linux")]
