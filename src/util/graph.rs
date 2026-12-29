@@ -81,6 +81,20 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
         self.nodes.entry(node).or_default().link(child)
     }
 
+    /// Add a node and link its children with a single lookup of the parent.
+    /// On error, the node and all preceding links remain in the graph.
+    pub(crate) fn try_add_edges<Err>(
+        &mut self,
+        node: N,
+        children: impl IntoIterator<Item = Result<N, Err>>,
+    ) -> Result<(), Err> {
+        let edges = self.nodes.entry(node).or_default();
+        for child in children {
+            edges.link(child?);
+        }
+        Ok(())
+    }
+
     /// Returns the graph obtained by reversing all edges.
     pub fn reversed(&self) -> Graph<N, E> {
         let mut ret = Graph::new();
@@ -314,6 +328,20 @@ fn backtracking_over_large_fan_in() {
         *other.link(0, child) = child;
     }
     assert_eq!(graph, other);
+}
+
+#[test]
+fn grouped_edges_preserve_order_and_stop_at_the_first_error() {
+    let mut graph = Graph::<i32, i32>::new();
+    graph
+        .try_add_edges(1, std::iter::empty::<Result<_, ()>>())
+        .unwrap();
+    *graph.link(0, 2) = 7;
+    let children = (1..=40).rev().map(Ok).chain([Err("invalid"), Ok(41)]);
+    assert_eq!(graph.try_add_edges(0, children), Err("invalid"));
+    assert!(graph.iter().copied().eq([0, 1]));
+    assert!(graph.edges(&0).map(|(&child, _)| child).eq(1..=40));
+    assert_eq!(graph.edge(&0, &2), Some(&7));
 }
 
 #[test]
