@@ -484,18 +484,12 @@ impl Artifacts {
             .clone();
         *entry.digest.get_or_init(|| {
             let file = std::fs::File::open(path).ok()?;
-            let memo = if super::file_identity::local_identity(path, &file) == Some(before) {
-                // Direct-mapped, at most 4096 records. The full identity
-                // checks the selected slot even after a collision.
-                super::memo::Memo::open(
-                    storage.join(".artifacts"),
-                    &before.to_hex().as_str()[..3],
-                    before,
-                )
+            let mut memo = if super::file_identity::local_identity(path, &file) == Some(before) {
+                super::memo::ArtifactMemo::open(storage.join(".artifacts"), before)
             } else {
                 None
             };
-            if let Some(hit) = memo.as_ref().and_then(super::memo::Memo::read) {
+            if let Some(hit) = memo.as_mut().and_then(super::memo::ArtifactMemo::read) {
                 tracing::trace!("reused dependency artifact digest");
                 return (identity(path)? == before).then_some(hit);
             }

@@ -18,6 +18,52 @@ pub(super) struct Memo {
     evidence: ContentHash,
 }
 
+/// A dependency snapshot visits artifacts in a stable order. With a single
+/// record per slot, two colliding dependencies evict each other on every
+/// invocation. Keep the two most recent insertions without rewriting hits.
+pub(super) struct ArtifactMemo {
+    slot: Memo,
+    previous: Option<[u8; 128]>,
+}
+
+impl ArtifactMemo {
+    pub(super) fn open(dir: PathBuf, evidence: ContentHash) -> Option<Self> {
+        // Keep the same 4096 slots and accept existing single-record files.
+        let slot = Memo::open(dir, &evidence.to_hex().as_str()[..3], evidence)?;
+        Some(Self {
+            slot,
+            previous: None,
+        })
+    }
+
+    pub(super) fn read(&mut self) -> Option<ContentHash> {
+        self.previous = None;
+        let (mut file, len) = self.slot.file()?;
+        let mut bytes = [[0; 128]; 2];
+        let records = match len {
+            128 => &mut bytes[..1],
+            256 => &mut bytes[..],
+            _ => return None,
+        };
+        file.read_exact(records.as_flattened_mut()).ok()?;
+        if let Some(hit) = records.iter().find_map(|record| self.slot.verify(record)) {
+            return Some(hit);
+        }
+        // The previous identity is unknown. Preserve its original checksum
+        // verbatim, never re-sign a digest under the new identity. Every
+        // subsequent lookup verifies each candidate against its own input.
+        if records[0].iter().all(u8::is_ascii_hexdigit) {
+            self.previous = Some(records[0]);
+        }
+        None
+    }
+
+    pub(super) fn write(self, digest: ContentHash) -> io::Result<()> {
+        // A concurrent replacement can lose a hit, but cannot authorize one.
+        self.slot.write_records(digest, self.previous.as_ref())
+    }
+}
+
 fn private(meta: &fs::Metadata) -> bool {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -102,6 +148,10 @@ impl Memo {
             return None;
         }
         file.read_exact(&mut bytes).ok()?;
+        self.verify(&bytes)
+    }
+
+    fn verify(&self, bytes: &[u8; 128]) -> Option<ContentHash> {
         let digest = ContentHash::from_hex(std::str::from_utf8(&bytes[..64]).ok()?).ok()?;
         (self
             .checksum(TOOLCHAIN_RECORD_DOMAIN, digest)
@@ -142,6 +192,10 @@ impl Memo {
     }
 
     pub(super) fn write(&self, digest: ContentHash) -> io::Result<()> {
+        self.write_records(digest, None)
+    }
+
+    fn write_records(&self, digest: ContentHash, previous: Option<&[u8; 128]>) -> io::Result<()> {
         let mut tmp = tempfile::NamedTempFile::new_in(self.record.parent().unwrap())?;
         tmp.write_all(digest.to_hex().as_str().as_bytes())?;
         tmp.write_all(
@@ -150,6 +204,9 @@ impl Memo {
                 .as_str()
                 .as_bytes(),
         )?;
+        if let Some(bytes) = previous {
+            tmp.write_all(bytes)?;
+        }
         tmp.persist(&self.record)?;
         Ok(())
     }
@@ -158,6 +215,82 @@ impl Memo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Different full identities with the same three-digit slot.
+    fn artifact(dir: &std::path::Path, id: u8) -> ArtifactMemo {
+        let evidence = ContentHash::from_hex(&format!("{id:064x}")).unwrap();
+        ArtifactMemo::open(dir.join(".artifacts"), evidence).unwrap()
+    }
+
+    #[test]
+    fn artifact_slot_retains_two_insertions_including_legacy_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = |id| artifact(tmp.path(), id);
+        let [a, b, c] = [1, 2, 3].map(|byte| ContentHash::of_bytes(&[byte]));
+        let legacy = open(1).slot;
+        legacy.write(a).unwrap();
+        assert_eq!(open(1).read(), Some(a));
+
+        let mut second = open(2);
+        assert_eq!(second.read(), None);
+        second.write(b).unwrap();
+        assert_eq!(legacy.read(), None);
+        for _ in 0..3 {
+            assert_eq!(open(1).read(), Some(a));
+            assert_eq!(open(2).read(), Some(b));
+        }
+        let mut third = open(3);
+        assert_eq!(third.read(), None);
+        third.write(c).unwrap();
+        assert_eq!(open(1).read(), None);
+        assert_eq!(open(2).read(), Some(b));
+        assert_eq!(open(3).read(), Some(c));
+        assert_eq!(legacy.record.metadata().unwrap().len(), 256);
+        assert_eq!(
+            fs::read_dir(tmp.path().join(".artifacts")).unwrap().count(),
+            1
+        );
+    }
+
+    #[test]
+    fn artifact_slot_checks_each_digest_and_rejects_invalid_lengths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = |id| artifact(tmp.path(), id);
+        let path = open(1).slot.record;
+        let [a, b] = [1, 2].map(|byte| ContentHash::of_bytes(&[byte]));
+        open(1).write(a).unwrap();
+        let mut second = open(2);
+        assert_eq!(second.read(), None);
+        second.write(b).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[128..192].copy_from_slice(b.to_hex().as_str().as_bytes());
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(open(1).read(), None);
+        assert_eq!(open(2).read(), Some(b));
+        for len in [0, 127, 129, 255, 257, 384] {
+            let mut malformed = bytes.clone();
+            malformed.resize(len, b'0');
+            fs::write(&path, malformed).unwrap();
+            assert_eq!(open(2).read(), None);
+        }
+    }
+
+    #[test]
+    fn artifact_slot_interleaved_misses_can_only_evict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = |id| artifact(tmp.path(), id);
+        let [a, b, c] = [1, 2, 3].map(|byte| ContentHash::of_bytes(&[byte]));
+        open(1).write(a).unwrap();
+        let mut second = open(2);
+        let mut third = open(3);
+        assert_eq!(second.read(), None);
+        assert_eq!(third.read(), None);
+        second.write(b).unwrap();
+        third.write(c).unwrap();
+        assert_eq!(open(1).read(), Some(a));
+        assert_eq!(open(2).read(), None);
+        assert_eq!(open(3).read(), Some(c));
+    }
 
     #[test]
     fn publication_replaces_the_locked_record_without_relaxing_evidence() {
