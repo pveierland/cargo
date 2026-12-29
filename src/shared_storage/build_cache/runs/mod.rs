@@ -1415,6 +1415,7 @@ impl Request {
     ) -> CargoResult<(Tree, BTreeMap<PathBuf, StoredFile>)> {
         let mut tree = Tree::default();
         let mut files = BTreeMap::new();
+        let mut buffer = None;
         for entry in walkdir::WalkDir::new(directory).min_depth(1) {
             let entry = entry?;
             let name = entry.path().strip_prefix(directory)?.to_owned();
@@ -1428,7 +1429,13 @@ impl Request {
                 tree.links.insert(name, target);
             } else {
                 ensure!(kind.is_file(), UnsupportedOutput::FileType);
-                let digest = super::file_digest(entry.path()).context("unreadable file")?;
+                let digest = fs::File::open(entry.path())
+                    .ok()
+                    .and_then(|file| {
+                        let buffer = buffer.get_or_insert_with(|| vec![0; 64 * 1024]);
+                        super::digest_with_buffer(file, buffer)
+                    })
+                    .context("unreadable file")?;
                 files.insert(name, record(entry.path(), digest)?);
             }
         }
@@ -1562,6 +1569,25 @@ fn symlink(_: &Path, _: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::shared_storage::store::{OutputDigest, encode_manifest};
+
+    #[test]
+    fn script_output_digests_are_independent_across_files() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let large = vec![0xa5; 64 * 1024 + 17];
+        let entries: [(&str, &[u8]); 3] = [("large", &large), ("short", b"abc"), ("empty", b"")];
+        for (name, bytes) in entries {
+            fs::write(dir.path().join(name), bytes)?;
+        }
+        let (_, files) = Request::collect_files(dir.path(), |path, hash| {
+            Ok(StoredFile::new(hash, &path.metadata()?))
+        })?;
+        assert_eq!(files.len(), entries.len());
+        for (name, bytes) in entries {
+            assert_eq!(files[Path::new(name)].hash, ContentHash::of_bytes(bytes));
+            assert_eq!(fs::read(dir.path().join(name))?, bytes);
+        }
+        Ok(())
+    }
 
     #[test]
     fn permanent_output_limits_do_not_mask_storage_failures() {
