@@ -1143,6 +1143,127 @@ fn output_directory_cannot_hide_an_ambiguous_module() {
     }
 }
 
+#[cfg(unix)]
+mod linked_output {
+    use super::*;
+
+    const LIB: &str = "[RUNNING] [..]rustc --crate-name local [..]";
+
+    fn library(root: &str, destination: &str, source: &str) -> Project {
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "local"
+                version = "0.1.0"
+                edition = "2021"
+                [lib]
+                path = "lib.rs"
+                [profile.dev]
+                trim-paths = "all"
+                incremental = false
+                debug = false
+            "#,
+            )
+            .file("lib.rs", source)
+            .build();
+        std::fs::create_dir(p.root().join(destination)).unwrap();
+        std::os::unix::fs::symlink(destination, p.root().join("target")).unwrap();
+        p
+    }
+
+    fn compile(p: &Project, action: &str) -> Execs {
+        let mut cmd = p.cargo(&format!("{action} --lib -v -Zbuild-cache"));
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    }
+
+    fn assert_value(p: &Project, action: &str, value: u32) {
+        let mut files = p.glob("target/debug/build/local/*/out/liblocal-*.rmeta");
+        let metadata = files.next().unwrap().unwrap();
+        assert!(files.next().is_none());
+        let mut cmd = p.process("rustc");
+        cmd.arg("--extern")
+            .arg(format!("local={}", metadata.display()));
+        if action == "build" {
+            let objects = metadata.with_extension("rlib");
+            assert!(objects.metadata().unwrap().len() > 0);
+            cmd.arg("--extern")
+                .arg(format!("local={}", objects.display()));
+        }
+        cmd.args(&["--emit=metadata", "-"])
+            .with_stdin(format!(
+                "extern crate local; fn main() {{ const _: [(); {value}] = [(); local::VALUE]; }}"
+            ))
+            .run();
+    }
+
+    #[cargo_test]
+    fn reuses_library_with_linked_output() {
+        for action in ["check", "build"] {
+            for (case, destination) in [
+                ("first", "real"),
+                ("fresh", "real"),
+                ("retargeted", "other"),
+            ] {
+                let p = library(
+                    &format!("{action}-{case}"),
+                    destination,
+                    "pub const VALUE: usize = 42;",
+                );
+                let mut cmd = compile(&p, action);
+                if case == "fresh" {
+                    cmd.with_stderr_does_not_contain(LIB);
+                } else {
+                    cmd.with_stderr_contains(LIB);
+                }
+                cmd.run();
+                assert_value(&p, action, 42);
+            }
+        }
+    }
+
+    #[cargo_test]
+    fn reads_through_either_output_name_require_compilation() {
+        for name in ["target", "real"] {
+            for (case, value) in [("first", 42), ("same", 42), ("changed", 17)] {
+                let p = library(
+                    &format!("{name}-{case}"),
+                    "real",
+                    &format!(r#"pub const VALUE: usize = include!("{name}/value.rs");"#),
+                );
+                p.change_file("real/value.rs", &value.to_string());
+                compile(&p, "build").with_stderr_contains(LIB).run();
+                assert_value(&p, "build", value);
+            }
+        }
+    }
+
+    #[cargo_test]
+    fn neither_output_name_can_hide_an_ambiguous_module() {
+        for name in ["target", "real"] {
+            for case in ["first", "ambiguous"] {
+                let p = library(
+                    &format!("{name}-{case}"),
+                    "real",
+                    &format!("pub mod {name};"),
+                );
+                p.change_file(format!("{name}.rs"), "");
+                let mut cmd = compile(&p, "check");
+                if case == "ambiguous" {
+                    p.change_file("real/mod.rs", "");
+                    cmd.with_status(101).with_stderr_contains(&format!(
+                        "error[E0761]: file for module `{name}` found at both [..]"
+                    ));
+                }
+                cmd.run();
+            }
+        }
+    }
+}
+
 #[cargo_test]
 fn primary_library_with_internal_output_directories() {
     const LIB: &str = "[RUNNING] [..]rustc --crate-name local [..]";

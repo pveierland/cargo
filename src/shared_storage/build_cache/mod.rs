@@ -1049,7 +1049,7 @@ impl Recipe {
             key,
             product,
             linker,
-            excluded,
+            mut excluded,
         } = lookup;
         let output = runner.files().output_dir(unit);
         let mut outputs = BTreeSet::new();
@@ -1094,7 +1094,24 @@ impl Recipe {
             let gctx = runner.bcx.gctx;
             let source_path =
                 |path: PathBuf| gctx.workspace_path(&gctx.host_path(&path)).into_owned();
+            // Keep the link in the package snapshot but omit the actual Cargo
+            // output directory. Both names must pass the same input checks.
+            let mut outputs = BTreeMap::new();
+            if !product.is_host_tool() && cache.virtual_paths.is_none() {
+                for path in &excluded {
+                    if path.is_symlink() {
+                        let target = output_sibling(unit.pkg.root(), &path.read_link().ok()?)?;
+                        outputs.insert(path.clone(), target);
+                    }
+                }
+                for target in outputs.values() {
+                    if !excluded.contains(target) {
+                        excluded.push(target.clone());
+                    }
+                }
+            }
             Some(SourceLinks::Workspace {
+                outputs,
                 root: workspace.to_owned(),
                 build: source_path(runner.bcx.ws.build_dir().into_path_unlocked()),
                 target: source_path(runner.bcx.ws.target_dir().into_path_unlocked()),
@@ -1557,6 +1574,13 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                 aliases.insert(to);
             } else if from == recipe.build {
                 hash.str_field("mapped-build", to);
+            } else if let Some(SourceLinks::Workspace { outputs, .. }) = &recipe.links
+                && outputs.get(&recipe.build).is_some_and(|dir| dir == from)
+                && to == "/cargo/build-dir"
+            {
+                // Cargo remaps both spellings of a linked build directory.
+                // The source digest also includes the link and its payload.
+                hash.str_field("mapped-build-sibling", to);
             } else if from == recipe.cache.folders.root()
                 || from == recipe.cache.folders.native_root()
             {
@@ -1966,9 +1990,22 @@ fn directory_alias(
     })
 }
 
+/// Only a direct relative link to an ordinary sibling directory can
+/// remove that directory from the package walk. A chain, parent component
+/// or absolute path can change the meaning of other source paths.
+fn output_sibling(root: &Path, target: &Path) -> Option<PathBuf> {
+    if target.file_name()? != target.as_os_str() || target == Path::new(".git") {
+        return None;
+    }
+    let dir = root.join(target);
+    dir.symlink_metadata().ok()?.is_dir().then_some(dir)
+}
+
 enum SourceLinks {
     Git(PathBuf),
     Workspace {
+        /// Logical output paths and the direct siblings they name.
+        outputs: BTreeMap<PathBuf, PathBuf>,
         root: PathBuf,
         build: PathBuf,
         target: PathBuf,
@@ -1990,6 +2027,7 @@ impl SourceLinks {
             root,
             build,
             target,
+            ..
         } = self
         else {
             return None;
@@ -2077,6 +2115,10 @@ fn visit_inputs(
     let mut buffer = vec![0; 64 * 1024];
     let mut count = 0;
     let mut directory_links = BTreeMap::new();
+    let output_links = match link_root {
+        Some(SourceLinks::Workspace { outputs, .. }) => Some(outputs),
+        _ => None,
+    };
     let links = std::cell::OnceCell::new();
     // A link that is part of a checkout has to stay inside. Any other link to
     // the package is only a part of its location.
@@ -2114,6 +2156,20 @@ fn visit_inputs(
                 }
                 _ => {
                     let excluded = package_exclusions?;
+                    if let Some(dir) = output_links.and_then(|links| links.get(entry.path())) {
+                        if output_sibling(root, &target)? != *dir {
+                            return None;
+                        }
+                        directory_links.insert(
+                            relative.to_owned(),
+                            DirectoryAlias {
+                                directories: BTreeSet::from([target.clone()]),
+                                target: target.into_os_string(),
+                                missing: None,
+                            },
+                        );
+                        continue;
+                    }
                     if let Some(alias) = directory_alias(root, relative, target.clone(), excluded) {
                         directory_links.insert(relative.to_owned(), alias);
                         continue;
@@ -2126,6 +2182,13 @@ fn visit_inputs(
             return None;
         }
         count += 1;
+    }
+    // A removed link or a replacement with an ordinary directory would
+    // otherwise leave an unrelated sibling out of the source snapshot.
+    if let Some(outputs) = output_links {
+        for path in outputs.keys() {
+            directory_links.get(path.strip_prefix(root).ok()?)?;
+        }
     }
     Some((count, directory_links))
 }
@@ -3200,6 +3263,49 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn workspace_output_alias_is_bounded_and_rechecked() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let link = root.join("target");
+        let dir = root.join("real");
+        fs::create_dir(&dir).unwrap();
+        symlink("real", &link).unwrap();
+        let links = SourceLinks::Workspace {
+            outputs: BTreeMap::from([(link.clone(), dir.clone())]),
+            root: root.to_owned(),
+            build: link.clone(),
+            target: link.clone(),
+        };
+        let excluded = [link.clone(), dir.clone()];
+        let snapshot = || package_snapshot(root, &excluded, Some(&links));
+        let before = snapshot().unwrap();
+        let unchanged = || unchanged_inputs(root, &excluded, Some(&links), &before);
+        fs::write(dir.join("artifact"), "generated").unwrap();
+        assert!(unchanged());
+        for path in [
+            "target", "target/.", "./real", "../real", "real/.", "real/", ".git",
+        ] {
+            assert!(output_sibling(root, Path::new(path)).is_none(), "{path}");
+        }
+        assert!(output_sibling(root, &dir).is_none());
+        fs::write(dir.join("mod.rs"), "").unwrap();
+        assert!(!unchanged());
+        fs::remove_file(dir.join("mod.rs")).unwrap();
+        assert!(unchanged());
+        fs::remove_file(&link).unwrap();
+        assert!(!unchanged());
+        assert!(snapshot().is_none());
+        fs::create_dir(&link).unwrap();
+        assert!(snapshot().is_none());
+        fs::remove_dir(&link).unwrap();
+        fs::create_dir(root.join("other")).unwrap();
+        symlink("other", &link).unwrap();
+        assert!(snapshot().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn directory_aliases_require_a_fully_covered_target() {
         use std::os::unix::fs::symlink;
 
@@ -3255,6 +3361,7 @@ mod tests {
         }
         symlink("data", root.join("alias")).unwrap();
         let links = SourceLinks::Workspace {
+            outputs: BTreeMap::new(),
             root: root.to_owned(),
             build: root.join("build"),
             target: root.join("target"),

@@ -3244,8 +3244,17 @@ Git libraries resolved to a full commit and workspace libraries with
 at the workspace root. Target and build directories can be outside the
 package or direct children of its root. Cargo omits these output directories
 from the package snapshot. Reading untracked source inputs there prevents
-publication. On Unix, a workspace package may include a relative symlink
-to a regular file in the same workspace, such as a shared license. Cargo
+publication.
+
+On Unix, a physical workspace build can also use a symlink such as
+`target -> real` in the package root. Its target must be the bare name of
+an ordinary sibling directory. Absolute paths, `./real`, `real/` and chains
+of links do not qualify. Cargo records the link text and omits the contents
+of the output directory under both names. Reading source files through
+either name prevents publication.
+
+A Unix workspace package may include a relative symlink to a regular file
+in the same workspace, such as a shared license. Cargo
 checks both the link text and file contents. The path must stay inside the
 workspace and cannot go through other links or build outputs.
 
