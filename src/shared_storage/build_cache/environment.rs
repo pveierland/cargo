@@ -361,6 +361,36 @@ impl<'a> Prefilter<'a> {
     }
 }
 
+/// A packed search for three-byte strings can rule out large stretches of
+/// compiler libraries more cheaply than searching for the longer prefixes.
+/// Cover every long name with at least one such string, anywhere in the name.
+fn compact_filter(names: &[OsString]) -> Option<aho_corasick::packed::Searcher> {
+    let mut long: Vec<_> = names
+        .iter()
+        .map(|name| name.as_encoded_bytes())
+        .filter(|name| name.len() >= 4)
+        .collect();
+    // Shorter names often occur inside longer ones.
+    long.sort_unstable_by_key(|name| name.len());
+    let mut fragments: Vec<&[u8]> = Vec::new();
+    for name in long {
+        if name.windows(3).any(|window| fragments.contains(&window)) {
+            continue;
+        }
+        // Avoid repeated false positives in Teddy. Its slim variant has
+        // eight buckets and groups equal low nibbles in the same bucket.
+        if fragments.len() == 8
+            || fragments
+                .iter()
+                .any(|fragment| fragment.iter().zip(name).all(|(a, b)| (a ^ b) & 0xf == 0))
+        {
+            return None;
+        }
+        fragments.push(&name[..3]);
+    }
+    aho_corasick::packed::Searcher::new(fragments)
+}
+
 /// Compiler libraries can be hundreds of MiB. Search one block at a time,
 /// retaining enough of the previous block to cover a name spanning both.
 /// Return no evidence if a read fails, even after earlier matches.
@@ -372,6 +402,7 @@ pub(super) fn find_mentions(
 
     let overlap = names.iter().map(|name| name.len()).max()?.saturating_sub(1);
     let block = SEARCH_BLOCK.max(overlap);
+    let compact = OnceCell::new();
     let patterns = || names.iter().map(|name| name.as_encoded_bytes());
     let prefilter = Prefilter::new(names);
     // Only existence matters. For small environments independent vectorized
@@ -423,6 +454,20 @@ pub(super) fn find_mentions(
         let mut start = 0;
         while start < bytes.len().max(1) {
             if let Some([searcher]) = packed {
+                // Try the cheaper filter once per full block. A fragment
+                // may lie inside a name, so back up by the full overlap
+                // before resuming the ordinary prefix search.
+                if start == 0
+                    && n == block
+                    && names.len() <= 32
+                    && overlap < 256
+                    && let Some(filter) = compact.get_or_init(|| compact_filter(names))
+                {
+                    let Some(hit) = filter.find(&bytes) else {
+                        break;
+                    };
+                    start = hit.start().saturating_sub(overlap);
+                }
                 // Packed search returns the leftmost prefix. All long names
                 // require one, and we checked short names above. Skip only
                 // earlier starts, leaving the hit and any overlaps to the
@@ -854,6 +899,39 @@ mod tests {
                 .unwrap();
             let expected = ["PREFIX_1", "PREFIX_10", "PREFIX_2", "PREFIX_20"];
             assert_eq!(found, expected.into_iter().map(OsString::from).collect());
+        }
+    }
+
+    #[test]
+    fn interior_fragments_preserve_all_name_matches() {
+        let names = [
+            "CC",
+            "HOME",
+            "HOMELY",
+            "XDG_CACHE_HOME",
+            "CACHE_HOME",
+            "_HOME",
+            "XDG_CACHE_HOME",
+            "ABSENT",
+            "END_MARKER",
+        ]
+        .map(OsString::from);
+        // Only a short name matches in the first block. The first HOM
+        // fragment falls inside several names spanning the block boundary.
+        let mut bytes = vec![0; SEARCH_BLOCK - 9];
+        bytes[..2].copy_from_slice(b"CC");
+        bytes.extend_from_slice(b"XDG_CACHE_HOME");
+        bytes.resize(2 * SEARCH_BLOCK, 0);
+        bytes.extend_from_slice(&b"HOM!".repeat(SEARCH_BLOCK / 4));
+        bytes.extend_from_slice(b"HOME\0END_MARKER\0END_MARKER");
+        bytes.resize(4 * SEARCH_BLOCK, 0);
+        let found = find_mentions(bytes.as_slice(), &names).unwrap();
+        for (name, result) in names.iter().zip(found) {
+            assert_eq!(
+                matches!(result, Mention::Present),
+                memchr::memmem::find(&bytes, name.as_encoded_bytes()).is_some(),
+                "{name:?}"
+            );
         }
     }
 
