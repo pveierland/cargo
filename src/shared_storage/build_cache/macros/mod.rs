@@ -351,7 +351,7 @@ impl Request {
         // macro that a dependency declares.
         let loaded = (accesses.iter())
             .position(|access| match access {
-                Access::Open(path) => known.libraries.contains(&Location::of(path).path),
+                Access::Open(path) => opens_library(path, &known.libraries),
                 _ => false,
             })
             .unwrap_or(accesses.len());
@@ -605,6 +605,28 @@ impl Location {
             kind: Kind::Unknown,
         }
     }
+}
+
+/// Only a final symlink can change the last ordinary component of an
+/// existing Linux path. A missing suffix also keeps its literal name in
+/// `Location::of`. Check each open independently, since the same spelling
+/// can designate different files during compilation.
+fn opens_library(path: &Path, libraries: &BTreeSet<PathBuf>) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = path.file_name()
+        && path
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+        && !libraries.iter().any(|lib| lib.file_name() == Some(name))
+    {
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_symlink() => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            _ => {}
+        }
+    }
+    libraries.contains(&Location::of(path).path)
 }
 
 /// Literal prefixes that can supply a dependency file before a macro loads.
@@ -1157,6 +1179,58 @@ fn toolchain_storage(libraries: &Path) -> BTreeSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn library_opens_match_resolved_paths() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lib = root.join("real/macro.so");
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(&lib, b"").unwrap();
+        std::fs::write(root.join("real/data"), b"").unwrap();
+        std::fs::hard_link(&lib, root.join("hard")).unwrap();
+        symlink("real", root.join("dir")).unwrap();
+        symlink("dir/macro.so", root.join("alias")).unwrap();
+        symlink("alias", root.join("chain")).unwrap();
+        symlink("missing", root.join("broken")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        let libraries = BTreeSet::from([lib.canonicalize().unwrap()]);
+        for name in [
+            "real/macro.so",
+            "dir/macro.so",
+            "dir/../chain",
+            "real/../alias",
+            "real/data",
+            "dir/data",
+            "real/absent",
+            "absent/macro.so",
+            "alias",
+            "alias/",
+            "chain/.",
+            "hard",
+            "loop",
+            "broken",
+            "real/macro.so/child",
+            "real/macro.so/.",
+            "dir/..",
+            "dir/",
+        ] {
+            let path = root.join(name);
+            assert_eq!(
+                opens_library(&path, &libraries),
+                libraries.contains(&Location::of(&path).path),
+                "{name}"
+            );
+        }
+        let path = root.join("real/data");
+        assert!(!opens_library(&path, &libraries));
+        std::fs::remove_file(&path).unwrap();
+        symlink("macro.so", &path).unwrap();
+        assert!(opens_library(&path, &libraries));
+    }
 
     #[test]
     fn ancestor_lookup_matches_component_prefixes() {
