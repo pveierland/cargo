@@ -254,7 +254,10 @@ mod tests {
             admission: Default::default(),
             artifacts: Default::default(),
             mentions: Default::default(),
-            environment: Arc::new(BuildEnvironment::Open(Arc::default())),
+            environment: Arc::new(BuildEnvironment::Open {
+                user: Arc::default(),
+                tracked: Vec::new(),
+            }),
             configured: Arc::default(),
             relative_environment: BTreeSet::new(),
             verification: None,

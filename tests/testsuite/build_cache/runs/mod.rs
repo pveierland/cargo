@@ -937,12 +937,14 @@ enum RecursiveScript {
     FixedFolder,
     Trusted,
     TrustedWithGuard,
+    TrustedWithDifferentInput,
 }
 
 fn recursive_script(script: RecursiveScript) {
     let fixed = matches!(script, RecursiveScript::FixedFolder);
     let guarded = matches!(script, RecursiveScript::TrustedWithGuard);
-    let trusted = guarded || matches!(script, RecursiveScript::Trusted);
+    let different = matches!(script, RecursiveScript::TrustedWithDifferentInput);
+    let trusted = guarded || different || matches!(script, RecursiveScript::Trusted);
     let script = r#"
         use std::time::{Duration, Instant};
         fn main() {
@@ -965,6 +967,9 @@ fn recursive_script(script: RecursiveScript) {
             if TRUSTED {
                 cmd.arg("-Zbuild-cache-script=member");
             }
+            if DIFFERENT {
+                cmd.env("PROBE_MODE", "child");
+            }
             if GUARDED {
                 cmd.env_remove("OUT_DIR");
             }
@@ -980,6 +985,8 @@ fn recursive_script(script: RecursiveScript) {
                     assert!(!text.contains("waiting for build cache lease"), "{text}");
                     if FIXED {
                         assert!(text.contains("script output folder is busy"), "{text}");
+                    } else if DIFFERENT {
+                        assert!(!text.contains("skipping a busy build script lease"), "{text}");
                     } else if TRUSTED {
                         assert!(text.contains("skipping a busy build script lease"), "{text}");
                     } else {
@@ -1001,6 +1008,7 @@ fn recursive_script(script: RecursiveScript) {
     "#
     .replace("FIXED", &fixed.to_string())
     .replace("TRUSTED", &trusted.to_string())
+    .replace("DIFFERENT", &different.to_string())
     .replace("GUARDED", &guarded.to_string());
     let p = project()
         .file(
@@ -1018,6 +1026,11 @@ fn recursive_script(script: RecursiveScript) {
         let mut check = p.cargo("check -Zbuild-cache");
         if trusted {
             check.arg("-Zbuild-cache-script=member");
+        }
+        if different {
+            check
+                .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_TRACK", "PROBE_MODE")
+                .env("PROBE_MODE", "parent");
         }
         if guarded {
             check.env("__CARGO_VIRTUAL_ACTIVE_OUTPUTS", "/ancestor");
@@ -1048,6 +1061,11 @@ fn observed_recursive_script() {
 #[cargo_test]
 fn trusted_recursive_script() {
     recursive_script(RecursiveScript::Trusted);
+}
+
+#[cargo_test]
+fn tracked_recursive_script_uses_a_separate_lease() {
+    recursive_script(RecursiveScript::TrustedWithDifferentInput);
 }
 
 #[cargo_test]

@@ -108,6 +108,8 @@
 //!       `doc.extern-map`. If `storage.build-cache-environment` selects what
 //!       programs see, this includes all of it for build scripts, for
 //!       compilations that can load macros and for those that run a linker.
+//!       In an open environment these units also fingerprint the names and
+//!       effective values of any additional inputs declared with `track`.
 //!
 //! [^6]: Via [`Manifest::lint_rustflags`][crate::workspace::Manifest::lint_rustflags]
 //!
@@ -1982,8 +1984,8 @@ fn calculate_normal(
     })
 }
 
-/// Identify what a program sees if the user selected it. Otherwise only the
-/// variables that the program declares can make its result outdated.
+/// Identify the selected environment or the additional inputs declared by
+/// the caller. A program's own declarations are tracked separately.
 fn identify_environment(
     build_runner: &BuildRunner<'_, '_>,
     recipient: Recipient,

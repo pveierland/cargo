@@ -1,4 +1,4 @@
-//! Compilers and build scripts that only see selected variables.
+//! Environment variables inherited by compilers and build scripts.
 
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,7 @@ const PROBE: &str = "[RUNNING] [..]rustc --crate-name probe [..]";
 const APP: &str = "[RUNNING] [..]rustc --crate-name app [..]";
 const MEMBER: &str = "[RUNNING] [..]rustc --crate-name member [..]";
 const RUN: &str = "[RUNNING] `[ROOT]/[..]/build_script_build`";
+const TRACK: &str = "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_TRACK";
 
 /// Read a variable with a name that no file contains.
 const COMPUTED: &str = r#"
@@ -36,6 +37,288 @@ fn closed(p: &Project, command: &str, pass: &str) -> Execs {
     )
     .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PASS", pass);
     cmd
+}
+
+#[cargo_test]
+fn track_computed_macro_input() {
+    exercise_tracking(macro_worktree, CONSUMER, assert_value);
+}
+
+#[cargo_test]
+fn track_computed_script_input() {
+    exercise_tracking(
+        |root, body| script_worktree(root, &format!("let value: u32 = {{{body}}};")),
+        RUN,
+        assert_member,
+    );
+}
+
+fn exercise_tracking(worktree: fn(&str, &str) -> Project, action: &str, output: fn(&Project, u32)) {
+    let body = format!(
+        r#"
+        assert_eq!(std::env::var("PROBE_EXTRA").unwrap(), "visible");
+        {COMPUTED}
+        "#
+    );
+    let build = |p: &Project| {
+        let mut cmd = cached(p, "build");
+        cmd.env("PROBE_EXTRA", "visible");
+        cmd
+    };
+
+    // Neither a shared hit nor a local fingerprint from before tracking is sufficient.
+    let first = worktree("first", &body);
+    build(&first).env("PROBE_LIMIT", "42").run();
+    output(&first, 42);
+    let absent = worktree("absent", &body);
+    build(&absent)
+        .env(TRACK, "PROBE_LIMIT")
+        .env_remove("PROBE_LIMIT")
+        .with_stderr_contains(action)
+        .run();
+    output(&absent, 0);
+
+    std::fs::write(
+        paths::cargo_home().join("config.toml"),
+        "[storage.build-cache-environment]\ntrack = ['PROBE_LIMIT']\n",
+    )
+    .unwrap();
+    for value in [17, 23] {
+        build(&first)
+            .env("PROBE_LIMIT", value.to_string())
+            .with_stderr_contains(action)
+            .run();
+        output(&first, value);
+    }
+    let same = worktree("same", &body);
+    for p in [&first, &same] {
+        build(p)
+            .env("PROBE_LIMIT", "23")
+            .with_stderr_does_not_contain(action)
+            .run();
+        output(p, 23);
+    }
+    let changed = worktree("changed", &body);
+    build(&changed)
+        .env("PROBE_LIMIT", "31")
+        .with_stderr_contains(action)
+        .run();
+    output(&changed, 31);
+    build(&changed).env_remove("PROBE_LIMIT").run();
+    output(&changed, 0);
+}
+
+#[cargo_test]
+fn track_incremental_macro_input() {
+    let p = macro_worktree("project", COMPUTED);
+    // Use the ordinary dev profile, including rustc's live incremental directory.
+    let manifest = p.read_file("Cargo.toml");
+    p.change_file(
+        "Cargo.toml",
+        manifest.split_once("[profile.dev]").unwrap().0,
+    );
+    for value in [17, 23, 17] {
+        let mut cmd = cached(&p, "build");
+        cmd.env_remove("CARGO_INCREMENTAL")
+            .env(TRACK, "PROBE_LIMIT")
+            .env("PROBE_LIMIT", value.to_string());
+        if value == 23 {
+            cmd.with_stderr_contains(
+                "[RUNNING] [..]rustc --crate-name consumer [..] -C incremental=[..]",
+            );
+        }
+        cmd.run();
+        assert_value(&p, value);
+    }
+}
+
+#[cargo_test]
+fn track_inherited_macro_input_during_verification() {
+    let first = macro_worktree("first", COMPUTED);
+    cached(&first, "build")
+        .env(TRACK, "PROBE_UNUSED PROBE_LIMIT PROBE_LIMIT")
+        .env("PROBE_LIMIT", "17")
+        .run();
+    assert_value(&first, 17);
+
+    // Order and duplicates don't affect reuse. The verifier must also see
+    // the inherited variable, even though the macro contains no such name.
+    let other = macro_worktree("other", COMPUTED);
+    cached(&other, "build")
+        .env(TRACK, "PROBE_LIMIT PROBE_UNUSED")
+        .env("PROBE_LIMIT", "17")
+        .args(&["--config", "build-cache.verify='macros'"])
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
+        )
+        .run();
+    assert_value(&other, 17);
+}
+
+#[cargo_test]
+fn track_live_workspace_path_cannot_be_verified_at_another_path() {
+    let p = macro_worktree(
+        "project",
+        r#"
+        let length = |suffix| {
+            let name = ["PROBE", suffix].join("_");
+            std::env::var_os(name).unwrap().len() as u32
+        };
+        length("CONFIG") + length("INHERITED") + length("SCRIPT")
+        "#,
+    );
+    p.change_file(
+        ".cargo/config.toml",
+        "[env]\nPROBE_CONFIG = { value = 'consumer', relative = true, force = true }",
+    );
+    p.change_file(
+        "consumer/build.rs",
+        r#"fn main() {
+            let path = std::env::var("PROBE_INHERITED").unwrap();
+            println!("cargo::rustc-env=PROBE_SCRIPT={path}");
+        }"#,
+    );
+    let build = || {
+        let mut cmd = cached(&p, "build");
+        cmd.env(TRACK, "PROBE_CONFIG PROBE_INHERITED PROBE_SCRIPT")
+            .env("PROBE_INHERITED", p.root());
+        cmd
+    };
+    build().run();
+    build()
+        .args(&[
+            "--target-dir",
+            "verify",
+            "--config",
+            "build-cache.verify='macros'",
+        ])
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 0 equal, 0 different, 1 not comparable",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn track_script_temporary_directory_keeps_its_value() {
+    let body = r#"
+        let value = match std::env::var_os("TMP") {
+            None => 0,
+            Some(path) if std::path::Path::new(&path).ends_with("private-input") => 1,
+            Some(_) => 2,
+        };
+    "#;
+    let directory = paths::root().join("private-input");
+    std::fs::create_dir(&directory).unwrap();
+    for name in ["first", "other"] {
+        let p = script_worktree(name, body);
+        cached(&p, "build")
+            .env(TRACK, "TMP")
+            .env("TMP", &directory)
+            .with_stderr_contains(RUN)
+            .run();
+        assert_member(&p, 1);
+        cached(&p, "build")
+            .env(TRACK, "TMP")
+            .env_remove("TMP")
+            .with_stderr_contains(RUN)
+            .run();
+        assert_member(&p, 0);
+    }
+}
+
+#[cargo_test]
+fn track_private_verification_directory() {
+    let temporary = paths::root().join("temporary");
+    std::fs::create_dir(&temporary).unwrap();
+    let build = |p: &Project| {
+        let mut cmd = cached(p, "build");
+        cmd.env(TRACK, "TMPDIR").env("TMPDIR", &temporary);
+        cmd
+    };
+    build(&macro_worktree("first", "42")).run();
+    build(&macro_worktree("other", "42"))
+        .args(&["--config", "build-cache.verify='macros'"])
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 0 equal, 0 different, 2 not comparable",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn track_effective_script_input() {
+    let p = script_worktree(
+        "project",
+        r#"
+        let name = ["PROBE", "LIMIT"].join("_");
+        let value = match std::env::var(name) {
+            Err(_) => 0,
+            Ok(s) if s.is_empty() => 1,
+            Ok(s) => s.parse::<u32>().unwrap(),
+        };
+        "#,
+    );
+    let build = || {
+        let mut cmd = cached(&p, "build");
+        cmd.env(TRACK, "PROBE_LIMIT");
+        cmd
+    };
+    build().env_remove("PROBE_LIMIT").run();
+    assert_member(&p, 0);
+    build()
+        .env("PROBE_LIMIT", "")
+        .with_stderr_contains(RUN)
+        .run();
+    assert_member(&p, 1);
+
+    p.change_file(".cargo/config.toml", "[env]\nPROBE_LIMIT = '42'");
+    build().env("PROBE_LIMIT", "17").run();
+    assert_member(&p, 17);
+    p.change_file(
+        ".cargo/config.toml",
+        "[env]\nPROBE_LIMIT = { value = '42', force = true }",
+    );
+    build()
+        .env("PROBE_LIMIT", "17")
+        .with_stderr_contains(RUN)
+        .run();
+    assert_member(&p, 42);
+    build()
+        .env("PROBE_LIMIT", "23")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    assert_member(&p, 42);
+}
+
+#[cargo_test]
+fn track_rejects_invalid_settings() {
+    let p = macro_worktree("project", "42");
+    p.change_file(
+        ".cargo/config.toml",
+        "[storage.build-cache-environment]\ntrack = ['PROBE_LIMIT']",
+    );
+    cached(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-environment.track must be configured by the user",
+        )
+        .run();
+    p.change_file(".cargo/config.toml", "");
+    for name in ["SOME*OPTION", "PROBE_*"] {
+        cached(&p, "build")
+            .env(TRACK, name)
+            .with_status(101)
+            .with_stderr_contains(&format!(
+                "[ERROR] invalid name `{name}` in storage.build-cache-environment.track"
+            ))
+            .run();
+    }
+    closed(&p, "build", "")
+        .env(TRACK, "PROBE_LIMIT")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-environment.track cannot be combined with `path`",
+        )
+        .run();
 }
 
 #[cargo_test]

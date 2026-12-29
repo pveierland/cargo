@@ -4063,7 +4063,38 @@ any of them. Cargo cannot see which ones it reads, so it looks for their names
 in the files of the program. This compares some variables without a reason, and
 misses names that a program computes.
 
-Select the variables that matter to avoid both. Compilers and build scripts
+To cover a computed name without changing what programs inherit, declare
+the caller inputs in your Cargo home configuration on Unix with `-Zbuild-cache`:
+
+```toml
+[storage.build-cache-environment]
+track = ["SCHEMA_VERSION", "PROBE_LIMIT"]
+```
+
+Cargo also accepts space-separated names in
+`CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_TRACK`. Use exact names containing only
+ASCII letters, digits and underscores. Cargo sorts and deduplicates the list.
+The environment variable that supplies it is itself visible to programs,
+so changing its spelling can still affect reuse. Cargo compares each input after applying [`[env]`](config.md#env), including
+the difference between an unset and an empty variable. Changes can invalidate
+build scripts, linked targets and crates that use procedural macros, even in
+the same build directory. Path values must match byte for byte across worktrees.
+Cargo compares both the caller input and the value passed to the command.
+For example, tracking `LD_LIBRARY_PATH` can prevent reuse across worktrees
+when Cargo adds a local output directory for a script. Tracking `TEMP`,
+`TEMPDIR`, `TMP` or `TMPDIR` disables observed script sharing because
+observation would replace these values. A separately trusted generator still
+uses its own input contract. If a private verifier would need to change an
+exact input, such as `TMPDIR` or a path into the workspace copy, it reports
+the result as not comparable.
+
+Use this for caller inputs. Cargo still supplies its own settings such as
+`OUT_DIR` and `NUM_JOBS` to scripts. Detection of other variables continues as
+usual and can still miss computed reads. The cache key includes a digest of
+these inputs. Avoid secrets since a program can embed them in its outputs.
+
+To restrict what programs inherit instead, replace `track` with the following
+selection. Compilers and build scripts
 then see nothing else, and Cargo compares everything that they inherit, except
 the location of temporary files and the settings for backtraces:
 

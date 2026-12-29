@@ -229,6 +229,7 @@ impl Recipe {
             self.fixed_run = None;
             None
         };
+        self.surroundings.cache.hash_tracked(&mut hash, cmd);
         for (name, value) in cmd.get_envs() {
             if VOLATILE.contains(&name.as_str())
                 || name == paths::dylib_path_envvar()

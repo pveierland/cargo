@@ -650,6 +650,59 @@ fn pinned_generator_tracks_linked_sources() {
 
 #[cfg(unix)]
 #[cargo_test]
+fn tracked_input_controls_generator_preflight() {
+    let tool = paths::root().join("tool");
+    std::fs::write(&tool, "1").unwrap();
+    let pin = blake3::hash(b"toolchain");
+    for prefix in ["", "closure-"] {
+        for (root, value, reuse) in [
+            ("seed", "a", false),
+            ("same", "a", true),
+            ("edit", "b", false),
+        ] {
+            let p = generator(&format!("{prefix}{root}"), "schema", "");
+            // The pinned implementation is unchanged. Its output depends on a
+            // caller input that the script does not declare to Cargo itself.
+            p.change_file(
+                "generator/build.rs",
+                &p.read_file("generator/build.rs").replace(
+                    "helper::VALUE",
+                    r#"std::env::var(["PROBE", "MODE"].join("_")).unwrap()"#,
+                ),
+            );
+            let mut cmd = p.cargo("build -v -Zbuild-cache -Zfine-grain-locking");
+            cmd.arg(format!(
+                "-Zbuild-cache-script=generator@{prefix}{pin}:schema:config:{}",
+                tool.display()
+            ))
+            .masquerade_as_nightly_cargo(&[
+                "build-cache",
+                "build-cache-script",
+                "fine-grain-locking",
+            ])
+            .env("GENERATOR_TOOL", &tool)
+            .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_TRACK", "PROBE_MODE")
+            .env("PROBE_MODE", value)
+            .env(
+                "CARGO_LOG",
+                "cargo::shared_storage::build_cache::script=trace",
+            );
+            if reuse {
+                cmd.with_stderr_does_not_contain(RUN)
+                    .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name helper [..]");
+            } else {
+                cmd.with_stderr_contains(RUN).with_stderr_contains(RECORDED);
+            }
+            cmd.run();
+            p.process(p.bin("app"))
+                .with_stdout_data(format!("{value} schema1\n"))
+                .run();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
 fn preflight_skips_only_verified_generator_prerequisites() {
     let tool = paths::root().join("tool");
     std::fs::write(&tool, "1").unwrap();

@@ -152,7 +152,7 @@ impl Request {
 
     fn rebuild(
         &self,
-        cmd: &ProcessBuilder,
+        original: &ProcessBuilder,
         restored: &Staged,
         environment: Environment,
     ) -> CargoResult<Comparison> {
@@ -162,10 +162,10 @@ impl Request {
         };
         let mut builder = tempfile::Builder::new();
         builder.prefix("cargo-build-cache-verify");
-        let projection = self.project(cmd)?;
+        let projection = self.project(original)?;
         let mut cmd = projection
             .as_ref()
-            .map_or(cmd, |view| &view.command)
+            .map_or(original, |view| &view.command)
             .clone();
         let dir;
         let output = if let Some(layout) = &recipe.cache.virtual_paths {
@@ -184,6 +184,16 @@ impl Request {
                 // Use the same registry inputs with private compiler outputs.
                 paths::create_dir_all(&copy.cwd)?;
             } else {
+                // The verifier must use the private source tree. Neither
+                // handing out an original path nor changing an exact input
+                // is a valid comparison. This includes inherited values.
+                for name in recipe.cache.environment.tracked() {
+                    if let Some(value) = original.get_env(name)
+                        && copy.path(recipe, Path::new(&value)).is_some()
+                    {
+                        return Ok(Comparison::Unavailable);
+                    }
+                }
                 self.prepare_sources(&copy, restored)?;
             }
             copy.relocate(&mut cmd, recipe, restored.local_registry)?;
@@ -195,6 +205,14 @@ impl Request {
             }
             copy.output
         };
+        // Never relax isolation to reproduce a caller input. For example,
+        // a physical verifier needs a private TMPDIR. If that changes a
+        // declared input, the two results cannot meaningfully be compared.
+        for name in recipe.cache.environment.tracked() {
+            if original.get_env(name) != cmd.get_env(name) {
+                return Ok(Comparison::Unavailable);
+            }
+        }
         cmd.exec_with_output()?;
 
         for name in evidence.files {
@@ -376,7 +394,8 @@ impl Request {
         const KEPT: [&str; 4] = ["HOME", "PATH", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"];
         let compared = (self.recipe.compared_environment(cmd))
             .ok_or_else(|| anyhow::anyhow!("macro libraries changed"))?;
-        let inherited = (self.recipe.cache.environment).variables(Recipient::Compiler);
+        let environment = &self.recipe.cache.environment;
+        let inherited = environment.variables(Recipient::Compiler);
         for name in inherited.keys_str() {
             if KEPT.contains(&name)
                 || (copy.is_none() && name == "__CARGO_VIRTUAL_ROOT")
@@ -384,6 +403,7 @@ impl Request {
                 || name == paths::dylib_path_envvar()
                 || cmd.get_envs().contains_key(name)
                 || restored.environment.contains(name)
+                || environment.tracks(name)
             {
                 continue;
             }

@@ -297,6 +297,71 @@ fn known_environment_variants_make_independent_progress() {
         .run();
 }
 
+// A macro's input need not have appeared in any previous compiler dep-info.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn tracked_macro_variants_make_independent_progress() {
+    if !locking_supported() {
+        return;
+    }
+    Package::new("probe", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            r#"
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                let value = std::env::var(["VAR", "IANT"].concat()).unwrap();
+                format!("{value:?}").parse().unwrap()
+            }
+            "#,
+        )
+        .publish();
+    Package::new("bar", "1.0.0")
+        .edition("2021")
+        .dep("probe", "1.0.0")
+        .file("src/lib.rs", "pub const VALUE: &str = probe::value!();")
+        .publish();
+    let run = |p, controls, value| {
+        let mut cmd = build(p, controls, value);
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_TRACK", "VARIANT")
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        cmd
+    };
+    let first = app("first");
+    let second = app("second");
+    let third = app("third");
+    let leader = WrapperControls::new();
+    let follower = WrapperControls::new();
+    let independent = WrapperControls::new();
+    let mut cmd = run(&first, &leader, "alpha");
+    cmd.env("WRAPPER_PAUSE", "bar");
+    let mut owner = CargoProcess::spawn(cmd, &leader);
+    owner.wait_entered("bar");
+    let mut waiter = CargoProcess::spawn(run(&third, &follower, "alpha"), &follower);
+    waiter.wait_for_stderr("waiting for build cache lease");
+    let mut cmd = run(&second, &independent, "beta");
+    cmd.env("WRAPPER_PAUSE", "bar");
+    let mut other = CargoProcess::spawn(cmd, &independent);
+    other.wait_entered("bar");
+    assert!(!other.stderr().contains("waiting for build cache lease"));
+    leader.resume("bar");
+    independent.resume("bar");
+    owner.wait_success();
+    other.wait_success();
+    waiter.wait_success();
+    assert!(!follower.compiled("bar"));
+    third
+        .process(third.bin("app"))
+        .with_stdout_data("alpha\n")
+        .run();
+    second
+        .process(second.bin("app"))
+        .with_stdout_data("beta\n")
+        .run();
+}
+
 // The extra edge through middle gives bar priority over other.
 fn app_with_independent_work() -> Project {
     Package::new("middle", "1.0.0")

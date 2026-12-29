@@ -205,6 +205,15 @@ impl Surroundings {
         {
             return None;
         }
+        // Observation gives each script a private temporary directory.
+        // A caller that declares one of these names needs the original
+        // value (or absence), so keep the run local and do not rewrite it.
+        if TEMPORARY_DIRECTORY
+            .iter()
+            .any(|name| cache.environment.tracks(name))
+        {
+            return None;
+        }
         let source = unit.pkg.package_id().source_id();
         Some(Self {
             cache,

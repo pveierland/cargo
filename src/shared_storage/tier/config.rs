@@ -175,7 +175,13 @@ pub(crate) fn seed_budget(gctx: &GlobalContext) -> CargoResult<Option<u64>> {
 }
 
 /// The variables that compilers and build scripts can see.
-pub(crate) struct EnvironmentSelection {
+pub(crate) enum EnvironmentSelection {
+    /// Inherit the caller's environment and additionally compare these names.
+    Open(Vec<String>),
+    Closed(ClosedSelection),
+}
+
+pub(crate) struct ClosedSelection {
     pub(crate) path: OsString,
     pub(crate) pass: Vec<EnvironmentPattern>,
     /// Starts with the directories in `path`.
@@ -212,9 +218,7 @@ impl EnvironmentPattern {
 }
 
 /// A project cannot hide the variables of the user or select other programs.
-pub(crate) fn environment_selection(
-    gctx: &GlobalContext,
-) -> CargoResult<Option<EnvironmentSelection>> {
+pub(crate) fn environment_selection(gctx: &GlobalContext) -> CargoResult<EnvironmentSelection> {
     const TABLE: &str = "build-cache-environment";
     let path = |key| -> CargoResult<Option<String>> {
         let path = setting(gctx, &["storage", TABLE, key])?;
@@ -241,6 +245,17 @@ pub(crate) fn environment_selection(
             .map(|names| names.into_iter().map(parse).collect())
             .transpose()
     };
+    let mut tracked = Vec::new();
+    for pattern in pass("track")?.unwrap_or_default() {
+        match pattern {
+            EnvironmentPattern::Name(name) => tracked.push(name),
+            EnvironmentPattern::Prefix(prefix) => {
+                anyhow::bail!("invalid name `{prefix}*` in storage.{TABLE}.track")
+            }
+        }
+    }
+    tracked.sort_unstable();
+    tracked.dedup();
     let programs = path("path")?;
     let script_programs = path("script-path")?;
     let variables = pass("pass")?;
@@ -266,8 +281,16 @@ pub(crate) fn environment_selection(
         ] {
             ensure!(!is_set, "storage.{TABLE}.{key} needs a `path` for programs");
         }
-        return Ok(None);
+        ensure!(
+            tracked.is_empty() || cfg!(unix),
+            "storage.{TABLE}.track is not supported on this platform"
+        );
+        return Ok(EnvironmentSelection::Open(tracked));
     };
+    ensure!(
+        tracked.is_empty(),
+        "storage.{TABLE}.track cannot be combined with `path`"
+    );
     ensure!(
         cfg!(unix),
         "storage.{TABLE} is not supported on this platform"
@@ -278,7 +301,7 @@ pub(crate) fn environment_selection(
             .flatten()
             .flat_map(std::env::split_paths),
     )?;
-    Ok(Some(EnvironmentSelection {
+    Ok(EnvironmentSelection::Closed(ClosedSelection {
         path: programs.into(),
         pass: variables.unwrap_or_default(),
         script_path,

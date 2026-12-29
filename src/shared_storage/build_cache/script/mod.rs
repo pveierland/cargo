@@ -305,6 +305,7 @@ impl Recipe {
         let inputs = self.input_digest(visit)?;
         let mut hash = KeyHasher::new(SCRIPT_COMMAND_DOMAIN);
         hash.hash_field("inputs", b"", inputs);
+        self.cache.hash_tracked(&mut hash, cmd);
         // Cargo supplies target, host, profile, features and cfg. Inherited
         // reads are covered by the candidate's rerun-if-env-changed predicates.
         for (name, value) in cmd.get_envs() {

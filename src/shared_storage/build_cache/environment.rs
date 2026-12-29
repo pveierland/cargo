@@ -1,7 +1,7 @@
 //! Find the environment variables that a macro or a script can read.
 //!
 //! The user can select the variables that they see. Cargo then compares all of
-//! them. Otherwise it has to guess which ones matter.
+//! them. In the open environment, declarations supplement the names Cargo finds.
 //!
 //! Reading a variable needs no system call, so observing the compiler cannot
 //! reveal it. The library of a macro does contain every name that its source
@@ -23,8 +23,10 @@ use cargo_util::{ProcessBuilder, paths};
 
 use super::immutable::ImmutableRoots;
 use super::relocation::{Relocation, Role};
-use super::{BuildEnvironment, ContentHash, KeyHasher, Recipe, Recipient};
+use super::{BuildEnvironment, ContentHash, KeyHasher, Recipe, Recipient, UnitCache};
 use crate::util::hash_u64;
+
+const TRACKED_ENV: &str = "tracked-env-v1";
 
 /// Variables that the compiler reads without listing them in dep-info.
 pub(crate) const COMPILER_ENVIRONMENT: [&str; 10] = [
@@ -97,16 +99,34 @@ impl BuildEnvironment {
         })
     }
 
-    /// Identify everything that a program sees besides the variables that Cargo
-    /// sets for a package. `configured` is the `[env]` table. Return `None` in an
-    /// open environment, where Cargo does not know what matters.
+    /// Effective caller inputs, including the absence of a declared variable.
+    /// The config map already accounts for `[env]` and its `force` setting.
+    fn tracked_inputs<'a>(
+        &'a self,
+        configured: &'a HashMap<String, OsString>,
+    ) -> impl Iterator<Item = (&'a str, Option<&'a OsStr>)> {
+        let inherited = self.variables(Recipient::Compiler);
+        self.tracked().iter().map(move |name| {
+            let value = configured
+                .get(name)
+                .map(OsString::as_os_str)
+                .or_else(|| inherited.get_env_os(name));
+            (name.as_str(), value)
+        })
+    }
+
+    /// Identify selected inputs for local freshness. Without a selection
+    /// an open environment contributes nothing to the fingerprint.
     pub(crate) fn identify(
         &self,
         recipient: Recipient,
         configured: &HashMap<String, OsString>,
     ) -> Option<u64> {
         if !self.is_closed() {
-            return None;
+            return (!self.tracked().is_empty()).then(|| {
+                let inputs: Vec<_> = self.tracked_inputs(configured).collect();
+                hash_u64(("open-tracked-v1", inputs))
+            });
         }
         let inherited = self.variables(recipient);
         let names: BTreeSet<_> = (self.relevant(recipient))
@@ -125,6 +145,35 @@ impl BuildEnvironment {
             return Some(hash_u64(("io_uring_setup=ENOSYS", variables)));
         }
         Some(hash_u64(variables))
+    }
+}
+
+impl UnitCache {
+    /// The scheduler does not have the final command yet. Separate callers
+    /// that cannot share a result even if the command overrides their inputs.
+    pub(super) fn hash_tracked_for_lease(&self, hash: &mut KeyHasher) {
+        for (name, input) in self.environment.tracked_inputs(&self.configured) {
+            hash.str_field(TRACKED_ENV, name);
+            match input {
+                Some(value) => hash.field("present", value.as_encoded_bytes()),
+                None => hash.field("absent", b""),
+            }
+        }
+    }
+
+    /// A trusted generator can skip building its prerequisites. They can see
+    /// the caller's input even when the final command overrides or removes it.
+    /// Bind both values verbatim, without path relocation.
+    pub(super) fn hash_tracked(&self, hash: &mut KeyHasher, cmd: &ProcessBuilder) {
+        for (name, input) in self.environment.tracked_inputs(&self.configured) {
+            hash.str_field(TRACKED_ENV, name);
+            for value in [input, cmd.get_env(name).as_deref()] {
+                match value {
+                    Some(value) => hash.field("present", value.as_encoded_bytes()),
+                    None => hash.field("absent", b""),
+                }
+            }
+        }
     }
 }
 
@@ -410,6 +459,7 @@ impl Recipe {
         let can_relocate = self.can_relocate_link_environment();
         if self.runs_programs() {
             self.cache.environment.hash_kind(hash);
+            self.cache.hash_tracked(hash, cmd);
         }
         let locations = OnceCell::new();
         for name in self.compared_environment(cmd)? {
@@ -477,7 +527,7 @@ impl Recipe {
     }
 
     /// Whether macros or a linker can read variables during this compilation.
-    fn runs_programs(&self) -> bool {
+    pub(super) fn runs_programs(&self) -> bool {
         self.product.is_linked() || !self.dependencies.macros().is_empty()
     }
 

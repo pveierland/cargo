@@ -4,7 +4,8 @@
 //! of them without Cargo noticing, and most of them differ between shells
 //! without a reason. The user can select the variables that matter instead.
 //! Compilers and build scripts then see nothing else, so the build cache can
-//! compare everything that they see.
+//! compare everything that they see. Alternatively, the user can declare
+//! additional inputs without changing what processes inherit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -22,7 +23,7 @@ use crate::shared_storage::build_cache::environment::{
     COMPILER_ENVIRONMENT, SEARCH_PATH, STANDARD_LIBRARY, TEMPORARY_DIRECTORY,
 };
 use crate::shared_storage::build_cache::valid_env_name;
-use crate::shared_storage::tier::{EnvironmentSelection, environment_selection};
+use crate::shared_storage::tier::{ClosedSelection, EnvironmentSelection, environment_selection};
 use crate::{CargoResult, GlobalContext};
 
 /// Variables that locate the tools of the user or control their messages.
@@ -44,7 +45,10 @@ const CLIPPY: &str = "CLIPPY_";
 #[derive(Debug)]
 pub(crate) enum BuildEnvironment {
     /// Processes see every variable of the user.
-    Open(Arc<Env>),
+    Open {
+        user: Arc<Env>,
+        tracked: Vec<String>,
+    },
     Closed(Closed),
 }
 
@@ -175,11 +179,11 @@ impl BuildEnvironment {
         let selection = if gctx.cli_unstable().build_cache {
             environment_selection(gctx)?
         } else {
-            None
+            EnvironmentSelection::Open(Vec::new())
         };
         Ok(match selection {
-            Some(selection) => Self::Closed(Closed::new(user, &selection)),
-            None => Self::Open(user),
+            EnvironmentSelection::Closed(selection) => Self::Closed(Closed::new(user, &selection)),
+            EnvironmentSelection::Open(tracked) => Self::Open { user, tracked },
         })
     }
 
@@ -218,7 +222,9 @@ impl BuildEnvironment {
         layout: &'a crate::context::VirtualPaths,
         key: &str,
     ) -> Option<&'a Path> {
-        let Self::Open(user) = self else { return None };
+        let Self::Open { user, .. } = self else {
+            return None;
+        };
         if !layout.output_env {
             return None;
         }
@@ -237,6 +243,20 @@ impl BuildEnvironment {
         matches!(self, Self::Closed(_))
     }
 
+    /// Extra caller inputs declared for the open environment, in name order.
+    pub(crate) fn tracked(&self) -> &[String] {
+        match self {
+            Self::Open { tracked, .. } => tracked,
+            Self::Closed(_) => &[],
+        }
+    }
+
+    pub(crate) fn tracks(&self, name: &str) -> bool {
+        self.tracked()
+            .binary_search_by(|s| s.as_str().cmp(name))
+            .is_ok()
+    }
+
     pub(crate) fn script_disable_io_uring(&self) -> bool {
         matches!(self, Self::Closed(closed) if closed.script_disable_io_uring)
     }
@@ -244,7 +264,7 @@ impl BuildEnvironment {
     /// The variables that a process can inherit.
     pub(crate) fn variables(&self, recipient: Recipient) -> &Arc<Env> {
         match self {
-            Self::Open(user) => user,
+            Self::Open { user, .. } => user,
             Self::Closed(closed) => &closed.selected(recipient).lookup,
         }
     }
@@ -252,7 +272,7 @@ impl BuildEnvironment {
     /// Return the directories in which the dynamic linker looks for libraries.
     pub(crate) fn dylib_path(&self, recipient: Recipient) -> Vec<PathBuf> {
         match self {
-            Self::Open(_) => paths::dylib_path(),
+            Self::Open { .. } => paths::dylib_path(),
             Self::Closed(closed) => (closed.selected(recipient).lookup)
                 .get_env_os(paths::dylib_path_envvar())
                 .iter()
@@ -375,7 +395,7 @@ fn usage(name: &str, users: &BTreeSet<String>) -> String {
 }
 
 impl Closed {
-    fn new(user: Arc<Env>, selection: &EnvironmentSelection) -> Self {
+    fn new(user: Arc<Env>, selection: &ClosedSelection) -> Self {
         let select = |path: &OsStr, is_visible: &dyn Fn(&str) -> bool| {
             let mut variables: BTreeMap<OsString, OsString> = (user.keys_str())
                 .filter(|name| valid_env_name(name) && is_visible(name))

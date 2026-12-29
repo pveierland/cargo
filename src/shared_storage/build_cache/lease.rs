@@ -103,6 +103,9 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
     let index = recipe.cache.store.current_index(recipe.key).ok()?;
     let mut key = KeyHasher::new(RUSTC_LEASE_DOMAIN);
     key.hash_field("unit", b"", recipe.key.as_hash());
+    if recipe.runs_programs() {
+        recipe.cache.hash_tracked_for_lease(&mut key);
+    }
     if let Some(local) = recipe.local_registry_key() {
         // Only the final command can rule out a local candidate. Avoid
         // delaying a potential hit, even if the portable index is empty.
@@ -212,6 +215,7 @@ fn script_key(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
     tracing::trace!(bytes = LIMIT - budget, "build cache lease inputs hashed");
     let mut key = KeyHasher::new(SCRIPT_LEASE_DOMAIN);
     key.hash_field("inputs", b"", inputs);
+    cache.hash_tracked_for_lease(&mut key);
     hash_environment(&mut key, &index.candidates, |name| {
         runner
             .bcx
