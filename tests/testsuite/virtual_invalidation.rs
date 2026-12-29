@@ -247,3 +247,28 @@ fn procedural_derive_keeps_unreported_negative_reads() {
         .with_stderr_contains("[ERROR] observed trigger")
         .run();
 }
+
+#[cargo_test]
+fn clippy_config_in_compiler_namespace() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("settings/.keep", "")
+        .build();
+    let check = || {
+        let mut cmd = virtual_cargo(&p, "check -v -Zbuild-cache");
+        cmd.env(
+            "RUSTC_WORKSPACE_WRAPPER",
+            crate::utils::tools::wrapped_clippy_driver(),
+        )
+        .env("CLIPPY_CONF_DIR", "/cargo/source/settings");
+        cmd
+    };
+    check().run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+    p.change_file("settings/.clippy.toml", "");
+    check().with_stderr_contains("[CHECKING] foo [..]").run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+}

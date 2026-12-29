@@ -292,6 +292,7 @@ fn plan<'gctx>(
     for unit in &bcx.roots {
         inspect(build_runner, &mut planned, unit, exec, &forced)?;
     }
+    build_runner.clippy_plan = None;
 
     let mut provisional = Vec::new();
     if let Some(keys) = build_runner.locks.keys() {
@@ -591,6 +592,8 @@ fn rustc(
 ) -> CargoResult<Work> {
     debug!("preparing rustc command for {}", unit.pkg);
     let (mut rustc, diagnostic_width) = prepare_rustc(build_runner, unit)?;
+    let clippy = fingerprint::clippy::enabled(build_runner, unit)
+        .then(|| Arc::clone(&build_runner.fingerprints[unit]));
 
     let name = unit.pkg.name();
 
@@ -732,6 +735,15 @@ fn rustc(
                 &script_variables,
                 maps_outputs.then_some(&mut env_config),
             )?;
+            // A script may override a configured directory. Its effective value
+            // is part of the Clippy fingerprint. Comparing the driver's dep-info
+            // to the shadowed setting would keep this unit permanently dirty.
+            if clippy.is_some()
+                && let Some(configured) = env_config.get("CLIPPY_CONF_DIR")
+                && rustc.get_env("CLIPPY_CONF_DIR").as_ref() != Some(configured)
+            {
+                Arc::make_mut(&mut env_config).remove("CLIPPY_CONF_DIR");
+            }
         }
 
         // Path maps are local to this invocation. Generate them even when
@@ -946,6 +958,9 @@ fn rustc(
             .map_or(std::time::Duration::ZERO, |r| r.minimum_duration());
         let started = (seed.is_some() || downstream.is_some() || !minimum.is_zero())
             .then(std::time::Instant::now);
+        if let Some(fingerprint) = &clippy {
+            fingerprint::clippy::record(fingerprint, &command_line, &ws_root);
+        }
         let (stats, result) = exec.exec(
             &command_line,
             package_id,

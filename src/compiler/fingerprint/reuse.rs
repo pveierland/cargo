@@ -294,7 +294,22 @@ impl Reuse {
             {
                 return Ok(None);
             }
-            if !runner.reuse.valid(
+            if super::clippy::enabled(runner, unit) {
+                // A deferred unit never inspected the config. A previously
+                // readable unit may now see different script directives.
+                let Some(value) =
+                    super::clippy::inspect(runner, unit, super::clippy::Phase::Admission)
+                else {
+                    return Ok(None);
+                };
+                let mut local = fingerprint.local.lock().unwrap().clone();
+                super::clippy::set(&mut local, value);
+                if !runner.reuse.valid(runner, unit, candidate.marker, &local)? {
+                    return Ok(None);
+                }
+                *fingerprint.local.lock().unwrap() = local;
+                fingerprint.clear_memoized();
+            } else if !runner.reuse.valid(
                 runner,
                 unit,
                 candidate.marker,

@@ -502,6 +502,9 @@ fn format_dirty_reason(
             .map(|u| format!("dependency info changed: {}", unit_description(u)))
             .unwrap_or_else(|| "dependency info changed".to_string()),
         DirtyReason::LocalLengthsChanged => "local lengths changed".to_string(),
+        DirtyReason::ClippyConfigChanged { path } => {
+            DirtyReason::clippy_config_message(path.as_deref())
+        }
         DirtyReason::PrecalculatedComponentsChanged { old, new } => {
             format!("precalculated components changed: {old} -> {new}")
         }

@@ -93,6 +93,8 @@ pub struct BuildRunner<'a, 'gctx> {
     pub(super) previous_runs: HashMap<Unit, custom_build::PreviousRun>,
     /// Fingerprints used to detect if a unit is out-of-date.
     pub fingerprints: HashMap<Unit, Arc<Fingerprint>>,
+    /// Shared Clippy observations only while inspecting the initial graph.
+    pub(super) clippy_plan: Option<Box<super::fingerprint::clippy::Planning>>,
     /// Pending build analysis records shared by both attempts.
     pub(super) fingerprint_log: Option<Box<FingerprintLog<'a>>>,
     /// Key by path and whether the source change time participates.
@@ -233,6 +235,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             may_use_shared_output: false,
             previous_runs: HashMap::default(),
             fingerprints: HashMap::default(),
+            clippy_plan: None,
             fingerprint_log: None,
             mtime_cache: HashMap::default(),
             checksum_cache: HashMap::default(),

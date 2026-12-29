@@ -783,3 +783,172 @@ fn check_future_parent(planning: Planning) {
         assert_eq!(probes("probing unit lock access=Write"), 1, "{stderr}");
     }
 }
+
+/// The follower cannot inspect foo during planning. It must discover the
+/// config under the acquired guard, including any script-selected directory.
+#[cargo_test]
+fn clippy_config_after_a_peer_build() {
+    if !locking_supported() {
+        return;
+    }
+    let wrapper = recording_wrapper();
+    let driver = crate::utils::tools::wrapped_clippy_driver();
+    for scripted in [false, true] {
+        let mut builder = project()
+            .file(
+                "src/lib.rs",
+                r#"pub const VARIANT: &str = env!("VARIANT");"#,
+            )
+            .file("one/clippy.toml", "# first")
+            .file("two/clippy.toml", "# second");
+        if scripted {
+            builder = builder.file(
+                "build.rs",
+                r#"
+                fn main() {
+                    println!("cargo:rerun-if-changed=build.rs");
+                    println!("cargo:rerun-if-env-changed=VARIANT");
+                    println!("cargo:rustc-env=CLIPPY_CONF_DIR={}", std::env::var("VARIANT").unwrap());
+                }
+            "#,
+            );
+        }
+        let p = builder.build();
+        for (variant, change) in [("one", false), ("two", true)] {
+            let spawn = |pause: bool| {
+                let controls = WrapperControls::new();
+                let mut cmd = cargo(&p, &wrapper, &controls, "check -v -Zfine-grain-locking");
+                cmd.env("RUSTC_WORKSPACE_WRAPPER", &driver)
+                    .env_remove("CLIPPY_CONF_DIR")
+                    .env("VARIANT", variant);
+                if pause {
+                    cmd.env("WRAPPER_PAUSE", "foo")
+                        .env("WRAPPER_PAUSE_AFTER", "foo");
+                }
+                CargoProcess::spawn(cmd, &controls)
+            };
+            let mut producer = spawn(true);
+            producer.wait_entered("foo");
+            let mut follower = spawn(false);
+            follower.wait_for_stderr("waiting for unit lock");
+            if change {
+                let path = if scripted {
+                    "two/.clippy.toml"
+                } else {
+                    "clippy.toml"
+                };
+                p.change_file(path, "# added while waiting");
+            }
+            producer.controls.resume("foo");
+            producer.wait_success();
+            let controls = follower.controls.clone();
+            follower.wait_success();
+            assert_eq!(controls.compiled("foo"), change, "scripted={scripted}");
+            let repeat = spawn(false);
+            let controls = repeat.controls.clone();
+            repeat.wait_success();
+            assert!(controls.invocations().is_empty());
+        }
+    }
+}
+
+/// Planning reads d's old config. Keep the only worker occupied until
+/// another Cargo publishes d under a new config, then validate the consumer.
+#[cargo_test]
+fn clippy_config_readable_before_peer_publication() {
+    if !locking_supported() {
+        return;
+    }
+    let p = parent_and_dependency_project(DependencyKind::Path);
+    p.change_file(
+        "Cargo.toml",
+        &format!(
+            "{}\n[workspace]\nmembers=['d','left','right']\n",
+            p.read_file("Cargo.toml")
+        ),
+    );
+    // Give other priority over d, as in check_future_parent.
+    p.change_file("other/Cargo.toml", &basic_manifest("other", "0.1.0"));
+    p.change_file("other/src/lib.rs", "");
+    for name in ["left", "right"] {
+        p.change_file(
+            format!("{name}/Cargo.toml"),
+            &(basic_manifest(name, "0.1.0") + "\n[dependencies]\nother={path='../other'}"),
+        );
+        p.change_file(format!("{name}/src/lib.rs"), "");
+    }
+    let wrapper = recording_wrapper();
+    let driver = crate::utils::tools::wrapped_clippy_driver();
+    let check = |controls: &WrapperControls| {
+        let mut cmd = cargo(&p, &wrapper, controls, "check -v -j1 -Zfine-grain-locking");
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", &driver)
+            .env_remove("CLIPPY_CONF_DIR")
+            .env("VARIANT", "new");
+        cmd
+    };
+    check(&WrapperControls::new()).env("VARIANT", "old").run();
+    let controls = WrapperControls::new();
+    let mut cmd = check(&controls);
+    cmd.arg("--workspace").env("WRAPPER_PAUSE", "other");
+    let mut follower = CargoProcess::spawn(cmd, &controls);
+    follower.wait_entered("other");
+    p.change_file("d/clippy.toml", "# new config");
+    let peer = WrapperControls::new();
+    check(&peer).arg("-p").arg("d").run();
+    assert_eq!(peer.invocations(), ["d"]);
+    controls.resume("other");
+    follower.wait_success();
+    assert!(!controls.compiled("d"));
+    assert!(controls.compiled("p"));
+    let repeat = WrapperControls::new();
+    check(&repeat).run();
+    assert!(repeat.invocations().is_empty());
+}
+
+#[cargo_test]
+fn clippy_config_script_changes_propagate_to_consumers() {
+    if !locking_supported() {
+        return;
+    }
+    let p = parent_and_dependency_project(DependencyKind::Path);
+    p.change_file(
+        "Cargo.toml",
+        &format!(
+            "{}\n[workspace]\nmembers=['d']\n",
+            p.read_file("Cargo.toml")
+        ),
+    );
+    p.change_file(
+        "d/build.rs",
+        r#"
+        fn main() {
+            println!("cargo:rerun-if-env-changed=CHOSEN_DIR");
+            println!("cargo:rustc-env=CLIPPY_CONF_DIR={}", std::env::var("CHOSEN_DIR").unwrap());
+        }
+    "#,
+    );
+    p.change_file("one/clippy.toml", "# first");
+    p.change_file("two/clippy.toml", "# second");
+    let wrapper = recording_wrapper();
+    let driver = crate::utils::tools::wrapped_clippy_driver();
+    let check = |chosen: &str, dirty: bool| {
+        let controls = WrapperControls::new();
+        cargo(&p, &wrapper, &controls, "check -v -Zfine-grain-locking")
+            .env("RUSTC_WORKSPACE_WRAPPER", &driver)
+            .env_remove("CLIPPY_CONF_DIR")
+            .env("CHOSEN_DIR", chosen)
+            .env("VARIANT", "constant")
+            .run();
+        assert_eq!(controls.compiled("d"), dirty);
+        assert_eq!(controls.compiled("p"), dirty);
+    };
+    check("one", true);
+    check("one", false);
+    check("two", true);
+    check("two", false);
+    p.change_file("one/.clippy.toml", "# no longer used");
+    check("two", false);
+    p.change_file("two/.clippy.toml", "# now active");
+    check("two", true);
+    check("two", false);
+}

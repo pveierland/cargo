@@ -85,6 +85,7 @@
 //! Target flags (test/bench/for_host/edition) | ✓           |                          |
 //! -C incremental=… flag                      | ✓           |                          |
 //! mtime of sources                           | ✓[^3]       |                          |
+//! Clippy config discovery and contents       | ✓           |                          |
 //! RUSTFLAGS/RUSTDOCFLAGS                     | ✓           | ✓[^7]                    |
 //! [`Lto`] flags                              | ✓           | ✓                        | ✓
 //! config settings[^5]                        | ✓           |                          |
@@ -260,6 +261,15 @@
 //! build, so it takes a conservative approach of assuming the file was *not*
 //! included, and it should be rebuilt during the next build.
 //!
+//! For workspace members compiled through `clippy-driver`,
+//! [`LocalFingerprint::ClippyConfig`] also hashes config discovery and the
+//! selected file's contents. A nearer config can appear without changing
+//! any file listed in dep-info. Planning uses previous build script outputs
+//! and shares directory observations among ordinary script-free members.
+//! Reuse under a new unit lock checks the finished scripts instead. Just
+//! before invoking the compiler we update [`Fingerprint::local`] from the
+//! actual command environment and clear the memoized hash.
+//!
 //! #### Rustdoc mtime handling
 //!
 //! Rustdoc does not emit a dep-info file, so Cargo currently has a relatively
@@ -381,6 +391,7 @@
 //! [`CompileMode::RunCustomBuild`]: crate::compiler::CompileMode::RunCustomBuild
 //! [`A-rebuild-detection`]: https://github.com/rust-lang/cargo/issues?q=is%3Aissue+is%3Aopen+label%3AA-rebuild-detection
 
+pub(super) mod clippy;
 mod dep_info;
 mod dirty_reason;
 mod log;
@@ -881,7 +892,7 @@ impl<'de> Deserialize<'de> for DepFingerprint {
 /// when the filesystem contains stale information (based on mtime currently).
 /// The paths here don't change much between compilations but they're used as
 /// inputs when we probe the filesystem looking at information.
-#[derive(Debug, Serialize, Deserialize, Hash)]
+#[derive(Clone, Debug, Serialize, Deserialize, Hash)]
 enum LocalFingerprint {
     /// This is a precalculated fingerprint which has an opaque string we just
     /// hash as usual. This variant is primarily used for rustdoc where we
@@ -931,6 +942,10 @@ enum LocalFingerprint {
     /// The permanent folder with the output of a build script. It is outside
     /// of the build directory, so it can disappear independently.
     SharedOutDir { path: PathBuf },
+
+    /// Clippy's configuration search can change even when all previously
+    /// loaded files in dep-info remain unchanged.
+    ClippyConfig(clippy::Discovery),
 }
 
 /// See [`FsStatus::StaleItem`].
@@ -1145,7 +1160,7 @@ impl LocalFingerprint {
             // are included natively in the `Fingerprint` hash so nothing
             // tocheck for here.
             LocalFingerprint::RerunIfEnvChanged { .. } => Ok(None),
-            LocalFingerprint::Precalculated(..) => Ok(None),
+            LocalFingerprint::Precalculated(..) | LocalFingerprint::ClippyConfig(_) => Ok(None),
 
             LocalFingerprint::SharedOutDir { path } => {
                 Ok((!path.is_dir()).then(|| StaleItem::MissingFile { path: path.clone() }))
@@ -1156,6 +1171,7 @@ impl LocalFingerprint {
     fn kind(&self) -> &'static str {
         match self {
             LocalFingerprint::Precalculated(..) => "precalculated",
+            LocalFingerprint::ClippyConfig(_) => "clippy-config",
             LocalFingerprint::CheckDepInfo { .. } => "dep-info",
             LocalFingerprint::RerunIfChanged { .. } => "rerun-if-changed",
             LocalFingerprint::RerunIfEnvChanged { .. } => "rerun-if-env-changed",
@@ -1258,6 +1274,13 @@ impl Fingerprint {
         }
         for (new, old) in my_local.iter().zip(old_local.iter()) {
             match (new, old) {
+                (LocalFingerprint::ClippyConfig(a), LocalFingerprint::ClippyConfig(b)) => {
+                    if a != b {
+                        return DirtyReason::ClippyConfigChanged {
+                            path: a.changed_path(b),
+                        };
+                    }
+                }
                 (LocalFingerprint::Precalculated(a), LocalFingerprint::Precalculated(b)) => {
                     if a != b {
                         return DirtyReason::PrecalculatedComponentsChanged {
@@ -1696,6 +1719,10 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     // A consumer's dep-info may name an input in the busy producer's
     // output directory. Avoid probing even locally cached paths in that case.
     if !build_runner.locks.is_deferred(fingerprint.index) {
+        if !unit.mode.is_run_custom_build() && clippy::enabled(build_runner, unit) {
+            let value = clippy::plan(build_runner, unit).unwrap_or(clippy::Discovery::Unverified);
+            clippy::set(fingerprint.local.get_mut().unwrap(), value);
+        }
         // After we built the initial `Fingerprint` be sure to update the
         // `fs_status` field of it.
         let build_root = build_root(build_runner);

@@ -35,6 +35,9 @@ pub enum DirtyReason {
     ConfigSettingsChanged,
     CompileKindChanged,
     LocalLengthsChanged,
+    ClippyConfigChanged {
+        path: Option<String>,
+    },
     PrecalculatedComponentsChanged {
         old: String,
         new: String,
@@ -137,6 +140,13 @@ impl fmt::Display for After {
 }
 
 impl DirtyReason {
+    pub(crate) fn clippy_config_message(path: Option<&str>) -> String {
+        match path {
+            Some(path) => format!("the Clippy configuration changed (`{path}`)"),
+            None => "the Clippy configuration changed or could not be verified".into(),
+        }
+    }
+
     /// Whether a build is dirty because it is a fresh build being kicked off.
     pub fn is_fresh_build(&self) -> bool {
         matches!(self, DirtyReason::FreshBuild)
@@ -188,6 +198,9 @@ impl DirtyReason {
                 )?;
 
                 Ok(())
+            }
+            DirtyReason::ClippyConfigChanged { path } => {
+                s.dirty_because(unit, Self::clippy_config_message(path.as_deref()))
             }
             DirtyReason::PrecalculatedComponentsChanged { .. } => {
                 s.dirty_because(unit, "the precalculated components changed")

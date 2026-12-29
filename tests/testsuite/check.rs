@@ -2156,3 +2156,375 @@ fn main() {}
 "#]])
         .run();
 }
+
+// The test driver forwards to rustc without reporting any Clippy files.
+// This isolates discovery from the driver's ordinary dep-info tracking.
+#[cargo_test]
+fn clippy_config_discovery() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['member']\nresolver='2'",
+        )
+        .file("member/Cargo.toml", &basic_manifest("member", "0.1.0"))
+        .file("member/src/lib.rs", "")
+        .file("clippy.toml", "")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check -v");
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env_remove("CLIPPY_CONF_DIR");
+        cmd
+    };
+    let dirty = || check().with_stderr_contains("[CHECKING] member [..]").run();
+    let fresh = || check().with_stderr_contains("[FRESH] member [..]").run();
+    dirty();
+    fresh();
+    p.change_file("member/.clippy.toml", "");
+    dirty();
+    p.change_file("clippy.toml", "# shadowed");
+    fresh();
+    p.change_file("member/clippy.toml", "# now both spellings exist");
+    dirty();
+    fresh();
+    std::fs::remove_file(p.root().join("member/.clippy.toml")).unwrap();
+    dirty();
+    p.change_file("member/clippy.toml", "# changed");
+    dirty();
+
+    p.cargo("check -v").run();
+    p.change_file("member/.clippy.toml", "");
+    p.cargo("check -v")
+        .with_stderr_contains("[FRESH] member [..]")
+        .run();
+}
+
+#[cargo_test]
+fn clippy_config_sibling_members() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['crates/*']\nresolver='2'",
+        )
+        .file("crates/left/Cargo.toml", &basic_manifest("left", "0.1.0"))
+        .file("crates/left/src/lib.rs", "")
+        .file("crates/right/Cargo.toml", &basic_manifest("right", "0.1.0"))
+        .file("crates/right/src/lib.rs", "")
+        .file("clippy.toml", "")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check --workspace -v");
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env_remove("CLIPPY_CONF_DIR");
+        cmd
+    };
+    check().run();
+    check()
+        .with_stderr_contains("[FRESH] left [..]")
+        .with_stderr_contains("[FRESH] right [..]")
+        .run();
+    p.change_file("crates/right/clippy.toml", "");
+    check()
+        .with_stderr_contains("[FRESH] left [..]")
+        .with_stderr_contains("[CHECKING] right [..]")
+        .run();
+    p.change_file("clippy.toml", "# edited shared configuration");
+    check()
+        .with_stderr_contains("[CHECKING] left [..]")
+        .with_stderr_contains("[FRESH] right [..]")
+        .run();
+    p.change_file("crates/.clippy.toml", "");
+    check()
+        .with_stderr_contains("[CHECKING] left [..]")
+        .with_stderr_contains("[FRESH] right [..]")
+        .run();
+    std::fs::remove_file(p.root().join("crates/.clippy.toml")).unwrap();
+    std::fs::remove_file(p.root().join("crates/right/clippy.toml")).unwrap();
+    std::fs::rename(
+        p.root().join("clippy.toml"),
+        p.root().parent().unwrap().join("clippy.toml"),
+    )
+    .unwrap();
+    check()
+        .with_stderr_contains("[CHECKING] left [..]")
+        .with_stderr_contains("[CHECKING] right [..]")
+        .run();
+    check()
+        .with_stderr_contains("[FRESH] left [..]")
+        .with_stderr_contains("[FRESH] right [..]")
+        .run();
+}
+
+#[cargo_test]
+fn clippy_config_relative_directory_across_members() {
+    let p = project()
+        .file(
+            "ws/Cargo.toml",
+            "[workspace]\nmembers=['inside','../outside']\nresolver='2'",
+        )
+        .file("ws/inside/Cargo.toml", &basic_manifest("inside", "0.1.0"))
+        .file("ws/inside/src/lib.rs", "")
+        .file(
+            "outside/Cargo.toml",
+            "[package]\nname='outside'\nversion='0.1.0'\nedition='2021'\nworkspace='../ws'",
+        )
+        .file("outside/src/lib.rs", "")
+        .file("ws/settings/clippy.toml", "")
+        .file("outside/settings/clippy.toml", "")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check --workspace -v");
+        cmd.cwd("ws")
+            .env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env("CLIPPY_CONF_DIR", "settings");
+        cmd
+    };
+    check().run();
+    check()
+        .with_stderr_contains("[FRESH] inside [..]")
+        .with_stderr_contains("[FRESH] outside [..]")
+        .run();
+    p.change_file("ws/settings/clippy.toml", "# workspace cwd");
+    check()
+        .with_stderr_contains("[CHECKING] inside [..]")
+        .with_stderr_contains("[FRESH] outside [..]")
+        .run();
+    p.change_file("outside/settings/clippy.toml", "# package cwd");
+    check()
+        .with_stderr_contains("[FRESH] inside [..]")
+        .with_stderr_contains("[CHECKING] outside [..]")
+        .run();
+}
+
+#[cargo_test]
+fn clippy_config_script_overrides_compiler_environment() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['member']\nresolver='2'",
+        )
+        .file("member/Cargo.toml", &basic_manifest("member", "0.1.0"))
+        .file(
+            "member/src/lib.rs",
+            r#"pub const CONFIG: &str = env!("CLIPPY_CONF_DIR");"#,
+        )
+        .file(
+            ".cargo/config.toml",
+            "[env]\nCLIPPY_CONF_DIR={value='other',force=true}",
+        )
+        .file(
+            "member/build.rs",
+            r#"
+            fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                println!("cargo:rustc-env=CLIPPY_CONF_DIR=settings");
+            }
+        "#,
+        )
+        .file("settings/.keep", "")
+        .file("other/.keep", "")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check -v");
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env_remove("CLIPPY_CONF_DIR");
+        cmd
+    };
+    check().run();
+    check().with_stderr_contains("[FRESH] member [..]").run();
+    // The relative path starts at the compiler cwd, not the member directory.
+    p.change_file("settings/clippy.toml", "");
+    check().with_stderr_contains("[CHECKING] member [..]").run();
+    check().with_stderr_contains("[FRESH] member [..]").run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn clippy_config_canonical_parent_and_file_target() {
+    use std::os::unix::fs::symlink;
+    let p = project()
+        .file("src/lib.rs", "")
+        .file(
+            ".cargo/config.toml",
+            "[env]\nCLIPPY_CONF_DIR={value='alias',force=true}",
+        )
+        .file("real/inner/.keep", "")
+        .file("real/first", "")
+        .file("real/second", "")
+        .build();
+    symlink("real/inner", p.root().join("alias")).unwrap();
+    let path = p.root().join("real/clippy.toml");
+    let check = || {
+        let mut cmd = p.cargo("check -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env("CLIPPY_CONF_DIR", p.root());
+        cmd
+    };
+    check().run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+    symlink("first", &path).unwrap();
+    check().with_stderr_contains("[CHECKING] foo [..]").run();
+    std::fs::remove_file(&path).unwrap();
+    symlink("second", &path).unwrap();
+    check().with_stderr_contains("[CHECKING] foo [..]").run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn clippy_config_lookup_error_is_not_absence() {
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("clippy.toml", "")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check -v");
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env_remove("CLIPPY_CONF_DIR");
+        cmd
+    };
+    check().run();
+    // A loop produces a deterministic lookup error even when running as root.
+    let path = p.root().join(".clippy.toml");
+    std::os::unix::fs::symlink(".clippy.toml", &path).unwrap();
+    for _ in 0..2 {
+        check()
+            .with_stderr_contains("[..]Clippy configuration changed or could not be verified[..]")
+            .with_stderr_contains("[CHECKING] foo [..]")
+            .run();
+    }
+    std::fs::remove_file(path).unwrap();
+    check()
+        .with_stderr_contains("[..]Clippy configuration changed or could not be verified[..]")
+        .with_stderr_contains("[CHECKING] foo [..]")
+        .run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+}
+
+#[cargo_test]
+fn clippy_config_file_as_search_start() {
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("settings/clippy.toml", "")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check -v");
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env("CLIPPY_CONF_DIR", "settings/clippy.toml");
+        cmd
+    };
+    check().run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+    p.change_file("settings/clippy.toml", "# changed");
+    check().with_stderr_contains("[CHECKING] foo [..]").run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+}
+
+#[cargo_test]
+fn clippy_config_directory_and_workspace_rename() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['member']\nresolver='2'",
+        )
+        .file("member/Cargo.toml", &basic_manifest("member", "0.1.0"))
+        .file("member/src/lib.rs", "")
+        .file("member/clippy.toml/.keep", "")
+        .build();
+    let check = |root: &std::path::Path| {
+        let mut cmd = p.cargo("check -v");
+        cmd.cwd(root)
+            .env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env_remove("CLIPPY_CONF_DIR");
+        cmd
+    };
+    check(&p.root()).run();
+    check(&p.root())
+        .with_stderr_contains("[FRESH] member [..]")
+        .run();
+    // A directory with this name doesn't hide an ancestor's configuration.
+    p.change_file("clippy.toml", "");
+    check(&p.root())
+        .with_stderr_contains("[CHECKING] member [..]")
+        .run();
+    let moved = p.root().with_file_name("moved");
+    std::fs::rename(p.root(), &moved).unwrap();
+    check(&moved)
+        .with_stderr_contains("[FRESH] member [..]")
+        .run();
+}
+
+#[cargo_test]
+fn clippy_config_fix_records_primary_inputs() {
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("clippy.toml", "")
+        .build();
+    let wrapped = |command: &str| {
+        let mut cmd = p.cargo(command);
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env_remove("CLIPPY_CONF_DIR");
+        cmd
+    };
+    wrapped("fix --allow-no-vcs --lib").run();
+    wrapped("check --lib -v")
+        .with_stderr_contains("[FRESH] foo [..]")
+        .run();
+    p.change_file(".clippy.toml", "");
+    wrapped("check --lib -v")
+        .with_stderr_contains("[CHECKING] foo [..]")
+        .run();
+}
+
+#[cargo_test]
+fn clippy_config_dirty_reason() {
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("clippy.toml", "")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check -v -Zbuild-analysis");
+        cmd.masquerade_as_nightly_cargo(&["build-analysis"])
+            .env("CARGO_BUILD_ANALYSIS_ENABLED", "true")
+            .env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env_remove("CLIPPY_CONF_DIR");
+        cmd
+    };
+    check().run();
+    p.change_file("clippy.toml", "# edited");
+    let reason = "[..]Clippy configuration changed (`clippy.toml`)[..]";
+    check().with_stderr_contains(reason).run();
+    p.cargo("report rebuilds -Zbuild-analysis")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .with_stderr_contains(reason)
+        .run();
+
+    std::fs::remove_file(p.root().join("clippy.toml")).unwrap();
+    std::fs::write(p.root().parent().unwrap().join("clippy.toml"), "# ancestor").unwrap();
+    check()
+        .with_stderr_contains(
+            "[..]Clippy configuration changed (`(outside workspace)/clippy.toml`)[..]",
+        )
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn clippy_config_special_file() {
+    let p = project().file("src/lib.rs", "").build();
+    let check = || {
+        let mut cmd = p.cargo("check -v");
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", tools::wrapped_clippy_driver())
+            .env_remove("CLIPPY_CONF_DIR");
+        cmd
+    };
+    // The first non-directory candidate is an input even when it cannot
+    // be verified. A second spelling only contributes to a warning.
+    std::os::unix::fs::symlink("/dev/null", p.root().join("clippy.toml")).unwrap();
+    check().run();
+    check().with_stderr_contains("[CHECKING] foo [..]").run();
+    p.change_file(".clippy.toml", "");
+    check().with_stderr_contains("[CHECKING] foo [..]").run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+}
