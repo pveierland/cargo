@@ -4,6 +4,8 @@
 //! which blobs they reference, or decide whether a candidate applies.
 
 mod config;
+#[cfg(target_os = "linux")]
+pub(crate) use config::check_native_mount;
 mod directory;
 #[cfg(unix)]
 mod ipc;

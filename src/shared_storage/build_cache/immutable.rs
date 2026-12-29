@@ -57,10 +57,15 @@ impl ImmutableRoots {
         let mut roots = Self::new(roots.into_iter().chain([folders.root().to_owned()]));
         // Allocation may be disabled while the local script record still
         // points to a sealed native folder. Private pins remain mutable.
-        if native && gctx.virtual_paths.is_none() {
+        if native {
             paths::create_dir_all(folders.native_root())?;
         }
-        if gctx.virtual_paths.is_none() && folders.native_root().is_dir() {
+        if gctx
+            .virtual_paths
+            .as_ref()
+            .is_none_or(|layout| layout.native().is_some())
+            && folders.native_root().is_dir()
+        {
             let root = folders.native_root().canonicalize()?;
             roots.roots.push(root.clone());
             roots.folders = Some((root, folders.clone()));

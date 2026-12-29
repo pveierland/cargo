@@ -841,6 +841,295 @@ fn native_folder_released_after_disabling_allocation() {
 }
 
 #[cargo_test]
+fn virtual_native_folder_private_owner() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        std::fs::write(out.join("../sibling"), "private").unwrap();
+    "#,
+    );
+    let command = |p: &Project| {
+        let mut cmd = crate::virtual_paths::virtual_cargo(p, "run");
+        cmd.args(&[
+            "-v",
+            "-Zbuild-cache",
+            "--config",
+            "virtual-paths.root='/build-vfs'",
+        ])
+        .env("CARGO_VIRTUAL_PATHS_NATIVE_FOLDERS", "true")
+        .env(NATIVE, "true");
+        cmd
+    };
+    let first = native_worktree("first");
+    let second = native_worktree("second");
+    std::fs::create_dir_all(first.build_dir()).unwrap();
+    let other_disk = paths::root().join("debug-disk");
+    std::fs::create_dir(&other_disk).unwrap();
+    std::os::unix::fs::symlink(&other_disk, first.target_debug_dir()).unwrap();
+    let output = command(&first)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name generated [..]--remap-path-prefix=/build-vfs/native-out=/cargo/native-out[..]")
+        .with_stdout_contains("/build-vfs/native-out/[..]/out")
+        .run()
+        .stdout;
+    assert_ne!(command(&second).run().stdout, output);
+    let collect = || {
+        first
+            .cargo("clean gc -Zgc --max-shared-storage-size=0")
+            .args(&["-Zbuild-cache", "-Zshared-object-storage"])
+            .masquerade_as_nightly_cargo(&["gc", "build-cache", "shared-object-storage"])
+            .run();
+    };
+    collect();
+    assert_eq!(folders().len(), 2);
+    assert_eq!(command(&first).run().stdout, output);
+    assert_ne!(
+        command(&first).env("NATIVE_INPUT", "changed").run().stdout,
+        output
+    );
+    assert_eq!(folders().len(), 2);
+    second.build_dir().rm_rf();
+    collect();
+    assert_eq!(folders().len(), 1);
+}
+
+#[cargo_test]
+fn virtual_native_nested_mount_uses_ordinary_output() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package("");
+    let p = native_worktree("first");
+    crate::virtual_paths::virtual_cargo(&p, "vfs")
+        .env("CARGO_VIRTUAL_PATHS_NATIVE_FOLDERS", "true")
+        .env(NATIVE, "true")
+        .arg("--")
+        .arg(crate::utils::cargo_exe())
+        .args(&[
+            "run",
+            "-Zvirtual-paths",
+            "-Zbuild-cache",
+            "--target-dir",
+            "other",
+        ])
+        .with_stdout_contains("/cargo/build/[..]/out")
+        .run();
+    assert!(folders().is_empty());
+}
+
+#[cargo_test]
+fn virtual_native_adoption_and_toggle() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(r#"std::fs::write(out.join("../local"), "private").unwrap();"#);
+    let p = native_worktree("first");
+    let output = crate::virtual_paths::virtual_cargo(&p, "vfs")
+        .env("CARGO_VIRTUAL_PATHS_NATIVE_FOLDERS", "true")
+        .env(NATIVE, "true")
+        .arg("--")
+        .arg(crate::utils::cargo_exe())
+        .args(&["run", "-Zvirtual-paths", "-Zbuild-cache"])
+        .with_stdout_contains("/cargo/native-out/[..]/out")
+        .run()
+        .stdout;
+    let run = |enabled| {
+        crate::virtual_paths::virtual_cargo(&p, "run -Zbuild-cache")
+            .env("CARGO_VIRTUAL_PATHS_NATIVE_FOLDERS", enabled)
+            .env(NATIVE, "true")
+            .run()
+            .stdout
+    };
+    assert_eq!(run("true"), output);
+    let ordinary = run("false");
+    assert!(ordinary.starts_with(b"/cargo/build/"), "{ordinary:?}");
+    assert_eq!(run("true"), output);
+    let [dir] = folders().try_into().unwrap();
+    assert!(dir.join("../local").is_file());
+}
+
+#[cargo_test]
+fn virtual_native_preference_preserves_frozen_inputs() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "src/main.rs",
+            r#"fn main(){println!("{}",include_str!("../data"));}"#,
+        )
+        .file("data", "original")
+        .build();
+    p.cargo("generate-lockfile").run();
+    std::fs::write(
+        paths::cargo_home().join("config.toml"),
+        "[virtual-paths]\nnative-folders=true\n",
+    )
+    .unwrap();
+    crate::virtual_paths::virtual_cargo(&p, "vfs --session --config virtual-paths.snapshot=true")
+        .env("ORIGIN", p.root())
+        .args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#"printf after > "$ORIGIN/data"
+            "$CARGO" run --frozen"#,
+        ])
+        .with_stdout_data("original\n")
+        .run();
+    assert_eq!(p.read_file("data"), "after");
+    crate::virtual_paths::virtual_cargo(&p,"vfs --config virtual-paths.snapshot=true")
+        .env("ORIGIN",p.root())
+        .args(&["--","sh","-ec",r#"printf changed > "$ORIGIN/data"
+            "$1" run -Zvirtual-paths --target-dir target/alternate --frozen
+            "$1" run -Zvirtual-paths --target-dir target/filtered --frozen --config "virtual-paths.commands=['check']""#, "nested"])
+        .arg(crate::utils::cargo_exe())
+        .with_stdout_data("after\nafter\n").run();
+    assert_eq!(p.read_file("data"), "changed");
+}
+
+#[cargo_test]
+fn virtual_native_outer_preference_preserves_project_settings() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    let p = project()
+        .file(".cargo/config.toml", "[virtual-paths]\nsnapshot=true")
+        .file(
+            "src/main.rs",
+            r#"fn main(){println!("{}",include_str!("../data"));}"#,
+        )
+        .file("data", "original")
+        .build();
+    p.cargo("generate-lockfile").run();
+    crate::virtual_paths::virtual_cargo(
+        &p,
+        "vfs --session --config virtual-paths.native-folders=true",
+    )
+    .env("ORIGIN", p.root())
+    .args(&[
+        "--",
+        "sh",
+        "-ec",
+        r#"printf after > "$ORIGIN/data"
+            "$CARGO" run --frozen"#,
+    ])
+    .with_stdout_data("original\n")
+    .run();
+    crate::virtual_paths::virtual_cargo(&p, "vfs --config virtual-paths.native-folders=true")
+        .env("ORIGIN", p.root())
+        .args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#"printf changed > "$ORIGIN/data"
+            "$1" run -Zvirtual-paths --target-dir target/alternate --frozen"#,
+            "nested",
+        ])
+        .arg(crate::utils::cargo_exe())
+        .with_stdout_data("after\n")
+        .run();
+    assert_eq!(p.read_file("data"), "changed");
+}
+
+#[cargo_test]
+fn virtual_native_outer_preference_preserves_live_mount() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package("");
+    let p = native_worktree("first");
+    p.change_file(".cargo/config.toml", "[virtual-paths]\nroot='/build-vfs'");
+    let outer = |project: &Project, allocate| {
+        let mut cmd = crate::virtual_paths::virtual_cargo(
+            project,
+            "vfs --session --config virtual-paths.native-folders=true",
+        );
+        cmd.env(NATIVE, allocate).args(&[
+            "--",
+            "sh",
+            "-ec",
+            r#"test -d /build-vfs/native-out
+                "$CARGO" run -Zbuild-cache"#,
+        ]);
+        cmd
+    };
+    outer(&p, "true")
+        .with_stdout_contains("/build-vfs/native-out/[..]/out")
+        .run();
+    let other = native_worktree("other");
+    other.change_file(".cargo/config.toml", "[virtual-paths]\nroot='/build-vfs'");
+    outer(&other, "false")
+        .with_stdout_contains("/build-vfs/build/[..]/out")
+        .run();
+}
+
+#[cargo_test]
+fn virtual_native_folder_policy() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    let p = native_worktree("first");
+    p.change_file(".cargo/config.toml", "[virtual-paths]\nnative-folders=true");
+    crate::virtual_paths::virtual_cargo(&p, "build")
+        .env(NATIVE, "true")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] virtual-paths.native-folders must be configured by the user")
+        .run();
+    native_package("");
+    cargo(&p, "generate-lockfile").run();
+    crate::virtual_paths::virtual_cargo(
+        &p,
+        "run -Zbuild-cache --config virtual-paths.snapshot=true",
+    )
+    .env(NATIVE, "true")
+    .env("CARGO_VIRTUAL_PATHS_NATIVE_FOLDERS", "true")
+    .with_stdout_contains("/cargo/build/[..]/out")
+    .run();
+    crate::virtual_paths::virtual_cargo(&p, "run")
+        .args(&["--config", "virtual-paths.runtime='host'"])
+        .env("CARGO_VIRTUAL_PATHS_NATIVE_FOLDERS", "true")
+        .with_stdout_contains("[ROOT]/first/target/[..]/out")
+        .run();
+}
+
+#[cargo_test]
+fn virtual_native_folder_first_run() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(r#"println!("cargo::rerun-if-env-changed=NATIVE_INPUT");"#);
+    let command = |p: &Project| {
+        let mut cmd = crate::virtual_paths::virtual_cargo(p, "run");
+        cmd.args(&["-v", "-Zbuild-cache"])
+            .env("CARGO_VIRTUAL_PATHS_NATIVE_FOLDERS", "true")
+            .env(NATIVE, "true");
+        cmd
+    };
+    let first = native_worktree("first");
+    let second = native_worktree("second");
+    let output = command(&first)
+        .with_stdout_contains("/cargo/native-out/[..]/out")
+        .run()
+        .stdout;
+    let [out] = folders().try_into().unwrap();
+    assert!(out.metadata().unwrap().permissions().readonly());
+    for p in [&first, &second] {
+        assert_eq!(
+            command(p)
+                .with_stderr_does_not_contain("[RUNNING] `/cargo/build/[..]/build_script_build`")
+                .run()
+                .stdout,
+            output
+        );
+    }
+    command(&second).env("NATIVE_INPUT", "changed").run();
+    assert_eq!(folders().len(), 2);
+}
+
+#[cargo_test]
 fn native_folder_first_run() {
     native_package(
         r#"

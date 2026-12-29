@@ -21,7 +21,7 @@ pub(super) enum Runtime {
     Host,
 }
 
-#[derive(Default, Deserialize, Hash)]
+#[derive(Clone, Default, Deserialize, Hash)]
 #[serde(default, rename_all = "kebab-case")]
 pub(super) struct Options {
     pub runtime: Runtime,
@@ -36,6 +36,7 @@ pub(super) struct Options {
     pub clean_home: bool,
     pub pass_env: Vec<String>,
     pub snapshot: bool,
+    pub native_folders: bool,
     pub ephemeral: bool,
     cleanup_budget: Option<u64>,
     pub private_budget: Option<u64>,
@@ -53,6 +54,17 @@ pub(super) struct Options {
 }
 
 impl Options {
+    /// Placement is decided by the outer layout. The actual native mount
+    /// participates in compiler identity through VirtualPaths::hash_layout.
+    pub(super) fn layout_hash(&self) -> String {
+        if !self.native_folders {
+            return crate::util::short_hash(self);
+        }
+        let mut normalized = self.clone();
+        normalized.native_folders = false;
+        crate::util::short_hash(&normalized)
+    }
+
     pub fn load(gctx: &GlobalContext) -> CargoResult<Self> {
         let mut options = gctx
             .get::<Option<Self>>(["virtual-paths"])?
@@ -383,7 +395,7 @@ impl VirtualPaths {
             session_reused: false,
             discover: options.discover.unwrap_or(true),
             preparation: Default::default(),
-            options_hash: crate::util::short_hash(options),
+            options_hash: options.layout_hash(),
             bundle: options.bundle_id.clone(),
             host_locations: Default::default(),
             libraries: Default::default(),

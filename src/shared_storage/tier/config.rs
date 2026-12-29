@@ -53,6 +53,17 @@ pub(crate) fn host_link_id(gctx: &GlobalContext) -> CargoResult<Option<String>> 
     identity(gctx, "build-cache-host-link-id")
 }
 
+/// A project cannot opt into moving the native build tree into a layout.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_native_mount(gctx: &GlobalContext) -> CargoResult<()> {
+    let setting = gctx.get::<Value<bool>>(["virtual-paths", "native-folders"])?;
+    ensure!(
+        setting.val && trusted(gctx, &setting.definition),
+        "virtual-paths.native-folders must be configured by the user"
+    );
+    Ok(())
+}
+
 /// Only the user can move a script's first run outside the build tree.
 pub(crate) fn native_folders(gctx: &GlobalContext) -> CargoResult<bool> {
     let key = "build-cache-native-folders";
@@ -67,6 +78,10 @@ pub(crate) fn native_folders(gctx: &GlobalContext) -> CargoResult<bool> {
     // layout. Its apparent record path cannot pin host storage.
     #[cfg(target_os = "linux")]
     if value.val
+        && gctx
+            .virtual_paths
+            .as_ref()
+            .is_none_or(|p| p.native().is_none())
         && (super::in_virtual_paths(gctx) || crate::context::VirtualPaths::may_be_mounted())
     {
         return Ok(false);

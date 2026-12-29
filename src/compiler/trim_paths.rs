@@ -347,7 +347,12 @@ fn shared_out_remap(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Vec<Rema
         .build_scripts
         .get(unit)
         .is_some_and(|scripts| scripts.native_input);
-    if gctx.virtual_paths.is_none() && (native_input || native_run) {
+    if (native_input || native_run)
+        && gctx
+            .virtual_paths
+            .as_ref()
+            .is_none_or(|layout| layout.native().is_some())
+    {
         pairs.push((
             folders.native_root().to_owned(),
             "/cargo/native-out".to_owned(),

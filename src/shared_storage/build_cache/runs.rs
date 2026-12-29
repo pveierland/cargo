@@ -102,12 +102,13 @@ impl Recipe {
         let surroundings = Surroundings::new(runner, unit)?;
         let id = unit.pkg.package_id();
         let source = id.source_id();
-        let native_folder = surroundings.cache.native_folders
-            && surroundings.cache.virtual_paths.is_none()
-            && native_output_candidate(unit);
+        let native_folder = surroundings.cache.native_folders && native_output_candidate(unit);
         let mut key = KeyHasher::new(SCRIPT_RUN_DOMAIN);
         if native_folder {
             key.field(SCRIPT_NATIVE_OUTPUT_DOMAIN, b"");
+            if let Some(layout) = &surroundings.cache.virtual_paths {
+                key.field("native", layout.native()?.as_os_str().as_encoded_bytes());
+            }
         }
         key.str_field("name", &id.name());
         key.str_field("version", &id.version().to_string());
@@ -151,6 +152,13 @@ impl Recipe {
 
     /// Add what is only known once the dependencies of the script are ready.
     pub(crate) fn request(self, cmd: &ProcessBuilder, out: &Path) -> Option<Request> {
+        // A withheld native run must be able to pin a private output even
+        // after this mount namespace disappears. Check before running it.
+        if self.native_folder
+            && let Some(layout) = &self.surroundings.cache.virtual_paths
+        {
+            layout.durable_build_path(out.parent()?)?;
+        }
         let program = PathBuf::from(cmd.get_program());
         let relocation = self.surroundings.relocation(None);
         let mut hash = KeyHasher::new(SCRIPT_RUN_REQUEST_DOMAIN);

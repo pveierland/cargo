@@ -49,6 +49,7 @@ enum Role {
     Registry,
     Git,
     Generated,
+    Native,
     Toolchain,
     Temporary,
     Input,
@@ -64,6 +65,7 @@ impl Role {
             Self::Registry => "registry",
             Self::Git => "git",
             Self::Generated => "generated",
+            Self::Native => "native-out",
             Self::Toolchain => "toolchain",
             Self::Temporary => "tmp",
             Self::Input => "dependencies",
@@ -230,6 +232,24 @@ impl VirtualPaths {
 
     pub(crate) fn generated(&self) -> &Path {
         self.path(Role::Generated)
+    }
+
+    pub(crate) fn native(&self) -> Option<&Path> {
+        self.find(Role::Native).map(|m| m.logical.as_path())
+    }
+
+    /// Translate before following symlinks. For example, build/debug can
+    /// be an absolute symlink to a host SSD outside the build mount.
+    pub(crate) fn durable_build_path(&self, path: &Path) -> Option<PathBuf> {
+        let host = translate(path, self.build(), &self.find(Role::Build)?.host)?;
+        let canonical = host.canonicalize().ok()?;
+        if canonical.starts_with(&self.root)
+            || canonical.starts_with("/proc")
+            || !same_file::is_same_file(path, &canonical).ok()?
+        {
+            return None;
+        }
+        Some(canonical)
     }
 
     pub(crate) fn temporary(&self) -> &Path {

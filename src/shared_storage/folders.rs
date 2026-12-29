@@ -124,6 +124,9 @@ impl Folders {
         let mut folders = Self::new(&SharedStorageLayout::new(&super::user_root(gctx)));
         if let Some(layout) = &gctx.virtual_paths {
             folders.root = layout.generated().into();
+            if let Some(native) = layout.native() {
+                folders.native_root = native.to_owned();
+            }
             folders.paths = Some(layout.clone());
         }
         folders
@@ -156,7 +159,7 @@ impl Folders {
 
     fn relative<'a>(&self, path: &'a Path) -> Option<&'a Path> {
         path.strip_prefix(&self.root).ok().or_else(|| {
-            if self.paths.is_none() {
+            if self.paths.as_ref().is_none_or(|p| p.native().is_some()) {
                 path.strip_prefix(&self.native_root).ok()
             } else {
                 None
@@ -233,11 +236,16 @@ impl Folders {
 
     // A symlinked target directory still names the same physical record.
     // A symlink substituted for root-output itself is not an owner.
-    fn record_path(record: &Path) -> CargoResult<PathBuf> {
+    fn record_path(&self, record: &Path) -> CargoResult<PathBuf> {
         anyhow::ensure!(
             record.symlink_metadata()?.is_file(),
             "expected a regular build record"
         );
+        if let Some(layout) = &self.paths {
+            return layout
+                .durable_build_path(record)
+                .ok_or_else(|| anyhow::anyhow!("no durable host record for native output"));
+        }
         Ok(record.canonicalize()?)
     }
 
@@ -247,7 +255,7 @@ impl Folders {
         let pin = self.users_for(name).join("private");
         match read_limited(&pin, MAX_PATH) {
             Ok(owner) => anyhow::ensure!(
-                paths::bytes2path(&owner)? == Self::record_path(record)?,
+                paths::bytes2path(&owner)? == self.record_path(record)?,
                 "private output belongs to a different build"
             ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -259,7 +267,7 @@ impl Folders {
     }
 
     pub(crate) fn previous_private(&self, record: &Path) -> Option<FolderName> {
-        let record = Self::record_path(record).ok()?;
+        let record = self.record_path(record).ok()?;
         let path = paths::bytes2path(&read_limited(&record, MAX_PATH).ok()?).ok()?;
         self.name(&path).filter(|_| self.is_private(&path))
     }
@@ -272,7 +280,7 @@ impl Folders {
         // A rerun without -Zbuild-cache can replace a private owner too.
         let _pin = locking::lock(&self.gc_lock, flock::lock_shared)?;
         let _lock = self.lock(name)?;
-        let record = Self::record_path(record)?;
+        let record = self.record_path(record)?;
         if paths::bytes2path(&read_limited(&pin, MAX_PATH)?)? == record
             && children(&directory)? == [pin.clone()]
             && paths::bytes2path(&read_limited(&record, MAX_PATH)?)? != self.path(name)
@@ -400,7 +408,7 @@ impl Folders {
         paths::create_dir_all(&directory)?;
         paths::write_atomic(
             directory.join("private"),
-            paths::path2bytes(&Self::record_path(record)?)?,
+            paths::path2bytes(&self.record_path(record)?)?,
         )
     }
 
@@ -467,6 +475,9 @@ impl Folders {
                     // spellings of Cargo home.
                     || (folder.is_absolute() && folder.ends_with(name.relative())
                         && folder.canonicalize().is_ok_and(|path| self.path(name).canonicalize().is_ok_and(|expected| path == expected)))
+                    || (name.has_parent() && folder.is_absolute()
+                        && folder.components().count() == 3 + name.relative().components().count()
+                        && folder.ends_with(Path::new("native-out").join(name.relative())))
                     || folder == Path::new("/generated").join(name.relative())
                     || (folder.is_absolute()
                         && folder.components().count() == 3 + name.relative().components().count()

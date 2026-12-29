@@ -2325,6 +2325,7 @@ root = "/cargo" # choose a free, single top-level directory
 | `/cargo/build` | Writable build directory, normally also the target directory |
 | `/cargo/target` | Target directory when distinct from the build directory |
 | `/cargo/generated` | Reusable script outputs in Cargo storage |
+| `/cargo/native-out` | Optional native script output mount with `virtual-paths.native-folders` |
 | `/cargo/registry`, `/cargo/git` | Registry and Git checkouts in Cargo home |
 | `/cargo/toolchain` | Read-only default compiler sysroot |
 | `/cargo/tmp` | Private temporary directory for this invocation |
@@ -2367,8 +2368,11 @@ separate target directory to avoid waiting on the outer build's locks.
 For an unrestricted, unbundled frozen workspace, use the same
 layout settings, including any custom `virtual-paths.root`. When the outer
 build uses the default root, the nested command can also leave all layout
-settings at their defaults apart from `commands`. The nested build keeps
-the captured inputs even if the host checkout has changed.
+settings at their defaults apart from `commands`. Cargo ignores
+`virtual-paths.native-folders` when comparing layout settings. An adopted
+layout keeps the outer mount plan. Set `storage.build-cache-native-folders = false`
+to prevent new native allocations even with a mount. The nested build
+keeps the captured inputs even if the host checkout has changed.
 
 ### Metadata-only dependency restores
 
@@ -4087,8 +4091,19 @@ cooperative scripts that can start in an empty folder and do not rely on
 its name or on paths above its parent directory. A project cannot enable
 this option. It applies to registry
 packages declaring `links` with no previous files in the ordinary output
-directory. Virtual builds and Cargo commands nested inside their
-namespaces use their own output locations.
+directory.
+
+Virtual builds use their own output locations by default. To enable
+permanent native folders inside a live, unrestricted layout, also set
+`virtual-paths.native-folders = true` in user configuration or pass
+`CARGO_VIRTUAL_PATHS_NATIVE_FOLDERS=true`. This binds the user's native
+output storage at `/cargo/native-out` (or under the selected virtual root).
+The mount is part of the layout and changes compiler identity. Both settings
+are required to allocate new folders. Commands adopting the same layout can
+use it. Cargo omits the mount for nested remounts, snapshots, restricted
+layouts and host-only commands. Each retains its usual output policy. Keep the host build directory accessible and
+stable until its private outputs are no longer needed. Cargo validates
+the physical build record before pinning a private result.
 
 Cargo creates a new, exclusively owned parent directory containing
 `out` and runs the command once. Files left next to `out` belong to
@@ -4119,8 +4134,11 @@ containing the path.
 
 Native first-run directories and their ownership records have separate
 locations in the v2 store. Older collectors can retain or evict the cache
-objects and leave these directories alone. Use a client with the native
-folder option to collect unused installations. A client can try another
+objects and leave these directories alone. Collect with a client that
+supports every output layout in use. In particular, an experimental
+client with physical native folders but no virtual native mount can
+delete active virtual folders during collection. Avoid sharing Cargo
+home with such clients. A client can try another
 matching installation if a damaged object prevents restoration before
 the build record is written.
 

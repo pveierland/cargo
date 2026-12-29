@@ -122,13 +122,12 @@ impl GlobalContext {
             // A session's CLI overrides do not appear on the nested
             // command line. With no new layout options, inherit the
             // validated mount plan without recapturing the checkout.
-            let default_options =
-                layout.options_hash == crate::util::short_hash(&inputs::Options::default());
+            let mut defaults = inputs::Options::default();
+            let default_options = layout.options_hash == defaults.layout_hash();
             let no_input_overrides = default_options
                 || options.commands.is_some() && {
-                    let mut defaults = inputs::Options::default();
                     defaults.commands.clone_from(&options.commands);
-                    layout.options_hash == crate::util::short_hash(&defaults)
+                    layout.options_hash == defaults.layout_hash()
                 };
             let inherit = in_session && default_options;
             let same_workspace = existing.find(Role::Source).unwrap().host == workspace;
@@ -283,6 +282,25 @@ impl GlobalContext {
             crate::shared_storage::user_root(self).join("out"),
         );
         layout.add(Role::Toolchain, toolchain);
+        // A remount can point at paths visible only through the enclosing
+        // namespace. Use ordinary placement there. Same-layout adoption
+        // already returned above and keeps the outer native mount.
+        // A user-wide placement preference must not block one-off
+        // snapshots or other layouts with additional isolation.
+        if options.native_folders
+            && parent.is_none()
+            && !layout.restricted
+            && !options.snapshot
+            && layout.host_policy.is_none()
+            && layout.bundle.is_none()
+            && !VirtualPaths::may_be_mounted()
+        {
+            crate::shared_storage::tier::check_native_mount(self)?;
+            layout.add(
+                Role::Native,
+                crate::shared_storage::user_root(self).join("native-out"),
+            );
+        }
         if layout.restricted {
             ensure!(
                 self.offline_flag().is_some() && self.locked_flag().is_some(),
@@ -935,7 +953,7 @@ impl VirtualPaths {
                         cmd.arg("--bind").arg(&m.host).arg(&m.host);
                     }
                 }
-                Role::Git | Role::Generated | Role::Temporary => {
+                Role::Git | Role::Generated | Role::Native | Role::Temporary => {
                     paths::create_dir_all(&m.host)?;
                     if self.host_policy.is_some() && m.role == Role::Temporary {
                         cmd.arg("--bind").arg(&m.host).arg(&m.host);
