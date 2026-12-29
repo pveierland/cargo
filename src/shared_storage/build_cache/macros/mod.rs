@@ -379,52 +379,38 @@ impl Request {
                 reviewed.files.extend(known.dependency_file(&path));
             }
         }
-        let mut seen = HashSet::default();
         let mut budget = 256 * 1024;
-        let mut uncovered = accesses
-            .filter(|access| {
-                // Path equality ignores a trailing slash, but readlink
-                // and lstat follow a directory link with that spelling.
-                let follows = match access {
-                    Access::Open(path) | Access::Inspect(path) | Access::List(path) => {
-                        let raw = path.as_os_str().as_encoded_bytes();
-                        raw.ends_with(b"/") || raw.ends_with(b"/.")
+        let mut uncovered = macro_accesses(accesses.as_slice()).filter_map(|access| {
+            // Check the literal spelling first. A symlink through
+            // the remap prefix can resolve into an immutable tree.
+            match self.recipe.remap_probe(access, &mut reviewed) {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(input) => return Some(input),
+            }
+            let Some(input) = known.uncovered(access.clone()) else {
+                return known.observe(access, &mut reviewed, &mut budget).err();
+            };
+            if let UncoveredInput::File(path) = &input {
+                if let Some(file) = known.dependency_file(path) {
+                    if !matches!(access, Access::Open(_) | Access::Inspect(_)) {
+                        return Some(input);
                     }
-                    _ => false,
-                };
-                seen.insert((access.clone(), follows))
-            })
-            .filter_map(|access| {
-                // Check the literal spelling first. A symlink through
-                // the remap prefix can resolve into an immutable tree.
-                match self.recipe.remap_probe(&access, &mut reviewed) {
-                    Ok(true) => return None,
-                    Ok(false) => {}
-                    Err(input) => return Some(input),
+                    if let Err(reason) =
+                        reviewed.observe(file.clone(), path.as_os_str().len(), &mut budget)
+                    {
+                        return Some(reason);
+                    }
+                    reviewed.files.insert(file);
+                    return None;
                 }
-                let Some(input) = known.uncovered(access.clone()) else {
-                    return known.observe(&access, &mut reviewed, &mut budget).err();
-                };
-                if let UncoveredInput::File(path) = &input {
-                    if let Some(file) = known.dependency_file(path) {
-                        if !matches!(access, Access::Open(_) | Access::Inspect(_)) {
-                            return Some(input);
-                        }
-                        if let Err(reason) =
-                            reviewed.observe(file.clone(), path.as_os_str().len(), &mut budget)
-                        {
-                            return Some(reason);
-                        }
-                        reviewed.files.insert(file);
-                        return None;
-                    }
-                    if let Some(location) = known.immutable(&access) {
-                        reviewed.immutable.insert(location);
-                        return None;
-                    }
+                if let Some(location) = known.immutable(access) {
+                    reviewed.immutable.insert(location);
+                    return None;
                 }
-                Some(input)
-            });
+            }
+            Some(input)
+        });
         match uncovered.next() {
             None => {
                 drop(uncovered);
@@ -444,6 +430,27 @@ impl Request {
             Some(input) => Err(withheld(input)),
         }
     }
+}
+
+/// Keep the first spelling of each access after a macro library opens.
+/// Borrow the remaining events so even duplicates need no path copies.
+fn macro_accesses(accesses: &[Access]) -> impl Iterator<Item = &Access> {
+    let mut seen = HashSet::default();
+    accesses.iter().filter(move |&access| {
+        let follows = match access {
+            // Link inputs and program searches have already been checked.
+            // A delegated access never contributes to macro evidence.
+            Access::Delegated(_) => return false,
+            // Path equality ignores a trailing slash, but readlink and
+            // lstat follow a directory link with that spelling.
+            Access::Open(path) | Access::Inspect(path) | Access::List(path) => {
+                let raw = path.as_os_str().as_encoded_bytes();
+                raw.ends_with(b"/") || raw.ends_with(b"/.")
+            }
+            _ => false,
+        };
+        seen.insert((access, follows))
+    })
 }
 
 /// Inputs of a compilation with macros that must be the same for its reuse.
@@ -1179,6 +1186,28 @@ fn toolchain_storage(libraries: &Path) -> BTreeSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macro_accesses_keep_first_spelling_and_direct_event_order() {
+        let inspect = |path: &str| Access::Inspect(path.into());
+        let events = [
+            Access::Delegated(Box::new(inspect("dir/file"))),
+            inspect("dir//file"),
+            Access::Execute("first/tool".into()),
+            inspect("dir/file"),
+            Access::Delegated(Box::new(Access::Socket)),
+            inspect("dir/file/"),
+            inspect("dir/file/."),
+            Access::Open("dir/file".into()),
+            Access::Execute("second/tool".into()),
+            Access::Socket,
+        ];
+        let mut actual = macro_accesses(&events);
+        for index in [1, 2, 5, 7, 8, 9] {
+            assert!(std::ptr::eq(actual.next().unwrap(), &events[index]));
+        }
+        assert!(actual.next().is_none());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
