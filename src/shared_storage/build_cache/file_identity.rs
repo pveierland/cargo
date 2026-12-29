@@ -28,8 +28,32 @@ fn coarse_time() -> Option<Duration> {
 use super::{ContentHash, KeyHasher};
 
 pub(super) fn identity(path: &Path) -> Option<ContentHash> {
-    let observed = coarse_time()?;
-    from_metadata(path, observed, fs::metadata(path).ok()?)
+    identity_with_size(path).0
+}
+
+/// Even a file too recent to memoize can supply a read buffer hint.
+pub(super) fn identity_with_size(path: &Path) -> (Option<ContentHash>, u64) {
+    let Some(observed) = coarse_time() else {
+        return (None, 0);
+    };
+    sample(path, observed)
+}
+
+fn sample(path: &Path, observed: Duration) -> (Option<ContentHash>, u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (None, 0);
+    };
+    let size = meta.len();
+    (from_metadata(path, observed, meta), size)
+}
+
+#[test]
+fn recent_file_retains_its_size_without_an_identity() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let size = 128 * 1024 + 1;
+    file.as_file().set_len(size).unwrap();
+    // Simulate observing the clock before the file was modified.
+    assert_eq!(sample(file.path(), Duration::ZERO), (None, size));
 }
 
 /// Only trust local filesystems with a high resolution inode change time.

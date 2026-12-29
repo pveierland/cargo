@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 use cargo_util::ProcessBuilder;
 use cargo_util_schemas::core::CrateType;
 
+#[cfg(any(test, not(target_os = "linux")))]
+use super::file_digest;
 use super::macros::Macros;
 use super::{
-    BuildRunner, CompileMode, ContentHash, KeyHasher, Product, Unit, UnitCache, UnitIndex,
-    file_digest, snapshot,
+    BuildRunner, CompileMode, ContentHash, KeyHasher, Product, Unit, UnitCache, UnitIndex, snapshot,
 };
 use super::{native, runs};
 
@@ -655,10 +656,22 @@ impl Artifacts {
 
     #[cfg(target_os = "linux")]
     pub(super) fn digest(&self, path: &Path, storage: &Path) -> Option<ContentHash> {
+        let (before, size) = super::file_identity::identity_with_size(path);
+        self.digest_sample(path, storage, before, size)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn digest_sample(
+        &self,
+        path: &Path,
+        storage: &Path,
+        before: Option<ContentHash>,
+        size: u64,
+    ) -> Option<ContentHash> {
         use super::file_identity::identity;
 
-        let Some(before) = identity(path) else {
-            return file_digest(path);
+        let Some(before) = before else {
+            return read_artifact(std::fs::File::open(path).ok()?, size);
         };
         // Do not hold the map lock while hashing unrelated artifacts.
         let entry = self
@@ -679,7 +692,7 @@ impl Artifacts {
                 tracing::trace!("reused dependency artifact digest");
                 return (identity(path)? == before).then_some(hit);
             }
-            let digest = super::digest_with_buffer(file, &mut [0; 64 * 1024])?;
+            let digest = read_artifact(file, size)?;
             if let Some(memo) = memo
                 && identity(path)? == before
             {
@@ -688,6 +701,15 @@ impl Artifacts {
             (identity(path)? == before).then_some(digest)
         })
     }
+}
+
+/// The size observed before opening the file is only a hint. Always read to EOF.
+#[cfg(target_os = "linux")]
+fn read_artifact(file: impl std::io::Read, size: u64) -> Option<ContentHash> {
+    if let Some(mut buffer) = crate::shared_storage::store::large_read_buffer(size) {
+        return super::digest_with_buffer(file, &mut buffer);
+    }
+    super::digest_with_buffer(file, &mut [0; 64 * 1024])
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -808,10 +830,35 @@ mod tests {
     }
 
     #[test]
+    fn artifact_size_hint_never_limits_the_digest() {
+        let mut bytes = vec![1; 256 * 1024 + 1];
+        bytes[256 * 1024] = 2;
+        let expected = ContentHash::of_bytes(&bytes);
+        for size in [0, 128 * 1024, 128 * 1024 + 1, u64::MAX] {
+            assert_eq!(read_artifact(bytes.as_slice(), size), Some(expected));
+        }
+    }
+
+    #[test]
+    fn recent_large_artifact_bypasses_both_digest_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("dependency.rlib");
+        let artifacts = Artifacts::default();
+        for byte in [1, 2] {
+            let bytes = vec![byte; 128 * 1024 + 1];
+            fs::write(&path, &bytes).unwrap();
+            let actual = artifacts.digest_sample(&path, temp.path(), None, bytes.len() as u64);
+            assert_eq!(actual, Some(ContentHash::of_bytes(&bytes)));
+            assert!(artifacts.files.lock().unwrap().is_empty());
+            assert!(!temp.path().join(".artifacts").exists());
+        }
+    }
+
+    #[test]
     fn retained_digest_checks_identity_and_checksum() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("dependency.rlib");
-        fs::write(&path, vec![1; 128 * 1024]).unwrap();
+        fs::write(&path, vec![1; 128 * 1024 + 1]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         let digest = || Artifacts::default().digest(&path, temp.path()).unwrap();
         let first = digest();
@@ -822,7 +869,7 @@ mod tests {
             }
             assert_eq!(first, digest());
         }
-        fs::write(&path, vec![2; 128 * 1024]).unwrap();
+        fs::write(&path, vec![2; 128 * 1024 + 1]).unwrap();
         assert_ne!(first, digest());
         assert_eq!(Some(digest()), file_digest(&path));
     }

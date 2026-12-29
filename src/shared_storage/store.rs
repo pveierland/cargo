@@ -1394,14 +1394,18 @@ fn copy_range(source: &File, destination: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Reduce read calls on large files without growing the worker stack
+/// or sizing an allocation from an untrusted file length.
+pub(super) fn large_read_buffer(size: u64) -> Option<Vec<u8>> {
+    (size > 128 * 1024).then(|| vec![0; 256 * 1024])
+}
+
 /// Read at most one byte past the expected size. The caller must check the
 /// count as well as the digest to detect growth and truncation.
 fn hash_for_verification(source: impl io::Read, size: u64) -> io::Result<blake3::Hasher> {
     let source = source.take(size.saturating_add(1));
-    // Reduce read calls on large objects without growing the worker stack
-    // or sizing an allocation from an untrusted file length.
-    if size > 128 * 1024 {
-        return copy_and_hash(source, io::sink(), &mut vec![0; 256 * 1024]);
+    if let Some(mut buffer) = large_read_buffer(size) {
+        return copy_and_hash(source, io::sink(), &mut buffer);
     }
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(source)?;
