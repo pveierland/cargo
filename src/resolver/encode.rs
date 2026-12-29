@@ -572,7 +572,25 @@ impl Resolve {
 }
 
 pub struct EncodeState<'a> {
-    counts: Option<HashMap<InternedString, HashMap<&'a semver::Version, usize>>>,
+    counts: Option<HashMap<InternedString, VersionCounts<'a>>>,
+}
+
+// Most package names occur only once. Keep the first version inline until
+// a second package with the same name needs a full disambiguation table.
+struct VersionCounts<'a> {
+    first: &'a semver::Version,
+    repeated: Option<Box<HashMap<&'a semver::Version, usize>>>,
+}
+
+impl<'a> VersionCounts<'a> {
+    fn add(&mut self, version: &'a semver::Version) {
+        let counts = self.repeated.get_or_insert_with(|| {
+            let mut counts = HashMap::default();
+            counts.insert(self.first, 1);
+            Box::new(counts)
+        });
+        *counts.entry(version).or_default() += 1;
+    }
 }
 
 impl<'a> EncodeState<'a> {
@@ -580,12 +598,12 @@ impl<'a> EncodeState<'a> {
         let counts = if resolve.version() >= ResolveVersion::V2 {
             let mut map = HashMap::default();
             for id in resolve.iter() {
-                let slot = map
-                    .entry(id.name())
-                    .or_insert_with(HashMap::default)
-                    .entry(id.version())
-                    .or_insert(0);
-                *slot += 1;
+                map.entry(id.name())
+                    .and_modify(|counts: &mut VersionCounts<'_>| counts.add(id.version()))
+                    .or_insert(VersionCounts {
+                        first: id.version(),
+                        repeated: None,
+                    });
             }
             Some(map)
         } else {
@@ -645,14 +663,22 @@ pub fn encodable_package_id(
     }
     // Short references need neither the rendered source URL nor its parsed
     // ordering key. Only format the version if it disambiguates the name.
-    if let Some(versions) = state.counts.as_ref().map(|counts| &counts[&id.name()])
-        && versions[&id.version()] == 1
-    {
-        return TomlLockfilePackageId {
-            name: id.name().to_string(),
-            version: (versions.len() > 1).then(|| id.version().to_string()),
-            source: None,
+    if let Some(counts) = &state.counts {
+        let counts = &counts[&id.name()];
+        let unique = match &counts.repeated {
+            None => {
+                assert_eq!(counts.first, id.version());
+                true
+            }
+            Some(versions) => versions[&id.version()] == 1,
         };
+        if unique {
+            return TomlLockfilePackageId {
+                name: id.name().to_string(),
+                version: counts.repeated.is_some().then(|| id.version().to_string()),
+                source: None,
+            };
+        }
     }
     TomlLockfilePackageId {
         name: id.name().to_string(),
@@ -675,4 +701,60 @@ fn encodable_source_id(id: SourceId, version: ResolveVersion) -> Option<TomlLock
             .expect("source ID should have valid URLs"),
         )
     }
+}
+
+#[test]
+fn reference_counts_distinguish_sources_and_build_metadata() -> CargoResult<()> {
+    let a = SourceId::for_registry(&"https://a.example.invalid/index".parse()?)?;
+    let b = SourceId::for_registry(&"https://b.example.invalid/index".parse()?)?;
+    let only = PackageId::try_new("only", "1.0.0", a)?;
+    let one = PackageId::try_new("multi", "1.0.0+one", a)?;
+    let other = PackageId::try_new("multi", "1.0.0+one", b)?;
+    let two = PackageId::try_new("multi", "1.0.0+two", a)?;
+    for version in [
+        ResolveVersion::V1,
+        ResolveVersion::V2,
+        ResolveVersion::V3,
+        ResolveVersion::V4,
+        ResolveVersion::V5,
+    ] {
+        let mut graph = Graph::new();
+        for id in [two, other, only, one] {
+            graph.add(id);
+        }
+        let resolve = Resolve::new(
+            graph,
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Default::default(),
+            Vec::new(),
+            version,
+            HashMap::default(),
+        );
+        let state = EncodeState::new(&resolve);
+        let encode = |id| encodable_package_id(id, &state, version).to_string();
+        assert_eq!(
+            encode(one),
+            "multi 1.0.0+one (registry+https://a.example.invalid/index)"
+        );
+        assert_eq!(
+            encode(other),
+            "multi 1.0.0+one (registry+https://b.example.invalid/index)"
+        );
+        if version == ResolveVersion::V1 {
+            assert_eq!(
+                encode(only),
+                "only 1.0.0 (registry+https://a.example.invalid/index)"
+            );
+            assert_eq!(
+                encode(two),
+                "multi 1.0.0+two (registry+https://a.example.invalid/index)"
+            );
+        } else {
+            assert_eq!(encode(only), "only");
+            assert_eq!(encode(two), "multi 1.0.0+two");
+        }
+    }
+    Ok(())
 }
