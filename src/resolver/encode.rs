@@ -511,13 +511,10 @@ impl Resolve {
     /// Encode the graph in lockfile order for both Serde and the on-disk writer.
     #[tracing::instrument(name = "serialize", skip_all)]
     pub(crate) fn to_lockfile(&self) -> TomlLockfile {
-        let mut ids: Vec<_> = self.iter().collect();
-        ids.sort();
-
         let state = EncodeState::new(self);
 
-        let mut encodable = Vec::with_capacity(ids.len());
-        for &id in &ids {
+        let mut encodable = Vec::with_capacity(state.ids.len());
+        for &id in &state.ids {
             let row = encodable_resolve_node(id, self, &state, encodable.last());
             encodable.push(row);
         }
@@ -525,7 +522,7 @@ impl Resolve {
         let mut metadata = self.metadata().clone();
 
         if self.version() == ResolveVersion::V1 {
-            for &id in ids.iter().filter(|id| !id.source_id().is_path()) {
+            for &id in state.ids.iter().filter(|id| !id.source_id().is_path()) {
                 let checksum = match self.checksums()[&id] {
                     Some(ref s) => &s[..],
                     None => "<none>",
@@ -574,52 +571,44 @@ impl Resolve {
     }
 }
 
-pub struct EncodeState<'a> {
-    counts: Option<HashMap<InternedString, VersionCounts<'a>>>,
+pub struct EncodeState {
+    ids: Vec<PackageId>,
+    needs_version: HashSet<InternedString>,
+    needs_source: HashSet<(InternedString, &'static semver::Version)>,
 }
 
-// Most package names occur only once. Keep the first version inline until
-// a second package with the same name needs a full disambiguation table.
-struct VersionCounts<'a> {
-    first: &'a semver::Version,
-    repeated: Option<Box<HashMap<&'a semver::Version, usize>>>,
-}
+impl EncodeState {
+    pub fn new(resolve: &Resolve) -> Self {
+        let mut ids: Vec<_> = resolve.iter().collect();
+        ids.sort();
 
-impl<'a> VersionCounts<'a> {
-    fn add(&mut self, version: &'a semver::Version) {
-        let counts = self.repeated.get_or_insert_with(|| {
-            let mut counts = HashMap::default();
-            counts.insert(self.first, 1);
-            Box::new(counts)
-        });
-        *counts.entry(version).or_default() += 1;
-    }
-}
-
-impl<'a> EncodeState<'a> {
-    pub fn new(resolve: &'a Resolve) -> EncodeState<'a> {
-        let counts = if resolve.version() >= ResolveVersion::V2 {
-            let mut map = HashMap::default();
-            for id in resolve.iter() {
-                map.entry(id.name())
-                    .and_modify(|counts: &mut VersionCounts<'_>| counts.add(id.version()))
-                    .or_insert(VersionCounts {
-                        first: id.version(),
-                        repeated: None,
-                    });
+        // Lockfile order groups packages by name, then full version, then
+        // source. Every ambiguous reference has an adjacent match, so we
+        // only need to store the exceptions to name-only encoding.
+        let mut needs_version = HashSet::default();
+        let mut needs_source = HashSet::default();
+        if resolve.version() >= ResolveVersion::V2 {
+            for &[left, right] in ids.array_windows() {
+                if left.name() == right.name() {
+                    needs_version.insert(left.name());
+                    if left.version() == right.version() {
+                        needs_source.insert((left.name(), left.version()));
+                    }
+                }
             }
-            Some(map)
-        } else {
-            None
-        };
-        EncodeState { counts }
+        }
+        Self {
+            ids,
+            needs_version,
+            needs_source,
+        }
     }
 }
 
 fn encodable_resolve_node(
     id: PackageId,
     resolve: &Resolve,
-    state: &EncodeState<'_>,
+    state: &EncodeState,
     previous: Option<&TomlLockfileDependency>,
 ) -> TomlLockfileDependency {
     let (replace, deps) = match resolve.replacement(id) {
@@ -668,7 +657,7 @@ fn encodable_resolve_node(
 
 pub fn encodable_package_id(
     id: PackageId,
-    state: &EncodeState<'_>,
+    state: &EncodeState,
     resolve_version: ResolveVersion,
 ) -> TomlLockfilePackageId {
     let mut id_to_encode = id.source_id();
@@ -682,19 +671,13 @@ pub fn encodable_package_id(
     }
     // Short references need neither the rendered source URL nor its parsed
     // ordering key. Only format the version if it disambiguates the name.
-    if let Some(counts) = &state.counts {
-        let counts = &counts[&id.name()];
-        let unique = match &counts.repeated {
-            None => {
-                assert_eq!(counts.first, id.version());
-                true
-            }
-            Some(versions) => versions[&id.version()] == 1,
-        };
-        if unique {
+    if resolve_version >= ResolveVersion::V2 {
+        debug_assert!(state.ids.binary_search(&id).is_ok());
+        let version = state.needs_version.contains(&id.name());
+        if !version || !state.needs_source.contains(&(id.name(), id.version())) {
             return TomlLockfilePackageId {
                 name: id.name().to_string(),
-                version: counts.repeated.is_some().then(|| id.version().to_string()),
+                version: version.then(|| id.version().to_string()),
                 source: None,
             };
         }
@@ -778,13 +761,16 @@ fn adjacent_package_sources_keep_exact_spelling() -> CargoResult<()> {
 }
 
 #[test]
-fn reference_counts_distinguish_sources_and_build_metadata() -> CargoResult<()> {
+fn references_distinguish_sources_and_build_metadata() -> CargoResult<()> {
     let a = SourceId::for_registry(&"https://a.example.invalid/index".parse()?)?;
     let b = SourceId::for_registry(&"https://b.example.invalid/index".parse()?)?;
     let only = PackageId::try_new("only", "1.0.0", a)?;
     let one = PackageId::try_new("multi", "1.0.0+one", a)?;
     let other = PackageId::try_new("multi", "1.0.0+one", b)?;
     let two = PackageId::try_new("multi", "1.0.0+two", a)?;
+    let old = PackageId::try_new("same-prefix", "1.2.0", a)?;
+    let new = PackageId::try_new("same-prefix", "1.10.0", a)?;
+    let neighbor = PackageId::try_new("same-prefix-extra", "1.2.0", b)?;
     for version in [
         ResolveVersion::V1,
         ResolveVersion::V2,
@@ -793,7 +779,7 @@ fn reference_counts_distinguish_sources_and_build_metadata() -> CargoResult<()> 
         ResolveVersion::V5,
     ] {
         let mut graph = Graph::new();
-        for id in [two, other, only, one] {
+        for id in [two, new, other, neighbor, only, old, one] {
             graph.add(id);
         }
         let resolve = Resolve::new(
@@ -828,6 +814,9 @@ fn reference_counts_distinguish_sources_and_build_metadata() -> CargoResult<()> 
         } else {
             assert_eq!(encode(only), "only");
             assert_eq!(encode(two), "multi 1.0.0+two");
+            assert_eq!(encode(old), "same-prefix 1.2.0");
+            assert_eq!(encode(new), "same-prefix 1.10.0");
+            assert_eq!(encode(neighbor), "same-prefix-extra");
         }
     }
     Ok(())
