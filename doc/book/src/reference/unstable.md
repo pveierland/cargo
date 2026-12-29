@@ -2343,21 +2343,44 @@ absolute host path. Relative paths, alternate spellings, different defaults
 overridden by `--target-dir`, effective `[env]` settings and closed
 environments keep their values. A build script's `rustc-env` directives
 still take precedence for its package and doctests. Programs launched by
-`cargo run` keep their original runtime values. A compiled-in logical path requires a
-compatible virtual layout to be usable.
+`cargo run` keep their original runtime values. A compiled-in logical path
+requires a compatible virtual layout to be usable.
 
-This option requires a fixed layout. A nested virtual command can adopt
-the existing workspace and mounts. Replacing them could redirect relative
-paths or configuration files, so Cargo rejects a change of layout before
-remounting. Even a command excluded by `virtual-paths.commands` can
-require a remount to use separate outputs with an existing frozen
-workspace. Disable `virtual-paths.output-env` on the outer command for
-such builds. For live inputs, plain Cargo can use separate target and
-build directories or a profile with a different output directory.
-Cargo passes the active build and artifact directories to scripts and
-compilers, including those with closed environments. Nested Cargo
-rejects reuse of these directories to avoid waiting for the parent.
-Cross-compilation also locks the host profile directory.
+A path that crosses an output mount with `..` reaches the virtual
+parent. For example, when `CARGO_TARGET_DIR` is `/cargo/build`,
+`$CARGO_TARGET_DIR/../source` names the mounted source tree, even if
+the physical target directory has a different sibling named `source`.
+An unmounted sibling such as `$CARGO_TARGET_DIR/../dist` is temporary.
+Writes there can succeed and disappear when the layout closes. This
+also applies to a script that starts plain Cargo with such a
+`--target-dir`.
+
+Use explicit host paths for outputs that must survive outside the mapped
+directories. Setting `virtual-paths.output-env = false` on the outer
+command keeps the physical spelling of the three inherited variables
+above. It has no effect on `OUT_DIR`, which still uses the virtual layout.
+
+Output mapping is disabled by default. Setting `virtual-paths.output-env = true`
+fixes the layout even if no variable matches. Commands in a virtual
+session inherit the session's choice when they omit the setting. They
+cannot override it. Outside a session, a nested virtual command must
+also enable the setting to adopt an outer layout that uses it.
+
+A nested virtual command can adopt the existing workspace and mounts.
+Replacing them could redirect relative paths or configuration files, so Cargo
+rejects a change of layout before remounting. Even a command excluded
+by `virtual-paths.commands` can require a remount to use separate outputs
+with an existing frozen workspace. Disable `virtual-paths.output-env` on
+the outer command for such builds. For live inputs, plain Cargo can use
+separate target and build directories or a profile with a different
+output directory.
+
+While output mapping is active, Cargo tells scripts and compilers which
+build and artifact directories are locked, even in closed environments.
+Nested Cargo inherits this guard and rejects reuse of a locked directory.
+Cross-compilation also locks the host profile directory. Without mapping
+or an inherited guard, choose separate output directories or a separate
+profile to avoid waiting for the parent.
 
 An explicit `--sysroot` takes precedence. Existing host locations such as `/nix/store` remain
 available.
@@ -2367,9 +2390,11 @@ outside an explicit session, nested virtual Cargo commands can use a
 separate target directory to avoid waiting on the outer build's locks.
 For an unrestricted, unbundled frozen workspace, use the same
 layout settings, including any custom `virtual-paths.root`. When the outer
-build uses the default root, the nested command can also leave all layout
-settings at their defaults apart from `commands`. Cargo ignores
-`virtual-paths.native-folders` when comparing layout settings. An adopted
+build uses the default root, the nested command can also leave all
+input settings at their defaults apart from `commands`. Cargo compares
+the output policy separately. A nested command using separate output
+mounts can enable `virtual-paths.output-env` for its own builds. Cargo
+ignores `virtual-paths.native-folders` when comparing input settings. An adopted
 layout keeps the outer mount plan. Set `storage.build-cache-native-folders = false`
 to prevent new native allocations even with a mount. The nested build
 keeps the captured inputs even if the host checkout has changed.
@@ -4058,10 +4083,10 @@ script runs, including
 does not wait again for a script whose result was not shared.
 
 When a build script starts Cargo, the parent may be waiting for the child.
-Cargo treats an inherited `OUT_DIR` as a sign of such a call. In that case,
-if the script or its output folder is busy, Cargo runs the script locally.
-When a restricted layout filters `OUT_DIR` out of the environment,
-it forwards a scheduling hint without revealing the path.
+Cargo recognizes these calls by an inherited `OUT_DIR` or the virtual
+layout's active output guard. If the script or its output folder is busy,
+Cargo runs the script locally. A restricted layout that filters these
+variables forwards a scheduling hint without revealing the paths.
 
 Pass `-v` or run `cargo report cache` to learn why a script is not shared.
 

@@ -131,8 +131,16 @@ impl GlobalContext {
                 };
             let inherit = in_session && default_options;
             let same_workspace = existing.find(Role::Source).unwrap().host == workspace;
-            if (inherit
-                || (existing.options_hash == layout.options_hash && existing.root == layout.root))
+            // Only a session inherits an omitted output setting. Explicit
+            // choices, including an opt-out, must agree with the parent.
+            let outputs_match = match options.output_env {
+                Some(enabled) => enabled == existing.output_env,
+                None => in_session || !existing.output_env,
+            };
+            if outputs_match
+                && (inherit
+                    || (existing.options_hash == layout.options_hash
+                        && existing.root == layout.root))
                 && same_workspace
                 && existing.host(existing.build()).as_ref() == build
                 && existing.host(existing.target()).as_ref() == target

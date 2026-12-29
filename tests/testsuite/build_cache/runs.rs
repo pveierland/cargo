@@ -548,7 +548,17 @@ fn nested_scheduling_hint_stays_private_to_cargo() {
 
 // Cargo must not wait for a build script that's waiting for Cargo.
 // Exercise both the scheduler's trusted lease and the observed worker turn.
-fn recursive_script(trusted: bool, fixed: bool) {
+enum RecursiveScript {
+    Observed,
+    FixedFolder,
+    Trusted,
+    TrustedWithGuard,
+}
+
+fn recursive_script(script: RecursiveScript) {
+    let fixed = matches!(script, RecursiveScript::FixedFolder);
+    let guarded = matches!(script, RecursiveScript::TrustedWithGuard);
+    let trusted = guarded || matches!(script, RecursiveScript::Trusted);
     let script = r#"
         use std::time::{Duration, Instant};
         fn main() {
@@ -570,6 +580,9 @@ fn recursive_script(trusted: bool, fixed: bool) {
                 .arg(cwd.parent().unwrap().join("nested-check-dir"));
             if TRUSTED {
                 cmd.arg("-Zbuild-cache-script=member");
+            }
+            if GUARDED {
+                cmd.env_remove("OUT_DIR");
             }
             let mut child = cmd.env_remove("CARGO_MANIFEST_DIR")
                 .stderr(std::process::Stdio::piped()).spawn().unwrap();
@@ -603,7 +616,8 @@ fn recursive_script(trusted: bool, fixed: bool) {
         }
     "#
     .replace("FIXED", &fixed.to_string())
-    .replace("TRUSTED", &trusted.to_string());
+    .replace("TRUSTED", &trusted.to_string())
+    .replace("GUARDED", &guarded.to_string());
     let p = project()
         .file(
             "Cargo.toml",
@@ -620,6 +634,9 @@ fn recursive_script(trusted: bool, fixed: bool) {
         let mut check = p.cargo("check -Zbuild-cache");
         if trusted {
             check.arg("-Zbuild-cache-script=member");
+        }
+        if guarded {
+            check.env("__CARGO_VIRTUAL_ACTIVE_OUTPUTS", "/ancestor");
         }
         check
             .args(&["--target-dir", target])
@@ -641,17 +658,22 @@ fn recursive_script(trusted: bool, fixed: bool) {
 
 #[cargo_test]
 fn observed_recursive_script() {
-    recursive_script(false, false);
+    recursive_script(RecursiveScript::Observed);
 }
 
 #[cargo_test]
 fn trusted_recursive_script() {
-    recursive_script(true, false);
+    recursive_script(RecursiveScript::Trusted);
+}
+
+#[cargo_test]
+fn guarded_recursive_script() {
+    recursive_script(RecursiveScript::TrustedWithGuard);
 }
 
 #[cargo_test]
 fn fixed_folder_recursive_script() {
-    recursive_script(false, true);
+    recursive_script(RecursiveScript::FixedFolder);
 }
 
 #[cargo_test]

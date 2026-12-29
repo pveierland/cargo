@@ -501,7 +501,11 @@ impl GlobalContext {
     /// A build script can hold the lease or output folder its child
     /// needs. A false positive only skips waiting for a busy resource.
     pub(crate) fn avoid_script_wait(&self) -> bool {
-        self.get_env_os("OUT_DIR").is_some() || self.get_env_os(NESTED_SCRIPT).is_some()
+        use crate::compiler::build_environment::ACTIVE_OUTPUTS;
+
+        self.get_env_os("OUT_DIR").is_some()
+            || self.get_env_os(ACTIVE_OUTPUTS).is_some()
+            || self.get_env_os(NESTED_SCRIPT).is_some()
     }
 
     pub(crate) fn workspace_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {

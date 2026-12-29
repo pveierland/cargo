@@ -84,7 +84,7 @@ pub(crate) enum Recipient {
 
 /// Prevent descendants of an active compiler or script from waiting on
 /// its own parent's output locks, even when starting plain Cargo.
-pub(super) const ACTIVE_OUTPUTS: &str = "__CARGO_VIRTUAL_ACTIVE_OUTPUTS";
+pub(crate) const ACTIVE_OUTPUTS: &str = "__CARGO_VIRTUAL_ACTIVE_OUTPUTS";
 
 impl GlobalContext {
     pub(super) fn inherited_output_dirs(&self) -> CargoResult<BTreeSet<PathBuf>> {

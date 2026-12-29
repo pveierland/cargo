@@ -33,7 +33,7 @@ use super::{
 };
 use crate::CargoResult;
 use crate::compiler::BuildOutput;
-use crate::compiler::build_environment::Recipient;
+use crate::compiler::build_environment::{ACTIVE_OUTPUTS, Recipient};
 use crate::shared_storage::folders::{FolderName, Folders};
 use crate::shared_storage::locking::StorageLock;
 use crate::shared_storage::store::LoadedManifest;
@@ -176,6 +176,12 @@ impl Recipe {
             }
             hash.str_field("env", name);
             match value {
+                // Bind the turn and result to the actual guard. A script
+                // can enumerate variables and derive a value from its
+                // output directory without emitting any absolute paths.
+                Some(value) if name == ACTIVE_OUTPUTS => {
+                    hash.field("active-outputs", value.as_encoded_bytes());
+                }
                 Some(value) => {
                     hash.field("value", &relocation.generalize(value.as_encoded_bytes())?);
                 }
