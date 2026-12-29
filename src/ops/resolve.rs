@@ -79,6 +79,7 @@ use crate::resolver::{
 use crate::sources::RecursivePathSource;
 use crate::util::CanonicalUrl;
 use crate::util::OnceExt;
+use crate::util::Rustc;
 use crate::util::VersionReqMatchMode;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
@@ -95,17 +96,36 @@ use crate::workspace::summary::Summary;
 
 /// One workspace resolution and its lockfile report should use the same
 /// compiler version. A failed optional lookup must not suppress a later retry.
-#[derive(Default)]
-pub(super) struct RustcVersion(OnceCell<PartialVersion>);
+pub(super) enum RustcVersion {
+    Known(PartialVersion),
+    Discover(OnceCell<Box<Rustc>>),
+}
+
+impl Default for RustcVersion {
+    fn default() -> Self {
+        Self::Discover(OnceCell::new())
+    }
+}
 
 impl RustcVersion {
     pub(super) fn get(&self, ws: &Workspace<'_>) -> CargoResult<PartialVersion> {
-        self.0
-            .try_borrow_with(|| {
-                let rustc = ws.gctx().load_global_rustc(Some(ws))?;
-                Ok(rustc.version.into())
-            })
-            .cloned()
+        match self {
+            Self::Known(version) => Ok(version.clone()),
+            Self::Discover(slot) => {
+                let rustc =
+                    slot.try_borrow_with(|| ws.gctx().load_global_rustc(Some(ws)).map(Box::new))?;
+                Ok(rustc.version.clone().into())
+            }
+        }
+    }
+
+    /// Take the compiler if resolution needed to query it. Discovery stays
+    /// lazy for workspaces whose manifests specify a minimum Rust version.
+    pub(super) fn into_rustc(self) -> Option<Rustc> {
+        match self {
+            Self::Known(_) => None,
+            Self::Discover(slot) => slot.into_inner().map(|rustc| *rustc),
+        }
     }
 }
 
@@ -153,8 +173,16 @@ version. This may also occur with an optional dependency that is not enabled.";
 /// This is a simple interface used by commands like `clean`, `fetch`, and
 /// `package`, which don't specify any options or features.
 pub fn resolve_ws<'a>(ws: &Workspace<'a>, dry_run: bool) -> CargoResult<(PackageSet<'a>, Resolve)> {
+    resolve_ws_with_version(ws, dry_run, &RustcVersion::default())
+}
+
+pub(super) fn resolve_ws_with_version<'a>(
+    ws: &Workspace<'a>,
+    dry_run: bool,
+    rustc_version: &RustcVersion,
+) -> CargoResult<(PackageSet<'a>, Resolve)> {
     let mut registry = ws.package_registry()?;
-    let resolve = resolve_with_registry(ws, &mut registry, dry_run, &RustcVersion::default())?;
+    let resolve = resolve_with_registry(ws, &mut registry, dry_run, rustc_version)?;
     let packages = get_resolved_packages(&resolve, registry)?;
     Ok((packages, resolve))
 }
@@ -214,9 +242,7 @@ pub(super) fn resolve_ws_with_jobs<'gctx>(
     }
     // Target discovery already queried this compiler. Its on-disk cache
     // may not exist yet, especially for commands that never create target/.
-    let rustc_version = RustcVersion(OnceCell::from(PartialVersion::from(
-        target_data.rustc.version.clone(),
-    )));
+    let rustc_version = RustcVersion::Known(target_data.rustc.version.clone().into());
     let (resolve, resolved_with_overrides) = if ws.require_optional_deps() {
         // First, resolve the root_package's *listed* dependencies, as well as
         // downloading and updating all remotes and such.

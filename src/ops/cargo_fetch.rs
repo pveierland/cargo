@@ -6,7 +6,7 @@ use crate::compiler::UserIntent;
 use crate::compiler::standard_lib;
 use crate::context::JobsConfig;
 use crate::context::WarningHandling;
-use crate::ops;
+use crate::ops::resolve::{RustcVersion, resolve_ws_with_version};
 use crate::resolver::Resolve;
 use crate::util::CargoResult;
 use crate::util::GlobalContext;
@@ -34,7 +34,8 @@ pub fn fetch<'a>(
     )?;
     crate::workspace::gc::auto_gc_shared_storage(ws.gctx());
     let dry_run = false;
-    let (mut packages, resolve) = ops::resolve_ws(ws, dry_run)?;
+    let version = RustcVersion::default();
+    let (mut packages, resolve) = resolve_ws_with_version(ws, dry_run, &version)?;
 
     // Preserve the serial fetch override unless extraction is opted in.
     // With no override BuildConfig validates and resolves build.jobs,
@@ -45,7 +46,8 @@ pub fn fetch<'a>(
     let build_config =
         BuildConfig::new(gctx, jobs, keep_going, &options.targets, UserIntent::Build)?;
     let extract_workers = extract_workers.min(build_config.jobs);
-    let mut data = RustcTargetData::new(ws, &build_config.requested_kinds)?;
+    let mut data =
+        RustcTargetData::new_with_rustc(ws, &build_config.requested_kinds, version.into_rustc())?;
     let mut fetched_packages = HashSet::default();
     let mut deps_to_fetch = ws.members().map(|p| p.package_id()).collect::<Vec<_>>();
     let mut to_download = Vec::new();

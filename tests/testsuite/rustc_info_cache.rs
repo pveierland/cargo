@@ -84,6 +84,7 @@ fn lockfile_reporting_reuses_compiler_version() {
     for (dir, command) in [
         ("tree", "tree"),
         ("metadata", "metadata --format-version=1"),
+        ("fetch", "fetch"),
         ("generate", "generate-lockfile"),
     ] {
         let p = lockfile_project(dir, "", "");
@@ -117,6 +118,30 @@ fn lockfile_reporting_uses_member_rust_versions() {
         );
         assert_eq!(stderr.matches(" -vV`").count(), probes, "{stderr}");
     }
+}
+
+#[cargo_test]
+fn fetch_still_discovers_targets_after_resolving_the_lockfile() {
+    let msrv = r#"rust-version = "1.85.0""#;
+    let p = lockfile_project("fetch-msrv", msrv, msrv);
+    p.cargo("generate-lockfile").run();
+    let output = p
+        .cargo("fetch --locked")
+        .env("CARGO_LOG", "cargo::util::rustc=debug")
+        .env("CARGO_CACHE_RUSTC_INFO", "0")
+        .run();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.matches(" -vV`").count(), 1, "{stderr}");
+    assert!(stderr.contains("--print=cfg"), "{stderr}");
+
+    // A failed optional probe during reporting cannot satisfy target discovery.
+    let p = lockfile_project("fetch-mixed", msrv, "");
+    p.cargo("fetch")
+        .env("RUSTC", "missing-rustc-for-fetch")
+        .with_status(101)
+        .with_stderr_contains("[..]to highest Rust 1.85.0 compatible version")
+        .with_stderr_contains("[..]missing-rustc-for-fetch -vV[..]")
+        .run();
 }
 
 #[cargo_test]
