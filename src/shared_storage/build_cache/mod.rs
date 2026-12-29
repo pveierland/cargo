@@ -2605,6 +2605,7 @@ impl Request {
 struct ArtifactScanner {
     patterns: Vec<memchr::memmem::Finder<'static>>,
     many: Option<aho_corasick::AhoCorasick>,
+    path_filter: Option<aho_corasick::packed::Searcher>,
     overlap: usize,
     #[cfg(target_os = "linux")]
     inspect_elf: bool,
@@ -2627,6 +2628,7 @@ impl ArtifactScanner {
         } else {
             None
         };
+        let path_filter = many.as_ref().and_then(|_| Self::path_filter(&patterns));
         let patterns = if many.is_some() {
             Vec::new()
         } else {
@@ -2638,6 +2640,7 @@ impl ArtifactScanner {
         Self {
             patterns,
             many,
+            path_filter,
             overlap,
             #[cfg(target_os = "linux")]
             inspect_elf: false,
@@ -2672,7 +2675,51 @@ impl ArtifactScanner {
         scanner
     }
 
+    /// Big-endian UTF-16 paths start with a NUL. Searching for them
+    /// alongside the other spellings makes almost every zero in a binary
+    /// a candidate. Remove just that leading byte for the packed search
+    /// so all needles start with '/'. Every original match still contains
+    /// a needle, but a needle alone is insufficient to reject an artifact.
+    fn path_filter(patterns: &[Vec<u8>]) -> Option<aho_corasick::packed::Searcher> {
+        if !patterns.first()?.starts_with(&[0]) || patterns.last()?.starts_with(&[0]) {
+            return None;
+        }
+        let mut needles = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            let needle = pattern.strip_prefix(&[0]).unwrap_or(pattern);
+            if needle.len() < 4 || !needle.starts_with(b"/") {
+                return None;
+            }
+            needles.push(needle);
+        }
+        needles.sort_unstable();
+        needles.dedup_by(|next, previous| next.starts_with(previous));
+        aho_corasick::packed::Searcher::new(needles)
+    }
+
+    /// Plain text and short buffers rarely benefit from a second matcher.
+    /// Sample three windows so a single patch of padding won't switch it on.
+    /// This chooses the search algorithm only, never which bytes to scan.
+    fn looks_binary(data: &[u8]) -> bool {
+        if data.len() < 4096 {
+            return false;
+        }
+        let mid = data.len() / 2;
+        let first = memchr::memchr(0, &data[..128]).is_some();
+        let middle = memchr::memchr(0, &data[mid - 64..mid + 64]).is_some();
+        if first == middle {
+            return first;
+        }
+        memchr::memchr(0, &data[data.len() - 128..]).is_some()
+    }
+
     fn contains(&self, data: &[u8]) -> bool {
+        if let Some(filter) = &self.path_filter
+            && Self::looks_binary(data)
+            && filter.find(data).is_none()
+        {
+            return false;
+        }
         match &self.many {
             Some(many) => many.is_match(data),
             None => self.patterns.iter().any(|p| p.find(data).is_some()),
@@ -3285,5 +3332,31 @@ mod tests {
                 Some(ContentHash::of_bytes(&bytes))
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_wide_and_raw_paths_in_binary_artifacts() {
+        let roots = [PathBuf::from("/work/one"), PathBuf::from("/work/two")];
+        let scanner = ArtifactScanner::physical(&roots);
+        let path = roots[0].to_str().unwrap();
+        let be: Vec<_> = path.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let le: Vec<_> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for needle in [path.as_bytes(), &be, &le] {
+            for split in 0..=needle.len() {
+                let mut bytes = vec![0; 65536 - split];
+                bytes.extend_from_slice(needle);
+                bytes.resize(2 * 65536, 0);
+                assert!(!scan_artifact(&bytes[..], &scanner, None).unwrap());
+            }
+        }
+
+        // A fragment missing the leading BE byte and trailing LE byte
+        // matches the filter, but neither spelling occurs in the file.
+        let mut bytes = vec![0; 65536];
+        bytes[1023] = 1;
+        bytes[1024..1024 + be.len() - 1].copy_from_slice(&be[1..]);
+        bytes[1024 + be.len() - 1] = 1;
+        assert!(!scanner.contains(&bytes));
     }
 }
