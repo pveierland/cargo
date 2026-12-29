@@ -101,12 +101,22 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
         return None;
     }
     let index = recipe.cache.store.current_index(recipe.key).ok()?;
-    let sources = source_evidence(&recipe.package)?;
     let mut key = KeyHasher::new(RUSTC_LEASE_DOMAIN);
     key.hash_field("unit", b"", recipe.key.as_hash());
-    for (path, digest) in &sources {
-        key.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
-    }
+    // Registry lookup already binds the package, source URL and archive
+    // checksum. Coordinate misses without scanning the unpacked tree.
+    // Lease ownership only schedules work. Both the owner and contenders
+    // still validate their complete request in the worker.
+    let registry = unit.pkg.package_id().source_id().is_registry();
+    let sources = if registry {
+        BTreeMap::new()
+    } else {
+        let sources = source_evidence(&recipe.package)?;
+        for (path, digest) in &sources {
+            key.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
+        }
+        sources
+    };
     if !index.candidates.is_empty() {
         let cmd = runner
             .compilation
@@ -118,6 +128,9 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
             .ok()?;
         for candidate in &index.candidates {
             let matches = candidate.files.iter().all(|file| {
+                if registry && matches!(file.path, RootedPath::Pkg(_)) {
+                    return true;
+                }
                 if !matches!(file.path, RootedPath::Build(_) | RootedPath::Pkg(_)) {
                     return recipe.matches_recorded_file(file, &cmd);
                 }
@@ -207,7 +220,9 @@ pub(crate) fn probe(runner: &BuildRunner<'_, '_>, unit: &Unit, hint: Option<Hint
     if !is_supported(leases) {
         return Probe::Proceed;
     }
-    probe_key(leases, hint, Instant::now(), || {
+    let registry =
+        !unit.mode.is_run_custom_build() && unit.pkg.package_id().source_id().is_registry();
+    probe_key(leases, hint, Instant::now(), registry, || {
         if unit.mode.is_run_custom_build() {
             script_key(runner, unit)
         } else {
@@ -218,12 +233,13 @@ pub(crate) fn probe(runner: &BuildRunner<'_, '_>, unit: &Unit, hint: Option<Hint
 
 fn probe_key(
     leases: &Path,
-    hint: Option<Hint>,
+    previous: Option<Hint>,
     now: Instant,
+    registry: bool,
     observe: impl Fn() -> Option<ContentHash>,
 ) -> Probe {
     const MAX_AGE: Duration = Duration::from_millis(500);
-    let recent = hint.filter(|hint| now.duration_since(hint.observed) < MAX_AGE);
+    let recent = previous.filter(|hint| now.duration_since(hint.observed) < MAX_AGE);
     let hint = if let Some(hint) = recent {
         hint
     } else if let Some(key) = observe() {
@@ -232,6 +248,12 @@ fn probe_key(
         return Probe::Proceed;
     };
     match try_acquire(leases, hint.key) {
+        // A registry waiter should not become the next owner of the
+        // same key after a futile run. A refresh can identify a different
+        // environment variant, which still benefits from coalescing.
+        Ok(Some(_)) if registry && previous.is_some_and(|old| old.key == hint.key) => {
+            Probe::Proceed
+        }
         // Recheck both the current index and the inputs before assigning
         // ownership. Changed inputs can proceed without coordinating.
         Ok(Some(_)) if recent.is_some() && observe() != Some(hint.key) => Probe::Proceed,
@@ -380,25 +402,31 @@ mod tests {
         let second = ContentHash::of_bytes(b"second");
         let owner = try_acquire(leases, first).unwrap().unwrap();
         let now = Instant::now();
-        let Probe::Busy(hint) = probe_key(leases, None, now, || Some(first)) else {
+        let Probe::Busy(hint) = probe_key(leases, None, now, false, || Some(first)) else {
             panic!("expected contention");
         };
         assert!(matches!(
-            probe_key(leases, Some(hint), now, || panic!("unexpected rehash")),
+            probe_key(leases, Some(hint), now, false, || panic!(
+                "unexpected rehash"
+            )),
             Probe::Busy(_)
         ));
         let later = now + Duration::from_secs(1);
         assert!(matches!(
-            probe_key(leases, Some(hint), later, || Some(second)),
+            probe_key(leases, Some(hint), later, true, || Some(second)),
             Probe::Owner(_)
         ));
         drop(owner);
         assert!(matches!(
-            probe_key(leases, Some(hint), now, || Some(second)),
+            probe_key(leases, Some(hint), later, true, || Some(first)),
             Probe::Proceed
         ));
         assert!(matches!(
-            probe_key(leases, Some(hint), now, || Some(first)),
+            probe_key(leases, Some(hint), now, false, || Some(second)),
+            Probe::Proceed
+        ));
+        assert!(matches!(
+            probe_key(leases, Some(hint), now, false, || Some(first)),
             Probe::Owner(_)
         ));
     }

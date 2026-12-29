@@ -467,6 +467,7 @@ const CONFLICT_GRACE: Duration = Duration::from_secs(1);
 
 enum Message {
     Run(JobId, String),
+    ForgoCacheLease(JobId),
     Stdout(String),
     Stderr(String),
 
@@ -1100,7 +1101,7 @@ impl<'gctx> DrainState<'gctx> {
                     self.reserve_tokens(
                         helper,
                         self.worker_demand()
-                            .min(runner.locks.worker_limit(self.leases.owners.len())),
+                            .min(runner.locks.worker_limit(self.leases.descriptors())),
                     );
                 }
                 self.note_working_on(runner.bcx.gctx, runner.bcx.ws.root(), unit, reason)?;
@@ -1134,8 +1135,8 @@ impl<'gctx> DrainState<'gctx> {
                     .settle(index, id, &mut result, &mut self.object_storage_outputs)?;
                 return result.map(|_| None).map_err(ErrorToHandle::job);
             }
-            // The worker publishes the local cache index before sending
-            // its terminal event. A metadata event must not release ownership.
+            // Metadata availability does not release ownership. A deferred
+            // publication can outlive even the consumer's terminal event.
             if let Some(file) = lease {
                 assert!(self.leases.owners.insert(id, file).is_none());
             }
@@ -1198,6 +1199,9 @@ impl<'gctx> DrainState<'gctx> {
     ) -> Result<(), ErrorToHandle> {
         let warning_handling = self.warning_handling;
         match event {
+            Message::ForgoCacheLease(id) => {
+                self.leases.owners.remove(&id);
+            }
             Message::Run(id, cmd) => {
                 build_runner
                     .bcx
@@ -1254,6 +1258,7 @@ impl<'gctx> DrainState<'gctx> {
             }
             Message::Finish(id, artifact, mut result) => {
                 let mut published = None;
+                let mut lease = None;
                 let unit = match artifact {
                     // If `id` has completely finished we remove it
                     // from the `active` map ...
@@ -1264,7 +1269,7 @@ impl<'gctx> DrainState<'gctx> {
                         })?;
                         self.finished += 1;
                         self.workers.remove(&id);
-                        self.leases.owners.remove(&id);
+                        lease = self.leases.owners.remove(&id);
                         self.wake_local(build_runner, id);
                         self.blocked_since = None;
                         self.external.progress();
@@ -1333,8 +1338,16 @@ impl<'gctx> DrainState<'gctx> {
                         && let Some(cache) = &build_runner.unit_cache
                     {
                         cache.completed(index);
+                        if lease.is_some() || self.leases.deferred != 0 {
+                            self.leases.deferred = cache.retain_deferred_lease(index, lease);
+                        }
                     }
                     self.finish(id, &unit, artifact, build_runner)?;
+                } else if artifact == Artifact::All
+                    && let Some(cache) = &build_runner.unit_cache
+                {
+                    self.leases.deferred =
+                        cache.failed_producer(build_runner.bcx.unit_to_index[&unit]);
                 }
                 if let Some(index) = published {
                     // Release unused writers before considering a downgrade.
@@ -1529,7 +1542,7 @@ impl<'gctx> DrainState<'gctx> {
             }
             let demand = if admitting {
                 let ready = self.worker_demand();
-                let limit = build_runner.locks.worker_limit(self.leases.owners.len());
+                let limit = build_runner.locks.worker_limit(self.leases.descriptors());
                 // Lending a vacant guard slot can put the current limit
                 // below the number of jobs already running. Only report
                 // the limit if it prevents starting another ready job.
@@ -1978,7 +1991,7 @@ impl<'gctx> DrainState<'gctx> {
     }
 
     fn has_descriptor_capacity(&self, runner: &BuildRunner<'_, '_>) -> bool {
-        self.workers.len() < runner.locks.worker_limit(self.leases.owners.len())
+        self.workers.len() < runner.locks.worker_limit(self.leases.descriptors())
     }
 
     fn next_pending(&mut self, runner: &BuildRunner<'_, '_>) -> Option<Pending> {

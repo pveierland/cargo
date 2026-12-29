@@ -1208,8 +1208,8 @@ impl Recipe {
         // rustc randomizes part of the companion name for incremental
         // codegen. Independent producers would withdraw each other's
         // executable, even when all inputs match. Keep one local writer
-        // from lookup to index publication, including large packages that
-        // cannot use the scheduler's advisory coalescing.
+        // from lookup to index publication, even when a local source tree
+        // exceeds the scheduler's advisory evidence budget.
         let local_turn = if self.unpacked && self.incremental.is_some() {
             lease::try_unpacked(&self.cache.store.layout.leases, digest)
         } else {

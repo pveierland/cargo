@@ -116,6 +116,10 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         self.messages.push(Message::Run(self.id, cmd.to_string()));
     }
 
+    pub(in crate::compiler) fn forgo_cache_lease(&self) {
+        self.messages.push(Message::ForgoCacheLease(self.id));
+    }
+
     pub fn stdout(&self, stdout: String) -> CargoResult<()> {
         if let Some(dedupe) = self.output {
             writeln!(dedupe.gctx.shell().out(), "{}", stdout)?;

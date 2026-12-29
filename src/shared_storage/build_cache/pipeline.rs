@@ -14,7 +14,9 @@ pub(super) enum Attempt {
 #[derive(Default)]
 pub(super) struct Pipeline {
     pub(super) completed: BTreeSet<UnitIndex>,
+    failed: BTreeSet<UnitIndex>,
     waiting: BTreeMap<UnitIndex, Pending>,
+    leased: usize,
     // Index only unfinished edges. A completion should not rescan every
     // consumer's entire transitive dependency set.
     dependents: BTreeMap<UnitIndex, Vec<UnitIndex>>,
@@ -22,6 +24,9 @@ pub(super) struct Pipeline {
 
 struct Pending {
     remaining: usize,
+    // A waiting peer can only reuse the consumer after validation and
+    // index publication. Keep this descriptor charged to the scheduler.
+    lease: Option<crate::shared_storage::locking::StorageLock>,
     report: Option<Arc<report::Deferred>>,
     key: LookupKey,
     candidate: Candidate,
@@ -72,6 +77,7 @@ impl UnitCache {
         *self.admission.write().unwrap() = Attempt::Abandoned;
         let mut pipeline = self.pipeline.lock().unwrap();
         pipeline.waiting.clear();
+        pipeline.leased = 0;
         pipeline.dependents.clear();
     }
 
@@ -83,6 +89,40 @@ impl UnitCache {
             .contains_key(&consumer)
     }
 
+    /// Discard pending consumers immediately. Other producer lists can
+    /// still contain the discarded consumer IDs until their completion.
+    /// A worker racing the failure also checks this set before deferring.
+    pub(crate) fn failed_producer(&self, index: UnitIndex) -> usize {
+        let mut pipeline = self.pipeline.lock().unwrap();
+        pipeline.failed.insert(index);
+        if let Some(consumers) = pipeline.dependents.remove(&index) {
+            for consumer in consumers {
+                if let Some(pending) = pipeline.waiting.remove(&consumer) {
+                    pipeline.leased -= usize::from(pending.lease.is_some());
+                }
+            }
+        }
+        pipeline.leased
+    }
+
+    /// Called only on the scheduler thread after a successful terminal
+    /// event. Other leases drop here without extending their lifetime.
+    pub(crate) fn retain_deferred_lease(
+        &self,
+        consumer: UnitIndex,
+        lease: Option<crate::shared_storage::locking::StorageLock>,
+    ) -> usize {
+        let mut pipeline = self.pipeline.lock().unwrap();
+        if let Some(lease) = lease
+            && let Some(pending) = pipeline.waiting.get_mut(&consumer)
+        {
+            debug_assert!(pending.lease.is_none());
+            pending.lease = Some(lease);
+            pipeline.leased += 1;
+        }
+        pipeline.leased
+    }
+
     pub(super) fn defer(
         &self,
         key: LookupKey,
@@ -92,10 +132,14 @@ impl UnitCache {
     ) -> PublicationStatus {
         let mut pipeline = self.pipeline.lock().unwrap();
         // A producer may have finished since the last check in the worker.
+        if !validation.inputs.producers.is_disjoint(&pipeline.failed) {
+            return PublicationStatus::Abandoned;
+        }
         let Pipeline {
             completed,
             waiting,
             dependents,
+            ..
         } = &mut *pipeline;
         let consumer = validation.consumer;
         let mut remaining = 0;
@@ -108,6 +152,7 @@ impl UnitCache {
                 consumer,
                 Pending {
                     remaining,
+                    lease: None,
                     report: report.map(report::Measurement::defer),
                     key,
                     candidate,
@@ -133,10 +178,14 @@ impl UnitCache {
         let mut ready = Vec::new();
         if let Some(consumers) = pipeline.dependents.remove(&index) {
             for consumer in consumers {
-                let entry = pipeline.waiting.get_mut(&consumer).unwrap();
+                let Some(entry) = pipeline.waiting.get_mut(&consumer) else {
+                    continue;
+                };
                 entry.remaining -= 1;
                 if entry.remaining == 0 {
-                    ready.push(pipeline.waiting.remove(&consumer).unwrap());
+                    let pending = pipeline.waiting.remove(&consumer).unwrap();
+                    pipeline.leased -= usize::from(pending.lease.is_some());
+                    ready.push(pending);
                 }
             }
         }
@@ -208,6 +257,7 @@ mod tests {
         enum Finish {
             Success,
             Failure,
+            EarlyFailure,
             Edited,
             Retry,
             DuringCapture,
@@ -215,6 +265,7 @@ mod tests {
         for case in [
             Finish::Success,
             Finish::Failure,
+            Finish::EarlyFailure,
             Finish::Edited,
             Finish::Retry,
             Finish::DuringCapture,
@@ -253,7 +304,18 @@ mod tests {
                     .candidates
                     .is_empty()
             };
-            cache.completed(UnitIndex(1));
+            if matches!(case, Finish::EarlyFailure) {
+                assert_eq!(cache.failed_producer(UnitIndex(1)), 0);
+                assert!(matches!(
+                    publish(Some(validation)),
+                    PublicationStatus::Abandoned
+                ));
+                assert!(!cache.waiting_for_inputs(UnitIndex(3)));
+                continue;
+            }
+            if !matches!(case, Finish::Failure) {
+                cache.completed(UnitIndex(1));
+            }
             if matches!(case, Finish::DuringCapture) {
                 cache.completed(UnitIndex(2));
                 fs::write(source, "after").unwrap();
@@ -271,10 +333,20 @@ mod tests {
             cache.completed(UnitIndex(3));
             assert!(cache.waiting_for_inputs(UnitIndex(3)));
             assert!(!available());
+            let owner = dir.path().join("owner.lock");
+            let supported = crate::util::flock::test_support::locking_supported(dir.path());
+            let acquire = || crate::shared_storage::locking::try_lock_exclusive(&owner).unwrap();
+            if supported {
+                assert_eq!(cache.retain_deferred_lease(UnitIndex(3), acquire()), 1);
+                assert!(acquire().is_none());
+            }
             match case {
                 Finish::Failure => {
-                    cache.reset_attempt();
-                    cache.completed(UnitIndex(1));
+                    assert_eq!(cache.failed_producer(UnitIndex(1)), 0);
+                    assert!(!cache.waiting_for_inputs(UnitIndex(3)));
+                    if supported {
+                        assert!(acquire().is_some());
+                    }
                 }
                 Finish::Retry => {
                     cache.abandon_attempt();
@@ -286,6 +358,10 @@ mod tests {
             cache.completed(UnitIndex(2));
             assert!(!cache.waiting_for_inputs(UnitIndex(3)));
             assert_eq!(available(), matches!(case, Finish::Success));
+            if supported {
+                assert_eq!(cache.retain_deferred_lease(UnitIndex(2), None), 0);
+                assert!(acquire().is_some());
+            }
         }
     }
 }

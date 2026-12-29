@@ -52,6 +52,45 @@ fn command(p: &Project, controls: &WrapperControls, value: &str, action: &str) -
     command
 }
 
+fn large_library(files: usize) {
+    // Exceed both source-evidence limits. A registry package has a
+    // checksum even when the scheduler cannot walk its full tree.
+    let mut package = Package::new("bar", "1.0.0");
+    package
+        .file("src/lib.rs", r#"pub const VALUE: &str = env!("VARIANT");"#)
+        .file("data.bin", &"x".repeat(300 * 1024));
+    for i in 0..files {
+        package.file(&format!("files/{i}"), "");
+    }
+    package.publish();
+}
+
+#[cargo_test]
+fn rejected_snapshot_does_not_hold_up_other_compilers() {
+    if !locking_supported() {
+        return;
+    }
+    // The worker rejects packages with more than 4,096 entries.
+    large_library(4097);
+    let first = app("first");
+    let second = app("second");
+    let leader = WrapperControls::new();
+    let follower = WrapperControls::new();
+    let mut cmd = build(&first, &leader, "same");
+    cmd.env("WRAPPER_PAUSE", "bar");
+    let mut owner = CargoProcess::spawn(cmd, &leader);
+    owner.wait_entered("bar");
+    let mut cmd = build(&second, &follower, "same");
+    cmd.env("WRAPPER_PAUSE", "bar");
+    let mut other = CargoProcess::spawn(cmd, &follower);
+    other.wait_entered("bar");
+    assert!(!other.stderr().contains("lease wait expired"));
+    follower.resume("bar");
+    leader.resume("bar");
+    owner.wait_success();
+    other.wait_success();
+}
+
 #[cargo_test]
 fn threshold_checks_do_not_serialize_across_worktrees() {
     if !locking_supported() {
@@ -86,7 +125,7 @@ fn cold_worktrees_share_a_compilation() {
     if !locking_supported() {
         return;
     }
-    library();
+    large_library(130);
     let first = app("first");
     let second = app("second");
     let leader = WrapperControls::new();
@@ -150,7 +189,7 @@ fn known_environment_variants_make_independent_progress() {
     if !locking_supported() {
         return;
     }
-    library();
+    large_library(130);
     let seed = WrapperControls::new();
     build(&app("seed"), &seed, "seed").run();
     let first = app("first");

@@ -3,8 +3,9 @@
 //! timer and repeats peer reuse before considering another lease probe.
 //! A wake transfers the command back to the ready queue. No resume message
 //! can outlive the attempt. On cancellation, discard only pending commands.
-//! Active workers keep their original tokens and leases until completion,
-//! so even a panicking worker can report its terminal event during drain.
+//! Active workers keep their original tokens until completion. A rejected
+//! request can release its lease early, while deferred publications retain
+//! their leases until their producers finish or the attempt is abandoned.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -46,9 +47,14 @@ struct Wake {
 pub(super) struct Leases {
     waiting: BTreeMap<Wake, Pending>,
     pub(super) owners: HashMap<JobId, StorageLock>,
+    pub(super) deferred: usize,
 }
 
 impl Leases {
+    pub(super) fn descriptors(&self) -> usize {
+        self.owners.len() + self.deferred
+    }
+
     pub(super) fn probe(
         &self,
         runner: &BuildRunner<'_, '_>,
@@ -64,7 +70,7 @@ impl Leases {
             || job.wait_role != WaitRole::Independent
             || runner.locks.holds_guard(index)
             || runner.locks.must_rebuild(index)
-            || workers >= runner.locks.worker_limit(self.owners.len() + 1)
+            || workers >= runner.locks.worker_limit(self.descriptors() + 1)
         {
             return lease::Probe::Proceed;
         }
