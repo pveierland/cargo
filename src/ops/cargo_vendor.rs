@@ -467,6 +467,7 @@ fn verify_git_package(pkg: &Package, src: &Path, paths: &[PathBuf]) -> CargoResu
         .source_id()
         .precise_git_fragment()
         .context("bundle requires registry archives or locked Git checkouts")?;
+    crate::sources::git::init_repository_access();
     let repo = Repository::discover(src)?;
     let root = repo.workdir().context("expected a Git checkout")?;
     let commit = repo.find_commit(Oid::from_str(revision)?)?;

@@ -20,6 +20,25 @@ mod oxide;
 mod source;
 mod utils;
 
+// Initializing libgit2 can load the entire system certificate bundle.
+// The CLI sets its process-wide repository policy once, just before the
+// first repository is used. Library callers retain their own policy.
+static CLI_INITIALIZER: std::sync::OnceLock<std::sync::LazyLock<()>> = std::sync::OnceLock::new();
+
+/// Register the Cargo binary's libgit2 policy before dispatching a command.
+#[doc(hidden)]
+pub fn set_cli_initializer(init: fn()) {
+    CLI_INITIALIZER
+        .set(std::sync::LazyLock::new(init))
+        .expect("Cargo CLI initialized twice");
+}
+
+pub(crate) fn init_repository_access() {
+    if let Some(init) = CLI_INITIALIZER.get() {
+        std::sync::LazyLock::force(init);
+    }
+}
+
 /// For `-Zgitoxide` integration.
 pub mod fetch {
     use crate::GlobalContext;

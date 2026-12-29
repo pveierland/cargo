@@ -1959,15 +1959,17 @@ fn disables_multiplexing_for_bad_curl(
 ) {
     use crate::util::network;
 
-    if network::proxy::http_proxy_exists(http, gctx) && http.multiplexing.is_none() {
-        let bad_curl_versions = ["7.87.0", "7.88.0", "7.88.1"];
-        if bad_curl_versions
+    // Looking up Git's proxy can initialize libgit2 and load system
+    // certificates. Only affected libcurl versions need that information.
+    let bad_curl_versions = ["7.87.0", "7.88.0", "7.88.1"];
+    if http.multiplexing.is_none()
+        && bad_curl_versions
             .iter()
             .any(|v| curl_version.starts_with(v))
-        {
-            tracing::info!("disabling multiplexing with proxy, curl version is {curl_version}");
-            http.multiplexing = Some(false);
-        }
+        && network::proxy::http_proxy_exists(http, gctx)
+    {
+        tracing::info!("disabling multiplexing with proxy, curl version is {curl_version}");
+        http.multiplexing = Some(false);
     }
 }
 

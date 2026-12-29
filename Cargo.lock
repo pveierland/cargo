@@ -403,6 +403,7 @@ dependencies = [
  "memfd",
  "opener",
  "openssl",
+ "openssl-probe",
  "openssl-src",
  "os_info",
  "pathdiff",

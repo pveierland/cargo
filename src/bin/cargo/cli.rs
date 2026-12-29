@@ -127,7 +127,7 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
             });
             gctx.enter_virtual_paths(&manifest, &original_cwd, cmd, session)?;
         }
-        super::init_git();
+        cargo::sources::git::set_cli_initializer(super::init_git);
         gctx.start_cache_analysis(cmd)?;
 
         exec.exec(gctx, subcommand_args)?;

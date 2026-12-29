@@ -111,6 +111,7 @@ impl<'gctx> GitRegistry<'gctx> {
     /// Creates intermediate dirs and initialize the repository.
     fn repo(&self) -> CargoResult<Ref<'_, Option<git2::Repository>>> {
         if self.repo.borrow().is_none() {
+            crate::sources::git::init_repository_access();
             trace!("acquiring registry index lock");
             let path = self
                 .gctx

@@ -26,6 +26,13 @@ mod commands;
 use crate::command_prelude::*;
 
 fn main() {
+    // libgit2 probes for system certificates on these platforms. Keep the
+    // same variables for child commands even when no Git repository is used.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios")))]
+    // SAFETY: run before starting any threads, including the trace writer.
+    unsafe {
+        openssl_probe::init_openssl_env_vars();
+    }
     let _guard = setup_logger();
 
     let mut gctx = match GlobalContext::default() {

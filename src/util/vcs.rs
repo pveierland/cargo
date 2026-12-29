@@ -42,10 +42,12 @@ pub struct FossilRepo;
 
 impl GitRepo {
     pub fn init(path: &Path, _: &Path) -> CargoResult<GitRepo> {
+        crate::sources::git::init_repository_access();
         git2::Repository::init(path)?;
         Ok(GitRepo)
     }
     pub fn discover(path: &Path, _: &Path) -> Result<git2::Repository, git2::Error> {
+        crate::sources::git::init_repository_access();
         git2::Repository::discover(path)
     }
 }

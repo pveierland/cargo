@@ -72,15 +72,14 @@ pub struct GitCheckout<'a> {
 impl GitRemote {
     /// Creates an instance for a remote repository URL.
     pub fn new(url: &Url) -> GitRemote {
-        GitRemote {
-            url: url.as_str().to_owned(),
-        }
+        Self::new_from_str(url.as_str().to_owned())
     }
 
     /// Creates an instance with an URL that may not be a valid WHATWG URL.
     ///
     /// This is needed because [`SourceId`] hasn't yet supported SCP-like URLs.
     pub(super) fn new_from_str(url: String) -> GitRemote {
+        super::init_repository_access();
         GitRemote { url }
     }
 

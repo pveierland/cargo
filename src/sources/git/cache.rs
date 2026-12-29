@@ -295,6 +295,7 @@ pub(crate) struct CheckoutLinks<'a> {
 
 impl<'a> CheckoutLinks<'a> {
     pub(crate) fn new(root: &'a Path) -> Option<Self> {
+        crate::sources::git::init_repository_access();
         let repo = Repository::open(root).ok()?;
         let tree = repo.head().ok()?.peel_to_tree().ok()?.id();
         Some(Self { root, repo, tree })
