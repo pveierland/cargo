@@ -63,7 +63,7 @@ pub struct DirectorySource<'gctx> {
     /// The root path of this source.
     root: PathBuf,
     /// Packages that this sources has discovered.
-    packages: OnceCell<HashMap<PackageId, (Package, Checksum)>>,
+    packages: OnceCell<HashMap<PackageId, (Package, FileChecksums)>>,
     by_name: OnceCell<HashMap<InternedString, Vec<PackageId>>>,
     gctx: &'gctx GlobalContext,
 }
@@ -78,8 +78,10 @@ struct Checksum {
     /// Checksum of the package. Normally it is computed from the `.crate` file.
     package: Option<String>,
     /// Checksums of each source file.
-    files: HashMap<String, String>,
+    files: FileChecksums,
 }
+
+type FileChecksums = HashMap<Box<str>, Box<str>>;
 
 impl<'gctx> DirectorySource<'gctx> {
     pub fn new(path: &Path, id: SourceId, gctx: &'gctx GlobalContext) -> DirectorySource<'gctx> {
@@ -92,11 +94,11 @@ impl<'gctx> DirectorySource<'gctx> {
         }
     }
 
-    fn packages(&self) -> CargoResult<&HashMap<PackageId, (Package, Checksum)>> {
+    fn packages(&self) -> CargoResult<&HashMap<PackageId, (Package, FileChecksums)>> {
         self.packages.try_borrow_with(|| self.load_packages())
     }
 
-    fn load_packages(&self) -> CargoResult<HashMap<PackageId, (Package, Checksum)>> {
+    fn load_packages(&self) -> CargoResult<HashMap<PackageId, (Package, FileChecksums)>> {
         let mut packages = HashMap::default();
         let entries = self.root.read_dir().with_context(|| {
             format!(
@@ -159,12 +161,10 @@ impl<'gctx> DirectorySource<'gctx> {
                 )
             })?;
 
-            if let Some(package) = &cksum.package {
-                pkg.manifest_mut()
-                    .summary_mut()
-                    .set_checksum(package.clone());
+            if let Some(package) = cksum.package {
+                pkg.manifest_mut().summary_mut().set_checksum(package);
             }
-            packages.insert(pkg.package_id(), (pkg, cksum));
+            packages.insert(pkg.package_id(), (pkg, cksum.files));
         }
 
         Ok(packages)
@@ -248,17 +248,17 @@ impl<'gctx> Source for DirectorySource<'gctx> {
 
     fn verify(&self, id: PackageId) -> CargoResult<()> {
         let packages = self.packages()?;
-        let Some((pkg, cksum)) = packages.get(&id) else {
+        let Some((pkg, files)) = packages.get(&id) else {
             anyhow::bail!("failed to find entry for `{}` in directory source", id);
         };
 
-        for (file, cksum) in cksum.files.iter() {
-            let file = pkg.root().join(file);
+        for (file, cksum) in files {
+            let file = pkg.root().join(file.as_ref());
             let actual = Sha256::new()
                 .update_path(&file)
                 .with_context(|| format!("failed to calculate checksum of: {}", file.display()))?
                 .finish_hex();
-            if &*actual != cksum {
+            if actual != cksum.as_ref() {
                 anyhow::bail!(
                     "the listed checksum of `{}` has changed:\n\
                      expected: {}\n\
