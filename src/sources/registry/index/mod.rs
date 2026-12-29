@@ -677,8 +677,9 @@ impl Summaries {
                 tracing::debug!("slow path for {:?}", relative);
                 let mut cache = SummariesCache::default();
                 let mut ret = Summaries::default();
-                ret.raw_data = raw_data;
-                for line in split(&ret.raw_data, b'\n') {
+                // All retained rows are parsed here. Only the optional disk
+                // cache needs slices of the original data.
+                for line in split(&raw_data, b'\n') {
                     // Attempt forwards-compatibility on the index by ignoring
                     // everything that we ourselves don't understand, that should
                     // allow future cargo implementations to break the
@@ -704,7 +705,9 @@ impl Summaries {
                         }
                     };
                     let version = summary.package_id().version().clone();
-                    cache.versions.push((version.clone(), line));
+                    if index_version.is_some() {
+                        cache.versions.push((version.clone(), line));
+                    }
                     ret.versions.push((version, RefCell::new(summary.into())));
                 }
                 if let Some(index_version) = index_version {
@@ -1052,6 +1055,47 @@ fn unique_locked_row_requires_one_full_version_match() {
     assert_eq!(lookup("1.0.0"), Some(3));
     assert_eq!(lookup("1.0.0+c"), None);
     assert_eq!(lookup("1.0.0+b"), Some(1));
+}
+
+#[test]
+fn parsed_local_index_needs_no_raw_data_for_later_queries() -> CargoResult<()> {
+    use crate::sources::RegistrySource;
+    use crate::util::block_on;
+    use crate::util::cache_lock::CacheLockMode;
+    use cargo_util_terminal::Shell;
+    use std::fs;
+
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let mut gctx = GlobalContext::new(Shell::new(), root.into(), root.join(".cargo"));
+    gctx.set_env(Default::default());
+    let _lock = gctx.acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;
+    let path = root.join("index/pa/re/parent");
+    fs::create_dir_all(path.parent().unwrap())?;
+    let row = |version: &str, checksum: &str| {
+        serde_json::json!({
+            "name": "parent", "vers": version, "cksum": checksum.repeat(64),
+            "deps": [], "features": {}, "yanked": false,
+        })
+        .to_string()
+    };
+    fs::write(
+        &path,
+        format!("{}\n{}\n", row("1.0.0", "a"), row("2.0.0", "b")),
+    )?;
+    let id = SourceId::for_local_registry(root)?;
+    let source = RegistrySource::local(id, root, &gctx);
+    let hash = |version| {
+        let pkg = PackageId::try_new("parent", version, id)?;
+        block_on(source.index.hash(pkg, &*source.ops))
+    };
+    assert_eq!(hash("1.0.0")?, "a".repeat(64));
+    let rows = block_on(source.index.load_summaries("parent".into(), &*source.ops))?;
+    assert_eq!(rows.raw_data.capacity(), 0);
+    fs::remove_file(path)?;
+    assert_eq!(hash("2.0.0")?, "b".repeat(64));
+    assert_eq!(hash("1.0.0")?, "a".repeat(64));
+    Ok(())
 }
 
 #[test]
