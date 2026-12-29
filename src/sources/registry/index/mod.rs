@@ -21,7 +21,7 @@
 //! To learn the rationale behind this multi-layer index metadata loading,
 //! see [the documentation of the on-disk index cache](cache).
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -117,6 +117,10 @@ struct Summaries {
     /// All known versions of a crate, keyed from their `Version` to the
     /// possibly parsed or unparsed version of the full summary.
     versions: Vec<(Version, RefCell<MaybeIndexSummary>)>,
+
+    /// The last version with exactly one matching row in this index entry.
+    /// Discarded with the rows on source invalidation.
+    unique_lock: Cell<Option<usize>>,
 }
 
 /// A lazily parsed [`IndexSummary`].
@@ -279,7 +283,7 @@ impl<'gctx> RegistryIndex<'gctx> {
     /// the index file, aka [`IndexSummary`].
     pub async fn hash(&self, pkg: PackageId, load: &dyn RegistryData) -> CargoResult<String> {
         let req = OptVersionReq::lock_to_exact(pkg.version());
-        let mut summary = self.summaries(pkg.name(), &req, load).await?;
+        let (mut summary, _) = self.summaries(pkg.name(), &req, load).await?;
         Ok(summary
             .next()
             .ok_or_else(|| internal(format!("no hash listed for {}", pkg)))?
@@ -290,7 +294,7 @@ impl<'gctx> RegistryIndex<'gctx> {
     }
 
     /// Load a list of summaries for `name` package in this registry which
-    /// match `req`.
+    /// match `req`, and whether the current index has just one locked match.
     ///
     /// This function will semantically
     ///
@@ -305,7 +309,7 @@ impl<'gctx> RegistryIndex<'gctx> {
         name: InternedString,
         req: &'b OptVersionReq,
         load: &dyn RegistryData,
-    ) -> CargoResult<impl Iterator<Item = IndexSummary> + 'b>
+    ) -> CargoResult<(impl Iterator<Item = IndexSummary> + 'b, bool)>
     where
         'a: 'b,
     {
@@ -324,15 +328,15 @@ impl<'gctx> RegistryIndex<'gctx> {
             index: &'a RegistryIndex<'a>,
             req: &'a OptVersionReq,
             summaries: Rc<Summaries>,
-            i: usize,
+            rows: std::ops::Range<usize>,
         }
 
         impl<'a> Iterator for I<'a> {
             type Item = IndexSummary;
 
             fn next(&mut self) -> Option<Self::Item> {
-                while let Some((v, summary)) = self.summaries.versions.get(self.i) {
-                    self.i += 1;
+                for i in self.rows.by_ref() {
+                    let (v, summary) = &self.summaries.versions[i];
                     if self.req.matches(v, VersionReqMatchMode::Default) {
                         match summary.borrow_mut().parse(
                             &self.summaries.raw_data,
@@ -350,13 +354,26 @@ impl<'gctx> RegistryIndex<'gctx> {
             }
         }
 
-        Ok(I {
+        let unique = req
+            .locked_version()
+            .and_then(|v| summaries.unique_locked_row(v));
+        let rows = unique.map_or(0..summaries.versions.len(), |i| i..i + 1);
+        // A waiter on an in-flight load can still hold the old rows after
+        // invalidation. Its offline fallback must consult the new index.
+        let unique_current = unique.is_some()
+            && self
+                .summaries_cache
+                .borrow()
+                .get(&name)
+                .is_some_and(|current| Rc::ptr_eq(current, &summaries));
+        let matches = I {
             name,
             index: self,
             req,
             summaries,
-            i: 0,
-        })
+            rows,
+        };
+        Ok((matches, unique_current))
     }
 
     /// Actually parses what summaries we have available.
@@ -533,8 +550,8 @@ impl<'gctx> RegistryIndex<'gctx> {
         f: &mut dyn FnMut(IndexSummary),
         online: bool,
     ) -> CargoResult<()> {
-        self.summaries(name, &req, load)
-            .await?
+        let (matches, unique) = self.summaries(name, req, load).await?;
+        matches
             // First filter summaries for `--offline`. If we're online then
             // everything is a candidate, otherwise if we're offline we're only
             // going to consider candidates which are actually present on disk.
@@ -546,8 +563,10 @@ impl<'gctx> RegistryIndex<'gctx> {
             // fail. Unfortunately, whether or not something is optional
             // is not known here.
             .map(|s| {
-                if online || load.is_crate_downloaded(s.package_id()) {
-                    s.clone()
+                // With one matching locked row, a missing archive would
+                // make query_inner retry and return the very same row.
+                if online || unique || load.is_crate_downloaded(s.package_id()) {
+                    s
                 } else {
                     IndexSummary::Offline(s.as_summary_unchecked().clone())
                 }
@@ -558,6 +577,28 @@ impl<'gctx> RegistryIndex<'gctx> {
 }
 
 impl Summaries {
+    /// Locked requirements compare the entire version, including build
+    /// metadata. Duplicate rows must retain their original order and the
+    /// usual offline filtering, even if only one of them would parse.
+    fn unique_locked_row(&self, version: &Version) -> Option<usize> {
+        if let Some(i) = self.unique_lock.get()
+            && self.versions[i].0 == *version
+        {
+            return Some(i);
+        }
+        let mut matches = self
+            .versions
+            .iter()
+            .enumerate()
+            .filter(|(_, (v, _))| v == version);
+        let (i, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        self.unique_lock.set(Some(i));
+        Some(i)
+    }
+
     /// Parse out a [`Summaries`] instances from on-disk state.
     ///
     /// This will do the followings in order:
@@ -701,6 +742,7 @@ impl Summaries {
         let ret = Summaries {
             raw_data: contents,
             versions,
+            unique_lock: Cell::new(None),
         };
 
         Ok((ret, index_version))
@@ -984,4 +1026,26 @@ fn snapshot(name: &str, data: &[u8]) -> Option<Vec<u8>> {
         }
     }
     (!bytes.is_empty()).then_some(bytes)
+}
+
+#[test]
+fn unique_locked_row_requires_one_full_version_match() {
+    let rows = Summaries {
+        versions: ["1.0.0+a", "1.0.0+b", "1.0.0+a", "1.0.0"]
+            .map(|v| {
+                (
+                    Version::parse(v).unwrap(),
+                    RefCell::new(MaybeIndexSummary::Unparsed((0..0).into())),
+                )
+            })
+            .into(),
+        ..Summaries::default()
+    };
+    let lookup = |v| rows.unique_locked_row(&Version::parse(v).unwrap());
+    assert_eq!(lookup("1.0.0+b"), Some(1));
+    assert_eq!(lookup("1.0.0+b"), Some(1));
+    assert_eq!(lookup("1.0.0+a"), None);
+    assert_eq!(lookup("1.0.0"), Some(3));
+    assert_eq!(lookup("1.0.0+c"), None);
+    assert_eq!(lookup("1.0.0+b"), Some(1));
 }
