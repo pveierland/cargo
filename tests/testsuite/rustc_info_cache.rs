@@ -38,6 +38,103 @@ fn resolver_uses_the_compiler_from_target_discovery() {
     }
 }
 
+// An external dependency makes Cargo report changes even for a path-only
+// graph. Give each command its own missing lockfile.
+fn lockfile_project(dir: &str, root_msrv: &str, member_msrv: &str) -> cargo_test_support::Project {
+    project()
+        .at(dir)
+        .file(
+            "Cargo.toml",
+            &format!(
+                r#"
+            [package]
+            name = "root"
+            version = "0.1.0"
+            edition = "2024"
+            {root_msrv}
+            [workspace]
+            members = ["member"]
+            exclude = ["dep"]
+            [dependencies]
+            dep = {{ path = "dep" }}
+        "#
+            ),
+        )
+        .file("src/lib.rs", "")
+        .file(
+            "member/Cargo.toml",
+            &format!(
+                r#"
+            [package]
+            name = "member"
+            version = "0.1.0"
+            edition = "2024"
+            {member_msrv}
+        "#
+            ),
+        )
+        .file("member/src/lib.rs", "")
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file("dep/src/lib.rs", "")
+        .build()
+}
+
+#[cargo_test]
+fn lockfile_reporting_reuses_compiler_version() {
+    for (dir, command) in [
+        ("tree", "tree"),
+        ("metadata", "metadata --format-version=1"),
+        ("generate", "generate-lockfile"),
+    ] {
+        let p = lockfile_project(dir, "", "");
+        for cmd in [command, "update"] {
+            let output = p
+                .cargo(cmd)
+                .env("CARGO_LOG", "cargo::util::rustc=debug")
+                .env("CARGO_CACHE_RUSTC_INFO", "0")
+                .run();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("to highest Rust "), "{cmd}: {stderr}");
+            assert_eq!(stderr.matches(" -vV`").count(), 1, "{cmd}: {stderr}");
+        }
+    }
+}
+
+#[cargo_test]
+fn lockfile_reporting_uses_member_rust_versions() {
+    let msrv = r#"rust-version = "1.85.0""#;
+    for (dir, member_msrv, probes) in [("declared", msrv, 0), ("mixed", "", 1)] {
+        let p = lockfile_project(dir, msrv, member_msrv);
+        let output = p
+            .cargo("generate-lockfile")
+            .env("CARGO_LOG", "cargo::util::rustc=debug")
+            .env("CARGO_CACHE_RUSTC_INFO", "0")
+            .run();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("to highest Rust 1.85.0 compatible version"),
+            "{stderr}"
+        );
+        assert_eq!(stderr.matches(" -vV`").count(), probes, "{stderr}");
+    }
+}
+
+#[cargo_test]
+fn lockfile_compiler_lookup_is_only_required_for_resolution() {
+    let p = lockfile_project("fallback", "", "");
+    p.cargo("generate-lockfile")
+        .env("RUSTC", "missing-rustc-for-lockfile")
+        .with_status(101)
+        .with_stderr_contains("[..]missing-rustc-for-lockfile -vV[..]")
+        .run();
+    // An undeclared member needs the fallback only for diagnostics.
+    let p = lockfile_project("mixed", r#"rust-version = "1.85.0""#, "");
+    p.cargo("generate-lockfile")
+        .env("RUSTC", "missing-rustc-for-lockfile")
+        .with_stderr_contains("[..]to highest Rust 1.85.0 compatible version")
+        .run();
+}
+
 #[cargo_test]
 fn rustc_info_cache() {
     let p = project()

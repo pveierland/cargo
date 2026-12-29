@@ -55,6 +55,7 @@
 //! [source implementations]: crate::sources
 //! [`Downloads`]: crate::workspace::package::Downloads
 
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 use anyhow::Context as _;
@@ -77,7 +78,7 @@ use crate::resolver::{
 };
 use crate::sources::RecursivePathSource;
 use crate::util::CanonicalUrl;
-use crate::util::Rustc;
+use crate::util::OnceExt;
 use crate::util::VersionReqMatchMode;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
@@ -91,6 +92,22 @@ use crate::workspace::SourceId;
 use crate::workspace::Workspace;
 use crate::workspace::registry::{LockedPatchDependency, PackageRegistry};
 use crate::workspace::summary::Summary;
+
+/// One workspace resolution and its lockfile report should use the same
+/// compiler version. A failed optional lookup must not suppress a later retry.
+#[derive(Default)]
+pub(super) struct RustcVersion(OnceCell<PartialVersion>);
+
+impl RustcVersion {
+    pub(super) fn get(&self, ws: &Workspace<'_>) -> CargoResult<PartialVersion> {
+        self.0
+            .try_borrow_with(|| {
+                let rustc = ws.gctx().load_global_rustc(Some(ws))?;
+                Ok(rustc.version.into())
+            })
+            .cloned()
+    }
+}
 
 /// Filter for keep using Package ID from previous lockfile.
 type Keep<'a> = &'a dyn Fn(&PackageId) -> bool;
@@ -137,7 +154,7 @@ version. This may also occur with an optional dependency that is not enabled.";
 /// `package`, which don't specify any options or features.
 pub fn resolve_ws<'a>(ws: &Workspace<'a>, dry_run: bool) -> CargoResult<(PackageSet<'a>, Resolve)> {
     let mut registry = ws.package_registry()?;
-    let resolve = resolve_with_registry(ws, &mut registry, dry_run, None)?;
+    let resolve = resolve_with_registry(ws, &mut registry, dry_run, &RustcVersion::default())?;
     let packages = get_resolved_packages(&resolve, registry)?;
     Ok((packages, resolve))
 }
@@ -197,11 +214,13 @@ pub(super) fn resolve_ws_with_jobs<'gctx>(
     }
     // Target discovery already queried this compiler. Its on-disk cache
     // may not exist yet, especially for commands that never create target/.
-    let rustc = Some(&target_data.rustc);
+    let rustc_version = RustcVersion(OnceCell::from(PartialVersion::from(
+        target_data.rustc.version.clone(),
+    )));
     let (resolve, resolved_with_overrides) = if ws.require_optional_deps() {
         // First, resolve the root_package's *listed* dependencies, as well as
         // downloading and updating all remotes and such.
-        let resolve = resolve_with_registry(ws, &mut registry, dry_run, rustc)?;
+        let resolve = resolve_with_registry(ws, &mut registry, dry_run, &rustc_version)?;
         // No need to add patches again, `resolve_with_registry` has done it.
         let add_patches = false;
 
@@ -252,7 +271,7 @@ pub(super) fn resolve_ws_with_jobs<'gctx>(
             None,
             &specs_to_resolve,
             add_patches,
-            rustc,
+            &rustc_version,
         )?;
         (Some(resolve), resolved_with_overrides)
     } else {
@@ -267,7 +286,7 @@ pub(super) fn resolve_ws_with_jobs<'gctx>(
             None,
             &specs_to_resolve,
             add_patches,
-            rustc,
+            &rustc_version,
         )?;
         // Skipping `print_lockfile_changes` as there are cases where this prints irrelevant
         // information
@@ -387,7 +406,7 @@ fn resolve_with_registry<'gctx>(
     ws: &Workspace<'gctx>,
     registry: &mut PackageRegistry<'gctx>,
     dry_run: bool,
-    rustc: Option<&Rustc>,
+    rustc_version: &RustcVersion,
 ) -> CargoResult<Resolve> {
     let prev = ops::load_pkg_lockfile(ws)?;
     let mut resolve = resolve_with_previous_inner(
@@ -399,7 +418,7 @@ fn resolve_with_registry<'gctx>(
         None,
         &[],
         true,
-        rustc,
+        rustc_version,
     )?;
 
     let print = if !ws.is_ephemeral() && ws.require_optional_deps() {
@@ -416,7 +435,13 @@ fn resolve_with_registry<'gctx>(
         false
     };
     if print {
-        ops::print_lockfile_changes(ws, prev.as_ref(), &resolve, registry)?;
+        ops::cargo_update::print_lockfile_changes_with_rustc(
+            ws,
+            prev.as_ref(),
+            &resolve,
+            registry,
+            rustc_version,
+        )?;
     }
     Ok(resolve)
 }
@@ -456,12 +481,12 @@ pub fn resolve_with_previous<'gctx>(
         keep_previous,
         specs,
         register_patches,
-        None,
+        &RustcVersion::default(),
     )
 }
 
 #[tracing::instrument(name = "resolve_with_previous", skip_all)]
-fn resolve_with_previous_inner<'gctx>(
+pub(super) fn resolve_with_previous_inner<'gctx>(
     registry: &mut PackageRegistry<'gctx>,
     ws: &Workspace<'gctx>,
     cli_features: &CliFeatures,
@@ -470,7 +495,7 @@ fn resolve_with_previous_inner<'gctx>(
     keep_previous: Option<Keep<'_>>,
     specs: &[PackageIdSpec],
     register_patches: bool,
-    rustc: Option<&Rustc>,
+    rustc_version: &RustcVersion,
 ) -> CargoResult<Resolve> {
     // We only want one Cargo at a time resolving a crate graph since this can
     // involve a lot of frobbing of the global caches.
@@ -503,11 +528,7 @@ fn resolve_with_previous_inner<'gctx>(
             .filter_map(|p| p.rust_version().map(|rv| rv.to_partial()))
             .collect();
         if rust_versions.is_empty() {
-            let version = match rustc {
-                Some(rustc) => rustc.version.clone(),
-                None => ws.gctx().load_global_rustc(Some(ws))?.version.clone(),
-            };
-            rust_versions.push(PartialVersion::from(version));
+            rust_versions.push(rustc_version.get(ws)?);
         }
         version_prefs.rust_versions(rust_versions);
     }

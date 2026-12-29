@@ -10,6 +10,7 @@ use crate::context::CargoResolverConfig;
 use crate::context::GlobalContext;
 use crate::context::IncompatiblePublishAge;
 use crate::ops;
+use crate::ops::resolve::{RustcVersion, resolve_with_previous_inner};
 use crate::resolver::PublishAgePolicy;
 use crate::resolver::Resolve;
 use crate::resolver::features::{CliFeatures, HasDevUnits};
@@ -35,7 +36,8 @@ pub struct UpdateOptions<'a> {
 pub fn generate_lockfile(ws: &Workspace<'_>) -> CargoResult<()> {
     let mut registry = ws.package_registry()?;
     let previous_resolve = None;
-    let mut resolve = ops::resolve_with_previous(
+    let rustc_version = RustcVersion::default();
+    let mut resolve = resolve_with_previous_inner(
         &mut registry,
         ws,
         &CliFeatures::new_all(true),
@@ -44,9 +46,16 @@ pub fn generate_lockfile(ws: &Workspace<'_>) -> CargoResult<()> {
         None,
         &[],
         true,
+        &rustc_version,
     )?;
     ops::write_pkg_lockfile(ws, &mut resolve)?;
-    print_lockfile_changes(ws, previous_resolve, &resolve, &mut registry)?;
+    print_lockfile_changes_with_rustc(
+        ws,
+        previous_resolve,
+        &resolve,
+        &mut registry,
+        &rustc_version,
+    )?;
     Ok(())
 }
 
@@ -65,6 +74,7 @@ pub fn update_lockfile(ws: &Workspace<'_>, opts: &UpdateOptions<'_>) -> CargoRes
         .gctx()
         .acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;
 
+    let rustc_version = RustcVersion::default();
     let previous_resolve = match ops::load_pkg_lockfile(ws)? {
         Some(resolve) => resolve,
         None => {
@@ -75,7 +85,7 @@ pub fn update_lockfile(ws: &Workspace<'_>, opts: &UpdateOptions<'_>) -> CargoRes
                 // by precise package update later.
                 Some(_) => {
                     let mut registry = ws.package_registry()?;
-                    ops::resolve_with_previous(
+                    resolve_with_previous_inner(
                         &mut registry,
                         ws,
                         &CliFeatures::new_all(true),
@@ -84,6 +94,7 @@ pub fn update_lockfile(ws: &Workspace<'_>, opts: &UpdateOptions<'_>) -> CargoRes
                         None,
                         &[],
                         true,
+                        &rustc_version,
                     )?
                 }
             }
@@ -170,7 +181,7 @@ pub fn update_lockfile(ws: &Workspace<'_>, opts: &UpdateOptions<'_>) -> CargoRes
 
     let keep = |p: &PackageId| !to_avoid_sources.contains(&p.source_id()) && !to_avoid.contains(p);
 
-    let mut resolve = ops::resolve_with_previous(
+    let mut resolve = resolve_with_previous_inner(
         &mut registry,
         ws,
         &CliFeatures::new_all(true),
@@ -179,6 +190,7 @@ pub fn update_lockfile(ws: &Workspace<'_>, opts: &UpdateOptions<'_>) -> CargoRes
         Some(&keep),
         &[],
         true,
+        &rustc_version,
     )?;
 
     print_lockfile_updates(
@@ -187,6 +199,7 @@ pub fn update_lockfile(ws: &Workspace<'_>, opts: &UpdateOptions<'_>) -> CargoRes
         &resolve,
         opts.precise.is_some(),
         &mut registry,
+        &rustc_version,
     )?;
     if opts.dry_run {
         opts.gctx
@@ -208,19 +221,36 @@ pub fn print_lockfile_changes(
     resolve: &Resolve,
     registry: &mut PackageRegistry<'_>,
 ) -> CargoResult<()> {
+    print_lockfile_changes_with_rustc(
+        ws,
+        previous_resolve,
+        resolve,
+        registry,
+        &RustcVersion::default(),
+    )
+}
+
+pub(super) fn print_lockfile_changes_with_rustc(
+    ws: &Workspace<'_>,
+    previous_resolve: Option<&Resolve>,
+    resolve: &Resolve,
+    registry: &mut PackageRegistry<'_>,
+    rustc_version: &RustcVersion,
+) -> CargoResult<()> {
     let _lock = ws
         .gctx()
         .acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;
     if let Some(previous_resolve) = previous_resolve {
-        print_lockfile_sync(ws, previous_resolve, resolve, registry)
+        print_lockfile_sync(ws, previous_resolve, resolve, registry, rustc_version)
     } else {
-        print_lockfile_generation(ws, resolve, registry)
+        print_lockfile_generation(ws, resolve, registry, rustc_version)
     }
 }
 fn print_lockfile_generation(
     ws: &Workspace<'_>,
     resolve: &Resolve,
     registry: &mut PackageRegistry<'_>,
+    rustc_version: &RustcVersion,
 ) -> CargoResult<()> {
     let mut changes = PackageChange::new(ws, resolve);
     let num_pkgs: usize = changes
@@ -231,10 +261,10 @@ fn print_lockfile_generation(
         // nothing worth reporting
         return Ok(());
     }
-    annotate_required_rust_version(ws, resolve, &mut changes);
+    annotate_required_rust_version(ws, resolve, &mut changes, rustc_version);
     let publish_age = publish_age_policy_for_report(ws);
 
-    status_locking(ws, publish_age.as_ref(), num_pkgs)?;
+    status_locking(ws, publish_age.as_ref(), num_pkgs, rustc_version)?;
     for change in changes.values() {
         if change.is_member.unwrap_or(false) {
             continue;
@@ -277,6 +307,7 @@ fn print_lockfile_sync(
     previous_resolve: &Resolve,
     resolve: &Resolve,
     registry: &mut PackageRegistry<'_>,
+    rustc_version: &RustcVersion,
 ) -> CargoResult<()> {
     let mut changes = PackageChange::diff(ws, previous_resolve, resolve);
     let num_pkgs: usize = changes
@@ -287,10 +318,10 @@ fn print_lockfile_sync(
         // nothing worth reporting
         return Ok(());
     }
-    annotate_required_rust_version(ws, resolve, &mut changes);
+    annotate_required_rust_version(ws, resolve, &mut changes, rustc_version);
     let publish_age = publish_age_policy_for_report(ws);
 
-    status_locking(ws, publish_age.as_ref(), num_pkgs)?;
+    status_locking(ws, publish_age.as_ref(), num_pkgs, rustc_version)?;
     for change in changes.values() {
         if change.is_member.unwrap_or(false) {
             continue;
@@ -332,17 +363,18 @@ fn print_lockfile_updates(
     resolve: &Resolve,
     precise: bool,
     registry: &mut PackageRegistry<'_>,
+    rustc_version: &RustcVersion,
 ) -> CargoResult<()> {
     let mut changes = PackageChange::diff(ws, previous_resolve, resolve);
     let num_pkgs: usize = changes
         .values()
         .filter(|change| change.kind.is_new())
         .count();
-    annotate_required_rust_version(ws, resolve, &mut changes);
+    annotate_required_rust_version(ws, resolve, &mut changes, rustc_version);
     let publish_age = publish_age_policy_for_report(ws);
 
     if !precise {
-        status_locking(ws, publish_age.as_ref(), num_pkgs)?;
+        status_locking(ws, publish_age.as_ref(), num_pkgs, rustc_version)?;
     }
     let mut unchanged_behind = 0;
     let mut unchanged_too_new = 0;
@@ -444,6 +476,7 @@ fn status_locking(
     ws: &Workspace<'_>,
     publish_age: Option<&PublishAgePolicy>,
     num_pkgs: usize,
+    rustc_version: &RustcVersion,
 ) -> CargoResult<()> {
     use std::fmt::Write as _;
 
@@ -466,7 +499,7 @@ fn status_locking(
             write!(&mut cfg, " highest")?;
         }
 
-        if let Some(rust_version) = required_rust_version(ws) {
+        if let Some(rust_version) = required_rust_version(ws, rustc_version) {
             write!(&mut cfg, " Rust {rust_version}")?;
         }
         write!(&mut cfg, " compatible version{plural}")?;
@@ -504,7 +537,10 @@ fn status_locking(
     Ok(())
 }
 
-fn required_rust_version(ws: &Workspace<'_>) -> Option<PartialVersion> {
+fn required_rust_version(
+    ws: &Workspace<'_>,
+    rustc_version: &RustcVersion,
+) -> Option<PartialVersion> {
     if !ws.resolve_honors_rust_version() {
         return None;
     }
@@ -512,9 +548,7 @@ fn required_rust_version(ws: &Workspace<'_>) -> Option<PartialVersion> {
     if let Some(ver) = ws.lowest_rust_version() {
         Some(ver.to_partial())
     } else {
-        let rustc = ws.gctx().load_global_rustc(Some(ws)).ok()?;
-        let rustc_version = rustc.version.clone().into();
-        Some(rustc_version)
+        rustc_version.get(ws).ok()
     }
 }
 
@@ -1021,10 +1055,16 @@ fn annotate_required_rust_version(
     ws: &Workspace<'_>,
     resolve: &Resolve,
     changes: &mut IndexMap<PackageId, PackageChange>,
+    compiler: &RustcVersion,
 ) {
-    let rustc = ws.gctx().load_global_rustc(Some(ws)).ok();
-    let rustc_version: Option<PartialVersion> =
-        rustc.as_ref().map(|rustc| rustc.version.clone().into());
+    // In mixed workspaces only members without an explicit rust-version
+    // need the fallback. Keep this best-effort for diagnostics.
+    let rustc_version =
+        if ws.resolve_honors_rust_version() && ws.members().all(|p| p.rust_version().is_some()) {
+            None
+        } else {
+            compiler.get(ws).ok()
+        };
 
     if ws.resolve_honors_rust_version() {
         let mut queue: std::collections::VecDeque<_> = ws
