@@ -42,7 +42,7 @@ use crate::compiler::BuildOutput;
 use crate::compiler::build_environment::{ACTIVE_OUTPUTS, Recipient};
 use crate::shared_storage::folders::{FolderName, Folders};
 use crate::shared_storage::locking::StorageLock;
-use crate::shared_storage::store::LoadedManifest;
+use crate::shared_storage::store::{LoadedManifest, OversizedManifest};
 
 const SCRIPT_FINISHED_DOMAIN: &str = "script-finished-v1";
 const SCRIPT_DIRECTORY_DOMAIN: &str = "script-build-directory-v1";
@@ -54,6 +54,18 @@ const SCRIPT_NATIVE_OUTPUT_DOMAIN: &str = "script-native-container-v1";
 const SCRIPT_RUN_DOMAIN: &str = "cargo-script-run-v1";
 const SCRIPT_RUN_REQUEST_DOMAIN: &str = "script-run-request-v1";
 const SCRIPT_TURN_DOMAIN: &str = "script-turn-v1";
+
+/// Sample the build filesystem clock without changing the timestamp
+/// Cargo uses to decide whether another build is fresh.
+pub(crate) fn publication_start(timestamp: &Path) -> Option<FileTime> {
+    use std::io::Write as _;
+
+    let mut probe = tempfile::tempfile_in(timestamp.parent()?).ok()?;
+    probe.write_all(b".").ok()?;
+    Some(FileTime::from_last_modification_time(
+        &probe.metadata().ok()?,
+    ))
+}
 
 /// Variables that Cargo sets for a single run. None of them changes the
 /// result, or observation covers what the script does with it.
@@ -470,7 +482,25 @@ pub(crate) enum Verdict {
     },
 }
 
+#[derive(Debug, thiserror::Error)]
+enum UnsupportedOutput {
+    #[error("invalid name")]
+    Name,
+    #[error("unsupported type of file")]
+    FileType,
+}
+
 impl Verdict {
+    /// A temporary failure cannot establish that the script must always
+    /// run locally. Only remember known limits of the stored representation.
+    pub(crate) fn retryable(result: &CargoResult<Self>) -> bool {
+        match result {
+            Ok(Self::Withheld { reason, .. }) => reason.input_changed(),
+            Err(error) => !error.is::<UnsupportedOutput>() && !error.is::<OversizedManifest>(),
+            _ => false,
+        }
+    }
+
     fn private_output(reason: NativeOutput) -> Self {
         Self::Withheld {
             reason: Withheld {
@@ -542,7 +572,7 @@ impl Request {
             Match::Directory(saved) => Plan::RestoreDirectory(saved),
             Match::RequiresFolder(conditions) => {
                 let claim = (self.fixed_folder(&conditions))
-                    .and_then(|name| self.claim(name))
+                    .and_then(|name| self.claim_for_run(name))
                     .unwrap_or_else(|error| {
                         tracing::debug!(%error, "no permanent folder for a build script");
                         None
@@ -690,7 +720,7 @@ impl Request {
             {
                 continue;
             }
-            if let Err(check) = self.check_inputs(&manifest.evidence, cmd, None) {
+            if let Err(check) = self.check_inputs(&manifest.evidence, cmd, None, None) {
                 closest = closest.max(check);
                 continue;
             }
@@ -797,6 +827,7 @@ impl Request {
         conditions: &Conditions,
         cmd: &ProcessBuilder,
         staging: Option<&tempfile::TempDir>,
+        started: Option<FileTime>,
     ) -> Result<(), FailedCheck> {
         let surroundings = &self.recipe.surroundings;
         // The environment is much faster to compare than files.
@@ -810,7 +841,7 @@ impl Request {
         if conditions
             .inputs
             .iter()
-            .any(|input| !surroundings.has_state(input, staging))
+            .any(|input| !surroundings.has_state(input, staging, started, &self.out))
         {
             return Err(FailedCheck::Inputs);
         }
@@ -900,6 +931,19 @@ impl Request {
         FolderName::new(digest, &self.recipe.package, &self.recipe.version)
     }
 
+    /// Wait for a concurrent trial's result, but never queue a second
+    /// speculative execution behind it if it could not publish.
+    fn claim_for_run(&self, name: FolderName) -> CargoResult<Option<Claim<'_>>> {
+        let folders = &self.recipe.folders;
+        let Some(lock) = folders.try_lock(&name)? else {
+            ensure!(self.recipe.may_wait, "script output folder is busy");
+            tracing::debug!("waiting for a concurrent build script trial");
+            drop(folders.lock(&name)?);
+            return Ok(None);
+        };
+        self.create_claim(name, lock)
+    }
+
     /// Return `None` if the folder already exists.
     fn claim(&self, name: FolderName) -> CargoResult<Option<Claim<'_>>> {
         let folders = &self.recipe.folders;
@@ -912,6 +956,11 @@ impl Request {
                 .try_lock(&name)?
                 .context("script output folder is busy")?
         };
+        self.create_claim(name, lock)
+    }
+
+    fn create_claim(&self, name: FolderName, lock: StorageLock) -> CargoResult<Option<Claim<'_>>> {
+        let folders = &self.recipe.folders;
         let Some(path) = folders.create(&name)? else {
             return Ok(None);
         };
@@ -974,6 +1023,7 @@ impl Request {
         rerun: &Rerun<'_>,
         cmd: &mut ProcessBuilder,
     ) -> CargoResult<Watch<'_>> {
+        tracing::debug!("starting a build script trial in a permanent folder");
         cmd.env("OUT_DIR", rerun.path());
         self.recipe.surroundings.watch(cmd, rerun.path())
     }
@@ -1122,6 +1172,7 @@ impl Request {
                 files,
                 output,
                 measurement,
+                None,
             );
         }
         if placement != Placement::Anywhere {
@@ -1143,7 +1194,11 @@ impl Request {
                 );
             }
             let result = RunResult::RequiresFolder {};
-            self.publish(&Manifest::without_files(conditions, result), measurement)?;
+            self.publish(
+                &Manifest::without_files(conditions, result),
+                measurement,
+                None,
+            )?;
             return Ok(Verdict::Local);
         }
         let (folder, tree, files) = self.store_by_contents(&written)?;
@@ -1155,11 +1210,13 @@ impl Request {
             files,
             output,
             measurement,
+            None,
         )
     }
 
-    /// Judge a run in a permanent folder and share its result. Return `None`
-    /// if the script has to run again in the ordinary `OUT_DIR`.
+    /// Judge a run in a permanent folder. Only a shared result can replace
+    /// execution in the ordinary `OUT_DIR`. Preserve the reason for withholding
+    /// it so a transient input change does not rule out a future attempt.
     pub(crate) fn finish_in(
         &self,
         rerun: &mut Rerun<'_>,
@@ -1169,29 +1226,62 @@ impl Request {
         parsed: &BuildOutput,
         started: FileTime,
         measurement: Option<&Measurement>,
-    ) -> CargoResult<Option<Verdict>> {
+    ) -> CargoResult<Verdict> {
         let evidence = match watch.finish(started, &[]) {
             Ok(evidence) => evidence,
             Err(Unshared { reason, .. }) => {
                 tracing::debug!(%reason, "discarding the folder of a build script");
-                return Ok(None);
+                return Ok(Verdict::Withheld {
+                    reason,
+                    output: None,
+                });
             }
         };
         let Some(conditions) = self.conditions(evidence, cmd, parsed) else {
-            return Ok(None);
+            return Ok(Verdict::Local);
         };
         let claim = &mut rerun.claim;
         let (tree, files) = self.store(&claim.path)?;
-        claim.seal()?;
         let (path, name) = (claim.path.clone(), claim.name.clone());
-        self.share(conditions, &path, name, tree, files, output, measurement)
-            .map(Some)
+        self.share(
+            conditions,
+            &path,
+            name,
+            tree,
+            files,
+            output,
+            measurement,
+            Some(claim),
+        )
+    }
+
+    /// A trial cannot publish if a known input already fails the timestamp
+    /// guard. Check again after failure, including an unsuccessful command
+    /// with no observation, before attributing it to the original inputs.
+    pub(crate) fn trial_inputs_match(
+        &self,
+        rerun: &Rerun<'_>,
+        cmd: &ProcessBuilder,
+        started: FileTime,
+    ) -> bool {
+        self.check_inputs(&rerun.conditions, cmd, None, Some(started))
+            .is_ok()
     }
 
     /// Remember that running the script in a permanent folder is futile.
-    pub(crate) fn reject(&self, rerun: Rerun<'_>, measurement: Option<&Measurement>) {
+    pub(crate) fn reject(
+        &self,
+        rerun: Rerun<'_>,
+        cmd: &ProcessBuilder,
+        started: FileTime,
+        measurement: Option<&Measurement>,
+    ) {
+        if !self.trial_inputs_match(&rerun, cmd, started) {
+            tracing::debug!("discarding a rejected folder after its inputs changed");
+            return;
+        }
         let manifest = Manifest::without_files(rerun.conditions, RunResult::Local {});
-        if let Err(error) = self.publish(&manifest, measurement) {
+        if let Err(error) = self.publish(&manifest, measurement, None) {
             tracing::debug!(%error, "failed to record a rejected folder");
         }
     }
@@ -1295,14 +1385,16 @@ impl Request {
         for entry in walkdir::WalkDir::new(directory).min_depth(1) {
             let entry = entry?;
             let name = entry.path().strip_prefix(directory)?.to_owned();
-            ensure!(name.to_str().is_some(), "invalid name");
+            ensure!(name.to_str().is_some(), UnsupportedOutput::Name);
             let kind = entry.file_type();
             if kind.is_dir() {
                 tree.directories.insert(name);
             } else if kind.is_symlink() {
-                tree.links.insert(name, fs::read_link(entry.path())?);
+                let target = fs::read_link(entry.path())?;
+                ensure!(target.to_str().is_some(), UnsupportedOutput::Name);
+                tree.links.insert(name, target);
             } else {
-                ensure!(kind.is_file(), "unsupported type of file");
+                ensure!(kind.is_file(), UnsupportedOutput::FileType);
                 let digest = super::file_digest(entry.path()).context("unreadable file")?;
                 files.insert(name, record(entry.path(), digest)?);
             }
@@ -1320,6 +1412,7 @@ impl Request {
         files: BTreeMap<PathBuf, StoredFile>,
         output: &std::process::Output,
         measurement: Option<&Measurement>,
+        trial: Option<&mut Claim<'_>>,
     ) -> CargoResult<Verdict> {
         let Some((stdout, stderr)) = self.generalize(written, output) else {
             return Ok(Verdict::Local);
@@ -1334,7 +1427,7 @@ impl Request {
             folder: Some(folder),
             files,
         };
-        let (entry, status) = self.publish(&manifest, measurement)?;
+        let (entry, status) = self.publish(&manifest, measurement, trial)?;
         Ok(match self.resolve(entry, manifest)? {
             Match::Finished(run) => Verdict::Shared(run, status),
             Match::RequiresFolder(_) | Match::Local | Match::Directory(_) => Verdict::Local,
@@ -1345,6 +1438,7 @@ impl Request {
         &self,
         manifest: &Manifest,
         measurement: Option<&Measurement>,
+        trial: Option<&mut Claim<'_>>,
     ) -> CargoResult<(ContentHash, PublicationStatus)> {
         let cache = &self.recipe.surroundings.cache;
         let domain = match &manifest.result {
@@ -1367,6 +1461,12 @@ impl Request {
                 entry,
             },
         };
+        // Keep the exclusive trial claim disposable through every fallible
+        // preparation step. Once publication starts, even an index error can
+        // leave a pending upload, so never discard the sealed folder.
+        if let Some(claim) = trial {
+            claim.seal()?;
+        }
         Ok((entry, publication.publish(measurement)))
     }
 }
@@ -1429,6 +1529,33 @@ fn symlink(_: &Path, _: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::shared_storage::store::{OutputDigest, encode_manifest};
+
+    #[test]
+    fn permanent_output_limits_do_not_mask_storage_failures() {
+        use crate::shared_storage::store::{MAX_MANIFEST, decode_manifest};
+
+        let bytes = vec![0; MAX_MANIFEST as usize + 1];
+        let limit = decode_manifest::<()>(&bytes).unwrap_err();
+        assert!(!Verdict::retryable(&Err(limit.context("publish"))));
+        assert!(!Verdict::retryable(
+            &Err(UnsupportedOutput::FileType.into())
+        ));
+        let storage = std::io::Error::other("oversized manifest");
+        assert!(Verdict::retryable(&Err(storage.into())));
+    }
+
+    #[test]
+    fn publication_probe_preserves_the_invocation_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let timestamp = dir.path().join("invoked.timestamp");
+        fs::write(&timestamp, "freshness").unwrap();
+        let old = FileTime::from_unix_time(1_000_000_000, 0);
+        filetime::set_file_mtime(&timestamp, old).unwrap();
+        assert!(publication_start(&timestamp).unwrap() > old);
+        assert_eq!(paths::mtime(&timestamp).unwrap(), old);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(publication_start(&timestamp.join("missing")).is_none());
+    }
 
     #[test]
     fn script_misses_follow_lookup_order() {

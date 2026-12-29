@@ -1045,28 +1045,48 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             shared.outcomes().miss(state.measurement.as_deref(), miss);
         }
         state.running(&cmd);
+        // Keep the invocation timestamp for Cargo freshness. Publication
+        // guards only cover the attempt itself, excluding waits and retries.
+        let publication_start = || runs::publication_start(&timestamp_file).unwrap_or(timestamp);
+        let trial_started = rerun.as_ref().map_or(timestamp, |_| publication_start());
         // The files of the first run contained the path of `OUT_DIR`.
         if let Some(shared) = &shared
             && let Some(mut rerun) = rerun
+            && shared.trial_inputs_match(&rerun, &cmd, trial_started)
         {
-            let mut cmd = cmd.clone();
-            let watch = shared.watch_in(&rerun, &mut cmd)?;
-            let judge = |rerun: &mut runs::Rerun<'_>| -> CargoResult<Option<Verdict>> {
-                let (stats, output) = cmd.exec_with_streaming(
-                    &mut |_| Ok(()),
-                    &mut |_| Ok(()),
-                    true,
-                    capture_rusage || state.measurement.is_some(),
-                );
-                state.record_stats(stats);
-                let output = output?;
+            let mut trial = cmd.clone();
+            let watch = shared.watch_in(&rerun, &mut trial)?;
+            let (stats, output) = trial.exec_with_streaming(
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+                true,
+                capture_rusage || state.measurement.is_some(),
+            );
+            state.record_stats(stats);
+            let execution = output.and_then(|output| {
                 let parsed = parse_in(&output.stdout, rerun.path())?;
-                let measurement = state.measurement.as_deref();
-                shared.finish_in(rerun, watch, &cmd, &output, &parsed, timestamp, measurement)
+                Ok((output, parsed))
+            });
+            let measurement = state.measurement.as_deref();
+            let verdict = match execution {
+                Ok((output, parsed)) => shared.finish_in(
+                    &mut rerun,
+                    watch,
+                    &trial,
+                    &output,
+                    &parsed,
+                    trial_started,
+                    measurement,
+                ),
+                Err(error) => {
+                    drop(watch);
+                    tracing::debug!(%error, "a build script failed in its permanent folder");
+                    Ok(Verdict::Local)
+                }
             };
-            match judge(&mut rerun) {
-                Ok(Some(Verdict::Shared(run, status))) => {
-                    if let Some(report) = &state.measurement {
+            match verdict {
+                Ok(Verdict::Shared(run, status)) => {
+                    if let Some(report) = measurement {
                         report.entry.set(Some(run.entry));
                         report.publication.set(Some(status));
                     }
@@ -1074,12 +1094,15 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     show(&run.output.stdout, run.output.stderr.as_bytes())?;
                     return finish(parsed);
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::debug!(%error, "a build script failed in its permanent folder");
+                failed => {
+                    if let Err(error) = &failed {
+                        tracing::debug!(%error, "failed to share a build script trial");
+                    }
+                    if !Verdict::retryable(&failed) {
+                        shared.reject(rerun, &cmd, trial_started, measurement);
+                    }
                 }
             }
-            shared.reject(rerun, state.measurement.as_deref());
         }
         let written = initial
             .as_ref()
@@ -1094,6 +1117,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             .measurement
             .as_ref()
             .map(|r| timer(&r.timings.command_us));
+        let started = watch.as_ref().map_or(timestamp, |_| publication_start());
         let (stats, output) = span.in_scope(|| {
             let (stats, result) = cmd.exec_with_streaming(
                 &mut |stdout| {
@@ -1213,12 +1237,14 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 &cmd,
                 &output,
                 &parsed_output,
-                timestamp,
+                started,
                 measurement,
             );
+            // Remember permanent refusals, including unsupported outputs.
+            // Input races and I/O failures allow another attempt.
             if let Some(turn) = turn
                 && !matches!(verdict, Ok(Verdict::Shared(..) | Verdict::Recorded(..)))
-                && let Err(error) = turn.forgo()
+                && let Err(error) = turn.forgo(Verdict::retryable(&verdict))
             {
                 tracing::debug!(%error, "failed to release a build script");
             }
@@ -1251,7 +1277,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 }) => {
                     if verbosity == Verbosity::Verbose {
                         let input = &reason.input;
-                        let action = if reason.is_native_output() {
+                        let action = if reason.is_native_output() || reason.input_changed() {
                             "was not shared"
                         } else {
                             "runs in every worktree"

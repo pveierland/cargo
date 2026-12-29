@@ -344,6 +344,7 @@ impl Aggregate {
             UncoveredInput::File(file) => UncoveredInput::File(path(file)),
             UncoveredInput::Program(program) => UncoveredInput::Program(path(program)),
             UncoveredInput::Change(file) => UncoveredInput::Change(path(file)),
+            UncoveredInput::InputChanged(_) => UncoveredInput::InputChanged(Default::default()),
             UncoveredInput::Search(file) => UncoveredInput::Search(path(file)),
             UncoveredInput::Location(directory) => UncoveredInput::Location(path(directory)),
             UncoveredInput::NativeOutput(reason) => UncoveredInput::NativeOutput(*reason),

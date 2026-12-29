@@ -339,7 +339,10 @@ fn prepare(leases: &Path, key: ContentHash) -> io::Result<PathBuf> {
 /// and the script would occupy it for as long. A script can take many minutes,
 /// so a top-level worker waits without a timeout. Nested workers never
 /// wait for a contended script. The lease ends with its owner process.
-pub(crate) struct Turn(locking::StorageLock);
+pub(crate) struct Turn {
+    lock: locking::StorageLock,
+    path: PathBuf,
+}
 
 impl Turn {
     /// Take a turn, calling `notify` before a blocking wait. Return
@@ -354,35 +357,55 @@ impl Turn {
             return Ok(None);
         }
         let path = prepare(leases, key)?;
-        let lock = match locking::try_lock_exclusive(&path)? {
-            Some(lock) => lock,
-            None if !may_wait => {
+        // Wait on the descriptor we actually found busy. If a producer
+        // or GC retires it, retry lookup rather than joining a new round.
+        let mut notify = Some(notify);
+        let Some(lock) = locking::try_lock(&path, |file| {
+            let Some(notify) = notify.take() else {
+                return Ok(false);
+            };
+            match flock::try_lock_exclusive(file) {
+                Ok(()) => return Ok(true),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+            }
+            if !may_wait {
                 tracing::debug!("running recursive build script without waiting for a busy turn");
-                return Ok(None);
+                return Ok(false);
             }
-            None => {
-                // Another build may hold the lock just to read a previous
-                // forgo marker. This hint only skips the wait. The caller
-                // still looks up the result before running the script.
-                if path
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() != 0)
-                {
-                    return Ok(None);
-                }
-                notify();
-                locking::lock(&path, flock::lock_exclusive)?
+            // A holder may only be reading a previous forgo marker.
+            // The caller still checks for a result before running.
+            if file.metadata()?.len() != 0 {
+                return Ok(false);
             }
+            notify();
+            flock::lock_exclusive(file)?;
+            Ok(true)
+        })?
+        else {
+            return Ok(None);
         };
         tracing::debug!("acquired a build script turn");
-        let was_futile = lock.file().metadata()?.len() != 0;
-        Ok((!was_futile).then_some(Self(lock)))
+        if lock.file().metadata()?.len() != 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self { lock, path }))
     }
 
-    /// Record that the result is of no use to other builds, so that they neither
-    /// wait now nor for a later run with the same inputs.
-    pub(crate) fn forgo(self) -> io::Result<()> {
-        self.0.file().write_all(b"The result was not shared.\n")
+    /// Only permanent refusals should suppress future coordination. The
+    /// turn key cannot include every file the script will read.
+    pub(crate) fn forgo(self, transient: bool) -> io::Result<()> {
+        if transient {
+            // Retire this inode under the exclusive lock. Existing waiters
+            // detect a stale descriptor. Later arrivals get a new turn.
+            // Removal failure leaves ordinary serialization in place.
+            if locking::is_current(self.lock.file(), &self.path)? {
+                fs::remove_file(&self.path)?;
+            }
+            Ok(())
+        } else {
+            self.lock.file().write_all(b"The result was not shared.\n")
+        }
     }
 }
 
@@ -497,7 +520,7 @@ mod tests {
                 std::thread::yield_now();
             }
             assert!(others.iter().all(|other| !other.is_finished()));
-            first.forgo().unwrap();
+            first.forgo(false).unwrap();
             for other in others {
                 assert!(other.join().unwrap().is_none());
             }
@@ -516,6 +539,64 @@ mod tests {
         // A shared result ends the turn without a trace.
         drop(turn().unwrap());
         assert!(turn().is_some());
+    }
+
+    #[cfg(all(unix, not(target_os = "solaris")))]
+    #[test]
+    fn failed_publication_does_not_queue_waiters_or_disable_future_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let leases = &dir.path().join("leases");
+        let key = ContentHash::of_bytes(b"script");
+        let take = || Turn::acquire(leases, key, true, || panic!("unexpected wait")).unwrap();
+        let first = take().unwrap();
+        let timeout = Duration::from_secs(30);
+        let (progress, events) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            // Hold contenders just after detecting contention. Let a new
+            // owner acquire the replacement before either resumes.
+            let waiters = [0, 1].map(|_| {
+                let (resume, paused) = std::sync::mpsc::channel();
+                let progress = progress.clone();
+                let worker = scope.spawn(move || {
+                    let turn = Turn::acquire(leases, key, true, || {
+                        progress.send(()).unwrap();
+                        paused.recv_timeout(timeout).unwrap();
+                    })
+                    .unwrap();
+                    progress.send(()).unwrap();
+                    turn
+                });
+                (resume, worker)
+            });
+            for _ in &waiters {
+                events.recv_timeout(timeout).unwrap();
+            }
+            first.forgo(true).unwrap();
+            let next = take().unwrap();
+            for (resume, _) in &waiters {
+                resume.send(()).unwrap();
+            }
+            for _ in &waiters {
+                events.recv_timeout(timeout).unwrap();
+            }
+            for (_, waiter) in waiters {
+                assert!(waiter.join().unwrap().is_none());
+            }
+            assert!(
+                Turn::acquire(leases, key, false, || panic!("nested wait"))
+                    .unwrap()
+                    .is_none()
+            );
+            drop(next);
+        });
+        // A success or cancellation keeps the lock current. A waiter can
+        // still coordinate a different set of inputs after checking again.
+        let owner = take().unwrap();
+        assert!(
+            Turn::acquire(leases, key, true, || drop(owner))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[cfg(all(unix, not(target_os = "solaris")))]

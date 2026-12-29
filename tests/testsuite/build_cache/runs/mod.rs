@@ -6,6 +6,8 @@ use crate::prelude::*;
 use cargo_test_support::registry::Package;
 use cargo_test_support::{Execs, Project, execs, paths, project};
 
+mod publication;
+
 const MANIFEST: &str = r#"
     [package]
     name = "member"

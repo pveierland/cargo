@@ -132,6 +132,12 @@ pub(super) enum Placement {
 struct Private(Vec<PathBuf>);
 
 impl Private {
+    fn new(out: &Path, temporary: &Path) -> Self {
+        let own = [out, temporary];
+        let real = own.map(|directory| Location::of(directory).path);
+        Self(own.map(Path::to_owned).into_iter().chain(real).collect())
+    }
+
     fn contains(&self, real: &Path) -> bool {
         self.0.iter().any(|directory| real.starts_with(directory))
     }
@@ -289,16 +295,35 @@ impl Surroundings {
         &self,
         input: &ObservedInput,
         staging: Option<&tempfile::TempDir>,
+        started: Option<FileTime>,
+        out: &Path,
     ) -> bool {
         let Some(path) = self.locate(&input.path) else {
             return false;
         };
-        let state = |aspect| self.state(&path, aspect, staging, None);
+        let started = started.filter(|_| !is_kernel_state(&path));
+        let state = |aspect| self.state(&path, aspect, staging, started).ok();
         let actual = match &input.digest {
             InputDigest::Absent | InputDigest::Kind(_) => state(Aspect::Existence),
             InputDigest::Blake3(_) => state(Aspect::Contents),
             InputDigest::Execution(_) => state(Aspect::Execution),
-            InputDigest::Listing(_) => state(Aspect::Names),
+            InputDigest::Listing(_) => {
+                let started = started.filter(|_| {
+                    // The temporary child is private. Only its parent and
+                    // higher ancestors can have recorded listings.
+                    let temp = self
+                        .cache
+                        .virtual_paths
+                        .as_ref()
+                        .map_or_else(std::env::temp_dir, |layout| layout.temporary().to_owned());
+                    let root = self
+                        .relocation(None)
+                        .spellings()
+                        .any(|(_, dir)| dir == path);
+                    self.guard_listing(&path, root, &Private::new(out, &temp))
+                });
+                self.state(&path, Aspect::Names, staging, started).ok()
+            }
             InputDigest::Link(_) => link(&path).map(|digest| (digest, None, None)),
             InputDigest::Immutable(_) => (self.cache.immutable.recorded(&path))
                 .and_then(|target| Some(paths::path2bytes(&target).ok()?.to_vec()))
@@ -386,6 +411,8 @@ impl Surroundings {
             used.insert((path, aspect));
         }
         let fixed = self.fixed_locations();
+        let mut changed = None;
+        let mut rejected = 0;
         for (path, aspect) in &used {
             let location = Location::of(path);
             // Scripts can inspect the mutable roots themselves, for example
@@ -410,23 +437,25 @@ impl Surroundings {
             if *aspect == Aspect::Contents && is_native_code(path) {
                 programs.insert(path.clone());
             }
-            let uncovered = || match aspect {
-                Aspect::Socket => UncoveredInput::Socket,
-                _ => UncoveredInput::File(path.clone()),
-            };
-            // Creating a private temporary directory changes the ctime
-            // of its parent. Still compare that directory's mode and listing.
-            let check_time =
-                root || *aspect != Aspect::Names || !self.leads_to_known(path, private);
-            for input in self
-                .describe(path, *aspect, check_time.then_some(started))
-                .ok_or_else(uncovered)?
-            {
-                inputs.insert((input.path.clone(), Slot::of(&input.digest)), input);
+            let check_time = *aspect != Aspect::Names || self.guard_listing(path, root, private);
+            // A later permanent reason takes precedence over a race.
+            match self.describe(path, *aspect, check_time.then_some(started)) {
+                Err(reason @ UncoveredInput::InputChanged(_)) => {
+                    changed.get_or_insert(reason);
+                    rejected += 1;
+                }
+                result => {
+                    for input in result? {
+                        inputs.insert((input.path.clone(), Slot::of(&input.digest)), input);
+                    }
+                }
             }
-            if inputs.len() > MAX_INPUTS {
+            if inputs.len() + rejected > MAX_INPUTS {
                 return Err(UncoveredInput::Excessive);
             }
+        }
+        if let Some(reason) = changed {
+            return Err(reason);
         }
         // A search for a program tries paths that do not exist.
         programs.retain(|path| path.is_file() && !private.contains(&Location::of(path).path));
@@ -444,6 +473,12 @@ impl Surroundings {
             && location.kind != Kind::Unknown
             && path.starts_with(&self.package)
             && location.path.starts_with(Location::of(&self.package).path)
+    }
+
+    /// Creating a private directory changes the ctime of its parent.
+    /// Still compare that directory's mode and listing on every check.
+    fn guard_listing(&self, path: &Path, root: bool, private: &Private) -> bool {
+        root || !self.leads_to_known(path, private)
     }
 
     /// Whether a program resolves this path on the way to a known directory.
@@ -491,26 +526,25 @@ impl Surroundings {
         path: &Path,
         aspect: Aspect,
         started: Option<FileTime>,
-    ) -> Option<Vec<ObservedInput>> {
+    ) -> Result<Vec<ObservedInput>, UncoveredInput> {
+        let uncovered = || UncoveredInput::File(path.to_owned());
         if let Some(location) = self.cache.immutable.locate(path) {
-            return Some(vec![ObservedInput {
-                path: RootedPath::Absolute(paths::path2bytes(&location.path).ok()?.to_vec()),
-                digest: InputDigest::Immutable(paths::path2bytes(&location.target).ok()?.to_vec()),
+            let bytes = |path: &Path| {
+                paths::path2bytes(path)
+                    .map(|b| b.to_vec())
+                    .map_err(|_| uncovered())
+            };
+            return Ok(vec![ObservedInput {
+                path: RootedPath::Absolute(bytes(&location.path)?),
+                digest: InputDigest::Immutable(bytes(&location.target)?),
                 mode: None,
                 probe: None,
             }]);
         }
         let started = started.filter(|_| !is_kernel_state(path));
         let (digest, mode, probe) = self.state(path, aspect, None, started)?;
-        // An edit during the run can have happened before or after the read.
-        if let Some(started) = started
-            && matches!(digest, InputDigest::Blake3(_))
-            && observed_timestamp(path).ok()? >= started
-        {
-            return None;
-        }
         let mut inputs = vec![ObservedInput {
-            path: self.rooted(path)?,
+            path: self.rooted(path).ok_or_else(uncovered)?,
             digest,
             mode,
             probe,
@@ -518,12 +552,12 @@ impl Surroundings {
         if aspect == Aspect::Existence && probe.is_some_and(|probe| probe.symlink) {
             inputs.push(ObservedInput {
                 path: inputs[0].path.clone(),
-                digest: link(path)?,
+                digest: link(path).ok_or_else(uncovered)?,
                 mode: None,
                 probe: None,
             });
         }
-        Some(inputs)
+        Ok(inputs)
     }
 
     fn state(
@@ -532,14 +566,13 @@ impl Surroundings {
         aspect: Aspect,
         staging: Option<&tempfile::TempDir>,
         started: Option<FileTime>,
-    ) -> Option<State> {
+    ) -> Result<State, UncoveredInput> {
         if aspect == Aspect::Socket {
-            return Access::missing_socket(path).then_some((
-                InputDigest::MissingSocket,
-                None,
-                None,
-            ));
+            return Access::missing_socket(path)
+                .then_some((InputDigest::MissingSocket, None, None))
+                .ok_or(UncoveredInput::Socket);
         }
+        let uncovered = || UncoveredInput::File(path.to_owned());
         // Failed opens and inspections share the existence slot. Give
         // them identical evidence regardless of which is recorded last.
         let mut probe = Probe {
@@ -548,7 +581,7 @@ impl Surroundings {
         };
         let metadata = match path.symlink_metadata() {
             Ok(entry) if entry.is_symlink() => {
-                observed_mode(&entry, started)?;
+                observed_mode(path, &entry, started)?;
                 probe.symlink = true;
                 path.metadata()
             }
@@ -558,26 +591,26 @@ impl Surroundings {
             Ok(metadata) => metadata,
             Err(error) => {
                 use std::io::ErrorKind::{NotADirectory, NotFound};
-                return matches!(error.kind(), NotFound | NotADirectory).then_some((
-                    InputDigest::Absent,
-                    None,
-                    Some(probe),
-                ));
+                return matches!(error.kind(), NotFound | NotADirectory)
+                    .then_some((InputDigest::Absent, None, Some(probe)))
+                    .ok_or_else(uncovered);
             }
         };
-        let mode = observed_mode(&metadata, started)?;
+        let mode = observed_mode(path, &metadata, started)?;
         let digest = if metadata.is_dir() {
             match aspect {
-                Aspect::Names => InputDigest::Listing(listing(path, staging)?),
-                Aspect::Socket => return None,
+                Aspect::Names => {
+                    InputDigest::Listing(listing(path, staging).ok_or_else(uncovered)?)
+                }
+                Aspect::Socket => return Err(UncoveredInput::Socket),
                 Aspect::Existence | Aspect::Contents | Aspect::Execution => {
                     InputDigest::Kind(EntryKind::Directory)
                 }
             }
         } else if !metadata.is_file() || aspect == Aspect::Names {
-            return None;
+            return Err(uncovered());
         } else if aspect == Aspect::Execution {
-            InputDigest::Execution(execution(path)?)
+            InputDigest::Execution(execution(path).ok_or_else(uncovered)?)
         } else if aspect == Aspect::Existence {
             #[cfg(unix)]
             {
@@ -587,50 +620,114 @@ impl Surroundings {
             InputDigest::Kind(EntryKind::File)
         } else if is_kernel_state(path) {
             // The metadata of these files does not reflect their contents.
-            InputDigest::Blake3(file_digest(path)?)
+            InputDigest::Blake3(file_digest(path).ok_or_else(uncovered)?)
         } else {
             let storage = &self.cache.store.layout.root;
-            InputDigest::Blake3(self.cache.artifacts.digest(path, storage)?)
+            let digest = self.cache.artifacts.digest(path, storage);
+            // The digest itself may be unavailable if the file changed
+            // during hashing. Check the timestamp before rejecting it.
+            if let Some(started) = started
+                && observed_since(path, started).map_err(|_| uncovered())?
+            {
+                return Err(UncoveredInput::InputChanged(path.to_owned()));
+            }
+            InputDigest::Blake3(digest.ok_or_else(uncovered)?)
         };
         let probe = matches!(digest, InputDigest::Kind(_)).then_some(probe);
-        Some((digest, Some(mode), probe))
+        Ok((digest, Some(mode), probe))
     }
+}
+
+/// A coarse timestamp may be the start of a tick containing the sample.
+/// Within one second, allow for the coarsest decimal precision consistent
+/// with the recorded time (including timestamps rounded to whole seconds).
+fn possibly_changed(time: FileTime, started: FileTime) -> bool {
+    if time.unix_seconds() != started.unix_seconds() {
+        return time > started;
+    }
+    let mut tick = 1_000_000_000;
+    while !time.nanoseconds().is_multiple_of(tick) {
+        tick /= 10;
+    }
+    time.nanoseconds() >= started.nanoseconds() / tick * tick
 }
 
 /// A chmod updates ctime even when the bytes and mtime stay the same.
 /// For a directory only check the observed entry, never walk its contents.
 #[cfg(unix)]
-fn observed_mode(metadata: &std::fs::Metadata, started: Option<FileTime>) -> Option<u32> {
+fn observed_mode(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    started: Option<FileTime>,
+) -> Result<u32, UncoveredInput> {
     use std::os::unix::fs::MetadataExt;
     if let Some(started) = started {
-        let changed =
-            FileTime::from_unix_time(metadata.ctime(), metadata.ctime_nsec().try_into().ok()?);
+        let nanos = metadata
+            .ctime_nsec()
+            .try_into()
+            .map_err(|_| UncoveredInput::Unobserved)?;
+        let changed = FileTime::from_unix_time(metadata.ctime(), nanos);
         // A sibling publication can hide an earlier chmod or creation by
         // advancing both timestamps. Equal ctime and mtime prove neither.
-        if changed >= started {
-            return None;
+        if possibly_changed(changed, started) {
+            return Err(UncoveredInput::InputChanged(path.to_owned()));
         }
     }
-    Some(metadata.mode() & 0o7777)
+    Ok(metadata.mode() & 0o7777)
 }
 
 #[cfg(not(unix))]
-fn observed_mode(_: &std::fs::Metadata, _: Option<FileTime>) -> Option<u32> {
-    None
+fn observed_mode(
+    _: &Path,
+    _: &std::fs::Metadata,
+    _: Option<FileTime>,
+) -> Result<u32, UncoveredInput> {
+    Err(UncoveredInput::Unobserved)
 }
 
 /// Timestamp the observed file after hashing. A writer can restore mtime
 /// during the script, leaving the old output paired with the new digest.
 /// This is a publication guard, separate from rerun-if-changed freshness.
-fn observed_timestamp(path: &Path) -> CargoResult<FileTime> {
+fn observed_since(path: &Path, started: FileTime) -> CargoResult<bool> {
     #[cfg(unix)]
     {
-        crate::compiler::fingerprint::source_timestamp(path)
+        use std::os::unix::fs::MetadataExt;
+        // Check each stamp separately. A finer mtime can hide a rounded
+        // ctime if we only consider the maximum.
+        let changed = |meta: &std::fs::Metadata| -> CargoResult<bool> {
+            let ctime = FileTime::from_unix_time(meta.ctime(), meta.ctime_nsec().try_into()?);
+            Ok(possibly_changed(ctime, started)
+                || possibly_changed(FileTime::from_last_modification_time(meta), started))
+        };
+        let mut entry = path.symlink_metadata()?;
+        if entry.is_symlink() {
+            if changed(&entry)? {
+                return Ok(true);
+            }
+            entry = path.metadata()?;
+        }
+        Ok(!entry.is_file() || changed(&entry)?)
     }
     #[cfg(not(unix))]
     {
-        paths::mtime(path)
+        Ok(possibly_changed(paths::mtime(path)?, started))
     }
+}
+
+#[test]
+fn publication_checks_the_entire_input_tick() {
+    let time = |nanos| FileTime::from_unix_time(1235, nanos);
+    let started = time(123_456_789);
+    for nanos in [0, 120_000_000, 123_456_700, 123_456_789, 123_456_790] {
+        assert!(possibly_changed(time(nanos), started));
+    }
+    for nanos in [110_000_000, 123_456_600, 123_456_788] {
+        assert!(!possibly_changed(time(nanos), started));
+    }
+    assert!(!possibly_changed(
+        FileTime::from_unix_time(1234, 0),
+        started
+    ));
 }
 
 #[cfg(all(test, unix))]
@@ -642,8 +739,11 @@ fn publication_detects_preserved_mtime_input_edits() {
     let before = FileTime::from_unix_time(1234, 0);
     let started = FileTime::from_unix_time(1235, 0);
     filetime::set_file_mtime(&path, before).unwrap();
-    assert!(observed_timestamp(&path).unwrap() >= started);
-    assert!(observed_mode(&path.metadata().unwrap(), Some(started)).is_none());
+    assert!(observed_since(&path, started).unwrap());
+    assert_eq!(
+        observed_mode(&path, &path.metadata().unwrap(), Some(started)),
+        Err(UncoveredInput::InputChanged(path.clone()))
+    );
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -655,12 +755,18 @@ fn a_sibling_publication_can_mask_an_earlier_chmod() -> CargoResult<()> {
     let path = dir.path();
     let started = Some(FileTime::from_unix_time(1235, 0));
     let mode = path.metadata()?.mode() & 0o7777;
-    assert_eq!(observed_mode(&path.metadata()?, None), Some(mode));
+    assert_eq!(observed_mode(path, &path.metadata()?, None), Ok(mode));
     // A newly created directory can have equal ctime and mtime, too.
-    assert!(observed_mode(&path.metadata()?, started).is_none());
+    assert_eq!(
+        observed_mode(path, &path.metadata()?, started),
+        Err(UncoveredInput::InputChanged(path.to_owned()))
+    );
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode ^ 0o010))?;
     std::fs::write(path.join("unrelated.rlib"), b"")?;
-    assert!(observed_mode(&path.metadata()?, started).is_none());
+    assert_eq!(
+        observed_mode(path, &path.metadata()?, started),
+        Err(UncoveredInput::InputChanged(path.to_owned()))
+    );
     Ok(())
 }
 
@@ -787,9 +893,7 @@ impl Watch<'_> {
             }
         };
         let missing_programs = self.request_missing_programs(&accesses);
-        let own = [self.out.as_path(), self.temporary.path()];
-        let real = own.map(|directory| Location::of(directory).path);
-        let private = Private(own.map(Path::to_owned).into_iter().chain(real).collect());
+        let private = Private::new(&self.out, self.temporary.path());
         let inputs = (self.surroundings).inputs(accesses, &self.search, &private, started);
         // Another file of the build can contain the path of `OUT_DIR`.
         if let Err(UncoveredInput::Change(path)) = &inputs
@@ -808,8 +912,11 @@ impl Watch<'_> {
                 missing_programs,
                 placement,
             }),
+            // A concurrent edit does not excuse a separate output failure.
+            (Ok(_) | Err(UncoveredInput::InputChanged(_)), Err(input)) => {
+                Err(unshared(input, None))
+            }
             (Err(input), placement) => Err(unshared(input, placement.ok())),
-            (Ok(_), Err(input)) => Err(unshared(input, None)),
         }
     }
 

@@ -862,7 +862,7 @@ impl Request {
             let stored = store.store_object(&self.out.join(name), file.hash)?;
             ensure!(stored.file == *file, "native output changed during capture");
         }
-        let (entry, status) = self.publish(&manifest, measurement)?;
+        let (entry, status) = self.publish(&manifest, measurement, None)?;
         Ok(Verdict::Recorded(entry, status))
     }
 
@@ -960,7 +960,7 @@ impl Request {
         ensure!(
             destination.recheck(self).is_ok()
                 && self
-                    .check_inputs(&manifest.evidence, cmd, Some(&root))
+                    .check_inputs(&manifest.evidence, cmd, Some(&root), None)
                     .is_ok(),
             "native script inputs or output changed during restore"
         );

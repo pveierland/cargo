@@ -69,6 +69,10 @@ pub(crate) enum UncoveredInput {
     Socket,
     /// A change that another worktree would not see.
     Change(PathBuf),
+    /// The script may have read an older version of an input.
+    /// Only the local verbose diagnostic needs the path. Keep the report's
+    /// unit variant so that unrelated paths share a single reason.
+    InputChanged(#[serde(skip)] PathBuf),
     /// A search from the worktree up to the root directory, which can find
     /// something else for another location.
     Search(PathBuf),
@@ -88,6 +92,15 @@ impl fmt::Display for UncoveredInput {
             Self::Program(path) => write!(f, "ran `{}`", path.display()),
             Self::Socket => write!(f, "opened a socket"),
             Self::Change(path) => write!(f, "changed `{}`", path.display()),
+            Self::InputChanged(path) if path.as_os_str().is_empty() => {
+                write!(f, "observed an input that may have changed during the run")
+            }
+            Self::InputChanged(path) => {
+                write!(
+                    f,
+                    "observed an input that may have changed during the run: {path:?}"
+                )
+            }
             Self::Search(path) => {
                 write!(f, "searched above the worktree for `{}`", path.display())
             }
@@ -148,6 +161,10 @@ pub(crate) struct Withheld {
 }
 
 impl Withheld {
+    pub(crate) fn input_changed(&self) -> bool {
+        matches!(self.input, UncoveredInput::InputChanged(_))
+    }
+
     pub(crate) fn is_native_output(&self) -> bool {
         matches!(self.input, UncoveredInput::NativeOutput(_))
     }
@@ -987,6 +1004,16 @@ fn toolchain_storage(libraries: &Path) -> BTreeSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_input_reports_keep_the_path_local() {
+        let input = UncoveredInput::InputChanged("private-input".into());
+        assert!(input.to_string().contains("private-input"));
+        let json = serde_json::to_string(&input).unwrap();
+        assert_eq!(json, r#""input-changed""#);
+        let recorded: UncoveredInput = serde_json::from_str(&json).unwrap();
+        assert_eq!(recorded, UncoveredInput::InputChanged(PathBuf::new()));
+    }
 
     #[cfg(unix)]
     #[test]

@@ -1,0 +1,379 @@
+//! Publication, retry and refusal of observed build script runs.
+
+use super::*;
+
+#[cargo_test]
+fn trial_retries_after_object_storage_recovers() {
+    let script = format!(
+        r#"{EMBED}
+        if !out.ends_with("out") {{
+            std::fs::write(out.join("extra"), "unique trial object").unwrap();
+        }}
+    "#
+    );
+    let project = |name| worktree(name, &script, EMBEDDED);
+    executes(&project("initial"));
+    // Block just this object write, leaving the index and manifests writable.
+    // A mistaken permanent rejection would survive removal of the obstacle.
+    let digest = blake3::hash(b"unique trial object").to_hex();
+    let object = paths::cargo_home()
+        .join("storage/v2/objects")
+        .join(&digest[..2])
+        .join(&digest[2..]);
+    std::fs::create_dir_all(&object).unwrap();
+    cargo(&project("blocked"), "check")
+        .env("CARGO_LOG", "cargo::compiler::custom_build=debug")
+        .with_stderr_contains("[..]failed to share a build script trial[..]")
+        .with_stderr_contains(RUN)
+        .run();
+    assert!(folders().is_empty());
+    std::fs::remove_dir(object).unwrap();
+    cargo(&project("retry"), "check")
+        .with_stderr_contains(RUN)
+        .run();
+    let [folder] = folders().try_into().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(folder.join("extra")).unwrap(),
+        "unique trial object"
+    );
+    reuses(&project("restored"));
+}
+
+#[cargo_test]
+fn rejected_trial_does_not_leave_a_sealed_folder() {
+    // Generalization rejects a NUL even when execution and output capture
+    // succeeded. The trial never announced a result that needs its folder.
+    permanent_trial_refusal(r#"eprintln!("unshareable\0message");"#);
+}
+
+#[cargo_test]
+fn unrepresentable_trial_output_is_not_retried() {
+    permanent_trial_refusal(
+        r#"
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::write(out.join(std::ffi::OsStr::from_bytes(b"\xff")), "extra").unwrap();
+        "#,
+    );
+}
+
+#[cargo_test]
+fn unrepresentable_symlink_target_suppresses_future_turns() {
+    let script = r#"
+        use std::os::unix::ffi::OsStrExt;
+        let target = std::ffi::OsStr::from_bytes(b"\xff");
+        std::os::unix::fs::symlink(target, out.join("link")).unwrap();
+    "#;
+    let p = worktree("first", script, "");
+    executes(&p);
+    assert!(
+        p.glob(paths::cargo_home().join("storage/v2/.locks/leases/*/*.lock"))
+            .any(|lock| lock.unwrap().metadata().unwrap().len() != 0)
+    );
+    executes(&worktree("second", script, ""));
+    assert!(folders().is_empty());
+}
+
+fn permanent_trial_refusal(body: &str) {
+    let script = format!(r#"{EMBED} if !out.ends_with("out") {{ {body} }}"#);
+    let check = |name| {
+        let mut cmd = cargo(&worktree(name, &script, EMBEDDED), "check");
+        cmd.env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::runs=debug",
+        );
+        cmd
+    };
+    let trial = "[..]starting a build script trial[..]";
+    check("first").with_stderr_contains(RUN).run();
+    check("second")
+        .with_stderr_contains(trial)
+        .with_stderr_contains(RUN)
+        .run();
+    assert!(folders().is_empty());
+    check("third")
+        .with_stderr_does_not_contain(trial)
+        .with_stderr_contains(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn changed_input_allows_another_attempt_in_a_permanent_folder() {
+    let trial = r#"
+        std::fs::read("input").unwrap();
+        if !out.ends_with("out") && Path::new("action").exists() {
+            let ready = out.join("ready");
+            std::fs::write(&ready, "").unwrap();
+            let start = std::time::Instant::now();
+            while ready.exists() {
+                assert!(start.elapsed().as_secs() < 30);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            match std::fs::read_to_string("action").unwrap().as_str() {
+                "fail" => panic!("trial failed"),
+                "location" => {
+                    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+                    std::fs::write(out.join("local"), dir).unwrap();
+                }
+                "change" => {}
+                _ => unreachable!(),
+            }
+        }
+    "#;
+    let script = format!("{EMBED} {trial}");
+    let project = |name| worktree(name, &script, EMBEDDED);
+    let check = |p: &Project| {
+        let mut cmd = cargo(p, "check");
+        cmd.env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::runs=debug",
+        );
+        cmd
+    };
+    // The bytes stay identical for lookup, but publication must fail.
+    let change = |p: &Project| {
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::open(p.root().join("input"))
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+    };
+    let first = project("ordinary");
+    change(&first);
+    let transient = "[..]was not shared because it observed an input[..]/input[..]";
+    check(&first).with_stderr_contains(transient).run();
+    // A race must not disable coordination on the next attempt.
+    assert!(
+        first
+            .glob(paths::cargo_home().join("storage/v2/.locks/leases/*/*.lock"))
+            .all(|lock| lock.unwrap().metadata().unwrap().len() == 0)
+    );
+    check(&project("stable")).with_stderr_contains(RUN).run();
+    assert!(folders().is_empty());
+
+    // A known future timestamp skips the provisional run altogether.
+    let recurring = project("recurring");
+    change(&recurring);
+    check(&recurring)
+        .with_stderr_does_not_contain("[..]discarding the folder of a build script[..]")
+        .with_stderr_contains(transient)
+        .run();
+    assert!(folders().is_empty());
+
+    // Wait for the provisional script to read its input before changing
+    // the timestamp. Even failures must not reject the original inputs.
+    for action in ["change", "location", "fail"] {
+        let p = project(action);
+        p.change_file("action", action);
+        let mut cmd = check(&p).build_command();
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let worker = std::thread::spawn(move || cmd.output().unwrap());
+        let mut changed = false;
+        while !worker.is_finished() {
+            let mut ready = folders().into_iter().map(|dir| dir.join("ready"));
+            if let Some(ready) = ready.find(|p| p.exists()) {
+                change(&p);
+                std::fs::remove_file(ready).unwrap();
+                changed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let output = worker.join().unwrap();
+        let reason = if action == "change" {
+            "[..]discarding the folder of a build script[..]"
+        } else {
+            "[..]discarding a rejected folder after its inputs changed[..]"
+        };
+        execs()
+            .with_stderr_contains(reason)
+            .with_stderr_contains(transient)
+            .run_output(&output);
+        assert!(changed);
+        assert!(folders().is_empty());
+    }
+    check(&project("retry")).with_stderr_contains(RUN).run();
+    assert_eq!(folders().len(), 1);
+    check(&project("restored"))
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain(COMPILE)
+        .run();
+    // A completed result still compares bytes without the publication guard.
+    let hit = project("future-hit");
+    change(&hit);
+    check(&hit).with_stderr_does_not_contain(RUN).run();
+}
+
+#[cargo_test]
+fn waiters_fall_back_after_a_trial_input_changes() {
+    let hold = r#"
+        std::fs::read("input").unwrap();
+        if !out.ends_with("out") && Path::new("hold").exists() {
+            let ready = out.join("ready");
+            std::fs::write(&ready, "").unwrap();
+            let start = std::time::Instant::now();
+            while ready.exists() {
+                assert!(start.elapsed().as_secs() < 60);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    "#;
+    let script = format!("{EMBED} {hold}");
+    let project = |name| worktree(name, &script, EMBEDDED);
+    executes(&project("initial"));
+    let owner = project("owner");
+    owner.change_file("hold", "");
+    let waiters = [project("left"), project("right")];
+    let spawn = |p: &Project| {
+        let log = p.root().with_extension("log");
+        let child = cargo(p, "check")
+            .env(
+                "CARGO_LOG",
+                "cargo::shared_storage::build_cache::runs=debug",
+            )
+            .build_command()
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        (child, log)
+    };
+    let start = std::time::Instant::now();
+    let poll = || {
+        assert!(start.elapsed().as_secs() < 45);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let trial = spawn(&owner);
+    let ready = loop {
+        if let Some(path) = folders()
+            .into_iter()
+            .map(|dir| dir.join("ready"))
+            .find(|p| p.exists())
+        {
+            break path;
+        }
+        poll();
+    };
+    let pending = waiters.each_ref().map(|p| {
+        let mut worker = spawn(p);
+        loop {
+            let log = std::fs::read(&worker.1).unwrap();
+            let log = String::from_utf8_lossy(&log);
+            if log.contains("waiting for a concurrent build script trial") {
+                break;
+            }
+            assert!(worker.0.try_wait().unwrap().is_none(), "{log}");
+            poll();
+        }
+        worker
+    });
+    // An identical edit during the wait precedes the ordinary execution.
+    // Keep the trial's own input in the future to prevent publication.
+    waiters[0].change_file("input", "42");
+    // Wait for the filesystem itself to leave the edited second. This
+    // works even if the source timestamp has only whole-second precision.
+    let seconds = |path: &std::path::Path| {
+        filetime::FileTime::from_last_modification_time(&path.metadata().unwrap()).unix_seconds()
+    };
+    let edited = seconds(&waiters[0].root().join("input"));
+    let clock = paths::root().join("clock");
+    loop {
+        std::fs::write(&clock, "").unwrap();
+        if seconds(&clock) > edited {
+            break;
+        }
+        poll();
+    }
+    std::fs::File::open(owner.root().join("input"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+        .unwrap();
+    std::fs::remove_file(ready).unwrap();
+    let mut attempts = 0;
+    for (p, (mut child, log)) in std::iter::once((&owner, trial)).chain(waiters.iter().zip(pending))
+    {
+        let status = child.wait().unwrap();
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(status.success(), "{log}");
+        attempts += log.matches("starting a build script trial").count();
+        assert_eq!(
+            log.contains("was not shared because it observed an input"),
+            p.root() == owner.root(),
+            "{log}"
+        );
+        let outputs = p
+            .glob("target/debug/build/member/*/out/data")
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        let [data] = outputs.as_slice() else {
+            panic!(
+                "expected one ordinary OUT_DIR for {:?}, found {outputs:?}\n{log}",
+                p.root()
+            );
+        };
+        // The generated code must reference the ordinary output too.
+        let source = std::fs::read_to_string(data.with_file_name("lib.rs")).unwrap();
+        assert!(
+            source.contains(&format!("include_str!({data:?})")),
+            "{source}\n{log}"
+        );
+        assert_eq!(std::fs::read_to_string(data).unwrap(), "text");
+    }
+    assert_eq!(attempts, 1);
+    assert!(folders().is_empty());
+    cargo(&project("retry"), "check")
+        .with_stderr_contains(RUN)
+        .run();
+    assert_eq!(folders().len(), 1);
+    reuses(&project("restored"));
+}
+
+#[cargo_test]
+fn unchanged_parent_listing_allows_rejection_of_a_trial() {
+    let script = r#"
+        let parent = Path::new("target/debug/build");
+        assert!(std::fs::read_dir(parent).unwrap().count() > 0);
+        std::fs::write(out.join("path"), out.to_str().unwrap()).unwrap();
+        if !out.ends_with("out") {
+            // Advance ctime without changing the names or permissions.
+            let file = parent.join("temporary");
+            std::fs::write(&file, "").unwrap();
+            std::fs::remove_file(file).unwrap();
+            panic!("requires an ordinary OUT_DIR");
+        }
+    "#;
+    let check = |name| {
+        let mut cmd = cargo(&worktree(name, script, ""), "check");
+        cmd.env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::runs=debug",
+        );
+        cmd
+    };
+    let trial = "[..]starting a build script trial[..]";
+    check("first").with_stderr_contains(RUN).run();
+    check("second")
+        .with_stderr_contains(trial)
+        .with_stderr_contains(RUN)
+        .run();
+    check("third")
+        .with_stderr_does_not_contain(trial)
+        .with_stderr_contains(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn permanent_input_failure_after_a_timestamp_change() {
+    let script = r#"
+        std::fs::read("input").unwrap();
+        std::fs::metadata("z-device").unwrap();
+    "#;
+    let p = worktree("mixed", script, "");
+    std::os::unix::fs::symlink("/dev/null", p.root().join("z-device")).unwrap();
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::open(p.root().join("input"))
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    cargo(&p, "check")
+        .with_stderr_contains("[..]runs in every worktree because it used `[..]/z-device`")
+        .run();
+}

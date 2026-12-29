@@ -500,8 +500,12 @@ pub(super) fn encode_manifest<T: Serialize>(payload: &T) -> CargoResult<Vec<u8>>
     })?)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("oversized manifest")]
+pub(super) struct OversizedManifest;
+
 pub(crate) fn decode_manifest<T: DeserializeOwned>(bytes: &[u8]) -> CargoResult<T> {
-    ensure!(bytes.len() as u64 <= MAX_MANIFEST, "oversized manifest");
+    ensure!(bytes.len() as u64 <= MAX_MANIFEST, OversizedManifest);
     Ok(serde_json::from_slice::<Manifest<T>>(bytes)?.payload)
 }
 

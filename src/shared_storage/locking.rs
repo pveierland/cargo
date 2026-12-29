@@ -51,7 +51,7 @@ pub(crate) fn lock(
 ///
 /// Revalidates [`is_current`] after acquiring so an unlinked lock file is
 /// transparently retried.
-fn try_lock(
+pub(super) fn try_lock(
     path: &Path,
     mut acquire: impl FnMut(&File) -> io::Result<bool>,
 ) -> io::Result<Option<StorageLock>> {
