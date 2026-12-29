@@ -451,19 +451,19 @@ impl Inputs {
     pub(super) fn project(
         &self,
         cmd: &ProcessBuilder,
-        build: &Path,
+        scratch_parent: &Path,
     ) -> std::io::Result<Option<Projection>> {
         if self.consumption == Consumption::Objects || !cmd.get_args().any(|arg| arg == "-L") {
             return Ok(None);
         }
         #[cfg(not(unix))]
         {
-            let _ = build;
+            let _ = scratch_parent;
             unreachable!("metadata projections require Unix");
         }
         #[cfg(unix)]
         {
-            let dir = tempfile::tempdir_in(build)?;
+            let dir = tempfile::tempdir_in(scratch_parent)?;
             let mut args: Vec<_> = cmd.get_args().cloned().collect();
             for index in 1..args.len() {
                 if args[index - 1] != "-L" {

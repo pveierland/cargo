@@ -1316,6 +1316,10 @@ fn verification_keeps_virtual_paths_and_rechecks_the_environment() {
         cmd.arg("-Zvirtual-paths")
             .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"])
             .args(&["--config", "build-cache.verify='macros'"])
+            .env(
+                "CARGO_LOG",
+                "cargo::shared_storage::build_cache::verify=trace",
+            )
             .env_remove("PROBE_LIMIT");
         cmd
     };
@@ -1323,11 +1327,19 @@ fn verification_keeps_virtual_paths_and_rechecks_the_environment() {
     let same = worktree("another-checkout", BODY);
     // The virtual path also allows Cargo to restore the linked application.
     build(&same)
+        .with_stderr_contains(
+            "[..]staging virtual verification[..]/fingerprint/cargo-build-cache-verify[..]",
+        )
         .with_stderr_does_not_contain(CONSUMER)
         .with_stderr_contains(
             "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
         )
         .run();
+    assert!(
+        same.glob(same.build_dir().join("**/cargo-build-cache-verify*"))
+            .next()
+            .is_none()
+    );
     let value =
         ("/cargo/source/consumer".len() + "/cargo/source".len() + "/cargo/tmp".len()) as u32;
     assert_value(&same, value);

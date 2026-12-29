@@ -169,7 +169,8 @@ impl Request {
             .clone();
         let dir;
         let output = if let Some(layout) = &recipe.cache.virtual_paths {
-            dir = builder.tempdir_in(&recipe.build)?;
+            dir = builder.tempdir_in(recipe.scratch_parent())?;
+            tracing::trace!(path = %dir.path().display(), "staging virtual verification");
             if matches!(environment, Environment::Reduced) {
                 self.reduce_environment(&mut cmd, None, restored)?;
             }

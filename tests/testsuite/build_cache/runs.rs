@@ -286,6 +286,97 @@ fn changed_input() {
     assert_eq!(folders().len(), 2);
 }
 
+// Resolving OUT_DIR probes the build root. Other compiler jobs must not
+// create and remove temporary search paths there while the script runs.
+#[cfg(unix)]
+#[cargo_test]
+fn compiler_projections_stay_below_the_unit_fingerprint() {
+    // Cargo only passes -Ldependency for indirect dependencies.
+    Package::new("indirect", "1.0.0").publish();
+    Package::new("direct", "1.0.0")
+        .dep("indirect", "1")
+        .publish();
+    // Hold the observer across an independent crate's compilation. Each
+    // script waits only on a private file, invisible to the cache key.
+    const HOLD: &str = r#"
+        let waiting = out.join("waiting");
+        std::fs::write(&waiting, "").unwrap();
+        let start = std::time::Instant::now();
+        while waiting.exists() {
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    "#;
+    let tree = |name| {
+        let script = format!("assert!(out.canonicalize().unwrap().is_dir()); {HOLD} {GENERATE}");
+        let p = worktree(name, &script, INCLUDE);
+        p.change_file(
+            "Cargo.toml",
+            &format!("{MANIFEST}\n[workspace]\nmembers = ['viewer']\n"),
+        );
+        p.change_file(
+            "viewer/Cargo.toml",
+            r#"
+            [package]
+            name = "viewer"
+            version = "1.0.0"
+            edition = "2021"
+            [dependencies]
+            direct = "1"
+        "#,
+        );
+        p.change_file("viewer/src/lib.rs", "");
+        p.change_file(
+            "viewer/build.rs",
+            &format!(
+                r#"fn main() {{
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            {HOLD}
+        }}"#
+            ),
+        );
+        p
+    };
+    let first = tree("first");
+    let log = first.root().with_extension("log");
+    let mut child = cargo(&first, "check --workspace -j2")
+        .build_command()
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    let mut wait_for = |pattern: &str| loop {
+        if let Some(path) = first.glob(pattern).next() {
+            break path.unwrap();
+        }
+        assert!(
+            child.try_wait().unwrap().is_none() && start.elapsed().as_secs() < 30,
+            "waiting for {pattern}: {}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let observer = wait_for("target/debug/build/member/*/out/waiting");
+    let viewer = wait_for("target/debug/build/viewer/*/out/waiting");
+    std::fs::remove_file(viewer).unwrap();
+    wait_for("target/debug/build/viewer/*/out/*.rmeta");
+    std::fs::remove_file(observer).unwrap();
+    let mut output = child.wait_with_output().unwrap();
+    output.stderr = std::fs::read(log).unwrap();
+    execs()
+        .with_stderr_contains(
+            "[RUNNING] `rustc --crate-name viewer [..] -L [..]dependency=[..]/fingerprint/.tmp[..]",
+        )
+        .run_output(&output);
+    assert!(
+        first
+            .glob("target/debug/build/**/fingerprint/.tmp*")
+            .next()
+            .is_none()
+    );
+    reuses(&tree("second"));
+}
+
 #[cfg(unix)]
 #[cargo_test]
 fn observed_package_root_permissions() {

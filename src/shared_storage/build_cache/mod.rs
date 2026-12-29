@@ -952,6 +952,15 @@ pub(crate) struct Recipe {
 }
 
 impl Recipe {
+    /// The message cache lives in the unit's fingerprint directory. Cargo
+    /// creates it before running the unit and keeps it separate from rustc's
+    /// output and incremental directories. Creating a temporary directory
+    /// directly in the build root would change its ctime under scripts
+    /// resolving OUT_DIR, preventing them from sharing their result.
+    fn scratch_parent(&self) -> &Path {
+        self.messages.parent().expect("unit fingerprint directory")
+    }
+
     /// An immutable registry package may embed its own source path, e.g.
     /// via C's __FILE__ or Rust's env!("CARGO_MANIFEST_DIR"). Keep such
     /// results in a separate local index for this exact pair of spellings.
@@ -2160,7 +2169,9 @@ impl Request {
         &self,
         cmd: &ProcessBuilder,
     ) -> io::Result<Option<dependencies::Projection>> {
-        self.recipe.dependencies.project(cmd, &self.recipe.build)
+        self.recipe
+            .dependencies
+            .project(cmd, self.recipe.scratch_parent())
     }
 
     /// Bind the request to the build directory if the compiler read a file of
