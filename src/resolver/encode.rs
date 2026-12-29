@@ -122,7 +122,9 @@ use super::{Resolve, ResolveVersion};
 use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
 use crate::util::{Graph, internal};
-use crate::workspace::{Dependency, GitReference, Package, PackageId, Patch, SourceId, Workspace};
+use crate::workspace::{
+    Dependency, GitReference, Package, PackageId, Patch, SourceId, SourceKind, Workspace,
+};
 
 /// Convert a `Cargo.lock` to a Resolve.
 ///
@@ -514,10 +516,11 @@ impl Resolve {
 
         let state = EncodeState::new(self);
 
-        let encodable = ids
-            .iter()
-            .map(|&id| encodable_resolve_node(id, self, &state))
-            .collect::<Vec<_>>();
+        let mut encodable = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            let row = encodable_resolve_node(id, self, &state, encodable.last());
+            encodable.push(row);
+        }
 
         let mut metadata = self.metadata().clone();
 
@@ -617,6 +620,7 @@ fn encodable_resolve_node(
     id: PackageId,
     resolve: &Resolve,
     state: &EncodeState<'_>,
+    previous: Option<&TomlLockfileDependency>,
 ) -> TomlLockfileDependency {
     let (replace, deps) = match resolve.replacement(id) {
         Some(id) => (
@@ -633,10 +637,25 @@ fn encodable_resolve_node(
         }
     };
 
+    // Adjacent packages often use the same registry. SourceId equality can
+    // hide spelling differences. Sparse URLs already include their prefix.
+    let source = id.source_id();
+    let repeated =
+        previous
+            .and_then(|row| row.source.as_ref())
+            .filter(|prev| match source.kind() {
+                SourceKind::Registry => {
+                    prev.source_str().strip_prefix("registry+") == Some(source.url().as_str())
+                }
+                SourceKind::SparseRegistry => prev.source_str() == source.url().as_str(),
+                _ => false,
+            });
     TomlLockfileDependency {
         name: id.name().to_string(),
         version: id.version().to_string(),
-        source: encodable_source_id(id.source_id(), resolve.version()),
+        source: repeated
+            .cloned()
+            .or_else(|| encodable_source_id(source, resolve.version())),
         dependencies: deps,
         replace,
         checksum: if resolve.version() >= ResolveVersion::V2 {
@@ -701,6 +720,61 @@ fn encodable_source_id(id: SourceId, version: ResolveVersion) -> Option<TomlLock
             .expect("source ID should have valid URLs"),
         )
     }
+}
+
+#[test]
+fn adjacent_package_sources_keep_exact_spelling() -> CargoResult<()> {
+    let sources = [
+        "registry+https://rows.example.invalid/Index",
+        "registry+https://rows.example.invalid/Index",
+        "registry+https://rows.example.invalid/index",
+        "registry+http://rows.example.invalid/index",
+        "sparse+http://rows.example.invalid/index/",
+        "sparse+http://rows.example.invalid/index/",
+        "sparse+https://rows.example.invalid/index/",
+        "registry+https://rows.example.invalid/index",
+        "git+https://rows.example.invalid/index#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "git+https://rows.example.invalid/index#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ];
+    let mut graph = Graph::new();
+    for (i, source) in sources.iter().enumerate() {
+        graph.add(PackageId::try_new(
+            format!("pkg{i}"),
+            "1.0.0",
+            SourceId::from_url(source)?,
+        )?);
+    }
+    let resolve = Resolve::new(
+        graph,
+        HashMap::default(),
+        HashMap::default(),
+        HashMap::default(),
+        Default::default(),
+        Vec::new(),
+        ResolveVersion::V4,
+        HashMap::default(),
+    );
+    let mut rows = resolve.to_lockfile().package.unwrap();
+    assert_eq!(rows.len(), sources.len());
+    for (row, expected) in rows.iter().zip(sources) {
+        assert_eq!(row.source.as_ref().unwrap().source_str(), expected);
+    }
+    // SourceId interning can collapse a trailing slash before a graph
+    // is built. Supply the alternate spelling directly in the prior row.
+    let state = EncodeState::new(&resolve);
+    for (i, alternate) in [
+        (0, "registry+https://rows.example.invalid/Index/"),
+        (4, "sparse+http://rows.example.invalid/index"),
+    ] {
+        let id = SourceId::from_url(sources[i])?;
+        let alias = TomlLockfileSourceId::new(alternate.to_owned())?;
+        assert_eq!(SourceId::for_registry(alias.url())?, id);
+        rows[i].source = Some(alias);
+        let pkg = PackageId::try_new(format!("pkg{i}"), "1.0.0", id)?;
+        let next = encodable_resolve_node(pkg, &resolve, &state, Some(&rows[i]));
+        assert_eq!(next.source.unwrap().source_str(), sources[i]);
+    }
+    Ok(())
 }
 
 #[test]
