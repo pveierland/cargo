@@ -656,7 +656,7 @@ struct Known<'a> {
     /// The library directories of the toolchain, as given. Links in them can
     /// lead to other immutable locations.
     toolchain: Vec<PathBuf>,
-    /// The spelling of the other locations, which can contain links.
+    /// Declared spellings in component order, including unresolved links.
     unresolved: Vec<PathBuf>,
     package: PathBuf,
     cwd: PathBuf,
@@ -771,6 +771,8 @@ impl<'a> Known<'a> {
                 }
             }
         }
+        unresolved.sort_unstable();
+        unresolved.dedup();
         Self {
             request,
             toolchain,
@@ -978,22 +980,33 @@ impl<'a> Known<'a> {
     /// Resolving a covered path inspects each directory and link that leads
     /// to it.
     fn is_ancestor(&self, path: &Path) -> bool {
+        use std::ops::Bound::{Included, Unbounded};
+
         self.sources.is_ancestor(path)
+            || has_descendant(&self.unresolved, path)
             || self
-                .unresolved
+                .toolchain
                 .iter()
-                .chain(&self.toolchain)
-                .any(|known| known.starts_with(path))
-            || self
-                .trees
-                .iter()
-                .map(|(_, tree)| tree)
-                .chain(&self.search)
+                .chain(self.trees.iter().map(|(_, tree)| tree))
                 .chain([&self.package])
                 .map(PathBuf::as_path)
                 .chain(self.request.recipe.cache.immutable.roots())
                 .any(|known| known.starts_with(path))
+            || self
+                .search
+                .range::<Path, _>((Included(path), Unbounded))
+                .next()
+                .is_some_and(|known| known.starts_with(path))
     }
+}
+
+// A path and its descendants are contiguous in component order. As with
+// the resolved search directories, only the first name >= path can matter.
+fn has_descendant(sorted: &[PathBuf], path: &Path) -> bool {
+    let first = sorted.partition_point(|known| known.as_path() < path);
+    sorted
+        .get(first)
+        .is_some_and(|known| known.starts_with(path))
 }
 
 /// A source identity covers a path starting at the declared package root,
@@ -1110,6 +1123,43 @@ fn toolchain_storage(libraries: &Path) -> BTreeSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ancestor_lookup_matches_component_prefixes() {
+        let mut names = [
+            "pkg/ab",
+            "pkg/a/./nested",
+            "pkg/a/nested/",
+            "/out/lib",
+            "pkg/link/../dir",
+        ]
+        .map(PathBuf::from)
+        .to_vec();
+        let ordered: BTreeSet<_> = names.iter().cloned().collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in [
+            "",
+            ".",
+            "/",
+            "/out",
+            "/out/lib/",
+            "pkg",
+            "pkg/a",
+            "pkg/a/n",
+            "pkg/a/./nested",
+            "pkg/a/nested/file",
+            "pkg/ab",
+            "pkg/link/..",
+            "pkg/dir",
+            "z",
+        ] {
+            let path = Path::new(name);
+            let expected = ordered.iter().any(|known| known.starts_with(path));
+            assert_eq!(has_descendant(&names, path), expected, "{name}");
+            assert!(!has_descendant(&[], path));
+        }
+    }
 
     #[test]
     fn source_roots_match_linear_search_including_aliases() {
