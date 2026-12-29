@@ -97,6 +97,40 @@ fn binary_check_edits_keep_lookups_and_local_diagnostics() {
 }
 
 #[cargo_test]
+fn repeated_check_edits_compile_before_sharing() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .publish();
+    let first = app("first");
+    let second = app("second");
+    let third = app("third");
+    incremental_check(&first)
+        .with_stderr_contains(SUBMITTED)
+        .run();
+    for p in [&second, &third] {
+        incremental_check(p).with_stderr_contains(INSTALLED).run();
+    }
+    for p in [&first, &second, &third] {
+        p.change_file(
+            "src/main.rs",
+            "fn main() { assert_eq!(regdep::value(), 42); }",
+        );
+    }
+    incremental_check(&first)
+        .with_stderr_contains(APP)
+        .with_stderr_contains(PRIVATE)
+        .run();
+    incremental_check(&second)
+        .with_stderr_contains(APP)
+        .with_stderr_contains(SUBMITTED)
+        .run();
+    incremental_check(&third)
+        .with_stderr_does_not_contain(APP)
+        .with_stderr_contains(INSTALLED)
+        .run();
+}
+
+#[cargo_test]
 fn check_edits_respect_publication_policy_and_library_roots() {
     let p = project()
         .file(

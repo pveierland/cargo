@@ -893,13 +893,18 @@ fn rustc(
             } else if restorable.previously_embedded(&rustc, miss) {
                 // Always try restoration first. Only skip recording the
                 // new link after finding no usable candidate.
+                // A rejected retry can leave this hint for another warm
+                // target. Retain its baseline without refreshing demand.
+                if let Some(hint) = edit.take().and_then(|hint| hint.previously_embedded()) {
+                    state.cache_edit.set(Some(Box::new(hint)));
+                }
                 if let Some(report) = &state.measurement {
                     report
                         .publication
                         .set(Some(PublicationStatus::PreviouslyEmbeddedPath));
                 }
                 request = None;
-            } else if edit.as_ref().is_some_and(|hint| hint.private_edit(miss)) {
+            } else if edit.as_mut().is_some_and(|hint| hint.private_edit(miss)) {
                 private_edit = true;
             }
         }
@@ -1095,15 +1100,19 @@ fn rustc(
                     .map_or(Observation::Unavailable(Unavailable::NotRun), |observer| {
                         observer.finish()
                     });
-                match request.record(
+                let capture = request.record(
                     &rustc,
                     &rustc_dep_info_loc,
                     timestamp,
                     observation,
                     projection.as_ref(),
-                ) {
+                );
+                if !matches!(capture, Ok(Capture::Prepared(_))) {
+                    edit = edit.and_then(|hint| hint.rejected());
+                }
+                state.cache_edit.set(edit.map(Box::new));
+                match capture {
                     Ok(Capture::Prepared(publication)) => {
-                        state.cache_edit.set(edit.map(Box::new));
                         if let Some((seed, elapsed)) = seed
                             && let Some(entry) = publication.finalized_entry()
                         {

@@ -182,7 +182,7 @@ pub(crate) struct UnitCache {
     metadata_only: BTreeSet<UnitIndex>,
     /// Terminal development targets whose edits can stay in this build directory.
     edit_roots: BTreeSet<UnitIndex>,
-    publish_edits: bool,
+    publish_edits: Option<bool>,
     publication_wait: Option<std::time::Duration>,
     lookups: OnceLock<BTreeMap<UnitIndex, prefetch::Planned>>,
     store: Arc<Store>,
@@ -277,9 +277,7 @@ impl UnitCache {
                 && gctx.build_config()?.fingerprint
                     == Some(crate::context::FingerprintMethod::Content),
             metadata_only: Self::metadata_only_dependencies(runner)?,
-            publish_edits: gctx
-                .get::<Option<bool>>(["build-cache", "publish-edits"])?
-                .unwrap_or(false),
+            publish_edits: gctx.get(["build-cache", "publish-edits"])?,
             store,
             toolchains: toolchain::Toolchains::default(),
             admission: Default::default(),

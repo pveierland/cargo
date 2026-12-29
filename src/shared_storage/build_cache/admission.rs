@@ -4,8 +4,9 @@
 //! actual rejection, avoid observing the same expensive native link when
 //! the same inputs differ only by the spelling of local roots.
 //!
-//! This local hint can only suppress publication after a miss. Neither
-//! the result of a lookup nor the compiler command depends on it.
+//! After a miss a recent private edit can instead trigger a fresh
+//! capture. Neither kind of hint authorizes reuse or changes the
+//! compiler command.
 
 use super::relocation::{Relocation, Role};
 use super::*;
@@ -14,12 +15,14 @@ use std::time::Duration;
 
 const DOMAIN: &str = "rustc-embedded-resource-v1";
 const EDIT_SETTINGS_DOMAIN: &str = "rustc-edit-settings-v1";
+const DEMAND_DOMAIN: &str = "rustc-edit-demand-v1";
 const EDIT_EXTENSION: &str = "edit-v1";
 const HINTS: &str = ".rustc-embedded-v1";
+const DEMAND: &str = ".rustc-edit-demand-v1";
 const MAX_RESOURCES: usize = 8;
 const MAX_RESOURCE: u64 = 64 * 1024;
-// A resource can mention the worktree incidentally. Never extend the
-// lifetime of a hint on a suppressed miss. Retry even if no sources change.
+// A resource can mention the worktree incidentally, and demand for an
+// edit can be transient. Never refresh a hint just because it matched.
 const RETRY_AFTER: Duration = Duration::from_secs(300);
 
 fn edit_target(unit: &Unit) -> bool {
@@ -64,13 +67,13 @@ impl UnitCache {
         runner: &BuildRunner<'_, '_>,
         unit: &Unit,
     ) -> CargoResult<()> {
-        if (self.publish_edits || self.publication_wait.is_some())
+        if (self.publish_edits == Some(true) || self.publication_wait.is_some())
             // A previously private root may now have a consumer, such as
             // an integration test depending on a binary.
             && edit_target(unit)
             && self.includes_check_unit(runner, unit)
             && EditRecord::read(&runner.files().fingerprint_file_path(unit, "dep-"))
-                .is_some_and(|record| record.private)
+                .is_some_and(|record| record.outcome == EditOutcome::Private)
         {
             let threshold = if unit.mode.is_check() && !self.check.minimum.is_zero() {
                 ". To share even short checks, also set `build-cache.check-min-ms = 0`"
@@ -79,7 +82,7 @@ impl UnitCache {
             };
             runner.bcx.gctx.shell().warn(format!(
                 "the private edit to `{}` is fresh and will not be published. \
-                 To rebuild and share it, first run `cargo clean -p {}` with the same \
+                 To retry publication, first run `cargo clean -p {}` with the same \
                  --target, --profile and --target-dir options as the build or check{threshold}",
                 unit.target.name(),
                 unit.pkg.name()
@@ -96,7 +99,7 @@ impl UnitCache {
 struct EditRecord {
     settings: ContentHash,
     inputs: ContentHash,
-    private: bool,
+    outcome: EditOutcome,
     stamp: (i64, u32),
 }
 
@@ -114,52 +117,111 @@ impl EditRecord {
     }
 }
 
+/// Only a deliberate private build should create new demand or prompt
+/// the user to clean a fresh unit when explicitly requesting publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum EditOutcome {
+    /// Installed or submitted. Submission does not guarantee persistence.
+    Accepted,
+    Private,
+    Rejected,
+}
+
+enum EditPolicy {
+    Publish,
+    Private,
+    OnRepeat(PathBuf),
+}
+
 pub(crate) struct EditHint {
     dep_info: PathBuf,
     settings: ContentHash,
     inputs: ContentHash,
-    allow_private: bool,
-    private: bool,
+    policy: EditPolicy,
+    outcome: EditOutcome,
+    had_baseline: bool,
 }
 
 impl EditHint {
     pub(crate) fn into_private(mut self) -> Self {
-        self.private = true;
+        self.outcome = EditOutcome::Private;
         self
     }
 
-    /// Called only after the local unit and any publication have succeeded.
+    /// Only keep a rejected result if this target already had a baseline.
+    /// Record the local result without creating or refreshing demand.
+    pub(crate) fn rejected(mut self) -> Option<Self> {
+        if !self.had_baseline {
+            return None;
+        }
+        self.outcome = EditOutcome::Rejected;
+        Some(self)
+    }
+
+    /// Called after the local unit and fingerprint have succeeded. A
+    /// rejected capture updates only an existing baseline, never its demand slot.
     pub(crate) fn remember(&self) {
         if let Err(error) = self.write() {
             tracing::trace!(%error, "could not remember incremental result");
         }
     }
 
+    fn demand_key(&self) -> ContentHash {
+        let mut hash = KeyHasher::new(DEMAND_DOMAIN);
+        hash.hash_field("settings", b"", self.settings);
+        hash.hash_field("inputs", b"", self.inputs);
+        hash.finish_hash()
+    }
+
     fn write(&self) -> CargoResult<()> {
         let record = EditRecord {
             settings: self.settings,
             inputs: self.inputs,
-            private: self.private,
+            outcome: self.outcome,
             stamp: EditRecord::stamp(&self.dep_info)?,
         };
         let mut temp = tempfile::NamedTempFile::new_in(self.dep_info.parent().unwrap())?;
         serde_json::to_writer(&mut temp, &record)?;
         temp.persist(self.dep_info.with_added_extension(EDIT_EXTENSION))?;
+        if self.outcome == EditOutcome::Private
+            && let EditPolicy::OnRepeat(directory) = &self.policy
+        {
+            remember(directory, self.demand_key())?;
+        }
         Ok(())
     }
 
-    /// A miss for a damaged entry or an unstable input deserves an
-    /// ordinary capture. The hint can never authorize an installation.
-    pub(crate) fn private_edit(&self, miss: Miss) -> bool {
-        // The more specific reason for a request mismatch can describe a
-        // different candidate. Only use the last result at this target.
-        if !self.allow_private || !can_suppress(miss) || matches!(miss, Miss::EmptyIndex) {
+    /// Check the translated dep-info before the compiler can replace it.
+    /// Only a successful local build with the same settings counts.
+    fn previous(&self) -> Option<EditRecord> {
+        EditRecord::read(&self.dep_info).filter(|record| record.settings == self.settings)
+    }
+
+    pub(crate) fn previously_embedded(mut self) -> Option<Self> {
+        self.had_baseline = self.previous().is_some();
+        self.rejected()
+    }
+
+    /// An identical rebuild normally deserves capture, unless the
+    /// previous result stayed local. In that case apply the same
+    /// policy again, for example when undoing a compiler error.
+    pub(crate) fn private_edit(&mut self, miss: Miss) -> bool {
+        let previous = self.previous();
+        self.had_baseline = previous.is_some();
+        if matches!(self.policy, EditPolicy::Publish)
+            || !can_suppress(miss)
+            || matches!(miss, Miss::EmptyIndex)
+            || previous.is_none_or(|record| {
+                record.outcome == EditOutcome::Accepted && self.inputs == record.inputs
+            })
+        {
             return false;
         }
-        // Undoing an error can rebuild the very same private edit.
-        EditRecord::read(&self.dep_info).is_some_and(|record| {
-            self.settings == record.settings && (record.private || self.inputs != record.inputs)
-        })
+        if let EditPolicy::OnRepeat(directory) = &self.policy {
+            let key = self.demand_key();
+            return recent(&slot(directory, key)) != Some(key);
+        }
+        true
     }
 }
 
@@ -193,13 +255,22 @@ impl Request {
         }
         Some(EditHint {
             dep_info: dep_info.to_owned(),
-            private: false,
+            outcome: EditOutcome::Accepted,
+            had_baseline: false,
             settings: hash.finish_hash(),
             inputs: self.digest,
-            allow_private: tier.writable()
-                && !recipe.cache.verifying()
-                && recipe.cache.publication_wait.is_none()
-                && !recipe.cache.publish_edits,
+            policy: if !tier.writable()
+                || recipe.cache.verifying()
+                || recipe.cache.publication_wait.is_some()
+            {
+                EditPolicy::Publish
+            } else {
+                match recipe.cache.publish_edits {
+                    Some(true) => EditPolicy::Publish,
+                    Some(false) => EditPolicy::Private,
+                    None => EditPolicy::OnRepeat(recipe.storage().join(DEMAND)),
+                }
+            },
         })
     }
 
@@ -273,20 +344,14 @@ impl Request {
         let Some(key) = self.embedding_key(cmd, Some(inputs)) else {
             return Ok(());
         };
-        let directory = self.recipe.storage().join(HINTS);
-        fs::create_dir_all(&directory)?;
-        super::super::check_directory(&directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-        file.write_all(key.to_hex().as_str().as_bytes())?;
-        file.persist(slot(self.recipe.storage(), key))?;
-        Ok(())
+        remember(&self.recipe.storage().join(HINTS), key)
     }
 
     pub(crate) fn previously_embedded(&self, cmd: &ProcessBuilder, miss: Miss) -> bool {
         can_suppress(miss)
-            && self
-                .embedding_key(cmd, None)
-                .is_some_and(|key| recent(&slot(self.recipe.storage(), key)) == Some(key))
+            && self.embedding_key(cmd, None).is_some_and(|key| {
+                recent(&slot(&self.recipe.storage().join(HINTS), key)) == Some(key)
+            })
     }
 }
 
@@ -303,6 +368,15 @@ fn can_suppress(miss: Miss) -> bool {
     )
 }
 
+fn remember(directory: &Path, key: ContentHash) -> CargoResult<()> {
+    fs::create_dir_all(directory)?;
+    super::super::check_directory(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(key.to_hex().as_str().as_bytes())?;
+    file.persist(slot(directory, key))?;
+    Ok(())
+}
+
 fn recent(path: &Path) -> Option<ContentHash> {
     super::super::check_partition(path).ok()?;
     let mut file = super::super::open_regular(path).ok()?;
@@ -316,8 +390,8 @@ fn recent(path: &Path) -> Option<ContentHash> {
 }
 
 /// Direct-mapped, with at most 4096 slots of 64 bytes each.
-fn slot(root: &Path, key: ContentHash) -> PathBuf {
-    root.join(HINTS).join(&key.to_hex().as_str()[..3])
+fn slot(directory: &Path, key: ContentHash) -> PathBuf {
+    directory.join(&key.to_hex().as_str()[..3])
 }
 
 fn resource(path: &Path) -> Option<Vec<u8>> {
@@ -339,17 +413,20 @@ mod tests {
         let changed = ContentHash::of_bytes(b"changed");
         let mut hint = EditHint {
             dep_info: root.path().join("dep-app"),
-            private: false,
+            outcome: EditOutcome::Accepted,
+            had_baseline: false,
             settings: original,
             inputs: original,
-            allow_private: true,
+            policy: EditPolicy::Private,
         };
         assert!(hint.write().is_err());
         fs::write(&hint.dep_info, b"dep-info").unwrap();
         let path = hint.dep_info.with_added_extension(EDIT_EXTENSION);
         assert!(!hint.private_edit(Miss::SourceMismatch));
+        assert!(!hint.had_baseline);
         hint.write().unwrap();
         assert!(!hint.private_edit(Miss::SourceMismatch));
+        assert!(hint.had_baseline);
         hint.inputs = changed;
         for miss in [
             Miss::SourceMismatch,
@@ -371,12 +448,13 @@ mod tests {
         }
         hint.settings = changed;
         assert!(!hint.private_edit(Miss::DependencyMismatch));
+        assert!(!hint.had_baseline);
         hint.settings = original;
-        hint.allow_private = false;
+        hint.policy = EditPolicy::Publish;
         assert!(!hint.private_edit(Miss::SourceMismatch));
-        hint.allow_private = true;
+        hint.policy = EditPolicy::Private;
         let mut record = EditRecord::read(&hint.dep_info).unwrap();
-        assert!(!record.private);
+        assert_eq!(record.outcome, EditOutcome::Accepted);
         record.stamp.0 -= 1;
         fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
         assert!(!hint.private_edit(Miss::SourceMismatch));
@@ -386,7 +464,10 @@ mod tests {
         {
             let mut hint = hint.into_private();
             hint.write().unwrap();
-            assert!(EditRecord::read(&hint.dep_info).unwrap().private);
+            assert_eq!(
+                EditRecord::read(&hint.dep_info).unwrap().outcome,
+                EditOutcome::Private
+            );
             assert!(hint.private_edit(Miss::SourceMismatch));
             hint.inputs = original;
             assert!(hint.private_edit(Miss::DependencyMismatch));
@@ -395,6 +476,63 @@ mod tests {
             std::os::unix::fs::symlink(&target, &path).unwrap();
             assert!(!hint.private_edit(Miss::DependencyMismatch));
         }
+    }
+
+    #[test]
+    fn repeated_edits_only_retry_capture_after_a_recent_success_in_this_home() {
+        let root = tempfile::tempdir().unwrap();
+        let demand = root.path().join(DEMAND);
+        let original = ContentHash::of_bytes(b"original");
+        let changed = ContentHash::of_bytes(b"changed");
+        let hint = |name: &str| {
+            let dep_info = root.path().join(name);
+            fs::write(&dep_info, b"dep-info").unwrap();
+            let mut edit = EditHint {
+                dep_info,
+                settings: original,
+                inputs: original,
+                outcome: EditOutcome::Accepted,
+                had_baseline: false,
+                policy: EditPolicy::OnRepeat(demand.clone()),
+            };
+            edit.write().unwrap();
+            edit.inputs = changed;
+            edit
+        };
+        let mut first = hint("first").into_private();
+        let mut second = hint("second");
+        let path = slot(&demand, first.demand_key());
+        assert!(!demand.exists());
+        // A failed or still-running compilation has no effect.
+        assert!(second.private_edit(Miss::SourceMismatch));
+        first.write().unwrap();
+        assert!(!first.private_edit(Miss::SourceMismatch));
+        assert!(!second.private_edit(Miss::SourceMismatch));
+        assert!(!second.private_edit(Miss::ManifestUnavailable));
+        assert!(second.had_baseline);
+        second.policy = EditPolicy::OnRepeat(root.path().join("elsewhere"));
+        assert!(second.private_edit(Miss::SourceMismatch));
+        second.policy = EditPolicy::Private;
+        assert!(second.private_edit(Miss::SourceMismatch));
+        second.policy = EditPolicy::OnRepeat(demand.clone());
+        let expired = std::time::SystemTime::now() - RETRY_AFTER - Duration::from_secs(1);
+        filetime::set_file_mtime(&path, expired.into()).unwrap();
+        assert!(first.private_edit(Miss::SourceMismatch));
+        assert!(second.private_edit(Miss::SourceMismatch));
+        // An observed retry that could not be published is still local.
+        // It cannot manufacture new demand for itself.
+        let mut rejected = second.rejected().unwrap();
+        rejected.write().unwrap();
+        assert_eq!(recent(&path), None);
+        assert_eq!(
+            EditRecord::read(&rejected.dep_info).unwrap().outcome,
+            EditOutcome::Rejected
+        );
+        assert!(rejected.private_edit(Miss::SourceMismatch));
+        let mut second = hint("third");
+        // A collision in the bounded table can lose a signal.
+        fs::write(&path, original.to_hex().as_str()).unwrap();
+        assert!(second.private_edit(Miss::SourceMismatch));
     }
 
     #[test]
@@ -415,7 +553,7 @@ mod tests {
     fn retries_if_an_admission_hint_is_invalid_or_expired() {
         let dir = tempfile::tempdir().unwrap();
         let key = ContentHash::of_bytes(b"application");
-        let path = slot(dir.path(), key);
+        let path = slot(&dir.path().join(HINTS), key);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         assert_eq!(recent(&path), None);
         for bytes in [b"short".as_slice(), &[b'a'; 65], &[b'g'; 64]] {

@@ -3648,7 +3648,20 @@ observation and publication. The cache report calls this `private-edit`.
 Cargo still compiles or checks the target normally. It can reuse the
 result while fresh, but returning to that edit later or building it in
 another checkout may require recompilation. Cleaning the target also
-removes the local hint.
+removes the target's local hint.
+
+By default, if another build needs the same edited inputs within five
+minutes, Cargo tries to share the result of that new compilation.
+The first private result is never uploaded. Cargo tracks recent requests
+using at most 4,096 digests in the local Cargo home. These digests can
+remain on disk until overwritten. Concurrent requests, collisions and
+separate Cargo homes can result in repeated private builds.
+A failed attempt to share an edit keeps it local without extending
+the five-minute window. Undoing a compilation error can require a new
+build of the same edit. The same policy applies to that build.
+Set `build-cache.publish-edits = false` to disable this retry.
+This policy controls caching costs. To exclude a package from sharing,
+use its `share = false` setting instead.
 
 To share future edits, set `build-cache.publish-edits = true` in
 `config.toml` or use `--config build-cache.publish-edits=true`. The

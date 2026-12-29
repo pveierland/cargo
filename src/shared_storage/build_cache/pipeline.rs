@@ -245,7 +245,7 @@ mod tests {
             checksum_freshness: false,
             metadata_only: Default::default(),
             edit_roots: Default::default(),
-            publish_edits: false,
+            publish_edits: None,
             publication_wait: None,
             lookups: Default::default(),
             store,

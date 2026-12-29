@@ -221,7 +221,7 @@ impl InvalidatedUnit {
                 status,
                 crate::shared_storage::build_cache::report::PublicationStatus::Submitted
             ) {
-                edit = None;
+                edit = edit.and_then(|hint| hint.rejected().map(Box::new));
             }
             if let Some(report) = &state.measurement {
                 report.publication.set(Some(status));
