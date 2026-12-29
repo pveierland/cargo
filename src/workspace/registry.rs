@@ -110,7 +110,7 @@ pub struct PackageRegistry<'gctx> {
     // what exactly the key is.
     source_ids: RefCell<HashMap<SourceId, Loaded<'gctx>>>,
 
-    /// This is constructed via [`PackageRegistry::register_lock`].
+    /// Constructed when registering locks from a previous resolution.
     /// See also [`LockedMap`].
     locked: LockedMap,
     // Only the registry owns transformed summaries. PackageSet receives
@@ -169,6 +169,44 @@ type LockedMap = HashMap<
     // dependencies that the first element has.
     Vec<(PackageId, Vec<PackageId>)>,
 >;
+
+fn insert_lock(locks: &mut LockedMap, id: PackageId, deps: Vec<PackageId>) {
+    trace!("register_lock: {}", id);
+    for dep in &deps {
+        trace!("\t-> {}", dep);
+    }
+    locks
+        .entry((id.source_id(), id.name()))
+        .or_default()
+        .push((id, deps));
+}
+
+/// Both the direct and fallback searches in `lock` take the first matching
+/// entry. Preserve order within each bucket and dependency list, including
+/// the precise sources that ordinary PackageId equality ignores.
+fn same_locks(old: &LockedMap, new: &LockedMap) -> bool {
+    let same_id = |a: &PackageId, b: &PackageId| a == b && a.source_id().full_eq(b.source_id());
+    if old.len() != new.len() {
+        return false;
+    }
+    for (key, entries) in old {
+        let Some(other) = new.get(key) else {
+            return false;
+        };
+        if entries.len() != other.len() {
+            return false;
+        }
+        for ((a, deps), (b, others)) in entries.iter().zip(other) {
+            if !same_id(a, b)
+                || deps.len() != others.len()
+                || !deps.iter().zip(others).all(|(a, b)| same_id(a, b))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 /// Kinds of sources a [`PackageRegistry`] has loaded.
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -327,16 +365,36 @@ impl<'gctx> PackageRegistry<'gctx> {
     /// Registers one "locked package" to the registry, for guiding the
     /// dependency resolution. See [`LockedMap`] for more.
     pub fn register_lock(&mut self, id: PackageId, deps: Vec<PackageId>) {
-        trace!("register_lock: {}", id);
         self.locked_summaries.get_mut().clear();
-        for dep in deps.iter() {
-            trace!("\t-> {}", dep);
+        insert_lock(&mut self.locked, id, deps);
+    }
+
+    /// A second resolution can register the same locks again. Any change,
+    /// even in an unrelated package's bucket, can affect a fallback match.
+    pub(crate) fn replace_locks(
+        &mut self,
+        locks: impl IntoIterator<Item = (PackageId, Vec<PackageId>)>,
+    ) {
+        let mut next = LockedMap::default();
+        for (id, deps) in locks {
+            insert_lock(&mut next, id, deps);
         }
-        let sub_vec = self
-            .locked
-            .entry((id.source_id(), id.name()))
-            .or_insert_with(Vec::new);
-        sub_vec.push((id, deps));
+        let summaries = self.locked_summaries.get_mut();
+        if !summaries.is_empty() {
+            if same_locks(&self.locked, &next) {
+                trace!(
+                    "retaining {} locked summaries for unchanged locks",
+                    summaries.len()
+                );
+                return;
+            }
+            trace!(
+                "discarding {} locked summaries for changed locks",
+                summaries.len()
+            );
+            summaries.clear();
+        }
+        self.locked = next;
     }
 
     /// Insert a `[patch]` section into this registry.
@@ -1159,6 +1217,20 @@ fn locked_summary_follows_registry_lock_changes() -> CargoResult<()> {
     let locked = exact(&registry)?;
     assert!(locked.dependencies()[0].is_locked());
     assert!(locked.ptr_eq(&exact(&registry)?));
+    registry.replace_locks([(parent, vec![child])]);
+    assert!(locked.ptr_eq(&exact(&registry)?));
+
+    let imprecise = source.without_precise();
+    registry.replace_locks([(parent, vec![child.with_source_id(imprecise)])]);
+    let changed_dep = exact(&registry)?;
+    assert!(!locked.ptr_eq(&changed_dep));
+    assert!(!changed_dep.dependencies()[0].source_id().has_precise());
+    registry.replace_locks([(
+        parent.with_source_id(imprecise),
+        vec![child.with_source_id(imprecise)],
+    )]);
+    let changed_parent = exact(&registry)?;
+    assert!(!changed_parent.source_id().has_precise());
     registry.clear_lock();
     assert!(!exact(&registry)?.dependencies()[0].is_locked());
     // The fallback search also depends on locks outside the parent entry.
@@ -1167,6 +1239,42 @@ fn locked_summary_follows_registry_lock_changes() -> CargoResult<()> {
     assert!(fallback.dependencies()[0].is_locked());
     assert!(!fallback.ptr_eq(&locked));
     assert!(fallback.ptr_eq(&exact(&registry)?));
+    registry.replace_locks([]);
+    assert!(!exact(&registry)?.dependencies()[0].is_locked());
+
+    // The first matching version wins in either search, even if a
+    // replacement only changed the order of otherwise identical IDs.
+    let newer = PackageId::try_new("child", "1.1.0", source)?;
+    let selected = |registry: &PackageRegistry<'_>| -> CargoResult<_> {
+        Ok(exact(registry)?.dependencies()[0]
+            .version_req()
+            .locked_version()
+            .unwrap()
+            .clone())
+    };
+    registry.replace_locks([(child, vec![]), (newer, vec![])]);
+    assert_eq!(&selected(&registry)?, child.version());
+    registry.replace_locks([(newer, vec![]), (child, vec![])]);
+    assert_eq!(&selected(&registry)?, newer.version());
+    registry.replace_locks([(parent, vec![newer, child])]);
+    assert_eq!(&selected(&registry)?, newer.version());
+    registry.replace_locks([(parent, vec![child, newer])]);
+    assert_eq!(&selected(&registry)?, child.version());
+
+    // Even when the manifest only references the registry, a Git package
+    // can be among the locks used by a patch.
+    let git = SourceId::from_url("git+https://example.com/child")?;
+    let master = SourceId::from_url("git+https://example.com/child?branch=master")?;
+    let with_git = |source| {
+        [
+            (parent, vec![child]),
+            (child.with_source_id(source), vec![]),
+        ]
+    };
+    registry.replace_locks(with_git(git));
+    let default_branch = exact(&registry)?;
+    registry.replace_locks(with_git(master));
+    assert!(!default_branch.ptr_eq(&exact(&registry)?));
 
     write("changed")?;
     registry

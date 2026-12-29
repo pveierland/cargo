@@ -803,10 +803,9 @@ fn register_previous_locks(
     // the registry as a locked dependency.
     let keep = |id: &PackageId| keep(id) && !avoid_locking.contains(id);
 
-    registry.clear_lock();
     {
         let _span = tracing::span!(tracing::Level::TRACE, "register_lock").entered();
-        for node in resolve.iter().filter(keep) {
+        let locks = resolve.iter().filter(keep).flat_map(|node| {
             let deps = resolve
                 .deps_not_replaced(node)
                 .map(|p| p.0)
@@ -823,12 +822,10 @@ fn register_previous_locks(
             // Note that this is only applicable for loading older resolves now at
             // this point. All new lock files are encoded as v3-or-later, so this is
             // just compat for loading an old lock file successfully.
-            if let Some(node) = master_branch_git_source(node, resolve) {
-                registry.register_lock(node, deps.clone());
-            }
-
-            registry.register_lock(node, deps);
-        }
+            let legacy = master_branch_git_source(node, resolve).map(|id| (id, deps.clone()));
+            legacy.into_iter().chain(std::iter::once((node, deps)))
+        });
+        registry.replace_locks(locks);
     }
 
     /// Recursively add `node` and all its transitive dependencies to `set`.
