@@ -17,7 +17,7 @@ import report
 import run
 import suite
 import worker
-from fixtures import FIXTURES
+from fixtures import FIXTURES, LIBRARIES
 
 
 def job_for(project="ripgrep", case="worktree", tier="quick"):
@@ -45,8 +45,8 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
                     "workers": [1] * workers,
                     "disk": 4096,
                 }
-            command = [suite.reuse_launcher(tool) if case in suite.REUSE else "cargo"]
-            if tool == "virtual" or tool in suite.REPLAY:
+            command = [suite.launcher(tool)]
+            if tool in suite.VIRTUAL:
                 command.append("-Zvirtual-paths")
             if tool in suite.REPLAY:
                 command.extend(["vfs", "--replay", "graph-id"])
@@ -59,7 +59,8 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
                     samples["noop"]["receipt_hits"] = suite.REPEATS
             rows.append(
                 {
-                    "command": command + suite.PROJECTS[project].command(case),
+                    "command": command + suite.PROJECTS[project].command(case)
+                    + ([] if tool in suite.REPLAY else ["--locked"]),
                     "graph": "graph-id",
                     "export_seconds": 1,
                     "round": i + 1,
@@ -67,11 +68,27 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
                     "samples": samples,
                     "output": "same",
                     "status": "ok",
-                    "preserved_mtime": tool in suite.CASITA,
-                    "compiler_installs": 1,
-                    "diagnostics": {"installed": 1},
                 }
             )
+            if case == "worktree" and suite.PROJECTS[project].test_filter:
+                rows[-1]["preserved_mtime"] = tool in suite.CACHED
+            if tool in suite.CORE:
+                rows[-1]["cold_build_cache"] = tool in suite.CACHED
+            if tool in suite.CORE + suite.REPLAY:
+                rows[-1].update(
+                    cold_provider_socket=tool in suite.CASITA,
+                    provider_override="" if tool in suite.LOCAL else None,
+                    dev_trim_paths="all" if tool in suite.CACHED else None,
+                )
+            if tool in suite.CACHED and case != "release":
+                rows[-1].update(
+                    compiler_installs=1,
+                    diagnostics={"installed": 1},
+                    adopted_virtual_layout=tool in suite.VIRTUAL,
+                    storage_writable=True if tool in suite.CASITA else None,
+                )
+            if case == "repeat":
+                rows[-1]["metadata_value"] = LIBRARIES
             if case in suite.REUSE:
                 commands = {
                     phase: [*command, *suite.PROJECTS[project].reuse_command(verb), "--locked"]
@@ -235,16 +252,60 @@ class FixtureTests(unittest.TestCase):
                             trial.test_binary(tree)
                         candidate.unlink()
 
+    def test_local_rejects_provider_state_and_failed_installs(self):
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.tool, trial.result = "local-virtual", {}
+        output = (
+            'adopted virtual layout\nbuild-cache-unit-v1 {"success":true,'
+            '"decision":{"outcome":"installed"},"identity":{"mode":"check"}}'
+        )
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.object(worker, "HOME", home):
+            with self.assertRaisesRegex(worker.InvalidResult, "unexpected build cache state"):
+                trial.check_provider()
+            index = home / ".cargo/storage/v2/index/ab/example.json"
+            index.parent.mkdir(parents=True)
+            index.write_text("{}")
+            trial.check_provider()
+            self.assertIs(trial.result["cold_build_cache"], True)
+            self.assertIs(trial.result["cold_provider_socket"], False)
+            trial.check_diagnostics(output)
+            self.assertEqual(trial.result["compiler_installs"], 1)
+            with self.assertRaisesRegex(worker.InvalidResult, "no compiler installations"):
+                trial.check_diagnostics(output.replace("true", "false"))
+            with self.assertRaisesRegex(worker.InvalidResult, "unexpected storage provider"):
+                trial.check_diagnostics(output + '\nstorage-summary-v1 {"writable":true}')
+            (home / "state/cargo-casita").mkdir(parents=True)
+            with self.assertRaisesRegex(worker.InvalidResult, "unexpected Casita state"):
+                trial.check_provider()
+
+    @patch("worker.subprocess.run")
+    def test_repeat_uses_the_measured_metadata(self, invoke):
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.tool, trial.project = "receipt", suite.PROJECTS["repeat-check"]
+        tree = Path("fresh")
+        with patch.object(worker, "ROOT", Path(self.enterContext(tempfile.TemporaryDirectory()))):
+            with self.assertRaisesRegex(worker.InvalidResult, "missing repeat metadata"):
+                trial.verify_metadata(tree)
+            root = trial.target(tree) / "debug/deps" / f"lib{trial.project.binary}-abc.rmeta"
+            root.parent.mkdir(parents=True)
+            root.write_bytes(b"metadata")
+            trial.verify_metadata(tree)
+            self.assertIn(f"{trial.project.binary}={root}", invoke.call_args.args[0])
+            self.assertIn(f"[(); {LIBRARIES}]", invoke.call_args.kwargs["input"])
+            self.assertTrue(invoke.call_args.kwargs["check"])
+
     @patch("worker.checked")
     def test_checksum_diagnostics_require_a_compiler_hit(self, checked):
         trial = worker.Trial.__new__(worker.Trial)
         trial.name, trial.tool, trial.case = "omp-diff", "casita", "worktree"
         trial.command, trial.result = ["cargo"], {}
         script = {
+            "success": True,
             "decision": {"outcome": "installed"},
             "identity": {"mode": "run-custom-build"},
         }
-        unit = {"decision": {"outcome": "miss"}, "identity": {"mode": "build"}}
+        unit = {"success": True, "decision": {"outcome": "miss"}, "identity": {"mode": "build"}}
         with patch.object(trial, "tree", return_value=Path("/work/diagnostic")):
             for outcome in ("miss", "bypass", "installed"):
                 unit["decision"]["outcome"] = outcome
@@ -269,7 +330,7 @@ class FixtureTests(unittest.TestCase):
         trial = worker.Trial.__new__(worker.Trial)
         trial.name, trial.case, trial.command = "ripgrep", "worktree", ["cargo"]
         checked.return_value = (
-            'build-cache-unit-v1 {"decision":{"outcome":"installed"},'
+            'build-cache-unit-v1 {"success":true,"decision":{"outcome":"installed"},'
             '"identity":{"mode":"build"}}\n'
             'build-cache-unit-v1 {"decision":{"outcome":"miss","reason":"no-match"}}\n'
             'storage-summary-v1 {"writable":false}'
@@ -335,7 +396,7 @@ class FixtureTests(unittest.TestCase):
         action = trial.return_value
         action.result = result
         action.run.side_effect = worker.InvalidResult("no compiler installations")
-        for tool in suite.CASITA:
+        for tool in suite.CORE + suite.REPLAY:
             action.tool = tool
             row = worker.trial_result(["omp-diff", "worktree", tool])
             self.assertEqual(row, dict(result, status="invalid", reason="no compiler installations"))
@@ -354,7 +415,8 @@ class FixtureTests(unittest.TestCase):
         trial.case = "worktree"
         trial.result = {}
         tree = Path("/work/fresh")
-        for trial.tool, path in (("virtual", "/cargo/source"), ("casita", str(tree))):
+        for trial.tool in suite.CORE:
+            path = "/cargo/source" if trial.tool in suite.VIRTUAL else str(tree)
             checked.return_value = f"{path} base 42\n"
             trial.verify(tree)
             with self.assertRaises(worker.InvalidResult):
@@ -537,10 +599,15 @@ class MatrixTests(unittest.TestCase):
                 patch.object(Path, "symlink_to"),
                 patch.object(Path, "rglob", return_value=[worker.TOOLS / tool / tool]),
             ):
-                self.assertEqual(str(worker.configure(tool)), suite.reuse_launcher(tool))
+                self.assertEqual(str(worker.configure(tool)), suite.launcher(tool))
+                env = worker.os.environ
+                provider = "" if tool in suite.LOCAL else None
+                trim = "all" if tool in suite.CACHED else None
+                self.assertEqual(env.get("CARGO_STORAGE_PROVIDER"), provider)
+                self.assertEqual(env.get("CARGO_PROFILE_DEV_TRIM_PATHS"), trim)
 
     def test_reuse_verifies_launchers_even_when_all_commands_agree(self):
-        for tool in ("virtual", "casita", "mitts", "mbx", "whizzler", "forge"):
+        for tool in ("bare", *suite.CACHED, "mitts", "mbx", "whizzler", "forge"):
             with self.subTest(tool=tool):
                 job = job_for("ripgrep", "build-test", "weekly")
                 row = next(r for r in job["rows"] if r["tool"] == tool)
@@ -594,14 +661,15 @@ class MatrixTests(unittest.TestCase):
 
     def test_reuse_spreads_starting_slots_and_reverses_each_pair(self):
         tools = suite.tools("weekly", "ripgrep", "build-check")
-        for count, starts in ((3, [0, 3, 6]), (5, [0, 2, 4, 6, 8])):
+        for count, starts in ((3, [0, 4, 8]), (5, [0, 2, 5, 7, 10])):
             for i, start in enumerate(starts):
                 order = run.trial_order(tools, "build-check", i, count)
                 self.assertEqual(order[0], tools[start])
                 self.assertCountEqual(order, tools)
                 self.assertEqual(run.trial_order(tools, "check-build", i, count), order[::-1])
-        for case, start in (("check", 2), ("repeat", 4)):
-            order = run.trial_order(tools, case, 2, 3)
+        tools = suite.tools("weekly", "repeat-check", "repeat")
+        for i, start in enumerate([0, 1, 3, 4, 6]):
+            order = run.trial_order(tools, "repeat", i, 5)
             self.assertEqual(order, tools[start:] + tools[:start])
 
     def test_reuse_artifacts_require_the_expected_root_product(self):
@@ -829,18 +897,27 @@ class MatrixTests(unittest.TestCase):
         self.assertFalse(worker.saw_error_probe(probe))
 
     def test_coverage(self):
-        self.assertEqual(len(suite.matrix("quick")), 6)
+        self.assertEqual(suite.CORE, ("cargo", "bare", "local", "local-virtual", "casita", "virtual"))
         self.assertEqual(
             set(suite.tools("weekly", "ripgrep", "worktree")),
             set(suite.TOOLS) - set(suite.REPLAY),
         )
-        for tier in report.TIERS:
+        for tier, jobs, trials in (("quick", 6, 78), ("weekly", 20, 1011)):
             matrix = suite.matrix(tier)
+            self.assertEqual(len(matrix), jobs)
+            self.assertEqual(
+                sum(len(suite.tools(tier, **j)) * suite.rounds(tier, **j) for j in matrix),
+                trials,
+            )
             self.assertEqual(
                 len(matrix), len({(j["project"], j["case"]) for j in matrix})
             )
             for entry in matrix:
-                self.assertIn("virtual", suite.tools(tier, **entry))
+                tools = suite.tools(tier, **entry)
+                if tier == "quick" and entry["project"] not in FIXTURES:
+                    self.assertEqual(tools, ("cargo", "casita", "virtual"))
+                else:
+                    self.assertEqual(tools[:len(suite.CORE)], suite.CORE)
                 job = job_for(**entry, tier=tier)
                 report.validate(job, tier, "local", "1")
 
@@ -849,6 +926,27 @@ class MatrixTests(unittest.TestCase):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
                 generate(Path(root))
                 self.assertTrue((Path(root) / suite.PROJECTS[name].source).is_file())
+
+    def test_storage_evidence_is_specific_to_each_arm(self):
+        for name, case, tool, change in (
+            ("ripgrep", "release", "virtual", {"cold_provider_socket": False}),
+            ("ripgrep", "release", "local", {"provider_override": None}),
+            ("ripgrep", "release", "local", {"cold_build_cache": False}),
+            ("ripgrep", "release", "bare", {"cold_build_cache": True}),
+            ("ripgrep", "release", "bare", {"dev_trim_paths": "all"}),
+            ("ripgrep", "release", "local-virtual", {"command": ["-Zvirtual-paths"]}),
+            ("worktree-stress", "4", "local-virtual", {"adopted_virtual_layout": False}),
+            ("regex-client", "check-build", "local", {"storage_writable": True}),
+            ("ripgrep", "check", "local", {"compiler_installs": 0}),
+            ("path-generator", "worktree", "bare", {"cold_provider_socket": 0}),
+            ("repeat-check", "repeat", "receipt", {"metadata_value": float(LIBRARIES)}),
+            ("repeat-check", "repeat", "cargo", {"metadata_value": 0}),
+        ):
+            with self.subTest(name=name, case=case, tool=tool):
+                job = job_for(name, case, "weekly")
+                next(r for r in job["rows"] if r["tool"] == tool).update(change)
+                with self.assertRaises(ValueError):
+                    report.validate(job, "weekly", "local", "1")
 
     def test_reject_replay_fallback(self):
         for corrupt in (
@@ -971,17 +1069,17 @@ class MatrixTests(unittest.TestCase):
         current = dict(old, run="2", jobs=[job_for("omp-diff", "worktree")])
         self.assertEqual(report.merge([old], current), [current, old])
 
-    def test_preserved_mtime_requires_both_fork_layouts(self):
+    def test_preserved_mtime_requires_all_cache_modes(self):
         for name in ("omp-diff", "ripgrep"):
-            job = job_for(name, "worktree")
+            job = job_for(name, "worktree", "weekly")
             # A peer can miss this separate probe and still have reportable timings.
-            report.validate(job, "quick", "local", "1")
-            for tool in suite.CASITA:
+            report.validate(job, "weekly", "local", "1")
+            for tool in suite.CACHED:
                 row = next(row for row in job["rows"] if row["tool"] == tool)
                 row["preserved_mtime"] = False
                 message = f"preserved-mtime probe failed.*{name} worktree.*{tool}.*round 1"
                 with self.assertRaisesRegex(ValueError, message):
-                    report.validate(job, "quick", "local", "1")
+                    report.validate(job, "weekly", "local", "1")
                 row["preserved_mtime"] = True
 
     def test_failed_or_missing_baseline_identifies_cargo(self):

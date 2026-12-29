@@ -12,7 +12,20 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from suite import CASITA, LARGE, PROJECTS, REPEATS, REPLAY, REUSE, reuse_sequence
+import fixtures
+from suite import (
+    CACHED,
+    CASITA,
+    CORE,
+    LARGE,
+    LOCAL,
+    PROJECTS,
+    REPEATS,
+    REPLAY,
+    REUSE,
+    VIRTUAL,
+    reuse_sequence,
+)
 
 ROOT = Path("/work")
 HOME = ROOT / "home"
@@ -26,6 +39,12 @@ class InvalidResult(Exception):
 
 def configure(tool):
     """Keep the registry, compiler and environment constant across a sequence."""
+    if tool in CORE + REPLAY and any(
+        key.startswith(("CARGO_STORAGE_", "CARGO_UNSTABLE_BUILD_CACHE", "__CARGO_CASITA_"))
+        or key in ("CARGO_PROFILE_DEV_TRIM_PATHS", "RUSTC_WRAPPER", "CARGO_LOG")
+        for key in os.environ
+    ):
+        raise InvalidResult("unexpected inherited storage, trim, wrapper or tracing override")
     cargo_home = HOME / ".cargo"
     cargo_home.mkdir(parents=True)
     for name in ("git", "registry"):
@@ -41,8 +60,14 @@ def configure(tool):
         XDG_STATE_HOME=str(HOME / "state"),
     )
     cargo = TOOLS / "upstream/cargo"
-    if tool in CASITA:
+    if tool == "bare":
+        return TOOLS / "fork/cargo"
+    if tool in CACHED:
         os.environ["CARGO_PROFILE_DEV_TRIM_PATHS"] = "all"
+        if tool in LOCAL:
+            # Keep the launcher's compiler cache and link observation.
+            # The empty provider selects only Cargo's built-in store.
+            os.environ["CARGO_STORAGE_PROVIDER"] = ""
         return TOOLS / "cargo-casita"
     if tool in REPLAY:
         # Only a plain local check is eligible for command receipts. Keep
@@ -165,7 +190,7 @@ class Trial:
         if name in LARGE:
             os.environ["CARGO_PROFILE_DEV_DEBUG"] = "0"
         self.cargo = [str(configure(tool))]
-        if tool in ("virtual", *REPLAY):
+        if tool in VIRTUAL:
             self.cargo.append("-Zvirtual-paths")
         self.command = [*self.cargo, *self.project.command(case)]
         # Graph replay always supplies --locked itself. --frozen would
@@ -352,7 +377,7 @@ class Trial:
             self.fingerprint(out)
             return
         if self.name == "path-generator":
-            location = "/cargo/source" if self.tool == "virtual" else str(tree)
+            location = "/cargo/source" if self.tool in VIRTUAL else str(tree)
             expected = tag or "base"
             if checked([exe], tree).strip() != f"{location} {expected} 42":
                 raise InvalidResult("wrong generated manifest path or stale schema")
@@ -584,15 +609,32 @@ class Trial:
         if not saw_error_probe(probe):
             raise InvalidResult("missing intentional compilation error")
         self.result["checked_error"] = True
-        if self.tool in CASITA:
+        if self.tool in CACHED:
             self.diagnose()
 
     def check_provider(self):
-        if (
-            self.tool in CASITA
-            and not (HOME / "state/cargo-casita/socket/cargo.sock").is_socket()
-        ):
-            raise InvalidResult("Casita socket missing after cold build")
+        if self.tool not in CORE + REPLAY:
+            return
+        state = HOME / "state/cargo-casita"
+        socket_present = (state / "socket/cargo.sock").is_socket()
+        self.result.update(
+            cold_provider_socket=socket_present,
+            provider_override=os.environ.get("CARGO_STORAGE_PROVIDER"),
+            dev_trim_paths=os.environ.get("CARGO_PROFILE_DEV_TRIM_PATHS"),
+        )
+        if self.tool in CORE:
+            # The launcher can fall back to an uncached build. Check the
+            # private Cargo home even on release, which has no second build.
+            storage = HOME / ".cargo/storage"
+            indexed = any(p.is_file() for p in storage.glob("*/index/*/*.json"))
+            self.result["cold_build_cache"] = indexed
+            if indexed != (self.tool in CACHED):
+                raise InvalidResult("unexpected build cache state after cold build")
+        if self.tool in CASITA:
+            if not socket_present:
+                raise InvalidResult("Casita socket missing after cold build")
+        elif state.exists():
+            raise InvalidResult("unexpected Casita state after cold build")
 
     def run(self):
         count = int(self.case) if self.case.isdigit() else 1
@@ -641,11 +683,34 @@ class Trial:
             except (InvalidResult, subprocess.CalledProcessError, OSError) as error:
                 self.result["preserved_mtime_error"] = str(error)[:240]
                 raise
-        if self.tool in CASITA:
+        if self.tool in CACHED:
             self.diagnose()
+        if self.case == "repeat":
+            self.verify_metadata(trees[0])
+            self.verify_metadata(fresh)
+            self.result["metadata_value"] = fixtures.LIBRARIES
+
+    def verify_metadata(self, tree):
+        # Check the actual library chain after all timings, including the
+        # unchanged checks. Consume the existing metadata without Cargo.
+        debug = self.target(tree) / "debug"
+        crate = self.project.binary
+        files = sorted(debug.rglob("libcheck*.rmeta"))
+        roots = [p for p in files if p.match(f"lib{crate}-*.rmeta")]
+        if not roots:
+            raise InvalidResult("missing repeat metadata")
+        code = f"const _: [(); {fixtures.LIBRARIES}] = [(); {crate}::VALUE as usize];"
+        for root in roots:
+            command = [
+                "rustc", "--edition=2024", "--crate-type=lib", "--emit=metadata",
+                "--extern", f"{crate}={root}", "-o", ROOT / "verify.rmeta",
+            ]
+            for parent in sorted({p.parent for p in files}):
+                command.extend(["-L", f"dependency={parent}"])
+            subprocess.run([*command, "-"], text=True, input=code, check=True)
 
     def diagnose(self):
-        # No tracing or extra wrappers in timed runs. Require evidence the provider ran.
+        # No tracing or extra wrappers in timed runs.
         tree = self.tree("diagnostic")
         env = dict(
             os.environ,
@@ -676,7 +741,8 @@ class Trial:
         self.result["reasons"] = reasons
         compiler_installs = sum(
             record["decision"]["outcome"] == "installed"
-            and record["identity"]["mode"] != "run-custom-build"
+            and record["success"] is True
+            and record["identity"]["mode"] in ("build", "test", "check")
             for record in records
         )
         self.result["compiler_installs"] = compiler_installs
@@ -685,9 +751,15 @@ class Trial:
             for line in output.splitlines()
             if "storage-summary-v1 " in line
         ]
-        if ("adopted virtual layout" in output) != (self.tool == "virtual"):
+        adopted = "adopted virtual layout" in output
+        self.result["adopted_virtual_layout"] = adopted
+        self.result["storage_writable"] = summaries[-1]["writable"] if summaries else None
+        if adopted != (self.tool in VIRTUAL):
             raise InvalidResult("diagnostic build used the wrong filesystem layout")
-        if not summaries or not summaries[-1]["writable"] or not counts:
+        if self.tool in LOCAL:
+            if summaries or (HOME / "state/cargo-casita").exists():
+                raise InvalidResult("unexpected storage provider in local trial")
+        elif not summaries or summaries[-1]["writable"] is not True:
             print(output[-1500:], file=sys.stderr)
             raise InvalidResult("missing cache diagnostics or read-only Casita")
         if not compiler_installs:
@@ -705,7 +777,7 @@ def trial_result(args):
         # Keep completed timings for diagnosis. Failed rows remain excluded.
         evidence = {"samples": {}}
         if trial is not None and (
-            trial.tool in CASITA or "preserved_mtime_error" in trial.result
+            trial.tool in CORE + REPLAY or "preserved_mtime_error" in trial.result
         ):
             evidence = trial.result
         return {

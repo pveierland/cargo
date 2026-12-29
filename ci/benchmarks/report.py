@@ -11,6 +11,7 @@ from html import escape
 from pathlib import Path
 from statistics import median
 
+import fixtures
 import suite
 
 HERE = Path(__file__).resolve().parent
@@ -76,8 +77,8 @@ def validate_reuse(row, name, case):
     require(list(row["commands"]) == list(sequence), "wrong command sequence")
     require(list(row["samples"]) == list(sequence), "wrong sample sequence")
     require(row["command"] == row["commands"]["cold"], "wrong first command")
-    prefix = [suite.reuse_launcher(row["tool"])]
-    if row["tool"] == "virtual":
+    prefix = [suite.launcher(row["tool"])]
+    if row["tool"] in suite.VIRTUAL:
         prefix.append("-Zvirtual-paths")
     for phase, verb in sequence.items():
         expected = [*prefix, *suite.PROJECTS[name].reuse_command(verb), "--locked"]
@@ -121,6 +122,44 @@ def validate_reuse(row, name, case):
     return set(sequence)
 
 
+def validate_storage(row, name, case):
+    tool = row["tool"]
+    require(row["cold_provider_socket"] is (tool in suite.CASITA), "wrong provider socket")
+    if tool in suite.CORE:
+        require(row["cold_build_cache"] is (tool in suite.CACHED), "wrong build cache state")
+    provider = "" if tool in suite.LOCAL else None
+    trim = "all" if tool in suite.CACHED else None
+    require(row["provider_override"] == provider, "wrong provider")
+    require(row["dev_trim_paths"] == trim, "wrong trim setting")
+    if case not in suite.REUSE:
+        command = [suite.launcher(tool)]
+        if tool in suite.VIRTUAL:
+            command.append("-Zvirtual-paths")
+        if tool in suite.REPLAY:
+            command.extend(["vfs", "--replay", row["graph"]])
+            if tool == "receipt":
+                command.append("--reuse-check")
+            command.append("--")
+        command.extend(suite.PROJECTS[name].command(case))
+        if tool not in suite.REPLAY:
+            command.append("--locked")
+        require(row["command"] == command, "wrong trial command")
+    if tool in suite.CACHED and case != "release":
+        require(row["adopted_virtual_layout"] is (tool in suite.VIRTUAL), "wrong layout")
+        writable = True if tool in suite.CASITA else None
+        require(row["storage_writable"] is writable, "wrong storage diagnostics")
+        require(row["diagnostics"], "missing reuse check")
+        compiled = row.get("compiler_installs")
+        total = row["diagnostics"].get("installed")
+        require(
+            type(compiled) is int and type(total) is int and 0 < compiled <= total,
+            "no cache installations confirmed",
+        )
+    else:
+        fields = {"adopted_virtual_layout", "storage_writable", "diagnostics", "compiler_installs"}
+        require(fields.isdisjoint(row), "unexpected cache diagnostics")
+
+
 def validate_trial(row, name, case, expected, baselines):
     tool = row["tool"]
     key = (tool, row["round"])
@@ -134,8 +173,7 @@ def validate_trial(row, name, case, expected, baselines):
         )
         return
     if tool in suite.CORE + suite.REPLAY:
-        virtual = tool == "virtual" or tool in suite.REPLAY
-        require(("-Zvirtual-paths" in row["command"]) == virtual, "wrong layout")
+        validate_storage(row, name, case)
     if case not in ("check", "repeat"):
         require(
             row["output"] == baselines[row["round"]]["output"], "mismatched output"
@@ -157,41 +195,33 @@ def validate_trial(row, name, case, expected, baselines):
                 phases.update(("first", "second", "revert"))
             if case.isdigit() and tool != "shared":
                 phases.update(("parallel_edit", "parallel_revert"))
-        if tool in suite.CASITA:
-            require(row["diagnostics"], "missing reuse check")
-            compiled = row.get("compiler_installs")
-            total = row["diagnostics"].get("installed")
-            require(
-                type(compiled) is int and type(total) is int and 0 < compiled <= total,
-                "no cache installations confirmed",
-            )
     if case == "repeat":
+        require(
+            type(row["metadata_value"]) is int and row["metadata_value"] == fixtures.LIBRARIES,
+            "wrong repeat metadata",
+        )
         sample = row["samples"]["noop"]
         checks = sample.get("checks", [])
         require(
             len(checks) == suite.REPEATS
-            and all(math.isfinite(value) and value > 0 for value in checks),
+            and all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in checks),
             "missing repeated checks",
         )
         if tool in suite.REPLAY:
             require(
-                row["graph"]
-                and row["graph"] in row["command"]
+                isinstance(row["graph"], str)
+                and row["graph"]
+                and type(row["export_seconds"]) in (float, int)
                 and math.isfinite(row["export_seconds"])
                 and row["export_seconds"] > 0,
                 "missing graph export",
             )
-            require(
-                ("--reuse-check" in row["command"]) == (tool == "receipt"),
-                "wrong replay mode",
-            )
         if tool == "receipt":
-            require(
-                sample.get("receipt_hits") == suite.REPEATS, "missing receipt hits"
-            )
+            hits = sample.get("receipt_hits")
+            require(type(hits) is int and hits == suite.REPEATS, "missing receipt hits")
     if case == "worktree" and suite.PROJECTS[name].test_filter:
         require(isinstance(row["preserved_mtime"], bool), "missing mtime check")
-        if tool in suite.CASITA:
+        if tool in suite.CACHED:
             require(row["preserved_mtime"], "preserved-mtime probe failed")
     require(row["samples"].keys() == phases, "missing or extra phase")
     for phase, sample in row["samples"].items():
@@ -206,7 +236,8 @@ def validate_trial(row, name, case, expected, baselines):
         if phase in ("cold", "fresh", "switch"):
             values.append(sample["disk"])
         require(
-            all(math.isfinite(v) and v > 0 for v in values), "invalid measurement"
+            all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in values),
+            "invalid measurement",
         )
 
 

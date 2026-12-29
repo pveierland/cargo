@@ -139,18 +139,24 @@ HEADLINE = ("ripgrep", "omp-diff", "worktree-stress")
 QUICK = (*HEADLINE, *fixtures.FIXTURES)
 LARGE = ("cargo", "rust-analyzer", "helix")
 CASITA = ("casita", "virtual")
-CORE = ("cargo", *CASITA)
+LOCAL = ("local", "local-virtual")
+CACHED = LOCAL + CASITA
+CORE = ("cargo", "bare", *CACHED)
 REPLAY = ("replay", "receipt")
+VIRTUAL = ("local-virtual", "virtual", *REPLAY)
 REPEATS = 5
 CACHES = ("shared", "sccache", "kache", "trucker", "mbx", "mitts")
 COMPILERS = ("forge", "whizzler")
 TOOLS = {
-    "cargo": "Cargo",
-    "casita": "Cargo + Casita",
-    "virtual": "Cargo + Casita + Virtual Paths",
-    "replay": "Graph replay",
-    "receipt": "Verified check replay",
-    "shared": "Shared target",
+    "cargo": "Upstream Cargo",
+    "bare": "pveierland/cargo",
+    "local": "pveierland/cargo · Built-in CAS",
+    "local-virtual": "pveierland/cargo · Built-in CAS · virtual",
+    "casita": "pveierland/cargo · Casita",
+    "virtual": "pveierland/cargo · Casita · virtual",
+    "replay": "pveierland/cargo · Graph replay · virtual",
+    "receipt": "pveierland/cargo · Verified check replay · virtual",
+    "shared": "Upstream Cargo · shared target directory",
     "sccache": "sccache",
     "kache": "Kache",
     "trucker": "Trucker",
@@ -182,7 +188,9 @@ def cases(tier, project):
 def tools(tier, project, case):
     if project == "repeat-check":
         return CORE + REPLAY
-    if tier == "quick" or project in ("cargo", "rust-analyzer", "path-generator"):
+    if tier == "quick" and project not in fixtures.FIXTURES:
+        return ("cargo", *CASITA)
+    if project in ("cargo", "rust-analyzer", "path-generator"):
         return CORE
     if case in REUSE:
         # A single target is already shared by the two upstream commands.
@@ -197,21 +205,19 @@ def rounds(tier, project, case):
 
 
 def trial_order(selected, case, i, count):
-    if case in REUSE:
-        # Spread the short series across the field. Reverse the order for
-        # the reciprocal sequence so each tool gets opposite positions.
-        slots = min(count, len(selected))
-        shift = (i % slots) * len(selected) // slots
-        order = selected[shift:] + selected[:shift]
-        return order[::-1] if case == "check-build" else order
-    # Preserve the historical rotations, including the replay controls.
-    shift = (i * (2 if case == "repeat" else 1)) % len(selected)
-    return selected[shift:] + selected[:shift]
+    # Spread starting positions across the field, including the eight
+    # repeat controls. Keep reciprocal commands in opposite positions.
+    slots = min(count, len(selected))
+    shift = (i % slots) * len(selected) // slots
+    order = selected[shift:] + selected[:shift]
+    return order[::-1] if case == "check-build" else order
 
 
-def reuse_launcher(tool):
-    if tool in CASITA:
+def launcher(tool):
+    if tool in CACHED:
         return "/tools/cargo-casita"
+    if tool == "bare" or tool in REPLAY:
+        return "/tools/fork/cargo"
     if tool in COMPILERS:
         return f"/work/home/{tool}/bin/{tool}"
     if tool in ("mbx", "mitts"):
