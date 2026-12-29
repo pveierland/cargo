@@ -85,6 +85,29 @@ impl Profiles {
         requested_profile: InternedString,
         rustc: Option<&Rustc>,
     ) -> CargoResult<Profiles> {
+        let profiles = match rustc {
+            Some(rustc) => Self::new_inner(ws, requested_profile, || Ok(rustc))?.0,
+            None => Self::new_and_load_rustc(ws, requested_profile)?.0,
+        };
+        Ok(profiles)
+    }
+
+    /// Keep the compiler loaded for the first profile available for subsequent
+    /// requests, without probing it before validating the profile configuration.
+    pub(crate) fn new_and_load_rustc(
+        ws: &Workspace<'_>,
+        requested_profile: InternedString,
+    ) -> CargoResult<(Profiles, Rustc)> {
+        Self::new_inner(ws, requested_profile, || {
+            ws.gctx().load_global_rustc(Some(ws))
+        })
+    }
+
+    fn new_inner<R: std::borrow::Borrow<Rustc>>(
+        ws: &Workspace<'_>,
+        requested_profile: InternedString,
+        load_rustc: impl FnOnce() -> CargoResult<R>,
+    ) -> CargoResult<(Profiles, R)> {
         let gctx = ws.gctx();
         let incremental = match gctx.get_env_os("CARGO_INCREMENTAL") {
             Some(v) => Some(v == "1"),
@@ -96,14 +119,8 @@ impl Profiles {
         let mut profiles = merge_config_profiles(ws, requested_profile)?;
         // During compilation target discovery already queried this compiler.
         // Its on-disk cache may not exist until the target directory is created.
-        let loaded;
-        let rustc = match rustc {
-            Some(rustc) => rustc,
-            None => {
-                loaded = gctx.load_global_rustc(Some(ws))?;
-                &loaded
-            }
-        };
+        let compiler = load_rustc()?;
+        let rustc = compiler.borrow();
         let rustc_host = rustc.host;
 
         let mut profile_makers = Profiles {
@@ -145,7 +162,7 @@ impl Profiles {
         // This simplifies the API (no need for CargoResult), and enforces
         // assumptions about how config profiles are loaded.
         profile_makers.get_profile_maker(&requested_profile)?;
-        Ok(profile_makers)
+        Ok((profile_makers, compiler))
     }
 
     /// Returns the hard-coded directory names for built-in profiles.

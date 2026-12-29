@@ -1114,11 +1114,11 @@ fn get_profile_candidates() -> Vec<clap_complete::CompletionCandidate> {
 fn get_workspace_profile_candidates() -> CargoResult<Vec<clap_complete::CompletionCandidate>> {
     let gctx = new_gctx_for_completions()?;
     let ws = Workspace::new(&find_root_manifest_for_wd(gctx.cwd())?, &gctx)?;
-    let profiles = Profiles::new(&ws, "dev".into())?;
+    let (profiles, rustc) = Profiles::new_and_load_rustc(&ws, "dev".into())?;
 
     let mut candidates = Vec::new();
     for name in profiles.profile_names() {
-        let Ok(profile_instance) = Profiles::new(&ws, name) else {
+        let Ok(profile_instance) = Profiles::new_with_rustc(&ws, name, Some(&rustc)) else {
             continue;
         };
         let base_profile = profile_instance.base_profile();
