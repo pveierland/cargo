@@ -140,7 +140,7 @@ impl Request {
         let raw = dir.path().join(dep_info.file_name().unwrap());
         use std::io::Write as _;
         fs::File::create_new(&raw)?.write_all(contents.as_bytes())?;
-        if !self.unchanged() {
+        if !self.unchanged() || !recipe.unambiguous_external_modules(&manifest.inputs) {
             return Ok(Restore::Miss(Miss::ChangedInputs));
         }
         let locations = (recipe.message_locations())

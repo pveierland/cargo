@@ -2489,6 +2489,9 @@ impl Request {
         if !links::merge_inputs(&mut inputs) {
             return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
         }
+        if !recipe.unambiguous_external_modules(&inputs) {
+            return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
+        }
         let request = self.request_digest(&inputs);
         let mut env = Vec::new();
         for (name, value) in dep.env {
@@ -2554,6 +2557,9 @@ impl Request {
                 let object = store.store_object(&path, hash)?;
                 files.insert(name.clone(), object.file);
             }
+        }
+        if !recipe.unambiguous_external_modules(&inputs) {
+            return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
         }
         let manifest = Manifest {
             diagnostics,

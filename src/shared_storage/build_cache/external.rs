@@ -14,6 +14,8 @@ use std::path::{Component, Path, PathBuf};
 
 use cargo_util::{ProcessBuilder, paths};
 
+use crate::compiler::fingerprint;
+
 use super::{
     CandidateFile, ContentHash, InputDigest, KeyHasher, Recipe, RootedPath, searches, within_root,
 };
@@ -76,8 +78,43 @@ impl Recipe {
         }
     }
 
+    /// Dep-info omits the unsuccessful probe for the other module spelling.
+    /// Check names outside the package and generated tree snapshots.
+    pub(super) fn unambiguous_external_modules(&self, files: &[CandidateFile]) -> bool {
+        files
+            .iter()
+            .all(|file| self.unambiguous_external_module(file))
+    }
+
+    fn unambiguous_external_module(&self, file: &CandidateFile) -> bool {
+        match (&file.path, &file.digest) {
+            // An external parent can select a mod.rs at the very root of
+            // a snapshot. Its competing flat file lies beside that root.
+            // Keep the check even for a crate root. Dep-info does not
+            // say whether another lookup also selected that same file.
+            // A package-relative path cannot leave and reenter the
+            // package by name. Such a spelling is an external input.
+            (RootedPath::Pkg(name), InputDigest::Blake3(_)) if name == b"mod.rs" => {
+                no_flat_module(&self.package)
+            }
+            (RootedPath::Build(name), InputDigest::Blake3(_)) if name.ends_with(b"mod.rs") => {
+                unambiguous_generated_module(&self.build, name, self.dependencies.generated_trees())
+            }
+            (RootedPath::Cwd(name) | RootedPath::Absolute(name), InputDigest::Blake3(_))
+                if name.ends_with(b".rs") =>
+            {
+                self.recorded_path(&file.path)
+                    .is_some_and(|path| unambiguous_module(&path))
+            }
+            _ => true,
+        }
+    }
+
     /// Check a recorded file against this worktree.
     pub(super) fn matches_recorded_file(&self, file: &CandidateFile, cmd: &ProcessBuilder) -> bool {
+        if !self.unambiguous_external_module(file) {
+            return false;
+        }
         match (&file.path, &file.digest) {
             (RootedPath::Program(_) | RootedPath::SearchPath, _) => searches::is_current(file, cmd),
             (RootedPath::Build(_) | RootedPath::Pkg(_), _) => true,
@@ -169,6 +206,63 @@ impl Recipe {
     }
 }
 
+/// A generated file can reach its own tree via `out/../out/mod.rs`. Match
+/// the lookup used by verified_input, which checks every directory in the
+/// original traversal before cancelling a parent component.
+fn unambiguous_generated_module<'a>(
+    base: &Path,
+    name: &[u8],
+    roots: impl IntoIterator<Item = &'a Path>,
+) -> bool {
+    let Ok(mut relative) = paths::bytes2path(name) else {
+        return false;
+    };
+    if !relative.ends_with("mod.rs") {
+        return true;
+    }
+    if relative
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        let Some(resolved) = fingerprint::confined_file(base, &relative) else {
+            return false;
+        };
+        relative = resolved;
+    }
+    let file = base.join(relative);
+    roots
+        .into_iter()
+        .all(|root| file.parent() != Some(root) || no_flat_module(root))
+}
+
+/// Use the compiler's spelling, including any symlinks and parent components.
+/// Dep-info cannot distinguish an explicit `#[path]` from ordinary module
+/// discovery. Leave coexisting alternatives to rustc, which may report E0761.
+fn unambiguous_module(path: &Path) -> bool {
+    if !absent_module(&path.with_extension("").join("mod.rs")) {
+        return false;
+    }
+    // A mod.rs can also be the nested spelling of its parent's name.
+    if path.file_name().is_some_and(|name| name == "mod.rs")
+        && let Some(parent) = path.parent()
+    {
+        return no_flat_module(parent);
+    }
+    true
+}
+
+fn no_flat_module(directory: &Path) -> bool {
+    directory.file_name().is_none() || absent_module(&directory.with_added_extension("rs"))
+}
+
+fn absent_module(path: &Path) -> bool {
+    // A regular file named foo also rules out foo/mod.rs.
+    match path.try_exists() {
+        Ok(exists) => !exists,
+        Err(error) => error.kind() == std::io::ErrorKind::NotADirectory,
+    }
+}
+
 /// Whether two absolute paths have an ancestor besides the root directory,
 /// which is the same for each worktree.
 fn have_ancestor(a: &Path, b: &Path) -> bool {
@@ -181,6 +275,42 @@ fn have_ancestor(a: &Path, b: &Path) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn competing_file_beside_an_aliased_generated_tree() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path();
+        let out = build.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("mod.rs"), "").unwrap();
+        let check = |name: &[u8]| unambiguous_generated_module(build, name, [out.as_path()]);
+        assert!(check(b"out/../out/mod.rs"));
+        assert!(!check(b"missing/../out/mod.rs"));
+        fs::write(build.join("out.rs"), "").unwrap();
+        assert!(!check(b"out/../out/mod.rs"));
+        assert!(!check(b"out/mod.rs"));
+    }
+
+    #[test]
+    fn alternative_follows_the_module_name_not_the_link_target() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let module = root.join("util.rs");
+        fs::write(root.join("real.rs"), "").unwrap();
+        symlink("real.rs", &module).unwrap();
+        assert!(unambiguous_module(&module));
+        fs::write(root.join("util"), "").unwrap();
+        assert!(unambiguous_module(&module));
+        fs::remove_file(root.join("util")).unwrap();
+        fs::create_dir(root.join("util")).unwrap();
+        fs::write(root.join("util/mod.rs"), "").unwrap();
+        assert!(!unambiguous_module(&module));
+    }
 
     #[test]
     fn ancestors() {

@@ -70,6 +70,120 @@ fn assert_value(p: &Project, value: &str) {
         .run();
 }
 
+fn external_module_ambiguity(command: &str, selected: &str, alternative: &str) {
+    let make = |name: &str| {
+        let p = workspace(name, r#"#[path = "../../shared/mod.rs"] pub mod shared;"#);
+        p.change_file("shared/mod.rs", "pub mod util;");
+        p.change_file(selected, "pub const VALUE: u8 = 42;");
+        p
+    };
+    cargo(&make("first"), command)
+        .with_stderr_contains(MEMBER)
+        .run();
+    cargo(&make("same"), command)
+        .with_stderr_does_not_contain(MEMBER)
+        .run();
+
+    // The package and every file in the original dep-info still match.
+    let both = make("both");
+    both.change_file(alternative, "pub const VALUE: u8 = 17;");
+    cargo(&both, command)
+        .with_status(101)
+        .with_stderr_contains(MEMBER)
+        .with_stderr_contains("error[E0761]: file for module `util` found at both [..]")
+        .run();
+}
+
+#[cargo_test]
+fn competing_external_directory_module() {
+    external_module_ambiguity("build -p member", "shared/util.rs", "shared/util/mod.rs");
+}
+
+#[cargo_test]
+fn competing_external_file_module() {
+    external_module_ambiguity("check -p member", "shared/util/mod.rs", "shared/util.rs");
+}
+
+#[cargo_test]
+fn external_module_selects_the_package_root() {
+    let source = paths::root().join("workspace/shared.rs");
+    let p = workspace(
+        "workspace",
+        &format!("#[path = {source:?}] pub mod shared;"),
+    );
+    p.change_file("shared.rs", "pub mod member;");
+    p.change_file("member/mod.rs", "");
+    reuse_until_competing_file(&p, "member", || p.root().join("member.rs"));
+}
+
+#[cargo_test]
+fn generated_module_selects_the_output_root_through_a_parent() {
+    let p = workspace(
+        "workspace",
+        r#"include!(concat!(env!("OUT_DIR"), "/parent.rs"));"#,
+    );
+    p.change_file(
+        "member/build.rs",
+        r##"
+        fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            // Keep the files in the local build directory.
+            assert!(out.ends_with("out"));
+            std::fs::write(out.join("path"), out.to_str().unwrap()).unwrap();
+            let source = r#"#[path = ".."] pub mod parent { pub mod out; }"#;
+            std::fs::write(out.join("parent.rs"), source).unwrap();
+            std::fs::write(out.join("mod.rs"), "").unwrap();
+        }
+    "##,
+    );
+    reuse_until_competing_file(&p, "out", || {
+        let module = p
+            .glob("target/debug/build/member/*/out/mod.rs")
+            .next()
+            .unwrap()
+            .unwrap();
+        module.parent().unwrap().with_extension("rs")
+    });
+}
+
+fn reuse_until_competing_file(
+    p: &Project,
+    name: &str,
+    alternative: impl FnOnce() -> std::path::PathBuf,
+) {
+    // Keep the absolute path constant and require a cache lookup each time.
+    cargo(p, "check -p member")
+        .with_stderr_contains(MEMBER)
+        .run();
+    p.build_dir().rm_rf();
+    cargo(p, "check -p member")
+        .with_stderr_does_not_contain(MEMBER)
+        .run();
+    let alternative = alternative();
+    p.build_dir().rm_rf();
+    p.change_file(alternative, "");
+    cargo(p, "check -p member")
+        .with_status(101)
+        .with_stderr_contains(MEMBER)
+        .with_stderr_contains(format!(
+            "error[E0761]: file for module `{name}` found at both [..]"
+        ))
+        .run();
+}
+
+#[cargo_test]
+fn explicit_external_module_can_coexist_with_an_alternative() {
+    let p = workspace("both", r#"#[path = "../../shared/mod.rs"] pub mod shared;"#);
+    p.change_file("shared/mod.rs", r#"#[path = "util.rs"] pub mod util;"#);
+    p.change_file("shared/util.rs", "");
+    p.change_file("shared/util/mod.rs", r#"compile_error!("unused");"#);
+    cargo(&p, "check -p member")
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stderr_contains(MEMBER)
+        .with_stderr_contains(r#"[..]"publication":"unverified-input"[..]"#)
+        .run();
+}
+
 #[cfg(unix)]
 #[cargo_test]
 fn cache_rechecks_external_input_after_compiler_exit() {
