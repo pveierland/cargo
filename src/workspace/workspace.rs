@@ -2084,6 +2084,21 @@ impl WorkspaceRootConfig {
 
         for glob in globs {
             let pathbuf = self.root_dir.join(glob);
+            // A literal directory can only match itself. Avoid having glob
+            // stat every ancestor again for each sibling. Check the whole
+            // path, since even the workspace root can contain metacharacters.
+            // Leave missing paths and non-directories to the fallback below.
+            // Keep glob's spelling of separators in diagnostics.
+            #[cfg(unix)]
+            if let Some(path) = pathbuf.to_str()
+                && !path.contains(['*', '?', '['])
+                && !path.ends_with('/')
+                && !path.contains("//")
+                && pathbuf.is_dir()
+            {
+                expanded_list.push((pathbuf, None));
+                continue;
+            }
             let expanded_paths = Self::expand_member_path(&pathbuf)?;
 
             // If glob does not find any valid paths, then put the original

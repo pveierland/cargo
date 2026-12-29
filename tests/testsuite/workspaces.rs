@@ -473,6 +473,38 @@ Caused by:
 }
 
 #[cargo_test]
+fn literal_member_diagnostics() {
+    let p = project()
+        .file("Cargo.toml", "")
+        .file("a/foo/placeholder", "")
+        .build();
+    for (member, displayed) in [
+        ("a/foo/", "a/foo"),
+        ("a//foo", "a/foo"),
+        ("./a/foo", "./a/foo"),
+    ] {
+        p.change_file(
+            "Cargo.toml",
+            &format!("[workspace]\nmembers = [{member:?}]"),
+        );
+        p.cargo("check")
+            .with_status(101)
+            .with_stderr_data(format!(
+                r#"[ERROR] failed to load manifest for workspace member `[ROOT]/foo/{displayed}`
+referenced by workspace at `[ROOT]/foo/Cargo.toml`
+
+Caused by:
+  failed to read `[ROOT]/foo/a/foo/Cargo.toml`
+
+Caused by:
+  [NOT_FOUND]
+"#
+            ))
+            .run();
+    }
+}
+
+#[cargo_test]
 fn bare_workspace_ok() {
     let p = project()
         .file(
@@ -1743,7 +1775,7 @@ fn excluded_default_members_still_must_be_members() {
             r#"
                 [workspace]
                 members = ["foo"]
-                default-members = ["foo", "bar"]
+                default-members = ["foo", "bar/"]
                 exclude = ["bar"]
             "#,
         )
