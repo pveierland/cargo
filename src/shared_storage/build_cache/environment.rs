@@ -14,13 +14,14 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use aho_corasick::AhoCorasick;
 use cargo_util::collections::HashMap;
 use cargo_util::{ProcessBuilder, paths};
 
+use super::immutable::ImmutableRoots;
 use super::relocation::{Relocation, Role};
 use super::{BuildEnvironment, ContentHash, KeyHasher, Recipe, Recipient};
 use crate::util::hash_u64;
@@ -130,7 +131,13 @@ impl BuildEnvironment {
 /// Names searched for in libraries during this build.
 #[derive(Default)]
 pub(super) struct Mentions {
-    libraries: Mutex<BTreeMap<ContentHash, Arc<Mutex<Library>>>>,
+    libraries: Mutex<BTreeMap<LibraryKey, Arc<Mutex<Library>>>>,
+}
+
+#[derive(PartialOrd, Ord, PartialEq, Eq)]
+enum LibraryKey {
+    Digest(ContentHash),
+    Immutable(PathBuf),
 }
 
 #[derive(Default)]
@@ -173,6 +180,27 @@ impl Reader {
 }
 
 impl Mentions {
+    /// The script's recorded inputs already cover immutable tools by location.
+    /// Scan the canonical file, without also hashing it just to share this
+    /// search across scripts. A mutable alias may point elsewhere next time.
+    pub(super) fn find_program(
+        &self,
+        path: &Path,
+        names: &BTreeSet<OsString>,
+        immutable: &ImmutableRoots,
+        digest: impl FnOnce() -> Option<ContentHash>,
+    ) -> Option<BTreeSet<OsString>> {
+        if let Some(target) = immutable.resolve(path) {
+            if !target.is_file() {
+                return None;
+            }
+            let key = LibraryKey::Immutable(target.clone());
+            let found = self.search(&target, key, names)?;
+            return (immutable.resolve(path)? == target).then_some(found);
+        }
+        self.find(path, digest()?, names)
+    }
+
     /// Return the `names` that occur in a library with the given digest.
     pub(super) fn find(
         &self,
@@ -180,7 +208,16 @@ impl Mentions {
         digest: ContentHash,
         names: &BTreeSet<OsString>,
     ) -> Option<BTreeSet<OsString>> {
-        let library = self.library(digest);
+        self.search(path, LibraryKey::Digest(digest), names)
+    }
+
+    fn search(
+        &self,
+        path: &Path,
+        key: LibraryKey,
+        names: &BTreeSet<OsString>,
+    ) -> Option<BTreeSet<OsString>> {
+        let library = self.library(key);
         // Another consumer of the same library waits instead of repeating
         // the search.
         let mut library = library.lock().unwrap();
@@ -190,17 +227,7 @@ impl Mentions {
             .cloned()
             .collect();
         if !unknown.is_empty() {
-            let bytes = paths::read_bytes(path).ok()?;
-            let patterns = unknown.iter().map(|name| name.as_encoded_bytes());
-            let mut found = vec![Mention::Absent; unknown.len()];
-            // A name can be part of a longer one.
-            for occurrence in AhoCorasick::new(patterns)
-                .ok()?
-                .try_find_overlapping_iter(&bytes)
-                .ok()?
-            {
-                found[occurrence.pattern().as_usize()] = Mention::Present;
-            }
+            let found = find_mentions(std::fs::File::open(path).ok()?, &unknown)?;
             for (name, mention) in unknown.into_iter().zip(found) {
                 match mention {
                     Mention::Present => library.mentioned.insert(name),
@@ -212,7 +239,7 @@ impl Mentions {
     }
 
     fn reader(&self, path: &Path, digest: ContentHash) -> Option<Reader> {
-        let library = self.library(digest);
+        let library = self.library(LibraryKey::Digest(digest));
         let mut library = library.lock().unwrap();
         if library.reader.is_none() {
             library.reader = Some(Reader::of(&paths::read_bytes(path).ok()?));
@@ -220,9 +247,9 @@ impl Mentions {
         library.reader
     }
 
-    fn library(&self, digest: ContentHash) -> Arc<Mutex<Library>> {
+    fn library(&self, key: LibraryKey) -> Arc<Mutex<Library>> {
         let mut libraries = self.libraries.lock().unwrap();
-        libraries.entry(digest).or_default().clone()
+        libraries.entry(key).or_default().clone()
     }
 }
 
@@ -230,6 +257,66 @@ impl Mentions {
 enum Mention {
     Present,
     Absent,
+}
+
+const SEARCH_BLOCK: usize = 256 * 1024;
+
+/// Compiler libraries can be hundreds of MiB. Search one block at a time,
+/// retaining enough of the previous block to cover a name spanning both.
+/// Return no evidence if a read fails, even after earlier matches.
+fn find_mentions(mut file: impl std::io::Read, names: &[OsString]) -> Option<Vec<Mention>> {
+    use std::io::Read as _;
+
+    let overlap = names.iter().map(|name| name.len()).max()?.saturating_sub(1);
+    let block = SEARCH_BLOCK.max(overlap);
+    let patterns = names.iter().map(|name| name.as_encoded_bytes());
+    // Most blocks of a compiler library contain no environment names. A
+    // packed SIMD search can rule out all names in one pass. A positive
+    // match still needs the searches below to include overlapping names.
+    // Short prefixes share too many buckets at larger pattern counts.
+    let shortest = names.iter().map(|name| name.len()).min()?;
+    let prefilter = if (8..=16 * shortest.min(4)).contains(&names.len()) {
+        aho_corasick::packed::Searcher::new(patterns.clone())
+    } else {
+        None
+    };
+    // Only existence matters. For small environments independent vectorized
+    // substring searches are faster than a state machine over every byte.
+    // Bound the number of passes when the environment is large.
+    let mut finders = Vec::new();
+    let automaton = if names.len() <= 32 {
+        finders.extend(patterns.map(memchr::memmem::Finder::new));
+        None
+    } else {
+        Some(AhoCorasick::new(patterns).ok()?)
+    };
+    let mut found = vec![Mention::Absent; names.len()];
+    let mut bytes = Vec::with_capacity(block + overlap);
+    loop {
+        let n = file
+            .by_ref()
+            .take(block as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if prefilter.as_ref().is_none_or(|p| p.find(&bytes).is_some()) {
+            if let Some(automaton) = &automaton {
+                // A name can be part of a longer one.
+                for occurrence in automaton.try_find_overlapping_iter(&bytes).ok()? {
+                    found[occurrence.pattern().as_usize()] = Mention::Present;
+                }
+            } else {
+                for (finder, mention) in finders.iter().zip(&mut found) {
+                    if matches!(mention, Mention::Absent) && finder.find(&bytes).is_some() {
+                        *mention = Mention::Present;
+                    }
+                }
+            }
+        }
+        if n < block {
+            return Some(found);
+        }
+        bytes.drain(..bytes.len() - overlap);
+    }
 }
 
 impl Recipe {
@@ -358,6 +445,90 @@ mod tests {
         );
         // Nothing is known about a library without symbols.
         assert_eq!(of(""), Reader::General);
+    }
+
+    #[test]
+    fn overlapping_names_in_small_and_large_environments() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut bytes = vec![0; SEARCH_BLOCK - 4];
+        bytes.extend_from_slice(b"PREFIX_10\xff");
+        bytes.resize(2 * SEARCH_BLOCK - 8, 0);
+        bytes.extend_from_slice(b"PREFIX_20");
+        std::fs::write(file.path(), &bytes).unwrap();
+        for count in [32, 33, 64, 65] {
+            let names = (0..count)
+                .map(|n| OsString::from(format!("PREFIX_{n}")))
+                .collect();
+            let digest = ContentHash::of_bytes(&bytes);
+            let found = Mentions::default()
+                .find(file.path(), digest, &names)
+                .unwrap();
+            let expected = ["PREFIX_1", "PREFIX_10", "PREFIX_2", "PREFIX_20"];
+            assert_eq!(found, expected.into_iter().map(OsString::from).collect());
+        }
+    }
+
+    #[test]
+    fn sparse_blocks_match_whole_file_search() {
+        let mut bytes = vec![0; 2 * SEARCH_BLOCK - 3];
+        bytes.extend_from_slice(b"ALPHA_1\0BRAVO_2\0");
+        bytes.resize(3 * SEARCH_BLOCK - 1, 0);
+        bytes.extend_from_slice(b"CHARLIE_3");
+        for count in [7, 8, 16, 32, 33, 64, 65] {
+            let mut names: Vec<_> = ["ALPHA", "ALPHA_1", "BRAVO_2", "CHARLIE_3"]
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+            names.extend((4..count).map(|i| OsString::from(format!("KEY_{i}"))));
+            let found = find_mentions(bytes.as_slice(), &names).unwrap();
+            for (name, result) in names.iter().zip(found) {
+                assert_eq!(
+                    matches!(result, Mention::Present),
+                    memchr::memmem::find(&bytes, name.as_encoded_bytes()).is_some(),
+                    "{count} {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_names_use_bounded_searches() {
+        // Only the short name matches. A tiny haystack would bypass SIMD
+        // even on targets with a packed searcher.
+        let mut bytes = vec![0; SEARCH_BLOCK];
+        bytes[100..103].copy_from_slice(b"CCC");
+        for count in [16, 33, 64] {
+            for short in ["", "C", "CC", "CCC"] {
+                let mut names: Vec<_> = (1..count)
+                    .map(|i| OsString::from(format!("PREFIX_{i}")))
+                    .collect();
+                names.push(short.into());
+                let found = find_mentions(bytes.as_slice(), &names).unwrap();
+                for (name, result) in names.iter().zip(found) {
+                    assert_eq!(
+                        matches!(result, Mention::Present),
+                        memchr::memmem::find(&bytes, name.as_encoded_bytes()).is_some(),
+                        "{count} {name:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_failure_discards_partial_matches() {
+        use std::io::{self, Read};
+
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read failed"))
+            }
+        }
+
+        let bytes = vec![b'A'; SEARCH_BLOCK];
+        let file = bytes.as_slice().chain(Fails);
+        assert!(find_mentions(file, &[OsString::from("A")]).is_none());
     }
 
     #[test]

@@ -427,7 +427,12 @@ impl Request {
             )
             .flatten()
             .filter_map(|program| surroundings.locate(&program))
-            .filter(|program| self.recipe.digest(program).is_some())
+            .filter(|program| {
+                surroundings
+                    .cache
+                    .immutable
+                    .readable_program(program, || self.recipe.digest(program).is_some())
+            })
             .collect()
     }
 
@@ -558,12 +563,17 @@ impl Request {
             // The script can use everything that it sees.
             return Some(names.clone());
         }
-        let mentions = &self.recipe.surroundings.cache.mentions;
+        let cache = &self.recipe.surroundings.cache;
         // Every script can start a program.
         let mut mentioned: BTreeSet<_> =
             (names.iter().filter(|name| *name == SEARCH_PATH).cloned()).collect();
         for path in programs.chain([self.program.as_path()]) {
-            mentioned.append(&mut mentions.find(path, self.recipe.digest(path)?, names)?);
+            mentioned.append(&mut cache.mentions.find_program(
+                path,
+                names,
+                &cache.immutable,
+                || self.recipe.digest(path),
+            )?);
         }
         Some(mentioned)
     }

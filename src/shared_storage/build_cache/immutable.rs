@@ -66,6 +66,16 @@ impl ImmutableRoots {
         self.roots.iter().map(PathBuf::as_path)
     }
 
+    /// A previous script may have used a tool that is now unavailable.
+    /// Check readability before including it in turn coordination, without
+    /// rehashing a tool whose immutable location identifies its contents.
+    pub(super) fn readable_program(&self, path: &Path, mutable: impl FnOnce() -> bool) -> bool {
+        match self.resolve(path) {
+            Some(target) => target.is_file() && std::fs::File::open(target).is_ok(),
+            None => mutable(),
+        }
+    }
+
     /// Follow all links of a path. Return the location if neither it nor its
     /// absence can change.
     pub(super) fn resolve(&self, path: &Path) -> Option<PathBuf> {
@@ -242,6 +252,63 @@ mod tests {
             assert_eq!(locate(join(&root, Path::new(path))), None, "{path}");
         }
         assert!(ImmutableRoots::default().locate(&entry).is_none());
+    }
+
+    #[test]
+    fn earlier_script_programs_require_readable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let entry = root.join("package");
+        fs::create_dir_all(&entry).unwrap();
+        let program = entry.join("tool");
+        fs::write(&program, "tool").unwrap();
+        let denied = entry.join("denied");
+        fs::write(&denied, "").unwrap();
+        protect(&denied, 0);
+        protect(&entry, 0o555);
+        let _writable = Writable(&entry);
+        let roots = ImmutableRoots::new([root]);
+        let readable = |path: &Path| roots.readable_program(path, || panic!("unexpected hash"));
+        assert!(readable(&program));
+        assert!(!readable(&entry));
+        assert!(!readable(&entry.join("missing")));
+        // A privileged test process may still read mode-000 files.
+        assert_eq!(readable(&denied), fs::File::open(&denied).is_ok());
+        let mutable = dir.path().join("tool");
+        fs::write(&mutable, "mutable").unwrap();
+        assert!(!roots.readable_program(&mutable, || false));
+        assert!(roots.readable_program(&mutable, || true));
+    }
+
+    #[test]
+    fn script_environment_follows_the_current_immutable_program() {
+        use super::super::environment::Mentions;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let entry = root.join("package");
+        let link = dir.path().join("program");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("first"), "FIRST").unwrap();
+        fs::write(entry.join("second"), "SECOND").unwrap();
+        protect(&entry, 0o555);
+        let _writable = Writable(&entry);
+
+        let roots = ImmutableRoots::new([root]);
+        let mentions = Mentions::default();
+        let names = BTreeSet::from(["FIRST".into(), "SECOND".into()]);
+        let search = || mentions.find_program(&link, &names, &roots, || panic!("unexpected hash"));
+        symlink(entry.join("first"), &link).unwrap();
+        assert_eq!(search().unwrap(), BTreeSet::from(["FIRST".into()]));
+        fs::remove_file(&link).unwrap();
+        symlink(entry.join("second"), &link).unwrap();
+        assert_eq!(search().unwrap(), BTreeSet::from(["SECOND".into()]));
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "FIRST").unwrap();
+        assert!(
+            mentions
+                .find_program(&link, &names, &roots, || None)
+                .is_none()
+        );
     }
 
     #[test]
