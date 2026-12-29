@@ -62,7 +62,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::collections::HashMap;
 use rustc_hash::FxBuildHasher;
 use tracing::{debug, trace};
 
@@ -1001,16 +1001,20 @@ fn find_candidate(
 }
 
 fn check_cycles(resolve: &Resolve) -> CargoResult<()> {
-    // Perform a simple cycle check by visiting all nodes.
-    // We visit each node at most once and we keep
-    // track of the path through the graph as we walk it. If we walk onto the
-    // same node twice that's a cycle.
-    let mut checked = HashSet::with_capacity_and_hasher(resolve.len(), FxBuildHasher::default());
+    use std::collections::hash_map::Entry;
+
+    // Only an edge to a package on the current path closes a cycle. A
+    // completed subtree can be shared by any number of parents.
+    enum State {
+        Active,
+        Done,
+    }
+
+    let mut states = HashMap::with_capacity_and_hasher(resolve.len(), FxBuildHasher::default());
     let mut path = Vec::with_capacity(4);
-    let mut visited = HashSet::with_capacity_and_hasher(4, FxBuildHasher::default());
     for pkg in resolve.iter() {
-        if !checked.contains(&pkg) {
-            visit(&resolve, pkg, &mut visited, &mut path, &mut checked)?
+        if !states.contains_key(&pkg) {
+            visit(resolve, pkg, &mut path, &mut states)?;
         }
     }
     return Ok(());
@@ -1018,42 +1022,45 @@ fn check_cycles(resolve: &Resolve) -> CargoResult<()> {
     fn visit(
         resolve: &Resolve,
         id: PackageId,
-        visited: &mut HashSet<PackageId>,
         path: &mut Vec<PackageId>,
-        checked: &mut HashSet<PackageId>,
+        states: &mut HashMap<PackageId, State>,
     ) -> CargoResult<()> {
-        if !visited.insert(id) {
-            // We found a cycle and need to construct an error. Performance is no longer top priority.
-            let iter = path.iter().rev().scan(id, |child, parent| {
-                let dep = resolve.transitive_deps_not_replaced(*parent).find_map(
-                    |(dep_id, transitive_dep)| {
-                        (*child == dep_id || Some(*child) == resolve.replacement(dep_id))
-                            .then_some(transitive_dep)
-                    },
-                );
-                *child = *parent;
-                Some((parent, dep))
-            });
-            let iter = std::iter::once((&id, None)).chain(iter);
-            let describe_path = errors::describe_path(iter);
-            anyhow::bail!(
-                "cyclic package dependency: package `{id}` depends on itself. Cycle:\n{describe_path}"
-            );
-        }
-
-        if checked.insert(id) {
-            path.push(id);
-            for (dep_id, _transitive_dep) in resolve.transitive_deps_not_replaced(id) {
-                visit(resolve, dep_id, visited, path, checked)?;
-                if let Some(replace_id) = resolve.replacement(dep_id) {
-                    visit(resolve, replace_id, visited, path, checked)?;
-                }
+        match states.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(State::Active);
             }
-            path.pop();
+            Entry::Occupied(entry) if matches!(entry.get(), State::Done) => return Ok(()),
+            Entry::Occupied(_) => return Err(cycle_error(resolve, id, path)),
         }
 
-        visited.remove(&id);
+        path.push(id);
+        for (dep_id, _) in resolve.transitive_deps_not_replaced(id) {
+            visit(resolve, dep_id, path, states)?;
+            if let Some(replace_id) = resolve.replacement(dep_id) {
+                visit(resolve, replace_id, path, states)?;
+            }
+        }
+        path.pop();
+        states.insert(id, State::Done);
         Ok(())
+    }
+
+    fn cycle_error(resolve: &Resolve, id: PackageId, path: &[PackageId]) -> anyhow::Error {
+        let iter = path.iter().rev().scan(id, |child, parent| {
+            let dep = resolve.transitive_deps_not_replaced(*parent).find_map(
+                |(dep_id, transitive_dep)| {
+                    (*child == dep_id || Some(*child) == resolve.replacement(dep_id))
+                        .then_some(transitive_dep)
+                },
+            );
+            *child = *parent;
+            Some((parent, dep))
+        });
+        let iter = std::iter::once((&id, None)).chain(iter);
+        let describe_path = errors::describe_path(iter);
+        anyhow::anyhow!(
+            "cyclic package dependency: package `{id}` depends on itself. Cycle:\n{describe_path}"
+        )
     }
 }
 

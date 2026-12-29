@@ -890,7 +890,36 @@ fn resolving_but_no_exists() {
 fn resolving_cycle() {
     let reg = registry(vec![pkg!("foo" => ["foo"])]);
 
-    let _ = resolve(vec![dep_req("foo", "1")], &reg);
+    let error = resolve(vec![dep_req("foo", "1")], &reg).unwrap_err();
+    assert_data_eq!(
+        error.to_string(),
+        str![[r#"
+cyclic package dependency: package `foo v1.0.0 (registry `https://example.com/`)` depends on itself. Cycle:
+package `foo v1.0.0 (registry `https://example.com/`)`
+    ... which satisfies dependency `foo = "^1.0.0"` of package `foo v1.0.0 (registry `https://example.com/`)`
+"#]]
+    );
+}
+
+#[test]
+fn shared_subtree_does_not_close_a_cycle() {
+    let reg = registry(vec![
+        pkg!("left" => ["shared"]),
+        pkg!("right" => ["shared"]),
+        pkg!("shared" => ["leaf"]),
+        pkg!("leaf"),
+    ]);
+    let res = resolve(vec![dep("left"), dep("right")], &reg).unwrap();
+    assert_same(
+        &res,
+        &names(&[
+            ("root", "1.0.0"),
+            ("left", "1.0.0"),
+            ("right", "1.0.0"),
+            ("shared", "1.0.0"),
+            ("leaf", "1.0.0"),
+        ]),
+    );
 }
 
 #[test]
