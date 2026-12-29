@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::io::prelude::*;
 
 use anyhow::Context as _;
-use cargo_util_schemas::lockfile::TomlLockfile;
+use cargo_util_schemas::lockfile::{TomlLockfile, TomlLockfileDependency};
 
 use crate::compiler::layout::outer_first;
 use crate::resolver::encode::into_resolve;
@@ -136,7 +137,7 @@ fn resolve_to_string_orig(
 
 #[tracing::instrument(skip_all)]
 fn serialize_resolve(resolve: &Resolve, orig: Option<&str>) -> String {
-    let toml = toml::Table::try_from(resolve).unwrap();
+    let lock = resolve.to_lockfile();
 
     let mut out = String::new();
 
@@ -169,39 +170,25 @@ fn serialize_resolve(resolve: &Resolve, orig: Option<&str>) -> String {
         }
     }
 
-    if let Some(version) = toml.get("version") {
-        out.push_str(&format!("version = {}\n\n", version));
+    if let Some(version) = &lock.version {
+        emit_value(&mut out, "version = ", version, "\n\n");
     }
 
-    let deps = toml["package"].as_array().unwrap();
-    for dep in deps {
-        let dep = dep.as_table().unwrap();
-
+    for dep in lock.package.as_ref().unwrap() {
         out.push_str("[[package]]\n");
         emit_package(dep, &mut out);
     }
 
-    if let Some(patch) = toml.get("patch") {
-        let list = patch["unused"].as_array().unwrap();
-        for entry in list {
-            out.push_str("[[patch.unused]]\n");
-            emit_package(entry.as_table().unwrap(), &mut out);
-            out.push('\n');
-        }
+    for dep in &lock.patch.unused {
+        out.push_str("[[patch.unused]]\n");
+        emit_package(dep, &mut out);
+        out.push('\n');
     }
 
-    if let Some(meta) = toml.get("metadata") {
-        // 1. We need to ensure we print the entire tree, not just the direct members of `metadata`
-        //    (which `toml_edit::Table::to_string` only shows)
-        // 2. We need to ensure all children tables have `metadata.` prefix
-        let meta_table = meta
-            .as_table()
-            .expect("validation ensures this is a table")
-            .clone();
-        let mut meta_doc = toml::Table::new();
-        meta_doc.insert("metadata".to_owned(), toml::Value::Table(meta_table));
-
-        out.push_str(&meta_doc.to_string());
+    if let Some(metadata) = &lock.metadata {
+        // Serialize as a document to include the [metadata] header and quote keys.
+        let doc = BTreeMap::from([("metadata", metadata)]);
+        out.push_str(&toml::to_string(&doc).unwrap());
     }
 
     // Historical versions of Cargo in the old format accidentally left trailing
@@ -241,31 +228,49 @@ fn are_equal_lockfiles(orig: &str, current: &str, ws: &Workspace<'_>) -> bool {
     false
 }
 
-fn emit_package(dep: &toml::Table, out: &mut String) {
-    out.push_str(&format!("name = {}\n", &dep["name"]));
-    out.push_str(&format!("version = {}\n", &dep["version"]));
-
-    if dep.contains_key("source") {
-        out.push_str(&format!("source = {}\n", &dep["source"]));
+fn emit_package(dep: &TomlLockfileDependency, out: &mut String) {
+    emit_value(out, "name = ", &dep.name, "\n");
+    emit_value(out, "version = ", &dep.version, "\n");
+    if let Some(source) = &dep.source {
+        emit_value(out, "source = ", source.source_str(), "\n");
     }
-    if dep.contains_key("checksum") {
-        out.push_str(&format!("checksum = {}\n", &dep["checksum"]));
+    if let Some(checksum) = &dep.checksum {
+        emit_value(out, "checksum = ", checksum, "\n");
     }
 
-    if let Some(s) = dep.get("dependencies") {
-        let slice = s.as_array().unwrap();
-
-        if !slice.is_empty() {
+    if let Some(dependencies) = &dep.dependencies {
+        if !dependencies.is_empty() {
             out.push_str("dependencies = [\n");
-
-            for child in slice.iter() {
-                out.push_str(&format!(" {},\n", child));
+            for child in dependencies {
+                emit_value(out, " ", child, ",\n");
             }
-
             out.push_str("]\n");
         }
         out.push('\n');
-    } else if dep.contains_key("replace") {
-        out.push_str(&format!("replace = {}\n\n", &dep["replace"]));
+    } else if let Some(replace) = &dep.replace {
+        emit_value(out, "replace = ", replace, "\n\n");
     }
+}
+
+fn emit_value(out: &mut String, prefix: &str, value: &impl serde::Serialize, suffix: &str) {
+    out.push_str(prefix);
+    value
+        .serialize(toml::ser::ValueSerializer::new(out))
+        .unwrap();
+    out.push_str(suffix);
+}
+
+#[test]
+fn replacement_preserves_source_spelling_and_spacing() {
+    // The parsed URL would percent-encode the quote in the branch name.
+    let entry = r#"name = "member"
+version = "1.0.0"
+source = 'git+https://example.test/repo?branch=a"b'
+replace = "member 1.0.0 (registry+https://example.test/index)"
+
+"#;
+    let dep = toml::from_str(entry).unwrap();
+    let mut out = String::new();
+    emit_package(&dep, &mut out);
+    assert_eq!(out, entry);
 }

@@ -106,10 +106,8 @@
 //!   really use it that much except for `checksum`s historically. It's not
 //!   really recommended to use this.
 //!
-//! * The actual literal on-disk serialization is found in
-//!   `src/ops/lockfile.rs` which basically renders a `toml::Value` in a
-//!   special fashion to make sure we have strict control over the on-disk
-//!   format.
+//! * `src/ops/lockfile.rs` renders the encoded `TomlLockfile` directly
+//!   to keep strict control over the on-disk format.
 
 use anyhow::{Context as _, bail};
 use cargo_util::collections::{HashMap, HashSet};
@@ -503,11 +501,18 @@ fn build_path_deps(
 }
 
 impl ser::Serialize for Resolve {
-    #[tracing::instrument(skip_all)]
     fn serialize<S>(&self, s: S) -> Result<S::Ok, S::Error>
     where
         S: ser::Serializer,
     {
+        self.to_lockfile().serialize(s)
+    }
+}
+
+impl Resolve {
+    /// Encode the graph in lockfile order for both Serde and the on-disk writer.
+    #[tracing::instrument(name = "serialize", skip_all)]
+    pub(crate) fn to_lockfile(&self) -> TomlLockfile {
         let mut ids: Vec<_> = self.iter().collect();
         ids.sort();
 
@@ -567,7 +572,6 @@ impl ser::Serialize for Resolve {
                 ResolveVersion::V2 | ResolveVersion::V1 => None,
             },
         }
-        .serialize(s)
     }
 }
 
