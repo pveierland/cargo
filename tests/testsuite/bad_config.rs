@@ -346,6 +346,48 @@ Caused by:
 }
 
 #[cargo_test]
+fn duplicate_removed_path_packages_in_cargo_lock() {
+    // A registry package and a path package can share a name and version.
+    // Even path packages no longer present must be checked for duplicates.
+    let p = project()
+        .file("src/lib.rs", "")
+        .file(
+            "Cargo.lock",
+            r#"
+                version = 4
+
+                [[package]]
+                name = "mixed"
+                version = "0.1.0"
+                source = "registry+https://github.com/rust-lang/crates.io-index"
+
+                [[package]]
+                name = "mixed"
+                version = "0.1.0"
+
+                [[package]]
+                name = "removed"
+                version = "0.1.0"
+
+                [[package]]
+                name = "removed"
+                version = "0.1.0"
+            "#,
+        )
+        .build();
+    p.cargo("check")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] failed to parse lock file at: [ROOT]/foo/Cargo.lock
+
+Caused by:
+  package `removed` is specified twice in the lockfile
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
 fn bad_source_in_cargo_lock() {
     Package::new("bar", "0.1.0").publish();
 

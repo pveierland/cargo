@@ -176,13 +176,11 @@ pub fn into_resolve(
         let mut live_pkgs = HashMap::default();
         let mut all_pkgs = HashSet::default();
         for pkg in packages.iter() {
-            let enc_id = TomlLockfilePackageId {
-                name: pkg.name.clone(),
-                version: Some(pkg.version.clone()),
-                source: pkg.source.clone(),
-            };
+            // Borrow the fields of TomlLockfilePackageId in hash order. Keep
+            // the version wrapped in Some so the live map iterates as before.
+            let enc_id = (&pkg.name, Some(&pkg.version), pkg.source.as_ref());
 
-            if !all_pkgs.insert(enc_id.clone()) {
+            if !all_pkgs.insert(enc_id) {
                 anyhow::bail!("package `{}` is specified twice in the lockfile", pkg.name);
             }
             let id = match pkg
