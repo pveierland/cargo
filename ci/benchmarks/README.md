@@ -4,20 +4,48 @@
 [Run the workflow](https://github.com/pveierland/cargo/actions/workflows/benchmarks.yml) ·
 [Download the archive](https://pveierland.github.io/cargo/history.json)
 
-How long until a developer in a new worktree can build a project and see
-their first change? A fast restore can leave the compiler with extra work
-on that edit. We measure both steps separately and together.
+How much CPU does it take to build a project in a new worktree and see
+the first edit? A fast restore can leave the compiler with extra work on
+that edit. We measure both steps separately and together. The report opens
+on **CPU time**. Switch to **Wall time** for elapsed seconds or **Disk
+space** for allocated storage.
 
 ## What runs
 
 | Tier | When | Workloads | Comparisons |
 | --- | --- | --- | --- |
-| Quick | Pull requests to `master`, pushes to `master`, manual | ripgrep and omp-diff tests, Forge stress with 2 and 4 workers, path-sensitive generator, repeated checks | Upstream Cargo, Casita, Casita with virtual paths |
-| Weekly | Sunday 03:17 UTC, manual | Quick plus 8 workers, just and Helix dev builds, cold ripgrep, just and Helix release builds, ripgrep workspace check | Core configurations, shared target, sccache, Kache, Trucker, Mr Boxington, Mitts, Forge and Whizzler |
+| Quick | Pull requests and pushes to `master`, manual | ripgrep and omp-diff tests, stress with 2 and 4 workers, generator and repeated checks | Upstream and both Casita-backed fork layouts on every job. All six configurations on the two small fixtures |
+| Candidate | Manual | Any subset of weekly | Live upstream and selected fork configurations |
+| Weekly | Sunday 03:17 UTC, manual | Quick plus 8 workers, just and Helix dev builds, cold ripgrep, just and Helix release builds, ripgrep workspace check | Six configurations plus shared target, sccache, Kache, Trucker, Mr Boxington, Mitts, Forge and Whizzler on peer workloads |
 | Weekly command reuse | Same weekly run | Build then check and check then build on a regex client and ripgrep, plus build then compile tests on ripgrep | Weekly tools except the duplicate shared target |
-| Weekly large builds | Same weekly run | Cargo and rust-analyzer dev builds | The three core configurations |
+| Weekly large builds | Same weekly run | Cargo and rust-analyzer dev builds | All six configurations |
 
-Quick runs three rounds. Weekly runs five, reduced to three on release,
+We use one upstream build and one fork build. Each configuration starts
+with a private empty home and storage. The short IDs select configurations
+in the workflow and identify their rows in the JSON archive.
+
+| ID | Implementation | Storage | Paths |
+| --- | --- | --- | --- |
+| `cargo` | Upstream Cargo | Default | Physical |
+| `shared` | Upstream Cargo | One target directory shared by all worktrees | Physical |
+| `bare` | pveierland/cargo | Default | Physical |
+| `local` | pveierland/cargo | Built-in CAS | Physical |
+| `local-virtual` | pveierland/cargo | Built-in CAS | Virtual |
+| `casita` | pveierland/cargo | Casita | Physical |
+| `virtual` | pveierland/cargo | Casita | Virtual |
+
+Default settings run the Cargo binaries directly. The four cached modes use
+the same launcher, build cache, native link observation and dev path
+trimming. The built-in content-addressed store (CAS) runs inside Cargo.
+The launcher selects it alone when `CARGO_STORAGE_PROVIDER` is empty.
+The other two modes add a private local Casita service. Compare backends
+within the same layout to isolate the provider's contribution. A comparison
+against default settings also includes the observation and profile choices.
+
+Quick has six jobs and 78 trials. Weekly has 20 jobs and 1,011 trials.
+Both counts include two additional replay controls on repeated checks.
+These controls and the path-sensitive generator run without external peers.
+Quick runs three rounds. Weekly and candidate run five, reduced to three on release,
 Helix, Cargo, rust-analyzer and ripgrep command reuse. Each project and scenario gets a separate
 Ubuntu x86-64 runner. Tools run serially on that runner in rotating order.
 Only the stress workload launches simultaneous builds.
@@ -29,6 +57,35 @@ Our mutations make changes observable in the resulting programs. The
 hardware, flags, checkout sequence and verification differ from the
 published results. The comparisons in this report all use local pairs.
 
+### Running a candidate
+
+Select **candidate** in the manual workflow. Leave both fields empty for
+all 20 workloads with live upstream and the two Casita-backed layouts
+(256 trials). Each job uses the weekly inputs, commands, verification and
+round count. The runner skips peer downloads. It always runs the selected
+fork configurations and upstream together.
+
+* **Workloads** accepts comma-separated project names or `project/case`
+  pairs. Use `ripgrep/worktree,regex-client/check-build` to run two jobs,
+  or `ripgrep` for all the ripgrep scenarios.
+* **Variants** accepts comma-separated fork IDs from the table. For example,
+  `bare,local,casita` compares physical paths. Choose `all` for all six
+  configurations (502 trials for all workloads). Repeated checks always
+  include both replay controls.
+
+Candidates have their own Actions summary and downloadable
+`benchmark-report` artifact. They never update Pages. The summary and
+`reference.md` may show peer medians from one compatible weekly job per
+workload, identified by date, run and revision. These are historical
+observations. They never enter a live comparison, ratio or ranking.
+
+We use the newest matching weekly job within 14 days. The project revision,
+lockfile, measurement and verification code, input policy, archive count, tool pins,
+environment, compiler, CPU model, job count, kernel and filesystem must
+agree. A peer needs a complete successful series. A missing archive, older
+schema or incompatible runner can leave a job without a reference. Weekly
+reruns every tool.
+
 ### Measuring reuse across commands
 
 The [regex client](regex-client) has five locked registry dependencies
@@ -37,13 +94,6 @@ Each order starts with its own empty target and tool home. All six commands
 in one order use the same checkout, target directory and binary selection.
 Each command uses its normal profile. Compiling tests can introduce extra
 dependencies or different features.
-Preparation fetches locked dependencies for every target in these scenarios.
-This lets tools that resolve the entire lockfile run offline on Linux.
-The runner checks the project revision and each archive against the lockfile
-and requires extracted sources before timing, including for prebuilt inputs
-supplied with `--input`.
-The other scenarios retain their original Linux-only fetch. A tool that
-requests packages for other platforms can fail offline in those jobs.
 Upstream Cargo already shares its target across the commands here.
 
 | Phase | Build then check | Check then build | Build then compile tests (ripgrep only) |
@@ -55,9 +105,10 @@ Upstream Cargo already shares its target across the commands here.
 | Build the same edit | `build` | `build` | `build` |
 | Repeat without editing | `build` | `build` | `build` |
 
-The headline adds the first two wall times **within each round**.
+The headline adds the first two CPU times **within each round**.
+The wall-time view adds elapsed seconds for the same two commands.
 A slower cold command can make the switch look faster. Inspect each
-phase and its CPU time to see where the work went. Disk measurements
+phase to see where the work went. Disk measurements
 show the total after each of the first two commands. The raw samples
 record the wall and CPU time between these commands separately under
 `between_commands`. Validation and disk accounting can warm files or
@@ -88,10 +139,9 @@ ordinary build and produce the expected diagnostic when compiling tests.
 
 ### Measuring virtual paths
 
-Every project runs both Casita configurations against the same fork binary,
-provider and dev path trimming. The virtual configuration adds
-`-Zvirtual-paths`. Each configuration starts with its own empty storage.
-The two [local fixtures](fixtures.py) run in both tiers without weekly peers.
+Within each cached pair, the virtual configuration adds `-Zvirtual-paths`.
+The two [local fixtures](fixtures.py) exercise these layouts in every
+quick and weekly run.
 The report records the SHA-256 of their generator and each lockfile.
 
 * **Path-sensitive generator** writes the manifest directory and schema
@@ -107,12 +157,27 @@ The report records the SHA-256 of their generator and each lockfile.
   separately. These two commands use the local fork without a provider or
   profile overrides. They share the same CPU quota and enable receipt
   diagnostics. Each verified command must record on an empty target and
-  hit on every unchanged check. A fallback fails the trial.
+  hit on every unchanged check. A fallback fails the trial. After timing
+  every configuration, rustc reads the output metadata in each worktree
+  and type-checks an assertion that the last library has the value 12.
 
 ### Trial isolation
 
 The [Nix environment](environment.nix) pins the compiler and build tools.
 Preparation fetches the project and its dependencies with network access.
+Mitts can request packages for other platforms during a Linux build.
+Weekly jobs that include Mitts therefore fetch locked dependencies for all
+targets and give every tool the same read-only inputs. Candidate jobs use
+the matching weekly job's inputs even though they omit Mitts. Quick jobs
+and the remaining weekly jobs fetch Linux dependencies only.
+
+For all-target jobs, the runner verifies each archive against the lockfile
+and requires extracted sources before timing, including for inputs supplied
+with `--input`. It checks the pinned checkout revision, regex client files
+or generated stress workspace tree as appropriate. The history table groups
+jobs by revision and all-target archive count. Earlier Linux-only results
+remain available through the run selector.
+
 Each tool in each round then runs in a fresh `systemd-run` service with
 its own filesystem root, private network and CPU quota. Only `/work` and
 `/tmp` hold writable build data. The Nix store, benchmark code, prepared
@@ -136,7 +201,7 @@ worker checks the network interfaces and CPU quota before timing starts.
 
 ### CI build caches
 
-Both tiers reuse the pinned upstream Cargo and Casita binaries. Changing
+All tiers reuse the pinned upstream Cargo and Casita binaries. Changing
 the flake, its lockfile, the benchmark environment or the build script
 invalidates both caches. The Casita key also includes the launcher.
 Weekly peer downloads happen separately on every weekly run.
@@ -158,31 +223,44 @@ with empty output directories and tool caches.
    other workers' outputs, so it skips divergent phases.
 3. **New worktree** uses a different detached Git worktree of the same
    revision and an empty target, retaining the tool home and prior targets.
-   The explicit shared-target comparison points every checkout at one target.
+   Both upstream rows run the same Cargo binary. The baseline assigns a
+   separate target directory to each worktree. The `shared` row sets
+   `CARGO_TARGET_DIR` to the same directory for every worktree in that trial.
 4. **First edit**, **second edit**, **revert** and **no change** run there.
    The release scenario stops after cold. Check measures cold, new worktree
    and no change.
 
-Wall time spans invocation through exit, including the last worker in a
-concurrent build. Checkout creation, editing, verification and disk scans
-run outside the timer. CPU time comes from the trial service's cgroup v2
-and includes background services. Disk is allocated bytes under the tool
-home and targets at the cold and new-worktree checkpoints. One traversal counts hard links
-once. Compression, reflinks, asynchronous writes and files elsewhere can
-affect the relationship to physical storage.
+CPU seconds sum the trial service's cgroup v2 usage during each command.
+This includes Cargo, rustc, linkers, wrappers and storage services. Parallel
+work adds up, so CPU time can exceed wall time. Activity outside those
+windows, including startup before a command, checks between commands and
+final shutdown, is excluded. Background work can spill into later phases.
 
-The sidebar shows wall-time speedups for physical Casita against upstream
-Cargo. For **New worktree + first edit**,
-we add both measurements within each round before taking the median.
-The release and workspace check scenarios use the cold build. Repeated
-library checks use **No change**.
+Wall time spans invocation through exit, including the last concurrent
+worker. Checkout creation, editing, verification and disk scans run outside
+the timer. Disk usage counts allocated bytes under the tool home and
+targets, including shared files only once for hard links. Compression,
+reflinks, asynchronous writes and files elsewhere can affect the
+relationship to physical storage.
 
-Use **Compare** to choose the pair for the phase chart and run history.
-Select **Casita vs Virtual** to isolate the effect of the layout. Select a
-phase to see every tool. Each dot represents one round and the vertical
-line marks the median. Tools appear in alphabetical order by default.
-Select a column heading to sort by name, median or ratio. Select it again
-to reverse the order. **Every round** follows the same order and lists the
+The sidebar shows **CPU ratios** for the selected comparison on every tab.
+It starts with upstream Cargo divided by pveierland/cargo using Casita
+and physical paths. A dash means the pair was unavailable in that job.
+Worktree results add the new checkout and first edit in the same round.
+Command reuse adds the cold command and switch. Release and workspace
+checks use the cold command. Repeated checks use the mean per invocation
+in **No change**.
+
+Use **Compare** to select a pair for the phase chart, sidebar and run
+history. Choose the two layouts with the same backend to compare virtual
+and physical paths. Select a phase to see every tool. The time charts use
+a log scale by default. Equal distances represent equal ratios. Choose
+**Linear** for an axis starting at zero. Disk space always uses a linear
+scale. Solid marks show medians and open dots show rounds in the tool chart.
+
+Click a column heading to sort by name, median or ratio. Click it again to
+reverse the order. Replay experiments and alternative compilers appear in
+their own groups. **Every round** follows the same order and shows individual
 measurements and the linearly interpolated 25th and 75th percentiles.
 
 Ratios are medians of the per-round first / second measurements. A value
@@ -205,11 +283,11 @@ Each job must record its Nix environment, rustc, project lockfile digest,
 core tool versions and versions for peers with successful trials. A peer
 that failed every trial may lack a version. Across jobs, the environment,
 compiler and reported tool versions must agree. Each project must have one
-lockfile digest and its command reuse jobs must agree on the archive count.
+lockfile digest. Its all-target jobs must agree on the archive count.
 
 The separate timestamp probe edits a test without changing the file size
 or mtime, then reverts it. The selected test must pass, fail and pass.
-The table shows passes over attempts. Both Casita layouts must pass this
+The table shows passes over attempts. All four cached configurations must pass this
 probe on ripgrep and omp-diff. On Linux, the fork's build cache tracks
 inode change times for local sources like ripgrep. The omp-diff project
 enables checksum freshness in its checked-in configuration.
@@ -224,7 +302,7 @@ that round.
 
 We build both Cargos with the same pinned nightly and flags. Casita uses
 the revision from `flake.lock` and stable Rust for its own build. The
-fork uses the Nix launcher with dev path trimming and no supplied host link ID.
+cached modes use the Nix launcher with dev path trimming and no supplied host link ID.
 The launcher enables native link observation. Cargo can then reuse linked
 outputs when it can verify the driver, linker and other native inputs.
 Before timing, CI checks native links and requires the fork to record and
@@ -240,9 +318,13 @@ and libraries. The compiler plugins remain unchanged. Wrapper tools
 retain their default incremental behavior. These compare complete setups,
 so a difference can reflect more than cache reuse.
 
-After timing, both Casita configurations build in another clean checkout
-with logging, except for cold-only release builds. We check the layout,
-require a writable provider and require at least one restored compilation.
+After each cold build we verify the selected launcher, flags, cache index
+and provider state. Default settings must have no build-cache entries.
+Only the two modes with Casita may have a provider socket. After timing,
+all four cached configurations also build in a separate clean checkout
+with logging, except for cold-only release builds. We check the layout and
+require at least one restored compilation. The provider must be writable
+when selected and absent from built-in cache diagnostics.
 Restoring only a build-script run is insufficient. The omp-diff timestamp
 probe exercises a locally compiled test executable. The installation check
 can pass with a restored dependency. Cargo integration tests cover checksum
@@ -302,6 +384,18 @@ the earlier scenarios. Run the ripgrep transition separately with
 Keep each tier's samples in its own directory.
 `env/bin/bench python3 -m unittest discover -s "$suite"` runs the fast checks.
 
+For a local candidate, keep the same selections for the driver and report.
+Run this example from the scratch directory with the tools prepared above.
+
+```sh
+export BENCH_WORKLOADS=path-generator,repeat-check
+export BENCH_VARIANTS=bare,local,casita
+env/bin/bench python3 "$suite/suite.py" candidate
+env/bin/bench python3 "$suite/run.py" candidate path-generator worktree --output candidate
+env/bin/bench python3 "$suite/run.py" candidate repeat-check repeat --output candidate
+env/bin/bench python3 "$suite/report.py" candidate --samples candidate --site candidate-site
+```
+
 ## Publishing
 
 Enable Actions on the fork and choose **GitHub Actions** under **Settings →
@@ -314,8 +408,19 @@ It loads the prior Pages archive, keeps ten runs per tier and replaces a
 rerun by its run ID. A missing archive (HTTP 404) starts a new history.
 Other download errors stop deployment. The report artifact includes the
 archive for recovery. Use `--history previous.json` to merge a saved archive
-when rendering locally. The README embeds the latest quick `summary.svg`
-at a fixed URL, falling back to weekly until quick runs. Both show ripgrep,
-omp-diff and four-worker stress on a common time axis. The bars show median
-wall times for a new worktree plus its first edit. The speedups use paired
-rounds. GitHub's image proxy may cache the previous version briefly.
+when rendering locally. The README links to the
+[latest weekly suite](https://pveierland.github.io/cargo/#tier=weekly).
+Its `summary.svg` uses the same run, falling back to quick until the first
+weekly run. An explicit `#run=…` link selects that run. The chart shows
+ripgrep, omp-diff and four-worker stress on a shared logarithmic CPU axis. The
+circle shows upstream and the square shows the fork using Casita with
+physical paths. Values are median CPU seconds for a new worktree and its
+first edit. Ratios use the same paired CPU calculation as the sidebar.
+GitHub's image proxy may cache the previous version briefly.
+
+Run **Refresh benchmark report** on `master` to redraw the embedded chart
+from the published measurements. The default `svg` scope stops if the
+interactive page would also change. Select `report` to update both.
+Both scopes preserve the exact history file and share the Pages queue
+with the benchmark workflow. If the live files change before deployment,
+start a new refresh.
