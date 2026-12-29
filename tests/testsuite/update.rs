@@ -176,6 +176,45 @@ fn conservative() {
 }
 
 #[cargo_test]
+fn renamed_dependencies_match_all_locked_versions() {
+    Package::new("common", "1.0.0").publish();
+    Package::new("common", "2.0.0").publish();
+    let manifest = r#"
+        [package]
+        name = "app"
+        version = "0.1.0"
+        edition = "2024"
+
+        [dependencies]
+        first = { package = "common", version = "1" }
+        second = { package = "common", version = "2" }
+    "#;
+    let p = project()
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "pub use first; pub use second;")
+        .build();
+    p.cargo("check").run();
+    Package::new("common", "1.1.0").publish();
+    Package::new("common", "2.1.0").publish();
+
+    // Both names should match the existing lock without refreshing the index.
+    p.cargo("check --locked")
+        .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+    p.change_file(
+        "Cargo.toml",
+        &manifest.replace("version = \"1\"", "version = \"1.1\""),
+    );
+    p.cargo("check").run();
+    let lock = p.read_lockfile();
+    assert!(lock.contains("version = \"1.1.0\""));
+    assert!(lock.contains("version = \"2.0.0\""));
+}
+
+#[cargo_test]
 fn update_via_new_dep() {
     Package::new("log", "0.1.0").publish();
     let p = project()
