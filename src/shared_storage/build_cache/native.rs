@@ -250,11 +250,24 @@ mod tests {
     fn registry_fallback_still_rejects_private_output_names() {
         let mut dirs = Directories::default();
         dirs.private_names.insert("private-folder".into());
-        let scanner = super::super::output_scanner(Path::new("/build"), Path::new("/out"), &dirs);
-        assert!(!scanner.contains(b"/registry/src/demo"));
-        assert!(scanner.contains(b"/out/dep"));
-        assert!(scanner.contains(b"/build/generated"));
-        assert!(scanner.contains(b"/other/private-folder/lib"));
+        for workspace in [None, Some(Path::new("/project root"))] {
+            let scanner = super::super::output_scanner(
+                Path::new("/build"),
+                Path::new("/out"),
+                &dirs,
+                workspace,
+            );
+            assert!(!scanner.contains(b"/registry/src/demo"));
+            assert!(scanner.contains(b"/out/dep"));
+            assert!(scanner.contains(b"/build/generated"));
+            assert!(scanner.contains(b"/other/private-folder/lib"));
+            assert_eq!(scanner.contains(b"/project root/src"), workspace.is_some());
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                scanner.contains(b"/project%20root/src"),
+                workspace.is_some()
+            );
+        }
     }
 
     #[test]

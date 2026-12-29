@@ -1016,9 +1016,9 @@ impl Recipe {
     /// An immutable registry package may embed its own source path, e.g.
     /// via C's __FILE__ or Rust's env!("CARGO_MANIFEST_DIR"). Keep such
     /// results in a separate local index for this exact pair of spellings.
+    /// A relocated workspace must still be absent from every output.
     fn local_registry_key(&self) -> Option<LookupKey> {
         if !self.registry
-            || self.relocated_workspace
             || self.cache.virtual_paths.is_some()
             || self.cwd != self.package
             || !matches!(self.trim, TomlTrimPaths::All)
@@ -2725,8 +2725,12 @@ impl Request {
                     }
                     return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
                 };
-                let local =
-                    output_scanner(&recipe.build, &recipe.output, &recipe.dependencies.native);
+                let local = output_scanner(
+                    &recipe.build,
+                    &recipe.output,
+                    &recipe.dependencies.native,
+                    recipe.relocated_workspace.then_some(&recipe.workspace),
+                );
                 let Some(hash) = artifact_digest(&path, &local)? else {
                     return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
                 };
@@ -2915,15 +2919,23 @@ impl UnitCache {
     }
 }
 
-/// The local registry fallback can retain the package's exact path.
-/// Build paths and per-run native directory names must never survive it.
-fn output_scanner(build: &Path, output: &Path, native: &native::Directories) -> ArtifactScanner {
-    ArtifactScanner::new(
-        [build, output]
-            .into_iter()
-            .chain(native.private_names().map(PathBuf::as_path))
-            .map(|path| path.as_os_str().as_encoded_bytes().to_vec()),
-    )
+/// A registry-local result may retain its exact source paths. Build paths,
+/// private native directory names and any relocated workspace must be absent.
+fn output_scanner(
+    build: &Path,
+    output: &Path,
+    native: &native::Directories,
+    relocated_workspace: Option<&Path>,
+) -> ArtifactScanner {
+    let roots = [build, output]
+        .into_iter()
+        .chain(relocated_workspace)
+        .chain(native.private_names().map(PathBuf::as_path));
+    #[cfg(target_os = "linux")]
+    if relocated_workspace.is_some() {
+        return ArtifactScanner::physical(&roots.map(Path::to_owned).collect::<Vec<_>>());
+    }
+    ArtifactScanner::new(roots.map(|path| path.as_os_str().as_encoded_bytes().to_vec()))
 }
 
 fn artifact_scanner(recipe: &Recipe, build_alias: Option<&PathBuf>) -> Arc<ArtifactScanner> {
