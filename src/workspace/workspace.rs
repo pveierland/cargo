@@ -3,6 +3,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, bail};
 use cargo_util::collections::{HashMap, HashSet, IndexSet};
@@ -327,7 +328,7 @@ pub struct WorkspaceRootConfig {
     members: Option<Vec<String>>,
     default_members: Option<Vec<String>>,
     exclude: Vec<String>,
-    inheritable_fields: InheritableFields,
+    inheritable_fields: Arc<InheritableFields>,
     custom_metadata: Option<toml::Value>,
 }
 
@@ -2228,7 +2229,7 @@ impl WorkspaceRootConfig {
             members: members.clone(),
             default_members: default_members.clone(),
             exclude: exclude.clone().unwrap_or_default(),
-            inheritable_fields: inheritable.clone().unwrap_or_default(),
+            inheritable_fields: Arc::new(inheritable.clone().unwrap_or_default()),
             custom_metadata: custom_metadata.clone(),
         }
     }
@@ -2360,6 +2361,12 @@ impl WorkspaceRootConfig {
 
     pub fn inheritable(&self) -> &InheritableFields {
         &self.inheritable_fields
+    }
+
+    /// Members can keep the defaults after releasing the workspace cache
+    /// borrow. Each member still gets its own copy of the fields it uses.
+    pub(super) fn shared_inheritable(&self) -> Arc<InheritableFields> {
+        Arc::clone(&self.inheritable_fields)
     }
 }
 

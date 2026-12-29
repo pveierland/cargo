@@ -1336,6 +1336,58 @@ fn inherit_path_dependencies() {
 }
 
 #[cargo_test]
+fn inherited_path_and_features_are_local_to_each_member() {
+    let mut p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["first", "nested/second", "dep"]
+            resolver = "2"
+
+            [workspace.dependencies]
+            dep = { path = "dep", features = ["common"] }
+            "#,
+        )
+        .file(
+            "dep/Cargo.toml",
+            &format!(
+                "{}\n[features]\ncommon = []\nfirst = []\nsecond = []",
+                basic_lib_manifest("dep")
+            ),
+        )
+        .file("dep/src/lib.rs", "");
+    for (path, name) in [("first", "first"), ("nested/second", "second")] {
+        p = p
+            .file(
+                format!("{path}/Cargo.toml"),
+                &format!(
+                    r#"
+                    [package]
+                    name = "{name}"
+                    version = "1.0.0"
+                    edition = "2021"
+
+                    [dependencies]
+                    dep = {{ workspace = true, features = ["{name}"] }}
+                    "#,
+                ),
+            )
+            .file(format!("{path}/src/lib.rs"), "");
+    }
+    let p = p.build();
+    let output = p.cargo("metadata --no-deps --format-version 1").run();
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    for name in ["first", "second"] {
+        let member = packages.iter().find(|pkg| pkg["name"] == name).unwrap();
+        let dep = &member["dependencies"][0];
+        assert_eq!(dep["path"], serde_json::json!(p.root().join("dep")));
+        assert_eq!(dep["features"], serde_json::json!(["common", name]));
+    }
+}
+
+#[cargo_test]
 fn error_workspace_false() {
     registry::init();
 

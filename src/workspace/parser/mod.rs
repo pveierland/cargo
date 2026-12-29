@@ -347,11 +347,13 @@ fn normalize_toml(
 ) -> CargoResult<manifest::TomlManifest> {
     let package_root = manifest_file.parent().unwrap();
 
-    let inherit_cell: OnceCell<InheritableFields> = OnceCell::new();
+    let inherit_cell: OnceCell<Arc<InheritableFields>> = OnceCell::new();
     let inherit = || {
-        inherit_cell.try_borrow_with(|| {
-            load_inheritable_fields(gctx, manifest_file, workspace_config, reference)
-        })
+        inherit_cell
+            .try_borrow_with(|| {
+                load_inheritable_fields(gctx, manifest_file, workspace_config, reference)
+            })
+            .map(Arc::as_ref)
     };
     let workspace_root = || inherit().map(|fields| fields.ws_root().as_path());
 
@@ -999,7 +1001,7 @@ fn normalize_dependencies<'a>(
 
         deps.insert(
             name_in_toml.clone(),
-            manifest::InheritableDependency::Value(resolved.clone()),
+            manifest::InheritableDependency::Value(resolved),
         );
     }
     Ok(Some(deps))
@@ -1027,9 +1029,9 @@ fn load_inheritable_fields(
     normalized_path: &Path,
     workspace_config: &WorkspaceConfig,
     reference: Option<&ManifestReference>,
-) -> CargoResult<InheritableFields> {
+) -> CargoResult<Arc<InheritableFields>> {
     match workspace_config {
-        WorkspaceConfig::Root(root) => Ok(root.inheritable().clone()),
+        WorkspaceConfig::Root(root) => Ok(root.shared_inheritable()),
         WorkspaceConfig::Member {
             root: Some(path_to_root),
         } => {
@@ -1060,14 +1062,14 @@ fn inheritable_from_path(
     gctx: &GlobalContext,
     workspace_path: PathBuf,
     reference: Option<&ManifestReference>,
-) -> CargoResult<InheritableFields> {
+) -> CargoResult<Arc<InheritableFields>> {
     // Workspace path should have Cargo.toml at the end
     let workspace_path_root = workspace_path.parent().unwrap();
 
     // Let the borrow exit scope so that it can be picked up if there is a need to
     // read a manifest
     if let Some(ws_root) = gctx.ws_roots().get(workspace_path_root) {
-        return Ok(ws_root.inheritable().clone());
+        return Ok(ws_root.shared_inheritable());
     };
 
     let source_id = SourceId::for_manifest_path(&workspace_path)?;
@@ -1075,7 +1077,7 @@ fn inheritable_from_path(
     match man.workspace_config() {
         WorkspaceConfig::Root(root) => {
             gctx.ws_roots().insert(workspace_path, root.clone());
-            Ok(root.inheritable().clone())
+            Ok(root.shared_inheritable())
         }
         _ => bail!(
             "root of a workspace inferred but wasn't a root: {}",
@@ -1259,7 +1261,7 @@ fn inner_dependency_inherit_with<'a>(
             version: Some(ws_version),
             ..Default::default()
         },
-        manifest::TomlDependency::Detailed(ws_dep) => ws_dep.clone(),
+        manifest::TomlDependency::Detailed(ws_dep) => ws_dep,
     };
     let manifest::TomlInheritedDependency {
         workspace: _,
@@ -1271,8 +1273,8 @@ fn inner_dependency_inherit_with<'a>(
         public,
 
         _unused_keys: _,
-    } = &pkg_dep;
-    let default_features = default_features.or(*default_features2);
+    } = pkg_dep;
+    let default_features = default_features.or(default_features2);
 
     // RFC 3945: Allow workspace members to override the workspace dependency's
     // `default-features` setting.
@@ -1300,19 +1302,14 @@ fn inner_dependency_inherit_with<'a>(
             _ => {}
         }
     }
-    merged_dep.features = match (merged_dep.features.clone(), features.clone()) {
-        (Some(dep_feat), Some(inherit_feat)) => Some(
-            dep_feat
-                .into_iter()
-                .chain(inherit_feat)
-                .collect::<Vec<String>>(),
-        ),
-        (Some(dep_fet), None) => Some(dep_fet),
-        (None, Some(inherit_feat)) => Some(inherit_feat),
-        (None, None) => None,
-    };
-    merged_dep.optional = *optional;
-    merged_dep.public = *public;
+    if let Some(features) = features {
+        merged_dep
+            .features
+            .get_or_insert_with(Vec::new)
+            .extend(features);
+    }
+    merged_dep.optional = optional;
+    merged_dep.public = public;
     Ok(manifest::TomlDependency::Detailed(merged_dep))
 }
 
