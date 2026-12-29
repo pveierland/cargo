@@ -165,20 +165,22 @@ impl Memo {
     /// For expensive misses only. Hold the returned lock through publication.
     /// The lock is on the old record (or an empty placeholder). Publishing by
     /// rename makes a complete new record immediately available to readers.
-    /// Neither the lock nor an empty record supplies evidence.
-    pub(super) fn read_or_reserve(
+    /// Neither the lock nor an empty record supplies evidence. Each read
+    /// must verify the entire record against this memo's input identity.
+    pub(super) fn read_or_reserve<T>(
         &self,
         max_wait: Duration,
-    ) -> (Option<ContentHash>, Option<StorageLock>) {
+        read: impl Fn(&Self) -> Option<T>,
+    ) -> (Option<T>, Option<StorageLock>) {
         let start = std::time::Instant::now();
         let mut delay = Duration::from_millis(1);
         loop {
-            if let Some(hit) = self.read() {
+            if let Some(hit) = read(self) {
                 return (Some(hit), None);
             }
             match locking::try_lock_exclusive(&self.record) {
                 // Another writer could have published since the first read.
-                Ok(Some(lock)) => return (self.read(), Some(lock)),
+                Ok(Some(lock)) => return (read(self), Some(lock)),
                 Err(_) => return (None, None),
                 Ok(None) => {}
             }
@@ -300,19 +302,19 @@ mod tests {
         let digest = ContentHash::of_bytes(b"digest");
         let writer = open(input);
         let reader = open(input);
-        let (hit, lock) = writer.read_or_reserve(Duration::ZERO);
+        let (hit, lock) = writer.read_or_reserve(Duration::ZERO, Memo::read);
         assert_eq!(hit, None);
         let lock = lock.unwrap();
         assert!(matches!(
-            reader.read_or_reserve(Duration::ZERO),
+            reader.read_or_reserve(Duration::ZERO, Memo::read),
             (None, None)
         ));
         writer.write(digest).unwrap();
-        let (hit, second) = reader.read_or_reserve(Duration::ZERO);
+        let (hit, second) = reader.read_or_reserve(Duration::ZERO, Memo::read);
         assert_eq!(hit, Some(digest));
         assert!(second.is_none());
         let changed = open(ContentHash::of_bytes(b"other input"));
-        let (hit, replacement) = changed.read_or_reserve(Duration::ZERO);
+        let (hit, replacement) = changed.read_or_reserve(Duration::ZERO, Memo::read);
         assert_eq!(hit, None);
         assert!(replacement.is_some());
         drop(lock);
@@ -324,10 +326,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let input = ContentHash::of_bytes(b"input");
         let memo = Memo::open(tmp.path().join("records"), "slot", input).unwrap();
-        let (hit, lock) = memo.read_or_reserve(Duration::ZERO);
+        let (hit, lock) = memo.read_or_reserve(Duration::ZERO, Memo::read);
         assert_eq!(hit, None);
         drop(lock.unwrap());
-        let (hit, lock) = memo.read_or_reserve(Duration::ZERO);
+        let (hit, lock) = memo.read_or_reserve(Duration::ZERO, Memo::read);
         assert_eq!(hit, None);
         assert!(lock.is_some());
     }

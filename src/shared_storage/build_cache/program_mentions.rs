@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::Seek;
 use std::path::Path;
+use std::time::Duration;
 
 use super::environment::{Mention, find_mentions};
 use super::file_identity::{identity, local_identity};
@@ -71,9 +72,12 @@ pub(super) fn scan(
     let Some(memo) = Memo::open(storage.join(DIRECTORY), &slot.as_str()[..2], key) else {
         return find_mentions(file, names);
     };
-    let hit = memo
-        .read_text(names.len())
-        .and_then(|s| decode(&s, names.len()));
+    // Simultaneous builds often scan the same compiler and linker. Hold
+    // the reservation through publication, but scan independently on a
+    // timeout or lock error. Different tools can share the same slot.
+    let (hit, _reservation) = memo.read_or_reserve(Duration::from_secs(1), |memo| {
+        decode(&memo.read_text(names.len())?, names.len())
+    });
     let cached = hit.is_some();
     let found = match hit {
         Some(found) => found,
@@ -98,7 +102,12 @@ pub(super) fn scan(
             .collect();
         let _ = memo.write_text(&body);
     }
-    tracing::trace!(cached, names = names.len(), "immutable program mentions");
+    tracing::trace!(
+        cached,
+        names = names.len(),
+        ?target,
+        "immutable program mentions"
+    );
     Some(found)
 }
 
@@ -117,6 +126,46 @@ mod tests {
         assert!(matches!(
             decode("10", 2).unwrap().as_slice(),
             [Mention::Present, Mention::Absent]
+        ));
+    }
+
+    #[test]
+    fn a_reserved_slot_cannot_supply_another_tools_mentions() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |input| {
+            Memo::open(
+                dir.path().join(DIRECTORY),
+                "ab",
+                ContentHash::of_bytes(input),
+            )
+            .unwrap()
+        };
+        let lookup = |memo: &Memo| {
+            memo.read_or_reserve(Duration::ZERO, |memo| decode(&memo.read_text(2)?, 2))
+        };
+        let writer = open(b"tool");
+        let reader = open(b"tool");
+        let other = open(b"other");
+        let (_, lock) = lookup(&writer);
+        let lock = lock.unwrap();
+        assert!(matches!(lookup(&reader), (None, None)));
+        assert!(matches!(lookup(&other), (None, None)));
+        writer.write_text("10").unwrap();
+        let (hit, reservation) = lookup(&reader);
+        assert!(reservation.is_none());
+        assert!(matches!(
+            hit.unwrap().as_slice(),
+            [Mention::Present, Mention::Absent]
+        ));
+        let (hit, replacement) = lookup(&other);
+        assert!(hit.is_none());
+        let replacement = replacement.unwrap();
+        other.write_text("01").unwrap();
+        drop((lock, replacement));
+        assert!(matches!(lookup(&reader), (None, Some(_))));
+        assert!(matches!(
+            lookup(&other).0.unwrap().as_slice(),
+            [Mention::Absent, Mention::Present]
         ));
     }
 
