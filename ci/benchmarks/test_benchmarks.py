@@ -1,5 +1,6 @@
 """Small deterministic tests. No compiler, GitHub token or network required."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import prepare
 import report
 import run
 import suite
@@ -21,9 +23,11 @@ from fixtures import FIXTURES
 def job_for(project="ripgrep", case="worktree", tier="quick"):
     rows = []
     for i in range(suite.rounds(tier, project, case)):
-        for tool in suite.tools(tier, project):
+        for tool in suite.tools(tier, project, case):
             phases = ["cold"]
-            if case != "release":
+            if case in suite.REUSE:
+                phases = list(suite.reuse_sequence(case))
+            elif case != "release":
                 phases.extend(["fresh", "noop"])
                 if case not in ("check", "repeat"):
                     phases.extend(["first", "second", "revert"])
@@ -66,6 +70,19 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
                     "diagnostics": {"installed": 1},
                 }
             )
+            if case in suite.REUSE:
+                commands = {
+                    phase: [*command, *suite.PROJECTS[project].reuse_command(verb), "--locked"]
+                    for phase, verb in suite.reuse_sequence(case).items()
+                }
+                rows[-1].update(
+                    commands=commands,
+                    command=commands["cold"],
+                    checked_error=True,
+                    between_commands={"wall": 0.01, "cpu": 0.0},
+                )
+                for sample in samples.values():
+                    sample.update(artifacts=6, fresh_artifacts=2, root_fresh=False)
     return {
         "project": project,
         "case": case,
@@ -74,10 +91,22 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
         "sha": "local",
         "rows": rows,
         "revision": suite.PROJECTS[project].revision,
+        **({"all_target_archives": 5} if case in suite.REUSE else {}),
     }
 
 
 class ServiceTests(unittest.TestCase):
+    def test_json_and_diagnostics_use_separate_pipes(self):
+        command = [
+            sys.executable,
+            "-c",
+            "import os; os.write(1, b'{}'); os.write(2, b'progress\\n'); os.write(1, b'\\n')",
+            "--message-format=json",
+        ]
+        self.assertEqual(worker.checked(command, "."), "{}\n")
+        self.assertEqual(worker.checked(command, ".", diagnostics=True), "progress\n")
+        self.assertEqual(worker.checked(command[:-1], "."), "{}progress\n\n")
+
     @patch.dict(os.environ, BENCH_ENV="/nix/store/test/bin/bench")
     def test_managers_run_as_the_same_user(self):
         for system in (False, True):
@@ -291,10 +320,269 @@ class FixtureTests(unittest.TestCase):
 
 
 class MatrixTests(unittest.TestCase):
+    @patch("run.output")
+    def test_reuse_rejects_stale_source_before_checking_the_registry(self, output):
+        output.side_effect = ["dirty", "", "wrong-commit"]
+        with self.assertRaisesRegex(ValueError, "local changes"):
+            run.verify_reuse_inputs(Path("inputs"), "ripgrep")
+        with self.assertRaisesRegex(ValueError, "wrong prepared source"):
+            run.verify_reuse_inputs(Path("inputs"), "ripgrep")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in suite.CLIENT_FILES:
+                path = root / "source" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("stale")
+            output.side_effect = ["", "\n".join(suite.CLIENT_FILES)]
+            with self.assertRaisesRegex(ValueError, "wrong prepared source"):
+                run.verify_reuse_inputs(root, "regex-client")
+
+    @patch.dict(os.environ, BENCH_ENV="/nix/store/test/bin/bench")
+    @patch("run.subprocess.run")
+    def test_preparation_receives_project_and_case(self, invoke):
+        run.prepare_inputs("/inputs", "ripgrep", "check-build")
+        self.assertEqual(
+            invoke.call_args.args[0][-3:],
+            [run.HERE / "prepare.py", "ripgrep", "check-build"],
+        )
+
+    def test_reuse_requires_locked_archives_and_extracted_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "source").mkdir()
+            checksum = hashlib.sha256(b"archive").hexdigest()
+            (root / "source/Cargo.lock").write_text(
+                '[[package]]\nname = "client"\nversion = "0.1.0"\n'
+                '[[package]]\nname = "platform"\nversion = "1.0.0"\n'
+                f'checksum = "{checksum}"\n'
+            )
+            registry = root / "cargo/registry"
+            path = registry / "cache/index/platform-1.0.0.crate"
+            marker = registry / "src/index/platform-1.0.0/.cargo-ok"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"archive")
+            with self.assertRaisesRegex(ValueError, "all targets"):
+                run.verify_archives(root)
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            self.assertEqual(run.verify_archives(root), 1)
+            path.write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                run.verify_archives(root)
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "all targets"):
+                run.verify_archives(root)
+
+    def test_reuse_rejects_missing_input_evidence(self):
+        job = job_for("regex-client", "check-build", "weekly")
+        del job["all_target_archives"]
+        with self.assertRaisesRegex(ValueError, "all-target inputs"):
+            report.validate(job, "weekly", "local", "1")
+
+    @patch("prepare.run")
+    def test_reuse_prefetches_all_targets_before_network_isolation(self, run):
+        for entry in suite.matrix("weekly"):
+            case = entry["case"]
+            with self.subTest(case=case):
+                prepare.fetch_dependencies(case)
+                expected = ["cargo", "fetch", "-q", "--locked"]
+                if case not in ("build-check", "check-build"):
+                    expected += ["--target", "x86_64-unknown-linux-gnu"]
+                run.assert_called_once_with(*expected)
+                run.reset_mock()
+
+    def test_reuse_sequences_switch_commands_without_switching_projects(self):
+        weekly = suite.matrix("weekly")
+        extra = [job for job in weekly if job["case"] in suite.REUSE]
+        self.assertEqual(len(extra), 4)
+        self.assertEqual(
+            {(job["project"], job["case"]) for job in extra},
+            {(name, case) for name in ("regex-client", "ripgrep") for case in suite.REUSE},
+        )
+        for job in extra:
+            case = job["case"]
+            project = suite.PROJECTS[job["project"]]
+            self.assertIn(job["project"], ("regex-client", "ripgrep"))
+            self.assertNotIn(job, suite.matrix("quick"))
+            self.assertNotIn("shared", suite.tools("weekly", job["project"], case))
+            sequence = suite.reuse_sequence(case)
+            self.assertEqual(
+                list(sequence.values()),
+                [*case.split("-"), "check", "check", "build", "build"],
+            )
+            self.assertEqual(
+                project.command(case),
+                [sequence["cold"], "--bin", project.binary, "--message-format=json"],
+            )
+            self.assertEqual(
+                project.reuse_command(sequence["switch"])[1:],
+                project.command(case)[1:],
+            )
+
+    def test_reuse_rejects_wrong_commands_and_incomplete_evidence(self):
+        for alter in (
+            lambda r: r["commands"].update(switch=r["commands"]["cold"]),
+            lambda r: r["commands"]["edit_build"].remove("--locked"),
+            lambda r: r["samples"].pop("check_again"),
+            lambda r: r["samples"]["edit_check"].update(fresh_artifacts=7),
+            lambda r: r["samples"]["edit_check"].update(fresh_artifacts=6),
+            lambda r: r["samples"]["cold"].update(artifacts=True),
+            lambda r: r["samples"]["cold"].update(root_fresh=0),
+            lambda r: r["samples"]["cold"].update(root_fresh=True, fresh_artifacts=0),
+            lambda r: r["samples"]["edit_check"].update(root_fresh=True),
+            lambda r: r["between_commands"].update(wall=-1),
+            lambda r: r["between_commands"].update(cpu=float("inf")),
+            lambda r: r.pop("between_commands"),
+            lambda r: r["samples"]["switch"].pop("disk"),
+            lambda r: r.update(checked_error=False),
+        ):
+            job = job_for("regex-client", "build-check", "weekly")
+            alter(job["rows"][0])
+            with self.assertRaises(ValueError):
+                report.validate(job, "weekly", "local", "1")
+
+    def test_reuse_pair_sums_each_round_before_computing_medians(self):
+        job = job_for("ripgrep", "check-build", "weekly")
+        for row in job["rows"]:
+            i = row["round"] - 1
+            row["samples"]["cold"]["wall"] = [2, 1, 9][i]
+            row["samples"]["switch"]["wall"] = [5, 8, 1][i]
+        comparison = "\n".join(report.comparison_table({"jobs": [job]}))
+        self.assertIn("| ripgrep | Check → build | 9.000 s |", comparison)
+
+    def test_reuse_spreads_starting_slots_and_reverses_each_pair(self):
+        tools = suite.tools("weekly", "ripgrep", "build-check")
+        for count, starts in ((3, [0, 3, 6]), (5, [0, 2, 4, 6, 8])):
+            for i, start in enumerate(starts):
+                order = run.trial_order(tools, "build-check", i, count)
+                self.assertEqual(order[0], tools[start])
+                self.assertCountEqual(order, tools)
+                self.assertEqual(run.trial_order(tools, "check-build", i, count), order[::-1])
+        for case, start in (("check", 2), ("repeat", 4)):
+            order = run.trial_order(tools, case, 2, 3)
+            self.assertEqual(order, tools[start:] + tools[:start])
+
+    def test_reuse_artifacts_require_the_expected_root_product(self):
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        debug = tree / "target/debug"
+        debug.mkdir(parents=True)
+        (debug / "librg-123.rmeta").touch()
+        (tree / "outside.rmeta").touch()
+        (debug / "link.rmeta").symlink_to(tree / "outside.rmeta")
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.target = lambda tree: tree / "target"
+        trial.project = suite.PROJECTS["ripgrep"]
+        trial.samples = {"cold": {}}
+        root = {
+            "reason": "compiler-artifact",
+            "target": {"name": "rg", "kind": ["bin"]},
+            "filenames": ["target/debug/librg-123.rmeta"],
+            "profile": {"test": False},
+            "executable": None,
+            "fresh": False,
+        }
+        dep = dict(root, target={"name": "lib", "kind": ["lib"]}, fresh=True)
+        output = "    Checking rg\n" + json.dumps(dep) + "\n" + json.dumps(root)
+        trial.reuse_artifacts(tree, "cold", "check", output)
+        self.assertEqual(
+            trial.samples["cold"],
+            {"artifacts": 2, "fresh_artifacts": 1, "root_fresh": False},
+        )
+        for invalid in (
+            json.dumps(dep),
+            json.dumps(dict(root, executable="rg")),
+            json.dumps(dict(root, filenames=[])),
+            json.dumps(dict(root, filenames=["target/debug/librg-other.rmeta"])),
+            json.dumps(dict(root, filenames=["outside.rmeta"])),
+            json.dumps(dict(root, filenames=["target/debug/link.rmeta"])),
+            json.dumps(dict(root, profile={"test": True})),
+            json.dumps(dict(root, fresh=1)),
+            output + "\n" + json.dumps(root),
+            "{broken",
+        ):
+            with self.assertRaises(worker.InvalidResult):
+                trial.reuse_artifacts(tree, "cold", "check", invalid)
+        with self.assertRaises(worker.InvalidResult):
+            trial.reuse_artifacts(tree, "cold", "build", output)
+        app = debug / "rg"
+        actual = json.dumps(dict(root, executable=str(app), fresh=True))
+        with self.assertRaises(worker.InvalidResult):
+            trial.reuse_artifacts(tree, "cold", "build", actual)
+        app.touch()
+        other = debug / "other"
+        other.touch()
+        with self.assertRaises(worker.InvalidResult):
+            trial.reuse_artifacts(tree, "cold", "build", json.dumps(dict(root, executable=str(other))))
+        self.assertEqual(trial.reuse_artifacts(tree, "cold", "build", actual), app)
+        self.assertIs(trial.samples["cold"]["root_fresh"], True)
+        with self.assertRaises(worker.InvalidResult):
+            trial.reuse_artifacts(tree, "edit_check", "check", json.dumps(dict(root, fresh=True)))
+
+    def test_reuse_accounts_only_for_the_interval_between_commands(self):
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.cargo = ["cargo"]
+        trial.tool = "cargo"
+        trial.cgroup = None
+        trial.project = suite.PROJECTS["regex-client"]
+        source = tree / trial.project.source
+        source.parent.mkdir(parents=True)
+        trial.edit = lambda *args: None
+
+        def measure(phase, trees, *, capture):
+            clock["wall"] += 100
+            clock["cpu"] += 200
+            capture.append("events")
+
+        def artifacts(*args):
+            clock["wall"] += 3
+            return tree / "app"
+
+        def disk(phase):
+            clock["cpu"] += 5
+
+        def verify(tree, tag, *, executable):
+            self.assertEqual(executable, tree / "app")
+            clock["wall"] += 1
+
+        trial.measure = measure
+        trial.reuse_artifacts = artifacts
+        trial.disk = disk
+        trial.verify = verify
+        clock = {"wall": 0, "cpu": 0}
+        for case, wall in (("build-check", 4), ("check-build", 3)):
+            trial.case = case
+            trial.result = {}
+            with (
+                patch.object(worker.time, "perf_counter", lambda: clock["wall"]),
+                patch.object(worker, "cpu_seconds", lambda group: clock["cpu"]),
+                patch.object(worker.subprocess, "run"),
+                patch.object(worker, "saw_error_probe", return_value=True),
+            ):
+                trial.reuse(tree)
+            self.assertEqual(trial.result["between_commands"], {"wall": wall, "cpu": 5})
+
+    def test_reuse_requires_the_expected_error_and_nonzero_exit(self):
+        diagnostic = {
+            "reason": "compiler-message",
+            "message": {"level": "error", "message": "command-reuse-probe"},
+        }
+        probe = SimpleNamespace(returncode=101, stdout=json.dumps(diagnostic))
+        self.assertTrue(worker.saw_error_probe(probe))
+        probe.returncode = 0
+        self.assertFalse(worker.saw_error_probe(probe))
+        probe.returncode = 101
+        probe.stdout = "command-reuse-probe"
+        self.assertFalse(worker.saw_error_probe(probe))
+        diagnostic["message"]["level"] = "warning"
+        probe.stdout = json.dumps(diagnostic)
+        self.assertFalse(worker.saw_error_probe(probe))
+
     def test_coverage(self):
         self.assertEqual(len(suite.matrix("quick")), 6)
         self.assertEqual(
-            set(suite.tools("weekly", "ripgrep")), set(suite.TOOLS) - set(suite.REPLAY)
+            set(suite.tools("weekly", "ripgrep", "worktree")),
+            set(suite.TOOLS) - set(suite.REPLAY),
         )
         for tier in report.TIERS:
             matrix = suite.matrix(tier)
@@ -302,7 +590,7 @@ class MatrixTests(unittest.TestCase):
                 len(matrix), len({(j["project"], j["case"]) for j in matrix})
             )
             for entry in matrix:
-                self.assertIn("virtual", suite.tools(tier, entry["project"]))
+                self.assertIn("virtual", suite.tools(tier, **entry))
                 job = job_for(**entry, tier=tier)
                 report.validate(job, tier, "local", "1")
 

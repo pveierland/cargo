@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 import suite
@@ -18,6 +19,51 @@ HERE = Path(__file__).resolve().parent
 
 def output(*cmd):
     return subprocess.check_output(cmd, text=True).strip()
+
+
+def prepare_inputs(directory, project, case):
+    subprocess.run(
+        [os.environ["BENCH_ENV"], "python3", HERE / "prepare.py", project, case],
+        cwd=directory,
+        env={"PATH": "", "LANG": "C.UTF-8"},
+        check=True,
+    )
+
+
+def verify_reuse_inputs(inputs, project):
+    source = inputs / "source"
+    git = ["git", "--no-optional-locks", "-C", source]
+    if output(*git, "status", "--porcelain"):
+        raise ValueError("prepared benchmark source has local changes")
+    if project == "regex-client":
+        if set(output(*git, "ls-files").splitlines()) != set(suite.CLIENT_FILES):
+            raise ValueError("wrong regex client files")
+        revision = suite.client_revision(source)
+    else:
+        revision = output(*git, "rev-parse", "HEAD")
+    if revision != suite.PROJECTS[project].revision:
+        raise ValueError(f"wrong prepared source revision for {project}")
+    return verify_archives(inputs)
+
+
+def verify_archives(inputs):
+    """Reject incomplete offline inputs before timing either command order."""
+    registry = inputs / "cargo/registry"
+    archives = {p.name: p for p in (registry / "cache").glob("*/*.crate")}
+    packages = tomllib.loads((inputs / "source/Cargo.lock").read_text())["package"]
+    count = 0
+    for package in packages:
+        if "checksum" not in package:
+            continue
+        name = f"{package['name']}-{package['version']}"
+        path = archives.get(name + ".crate")
+        if not path or not (registry / "src" / path.parent.name / name / ".cargo-ok").is_file():
+            raise ValueError(f"missing {name}, prepare dependencies for all targets")
+        with path.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() != package["checksum"]:
+                raise ValueError(f"incorrect checksum for {name}")
+        count += 1
+    return count
 
 
 def service_command(args, root, inputs, *command):
@@ -156,6 +202,11 @@ def metadata(args, inputs):
         "repo": project.repo,
         "revision": project.revision,
         "lock": hashlib.sha256((inputs / "source/Cargo.lock").read_bytes()).hexdigest(),
+        **(
+            {"all_target_archives": verify_reuse_inputs(inputs, args.project)}
+            if args.case in suite.REUSE
+            else {}
+        ),
         "cpu": cpu,
         "jobs": args.jobs,
         "kernel": platform.release(),
@@ -192,19 +243,29 @@ def compare(rows):
             row.update(status="invalid", reason="output differs from Cargo", samples={})
 
 
+def trial_order(selected, case, i, count):
+    if case in suite.REUSE:
+        # Spread the short series across the field. Reverse the order for
+        # the reciprocal sequence so each tool gets opposite positions.
+        slots = min(count, len(selected))
+        shift = (i % slots) * len(selected) // slots
+        order = selected[shift:] + selected[:shift]
+        return order[::-1] if case == "check-build" else order
+    # Preserve the historical rotations, including the replay controls.
+    shift = (i * (2 if case == "repeat" else 1)) % len(selected)
+    return selected[shift:] + selected[:shift]
+
+
 def run(args, inputs):
     probe_namespace(args, inputs)
     job = metadata(args, inputs)
-    selected = suite.tools(args.tier, args.project)
+    selected = suite.tools(args.tier, args.project, args.case)
     count = args.rounds or suite.rounds(args.tier, args.project, args.case)
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / f"{args.project}-{args.case}.json"
     for i in range(count):
         rows = []
-        # Rotate the starting tool. Spread the replay controls across slots.
-        shift = (i * (2 if args.case == "repeat" else 1)) % len(selected)
-        order = selected[shift:] + selected[:shift]
-        for tool in order:
+        for tool in trial_order(selected, args.case, i, count):
             print(f"{args.project} {args.case} / round {i + 1} / {tool}", flush=True)
             row = measure(args, inputs, tool)
             rows.append(dict(row, tool=tool, round=i + 1))
@@ -252,10 +313,5 @@ if __name__ == "__main__":
     args.tools = args.tools.resolve()
     with tempfile.TemporaryDirectory() as temp:
         if not args.input:
-            subprocess.run(
-                [os.environ["BENCH_ENV"], "python3", HERE / "prepare.py", args.project],
-                cwd=temp,
-                env={"PATH": "", "LANG": "C.UTF-8"},
-                check=True,
-            )
+            prepare_inputs(temp, args.project, args.case)
         run(args, args.input.resolve() if args.input else Path(temp))

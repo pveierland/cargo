@@ -12,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from suite import CASITA, LARGE, PROJECTS, REPEATS, REPLAY
+from suite import CASITA, LARGE, PROJECTS, REPEATS, REPLAY, REUSE, reuse_sequence
 
 ROOT = Path("/work")
 HOME = ROOT / "home"
@@ -110,21 +110,51 @@ def cpu_seconds(group):
     return int(counters["usage_usec"]) / 1e6
 
 
-def checked(command, cwd, *, env=None):
+def checked(command, cwd, *, env=None, diagnostics=False):
+    # A progress or trace write can land between a JSON object and its
+    # newline if both streams share a pipe. Keep them separate for JSON.
+    separate = "--message-format=json" in command
     result = subprocess.run(
         command,
         check=False,
         cwd=cwd,
         env=env,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE if separate else subprocess.STDOUT,
         text=True,
         errors="replace",
     )
     if result.returncode:
         print(result.stdout[-3000:], file=sys.stderr)
+        if result.stderr:
+            print(result.stderr[-3000:], file=sys.stderr)
         raise subprocess.CalledProcessError(result.returncode, command)
-    return result.stdout
+    return result.stderr if separate and diagnostics else result.stdout
+
+
+def cargo_messages(output, reason):
+    """Cargo and wrappers also write progress lines to the captured stream."""
+    for line in output.splitlines():
+        if line.startswith("{"):
+            try:
+                event = json.loads(line)
+            except ValueError as error:
+                raise InvalidResult("invalid Cargo JSON") from error
+            if isinstance(event, dict) and event.get("reason") == reason:
+                yield event
+
+
+def saw_error_probe(probe):
+    for event in cargo_messages(probe.stdout, "compiler-message"):
+        message = event.get("message")
+        if (
+            probe.returncode != 0
+            and isinstance(message, dict)
+            and message.get("level") == "error"
+            and message.get("message") == "command-reuse-probe"
+        ):
+            return True
+    return False
 
 
 class Trial:
@@ -181,12 +211,14 @@ class Trial:
     def target(self, tree):
         return ROOT / "targets" / ("shared" if self.tool == "shared" else tree.name)
 
-    def measure(self, phase, trees):
+    def measure(self, phase, trees, *, capture=None):
         def build(tree):
             env = dict(os.environ, CARGO_TARGET_DIR=str(self.target(tree)))
             start = time.perf_counter()
             output = checked(self.command, tree, env=env)
             elapsed = time.perf_counter() - start
+            if capture is not None:
+                capture.append(output)
             if self.tool == "receipt":
                 if phase == "noop":
                     if (
@@ -231,7 +263,7 @@ class Trial:
         path = tree / self.project.source
         data = self.original
         if tag:
-            if self.project.test_filter:
+            if self.project.test_filter and self.case not in REUSE:
                 data += (
                     f'\n#[test]\nfn bench_edit() {{ println!("{tag}"); }}\n'.encode()
                 )
@@ -264,7 +296,7 @@ class Trial:
             raise InvalidResult(f"expected one test executable, found {len(files)}")
         return files[0]
 
-    def verify(self, tree, tag=""):
+    def verify(self, tree, tag="", *, executable=None):
         """Verify the produced files directly. Invoking Cargo here could repair stale output."""
         target = self.target(tree)
         if self.case in ("check", "repeat"):
@@ -275,7 +307,7 @@ class Trial:
             ):
                 raise InvalidResult(f"missing {self.project.binary} metadata")
             return
-        if self.project.test_filter and self.case != "release":
+        if self.project.test_filter and self.case == "worktree":
             exe = self.test_binary(tree)
             listing = checked([exe, "--list"], tree)
             if tag:
@@ -289,11 +321,21 @@ class Trial:
                 self.fingerprint(listing)
             return
 
-        exe = (
+        exe = executable or (
             target
             / ("release" if self.case == "release" else "debug")
             / self.project.binary
         )
+        if self.case in REUSE and (tag or self.name == "regex-client"):
+            out = checked([exe], tree, env=dict(os.environ, BENCH_PROBE="1")).strip()
+            if tag:
+                if out != tag:
+                    raise InvalidResult("wrong revision in edited executable")
+                return
+            if out != "a432":
+                raise InvalidResult("wrong regex match")
+            self.fingerprint(out)
+            return
         if self.name == "path-generator":
             location = "/cargo/source" if self.tool == "virtual" else str(tree)
             expected = tag or "base"
@@ -364,18 +406,113 @@ class Trial:
             passed &= test.returncode == expected[0] and expected[1] in test.stdout
         self.result["preserved_mtime"] = passed
 
+    def reuse_artifacts(self, tree, phase, verb, output):
+        # JSON freshness is Cargo's view of the artifact. A cache restore
+        # can produce a non-fresh artifact without invoking the compiler.
+        artifacts = list(cargo_messages(output, "compiler-artifact"))
+        try:
+            (root,) = [
+                a for a in artifacts
+                if a["target"]["kind"] == ["bin"]
+                and a["target"]["name"] == self.project.binary
+            ]
+            if not all(isinstance(a["fresh"], bool) for a in artifacts):
+                raise InvalidResult("missing freshness in Cargo JSON")
+            if phase == "edit_check" and root["fresh"]:
+                raise InvalidResult("check reported the edited binary as fresh")
+            if root["profile"]["test"] is not False:
+                raise InvalidResult("unexpected test harness")
+            if verb == "check":
+                # Metadata for a binary can be empty. Verify the exact
+                # reported file even if a previous check left other files.
+                if root["executable"] is not None:
+                    raise InvalidResult("check reported an executable")
+                (product,) = [p for p in root["filenames"] if p.endswith(".rmeta")]
+            else:
+                product = root["executable"]
+            debug = self.target(tree) / "debug"
+            path = tree / product
+            if not path.is_file() or not path.resolve(strict=True).is_relative_to(
+                debug.resolve(strict=True)
+            ):
+                raise InvalidResult(f"missing {verb} output in the trial target")
+            if verb == "build" and not path.samefile(debug / self.project.binary):
+                raise InvalidResult("reported executable differs from the built program")
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+            raise InvalidResult("missing or malformed artifact in Cargo JSON") from error
+        self.samples[phase].update(
+            artifacts=len(artifacts),
+            fresh_artifacts=sum(a["fresh"] for a in artifacts),
+            root_fresh=root["fresh"],
+        )
+        return path
+
+    def reuse(self, tree):
+        # Use one target throughout. Checkpoints and probes are untimed.
+        commands = self.result["commands"] = {}
+        cold_end = None
+        tag = ""
+        for phase, verb in reuse_sequence(self.case).items():
+            if phase == "edit_check":
+                tag = "edit-1"
+                self.edit(tree, tag)
+            self.command = [*self.cargo, *self.project.reuse_command(verb), "--locked"]
+            commands[phase] = self.command
+            output = []
+            if phase == "switch":
+                wall, cpu = cold_end
+                self.result["between_commands"] = {
+                    "wall": time.perf_counter() - wall,
+                    "cpu": cpu_seconds(self.cgroup) - cpu,
+                }
+            self.measure(phase, [tree], capture=output)
+            if phase == "cold":
+                cold_end = time.perf_counter(), cpu_seconds(self.cgroup)
+            product = self.reuse_artifacts(tree, phase, verb, output[0])
+            if phase == "cold":
+                self.check_provider()
+            if phase in ("cold", "switch"):
+                self.disk(phase)
+            if verb == "build":
+                self.verify(tree, tag, executable=product)
+
+        # A successful check alone cannot demonstrate edit invalidation.
+        # After all timings, require a specific diagnostic from a new edit.
+        with (tree / self.project.source).open("a") as source:
+            source.write('\ncompile_error!("command-reuse-probe");\n')
+        probe = subprocess.run(
+            commands["edit_check"],
+            check=False,
+            cwd=tree,
+            env=dict(os.environ, CARGO_TARGET_DIR=str(self.target(tree))),
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+        if not saw_error_probe(probe):
+            raise InvalidResult("check missed the intentional compilation error")
+        self.result["checked_error"] = True
+        if self.tool in CASITA:
+            self.diagnose()
+
+    def check_provider(self):
+        if (
+            self.tool in CASITA
+            and not (HOME / "state/cargo-casita/socket/cargo.sock").is_socket()
+        ):
+            raise InvalidResult("Casita socket missing after cold build")
+
     def run(self):
         count = int(self.case) if self.case.isdigit() else 1
         trees = [self.tree(f"start-{i}") for i in range(count)]
         if self.tool in REPLAY:
             self.export(trees[0])
         self.result["command"] = self.command
+        if self.case in REUSE:
+            self.reuse(trees[0])
+            return
         self.measure("cold", trees)
-        if (
-            self.tool in CASITA
-            and not (HOME / "state/cargo-casita/socket/cargo.sock").is_socket()
-        ):
-            raise InvalidResult("Casita socket missing after cold build")
+        self.check_provider()
         self.disk("cold")
         for tree in trees:
             self.verify(tree)
@@ -424,7 +561,7 @@ class Trial:
             CARGO_LOG="cargo::storage_summary=debug,cargo::build_cache_report=debug,"
             "cargo::context::virtual_paths::launch=debug",
         )
-        output = checked(self.command, tree, env=env)
+        output = checked(self.command, tree, env=env, diagnostics=True)
         try:
             self.check_diagnostics(output)
         except (AttributeError, KeyError, TypeError, ValueError) as error:

@@ -31,8 +31,13 @@ def validate(job, tier, sha, run):
         f"unexpected job {name} {case}",
     )
     require(job["revision"] == suite.PROJECTS[name].revision, "wrong revision")
+    if case in suite.REUSE:
+        archives = job.get("all_target_archives")
+        require(type(archives) is int and archives > 0, "missing all-target inputs")
     count = suite.rounds(tier, name, case)
-    expected = {(tool, i + 1) for tool in suite.tools(tier, name) for i in range(count)}
+    expected = {
+        (tool, i + 1) for tool in suite.tools(tier, name, case) for i in range(count)
+    }
     baselines = {}
     for i, row in enumerate(job["rows"], 1):
         require(
@@ -64,6 +69,44 @@ def validate(job, tier, sha, run):
         )
 
 
+def validate_reuse(row, name, case):
+    sequence = suite.reuse_sequence(case)
+    require(row["commands"].keys() == sequence.keys(), "wrong command sequence")
+    require(
+        isinstance(row["command"], list)
+        and bool(row["command"])
+        and row["command"] == row["commands"]["cold"],
+        "wrong first command",
+    )
+    prefix = [row["command"][0]]
+    if row["tool"] == "virtual":
+        prefix.append("-Zvirtual-paths")
+    for phase, verb in sequence.items():
+        expected = [*prefix, *suite.PROJECTS[name].reuse_command(verb), "--locked"]
+        require(row["commands"][phase] == expected, f"wrong command for {phase}")
+        sample = row["samples"][phase]
+        total, fresh = sample["artifacts"], sample["fresh_artifacts"]
+        require(
+            type(total) is int and type(fresh) is int and total > 0 and 0 <= fresh <= total,
+            f"invalid artifact counts for {phase}",
+        )
+        root = sample["root_fresh"]
+        require(
+            type(root) is bool and 0 <= fresh - int(root) < total,
+            f"inconsistent root freshness for {phase}",
+        )
+        if phase == "edit_check":
+            require(not root, "edited check reported the binary as fresh")
+    for metric in ("wall", "cpu"):
+        value = row["between_commands"][metric]
+        require(
+            type(value) in (float, int) and math.isfinite(value) and value >= 0,
+            f"invalid {metric} time between commands",
+        )
+    require(row["checked_error"] is True, "check missed the error probe")
+    return set(sequence)
+
+
 def validate_trial(row, name, case, expected, baselines):
     tool = row["tool"]
     key = (tool, row["round"])
@@ -85,11 +128,14 @@ def validate_trial(row, name, case, expected, baselines):
         )
     phases = {"cold"}
     if case != "release":
-        phases.update(("fresh", "noop"))
-        if case not in ("check", "repeat"):
-            phases.update(("first", "second", "revert"))
-        if case.isdigit() and tool != "shared":
-            phases.update(("parallel_edit", "parallel_revert"))
+        if case in suite.REUSE:
+            phases = validate_reuse(row, name, case)
+        else:
+            phases.update(("fresh", "noop"))
+            if case not in ("check", "repeat"):
+                phases.update(("first", "second", "revert"))
+            if case.isdigit() and tool != "shared":
+                phases.update(("parallel_edit", "parallel_revert"))
         if tool in suite.CASITA:
             require(row["diagnostics"], "missing reuse check")
             compiled = row.get("compiler_installs")
@@ -136,7 +182,7 @@ def validate_trial(row, name, case, expected, baselines):
         )
         require(len(sample["workers"]) == width, "wrong worker count")
         values = [sample["wall"], sample["cpu"], *sample["workers"]]
-        if phase in ("cold", "fresh"):
+        if phase in ("cold", "fresh", "switch"):
             values.append(sample["disk"])
         require(
             all(math.isfinite(v) and v > 0 for v in values), "invalid measurement"
@@ -221,7 +267,9 @@ def comparison_table(item):
     yield "|---|---|---:|---:|---:|---:|---:|"
     for job in item["jobs"]:
         case = job["case"]
-        if case == "repeat":
+        if case in suite.REUSE:
+            phases, label = ("cold", "switch"), case.capitalize().replace("-", " → ")
+        elif case == "repeat":
             phases, label = ("noop",), "Repeated check"
         elif case in ("check", "release"):
             phases, label = ("cold",), f"Cold {case}"

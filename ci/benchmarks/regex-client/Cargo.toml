@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "regex-client"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+regex = { version = "=1.12.4", default-features = false, features = ["std", "perf", "unicode"] }

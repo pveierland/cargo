@@ -9,14 +9,21 @@ import sys
 from pathlib import Path
 
 from fixtures import FIXTURES
-from suite import PROJECTS
+from suite import CLIENT_FILES, PROJECTS, REGEX_CLIENT, REUSE
 
 
 def run(*command):
     subprocess.run(command, check=True, cwd="source")
 
 
-def prepare(name):
+def fetch_dependencies(case):
+    # Some tools resolve the entire lockfile even for a single host binary.
+    # Keep the original matrix's Linux-only inputs stable for historical runs.
+    target = () if case in REUSE else ("--target", "x86_64-unknown-linux-gnu")
+    run("cargo", "fetch", "-q", "--locked", *target)
+
+
+def prepare(name, case):
     project = PROJECTS[name]
     os.environ.update(
         HOME=str(Path.cwd()),
@@ -28,6 +35,11 @@ def prepare(name):
     if name in FIXTURES:
         FIXTURES[name](Path("source"))
         run("cargo", "generate-lockfile", "--offline")
+    elif name == "regex-client":
+        for path in CLIENT_FILES:
+            dest = Path("source") / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REGEX_CLIENT / path, dest)
     elif name == "worktree-stress":
         url = f"https://raw.githubusercontent.com/{project.repo}/{project.revision}/bench/bench.py"
         subprocess.run(
@@ -38,7 +50,7 @@ def prepare(name):
             raise ValueError("Forge fixture generator changed")
         runpy.run_path("forge.py")["prepare_worktree_stress_workspace"](Path("source"))
         shutil.copyfile(Path(__file__).with_name("stress.lock"), "source/Cargo.lock")
-    if name in FIXTURES or name == "worktree-stress":
+    if name in FIXTURES or name in ("worktree-stress", "regex-client"):
         run("git", "add", "-f", ".")
         run(
             "git",
@@ -60,8 +72,8 @@ def prepare(name):
             project.revision,
         )
         run("git", "checkout", "-q", "--detach", "FETCH_HEAD")
-    run("cargo", "fetch", "-q", "--locked", "--target", "x86_64-unknown-linux-gnu")
+    fetch_dependencies(case)
 
 
 if __name__ == "__main__":
-    prepare(sys.argv[1])
+    prepare(sys.argv[1], sys.argv[2])

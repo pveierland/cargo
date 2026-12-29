@@ -14,10 +14,11 @@ on that edit. We measure both steps separately and together.
 | --- | --- | --- | --- |
 | Quick | Pull requests to `master`, pushes to `master`, manual | ripgrep and omp-diff tests, Forge stress with 2 and 4 workers, path-sensitive generator, repeated checks | Upstream Cargo, Casita, Casita with virtual paths |
 | Weekly | Sunday 03:17 UTC, manual | Quick plus 8 workers, just and Helix dev builds, cold ripgrep, just and Helix release builds, ripgrep workspace check | Core configurations, shared target, sccache, Kache, Trucker, Mr Boxington, Mitts, Forge and Whizzler |
+| Weekly command reuse | Same weekly run | Build then check, check then build on a regex client and on ripgrep | Weekly tools except the duplicate shared target |
 | Weekly large builds | Same weekly run | Cargo and rust-analyzer dev builds | The three core configurations |
 
 Quick runs three rounds. Weekly runs five, reduced to three on release,
-Helix, Cargo and rust-analyzer. Each project and scenario gets a separate
+Helix, Cargo, rust-analyzer and ripgrep command reuse. Each project and scenario gets a separate
 Ubuntu x86-64 runner. Tools run serially on that runner in rotating order.
 Only the stress workload launches simultaneous builds.
 
@@ -27,6 +28,51 @@ and a fixed lockfile for [its worktree stress case](https://forge.prismsdk.dev/)
 Our mutations make changes observable in the resulting programs. The
 hardware, flags, checkout sequence and verification differ from the
 published results. The comparisons in this report all use local pairs.
+
+### Measuring reuse across commands
+
+The [regex client](regex-client) has five locked registry dependencies
+and no build scripts. Ripgrep adds workspace libraries and generated inputs.
+Each order starts with its own empty target and tool home. All six commands
+in one order use the same checkout, target, profile and binary selection.
+Preparation fetches locked dependencies for every target in these scenarios.
+This lets tools that resolve the entire lockfile run offline on Linux.
+The runner checks the project revision and each archive against the lockfile
+and requires extracted sources before timing, including for prebuilt inputs
+supplied with `--input`.
+The other scenarios retain their original Linux-only fetch. A tool that
+requests packages for other platforms can fail offline in those jobs.
+Upstream Cargo already shares its target across the commands here.
+
+| Phase | Build first | Check first |
+| --- | --- | --- |
+| Cold | `build` | `check` |
+| Switch | `check` | `build` |
+| Check again | `check` | `check` |
+| Edit the binary source once, then check | `check` | `check` |
+| Build the same edit | `build` | `build` |
+| Repeat without editing | `build` | `build` |
+
+The headline adds the first two wall times **within each round**.
+A slower cold command can make the switch look faster. Inspect each
+phase and its CPU time to see where the work went. Disk measurements
+show the total after each of the first two commands. The raw samples
+record the wall and CPU time between these commands separately under
+`between_commands`. Validation and disk accounting can warm files or
+give background services time to finish. The pair excludes this gap.
+Starting positions rotate across the field. The two orders use opposite
+tool positions in corresponding rounds.
+
+All six commands use `--locked --bin NAME --message-format=json`.
+The worker counts Cargo's artifact events and the subset marked fresh.
+It also records the binary's own freshness. Different tools can report
+different artifact sets. An installation from a cache can appear as a non-fresh artifact without
+running rustc. JSON parsing and verification happen outside the timer.
+The worker checks the exact file reported for the binary, runs the program
+after every build and rejects a fresh root on the edited check. After
+timing, a deliberate compiler error must fail a check with the expected
+diagnostic. These jobs have their own results alongside the worktree,
+workspace check and repeated library check jobs.
 
 ### Measuring virtual paths
 
@@ -139,7 +185,7 @@ We run the produced executable directly so a second Cargo invocation
 cannot repair stale output. Tests check the listing, a selected test and
 an edit-specific test. CLI builds check version output and edit markers.
 Stress checks the banner and digest, release ripgrep a search result.
-Check verifies successful completion and metadata presence only.
+The workspace check verifies successful completion and metadata presence.
 The report compares observable outputs with upstream Cargo for that round.
 A wrong result or failed build excludes the tool's series from ratios.
 A core failure or an incomplete matrix blocks publication.

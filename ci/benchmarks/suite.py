@@ -1,8 +1,33 @@
 """Pinned inputs and the matrix shared by the driver, worker and report."""
 
+import hashlib
 from dataclasses import dataclass
+from pathlib import Path
 
 import fixtures
+
+REGEX_CLIENT = Path(__file__).with_name("regex-client")
+CLIENT_FILES = ("Cargo.toml", "Cargo.lock", "src/main.rs")
+REUSE = ("build-check", "check-build")
+
+
+def client_revision(root):
+    return hashlib.sha256(
+        b"\0".join((root / path).read_bytes() for path in CLIENT_FILES)
+    ).hexdigest()
+
+
+def reuse_sequence(case):
+    """A cold pair in either order followed by the same four commands."""
+    first, second = case.split("-")
+    return {
+        "cold": first,
+        "switch": second,
+        "check_again": "check",
+        "edit_check": "check",
+        "edit_build": "build",
+        "repeat_build": "build",
+    }
 
 
 @dataclass(frozen=True)
@@ -14,6 +39,8 @@ class Project:
     test_filter: str = ""
 
     def command(self, case):
+        if case in REUSE:
+            return self.reuse_command(reuse_sequence(case)["cold"])
         if case == "repeat":
             return ["check", "--quiet", "--lib", "-p", self.binary]
         if case == "check":
@@ -30,6 +57,9 @@ class Project:
         if self.binary == "wt-app":
             return ["build", "--workspace"]
         return ["build", "--bin", self.binary]
+
+    def reuse_command(self, verb):
+        return [verb, "--bin", self.binary, "--message-format=json"]
 
 
 PROJECTS = {
@@ -83,6 +113,12 @@ PROJECTS = {
         f"check{fixtures.LIBRARIES - 1}",
         f"lib{fixtures.LIBRARIES - 1}/src/lib.rs",
     ),
+    "regex-client": Project(
+        "pveierland/cargo",
+        client_revision(REGEX_CLIENT),
+        "regex-client",
+        "src/main.rs",
+    ),
 }
 
 HEADLINE = ("ripgrep", "omp-diff", "worktree-stress")
@@ -114,6 +150,8 @@ TOOLS = {
 def cases(tier, project):
     """Independent sequences. Scale on the bounded fixture, not on eight copies of Cargo."""
     weekly = tier == "weekly"
+    if project == "regex-client":
+        return list(REUSE) if weekly else []
     if project == "repeat-check":
         return ["repeat"]
     if project == "worktree-stress":
@@ -123,18 +161,24 @@ def cases(tier, project):
         result.append("release")
     if weekly and project == "ripgrep":
         result.append("check")
+        result.extend(REUSE)
     return result
 
 
-def tools(tier, project):
+def tools(tier, project, case):
     if project == "repeat-check":
         return CORE + REPLAY
     if tier == "quick" or project in ("cargo", "rust-analyzer", "path-generator"):
         return CORE
+    if case in REUSE:
+        # A single target is already shared by the two upstream commands.
+        return CORE + tuple(t for t in CACHES if t != "shared") + COMPILERS
     return CORE + CACHES + COMPILERS
 
 
 def rounds(tier, project, case):
+    if case in REUSE and project == "ripgrep":
+        return 3
     return 3 if tier == "quick" or project in LARGE or case == "release" else 5
 
 

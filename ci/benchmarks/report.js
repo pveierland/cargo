@@ -7,6 +7,18 @@ const phases = {
   first: "First edit", second: "Second edit", revert: "Revert", noop: "No change",
   parallel_edit: "Concurrent edits", parallel_revert: "Concurrent reverts",
 };
+function reuse(j) { return j.case === "build-check" || j.case === "check-build"; }
+function phaseNames(j) {
+  if (!reuse(j)) return phases;
+  const buildFirst = j.case === "build-check";
+  return {
+    pair: buildFirst ? "Build + check" : "Check + build",
+    cold: buildFirst ? "Cold build" : "Cold check",
+    switch: buildFirst ? "Check after build" : "Build after check",
+    check_again: "Check again", edit_check: "Check after edit",
+    edit_build: "Build same edit", repeat_build: "Repeat build",
+  };
+}
 const metrics = {wall: "Wall time", cpu: "CPU time", disk: "Disk space"};
 const params = new URLSearchParams(location.hash.slice(1));
 let run = archive.find(r => r.run === params.get("run")) || archive[0];
@@ -27,6 +39,7 @@ function project(j) {
   return j.project === "worktree-stress" ? "Stress, " + j.case + " workers" : j.project;
 }
 function label(j) {
+  if (reuse(j)) return project(j) + " · " + j.case.replace("-", " → ");
   if (j.case === "repeat") return "Repeated library checks";
   if (j.project === "path-generator") return "Path-sensitive generator";
   return project(j) + ({release: ", release build", check: ", workspace check"}[j.case] || "");
@@ -47,12 +60,20 @@ function quantile(values, fraction = .5) {
   return sorted[low] + (sorted[Math.ceil(index)] - sorted[low]) * (index - low);
 }
 function measure(row, name, kind) {
+  if (row.status !== "ok") return;
   const samples = row.samples;
-  return name === "combined" ? samples.fresh[kind] + samples.first[kind] : samples[name]?.[kind];
+  if (name === "combined" || name === "pair") {
+    if (kind === "disk") return;
+    const [a, b] = name === "pair" ? ["cold", "switch"] : ["fresh", "first"];
+    const x = samples[a]?.[kind], y = samples[b]?.[kind];
+    if (Number.isFinite(x) && Number.isFinite(y)) return x + y;
+    return;
+  }
+  return samples[name]?.[kind];
 }
 function series(j, tool, name, kind, reference = "cargo") {
   const rows = j.rows.filter(r => r.tool === tool).sort((a, b) => a.round - b.round);
-  const values = rows.map(r => r.status === "ok" ? measure(r, name, kind) : undefined);
+  const values = rows.map(r => measure(r, name, kind));
   const complete = values.length > 0 && values.every(Number.isFinite);
   const result = {tool, rows, values, complete};
   if (complete) {
@@ -78,9 +99,9 @@ function groups() {
   });
 }
 function available() {
-  const samples = job.rows.find(r => r.tool === "cargo").samples;
-  return Object.entries(phases).filter(([k]) => k === "combined"
-    ? metric !== "disk" && samples.first : samples[k]?.[metric] !== undefined);
+  const row = job.rows.find(r => r.tool === "cargo");
+  return Object.entries(phaseNames(job)).filter(([k]) =>
+    (!reuse(job) || metric !== "disk" || k === "cold" || k === "switch") && Number.isFinite(measure(row, k, metric)));
 }
 function settle() {
   const names = available().map(([k]) => k);
@@ -154,10 +175,6 @@ function runControls() {
   download.href = URL.createObjectURL(new Blob([JSON.stringify(run, null, 2)], {type: "application/json"}));
   download.download = run.tier + "-" + run.run + ".json";
 }
-function scenarioControls() {
-  options("jobs", run.jobs.map(j => [key(j), label(j)]), key(job),
-    k => { job = run.jobs.find(j => key(j) === k); phase = null; });
-}
 
 // Round the tick spacing up to a multiple of 1, 2, 2.5 or 5 in the displayed unit.
 function scale(max) {
@@ -203,8 +220,9 @@ function hover(g) {
 }
 function unavailable(g) {
   const bad = g.rows.filter(r => r.status !== "ok");
-  return element("span", bad.length ? bad.length + " of " + g.rows.length + " rounds excluded · " + bad[0].reason
-    : "Not measured. Each worker needs its own target directory here.", "unavailable");
+  const reason = phase.startsWith("parallel_") ? " Each worker needs its own target directory here." : "";
+  return element("span", bad.length ? bad.length + " of " + g.rows.length + " rounds excluded · " +
+    (bad[0].reason || bad[0].status) : "Not measured." + reason, "unavailable");
 }
 function tone(g) { return ["casita", "cargo", "virtual"].includes(g.tool) ? " " + g.tool : ""; }
 function notes(all) {
@@ -220,6 +238,11 @@ function notes(all) {
     add("Casita with physical paths / Casita with virtual paths is " + times(virtual.ratio) +
       ". The median difference is " + format(virtual.saved) + " " + unit() + ".");
   }
+  if (reuse(job)) {
+    if (phase === "pair") add("Each round adds the cold command and the next command before the medians are calculated.");
+    if (metric === "disk") add("Each measurement shows disk use after that command. The switch includes files retained from the cold command.");
+    add("The third command checks the unchanged source. After the edit, Cargo checks and builds the same change, then repeats the build.");
+  }
   if (job.case === "repeat") {
     const hits = all.find(g => g.tool === "receipt").rows.map(r => r.samples.noop.receipt_hits);
     add("No change shows time per check. All " + hits.reduce((a, b) => a + b) +
@@ -232,7 +255,12 @@ function notes(all) {
       add("This phase runs in one worktree after " + job.case + " concurrent builds.");
     } else if (metric === "wall") add("Wall time ends when the last worker finishes.");
   }
-  if (all.some(g => g.tool === "shared")) add("Shared target reuses one output directory. Forge and Whizzler can change code generation. Tools with excluded rounds have no median or ratio.");
+  if (all.some(g => g.tool === "shared")) add("Shared target reuses one output directory.");
+  if (all.some(g => ["forge", "whizzler"].includes(g.tool))) add("Forge and Whizzler can change code generation.");
+  if (all.some(g => g.rows.some(r => r.status !== "ok"))) {
+    add("Tools with excluded rounds have no median or ratio.");
+    if (!reuse(job)) add("These jobs prefetch only Linux dependencies. A tool that fetches other targets can fail offline.");
+  }
   if (fork.rows.some(r => r.diagnostics && !r.diagnostics.installed)) {
     add("The diagnostic checkout restored no units. See the cache decision counts in the raw results.", "warning");
   }
@@ -243,12 +271,21 @@ function notes(all) {
 function attemptedProbe(row) {
   return "preserved_mtime" in row || "preserved_mtime_error" in row;
 }
+function artifactCounts(row) {
+  const fresh = measure(row, phase, "fresh_artifacts");
+  const total = measure(row, phase, "artifacts");
+  if (!Number.isInteger(fresh) || !Number.isInteger(total)) return null;
+  const root = measure(row, phase, "root_fresh");
+  const status = typeof root === "boolean" ? (root ? " · binary fresh" : " · binary not fresh") : "";
+  return fresh + " of " + total + " fresh" + status;
+}
 function samples(all) {
   get("units").textContent = "(" + unit() + ")";
   const table = get("samples");
   table.replaceChildren();
   const head = table.createTHead().insertRow();
   const probe = all.some(g => g.rows.some(attemptedProbe));
+  const reports = reuse(job) && all.some(g => g.rows.some(r => artifactCounts(r)));
   const labels = ["Tool", ...all[0].rows.map(r => "Round " + r.round), "Interquartile range"];
   if (probe) labels.push("Timestamp check");
   for (const text of labels) head.append(element("th", text));
@@ -258,7 +295,12 @@ function samples(all) {
     row.className = tone(g).trim();
     row.append(element("th", tools[g.tool]));
     for (const [i, v] of g.values.entries()) {
-      row.append(element("td", Number.isFinite(v) ? format(v) : g.rows[i].status === "ok" ? "–" : g.rows[i].status));
+      const trial = g.rows[i];
+      const cell = element("td", Number.isFinite(v) ? format(v) : trial.status === "ok" ? "–" : trial.status);
+      if (reports && Number.isFinite(v)) {
+        cell.append(element("br"), element("small", artifactCounts(trial) || "–", "fine"));
+      }
+      row.append(cell);
     }
     row.append(element("td", g.complete ? format(g.low) + " to " + format(g.high) : "–"));
     if (probe) {
@@ -267,9 +309,11 @@ function samples(all) {
       row.append(element("td", checked.length ? passed + " of " + checked.length : "–", passed === checked.length ? "passed" : ""));
     }
   }
-  get("checks").textContent = (probe
+  get("checks").textContent = (reports
+    ? "Counts show Cargo artifact reports marked fresh out of all artifact reports. They do not count compiler invocations. " +
+      (phase === "pair" ? "Both commands contribute reports. " : "") : "") + (probe
     ? "The timestamp check makes a same-size edit that keeps the file’s timestamp, then reverts it. It counts the rounds where the tool noticed both. Timed edits change the timestamp normally. "
-    : "") + (all.some(g => !g.complete) ? "A dash marks an unavailable measurement." : "");
+    : "") + (reports || all.some(g => !g.complete) ? "A dash marks an unavailable measurement." : "");
 }
 function pastRuns() {
   const table = get("history");
@@ -298,9 +342,14 @@ function pastRuns() {
       element("td", format(fork.median)), element("td", times(fork.ratio)), element("td", j.cpu));
   }
 }
-function command() {
-  const [program, ...rest] = job.rows.find(r => r.tool === "cargo").command;
-  return [program.split("/").at(-1), ...rest].join(" ");
+function command(row, compact = false) {
+  const commands = reuse(job) ? (phase === "pair" ? ["cold", "switch"] : [phase]) : ["cold"];
+  return commands.map(k => {
+    const tokens = row.commands?.[k] || (k === "cold" && row.command);
+    if (!tokens) return "Command unavailable";
+    const [program, ...rest] = tokens;
+    return [compact ? program.split("/").at(-1) : program, ...rest].join(" ");
+  }).join(" → ");
 }
 function provenance(all) {
   const dl = element("dl");
@@ -309,14 +358,18 @@ function provenance(all) {
     dd.append(value);
     dl.append(element("dt", name), dd);
   };
-  if (job.project === "path-generator" || job.case === "repeat") {
+  if (job.project === "regex-client") {
+    add("Fixture", link("regex-client · SHA-256 " + job.revision.slice(0, 12),
+      repo + "/tree/" + (run.sha === "local" ? "master" : run.sha) + "/ci/benchmarks/regex-client"));
+  } else if (job.project === "path-generator" || job.case === "repeat") {
     add("Fixture", link("fixtures.py · SHA-256 " + job.revision.slice(0, 12),
       repo + "/blob/" + (run.sha === "local" ? "master" : run.sha) + "/ci/benchmarks/fixtures.py"));
   } else {
     add("Source", link(job.repo + " @ " + job.revision.slice(0, 10), "https://github.com/" + job.repo + "/tree/" + job.revision));
   }
   const baseline = all.find(g => g.tool === "cargo");
-  add("Baseline command", element("code", baseline.rows[0].command.join(" ")));
+  add("Baseline command", element("code", command(baseline.rows[0])));
+  if (job.all_target_archives) add("Offline inputs", job.all_target_archives + " verified archives across all targets");
   add("Runner", job.cpu + ", " + job.jobs + " jobs, " + job.filesystem + ", Linux " + job.kernel);
   if (job.environment) add("Nix environment", element("code", job.environment));
   add("Compiler", job.rustc.split("\n")[0]);
@@ -325,9 +378,10 @@ function provenance(all) {
   add("Casita", link(job.versions.casita.slice(0, 10), "https://github.com/pveierland/casita/tree/" + job.versions.casita));
   if (job.versions.bwrap) add("Namespaces", job.versions.bwrap);
   const peers = all.filter(g => !["cargo", "casita", "shared", "virtual", "replay", "receipt"].includes(g.tool));
-  if (peers.length) add("Other tools", peers.map(g => tools[g.tool] + " " + job.versions[g.tool]).join(", "));
+  if (peers.length) add("Other tools", peers.map(g =>
+    tools[g.tool] + " " + (job.versions[g.tool] || "(version unavailable)")).join(", "));
   for (const group of all.filter(g => ["virtual", "replay", "receipt"].includes(g.tool))) {
-    add(short[group.tool] + " command", element("code", group.rows[0].command.join(" ")));
+    add(short[group.tool] + " command", element("code", command(group.rows[0])));
     if (group.rows[0].export_seconds) {
       add(short[group.tool] + " export", quantile(group.rows.map(r => r.export_seconds)).toFixed(3) + " s median");
     }
@@ -349,12 +403,24 @@ function viewHash(item) {
 }
 function scenarios() {
   const nodes = [];
+  const jobs = get("jobs");
+  jobs.replaceChildren();
+  jobs.onchange = () => {
+    job = run.jobs.find(j => key(j) === jobs.value);
+    phase = null;
+    render();
+  };
   for (const [title, name, part] of [
-    ["New worktree + first edit", "combined", run.jobs.filter(j => !["release", "check", "repeat"].includes(j.case))],
+    ["New worktree + first edit", "combined", run.jobs.filter(j => !reuse(j) && !["release", "check", "repeat"].includes(j.case))],
+    ["Command reuse", "pair", run.jobs.filter(reuse)],
     ["No change", "noop", run.jobs.filter(j => j.case === "repeat")],
     ["Cold build", "cold", run.jobs.filter(j => ["release", "check"].includes(j.case))],
   ]) {
     if (!part.length) continue;
+    const section = element("optgroup");
+    section.label = title;
+    section.append(...part.map(j => new Option(label(j), key(j), false, j === job)));
+    jobs.append(section);
     const head = element("p", undefined, "group");
     head.append(element("span", title), element("span", "Casita"));
     head.title = "Median paired wall time ratio of upstream Cargo to Cargo with Casita";
@@ -365,6 +431,7 @@ function scenarios() {
       return b;
     }));
   }
+  jobs.value = key(job);
   get("scenarios").replaceChildren(...nodes);
 }
 function comparison() {
@@ -408,7 +475,7 @@ function sortHeader(column, label) {
 }
 function chart(all) {
   const {ticks, percent} = scale(Math.max(...all.filter(g => g.complete).flatMap(g => g.values)));
-  get("tools-title").textContent = phases[phase] + " by tool";
+  get("tools-title").textContent = phaseNames(job)[phase] + " by tool";
   const head = element("div", undefined, "row labels");
   head.role = "row";
   const scaleHeader = axis(ticks);
@@ -444,10 +511,9 @@ function chart(all) {
 }
 function render() {
   settle();
-  scenarioControls();
   scenarios();
   get("scenario").textContent = label(job);
-  get("command").textContent = command();
+  get("command").textContent = command(job.rows.find(r => r.tool === "cargo"), true);
   get("measures").replaceChildren(...Object.entries(metrics).map(([k, text]) => button(text, k === metric, () => { metric = k; })));
   comparison();
   const all = groups();
