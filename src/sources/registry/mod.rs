@@ -680,11 +680,14 @@ impl<'gctx> RegistrySource<'gctx> {
         let path = self
             .unpack_package(package, path)
             .with_context(|| format!("failed to unpack package `{}`", package))?;
-        let src = PathSource::new(&path, self.source_id, self.gctx);
-        src.load()?;
-        let mut pkg = match src.download(package).await? {
-            MaybePackage::Ready(pkg) => pkg,
-            MaybePackage::Download { .. } => unreachable!(),
+        // Release the path source's copy before mutating the package below.
+        let mut pkg = {
+            let src = PathSource::new(&path, self.source_id, self.gctx);
+            src.load()?;
+            match src.download(package).await? {
+                MaybePackage::Ready(pkg) => pkg,
+                MaybePackage::Download { .. } => unreachable!(),
+            }
         };
 
         // After we've loaded the package configure its summary's `checksum`
@@ -695,9 +698,7 @@ impl<'gctx> RegistrySource<'gctx> {
             .now_or_never()
             .expect("a downloaded dep now pending!?")
             .expect("summary not found");
-        pkg.manifest_mut()
-            .summary_mut()
-            .set_checksum(cksum.to_string());
+        pkg.manifest_mut().summary_mut().set_checksum(cksum);
 
         Ok(pkg)
     }
