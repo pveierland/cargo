@@ -1,0 +1,85 @@
+name: Refresh benchmark report
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Refresh the SVG alone or the SVG and the interactive report"
+        type: choice
+        options: [svg, report]
+        default: svg
+        required: true
+
+permissions:
+  contents: read
+
+# Share the benchmark publisher's queue so a refresh cannot replace a newer run.
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  queue: max
+
+jobs:
+  summary:
+    if: github.repository == 'pveierland/cargo' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    outputs:
+      report: ${{ steps.redraw.outputs.report }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A rerun should still use the latest version of the renderer.
+          ref: master
+          persist-credentials: false
+      - name: Redraw from the published measurements
+        id: redraw
+        env:
+          SCOPE: ${{ inputs.scope }}
+        run: |
+          for file in history.json index.html summary.svg; do
+            curl -fsSL --retry 3 --max-time 45 -o "$file" \
+              "https://pveierland.github.io/cargo/$file?refresh=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          done
+          PYTHONPATH=ci/benchmarks python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          import report
+
+          history = json.loads(Path("history.json").read_bytes())
+          if not list(report.overview(report.readme_run(history))):
+              raise SystemExit("No paired headline data to publish")
+          report.render(Path("site"), history)
+          PY
+          cmp history.json site/history.json
+          if [[ "$SCOPE" != report ]]; then
+            cmp index.html site/index.html
+          fi
+          echo "report=$(sha256sum history.json index.html summary.svg | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site/
+
+  publish:
+    needs: summary
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    steps:
+      # A retry of just this job could otherwise restore an older report.
+      - name: Check that the live report is still current
+        env:
+          EXPECTED: ${{ needs.summary.outputs.report }}
+        run: |
+          for file in history.json index.html summary.svg; do
+            curl -fsSL --retry 3 --max-time 45 -o "$file" \
+              "https://pveierland.github.io/cargo/$file?publish=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          done
+          if [[ "$(sha256sum history.json index.html summary.svg | sha256sum | cut -d' ' -f1)" != "$EXPECTED" ]]; then
+            echo "The live report changed. Start a new refresh." >&2
+            exit 1
+          fi
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
