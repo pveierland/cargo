@@ -390,6 +390,94 @@ pub(crate) fn codegen_command(p: &Project, budget: u64, mode: &str) -> Execs {
 
 #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 #[cargo_test]
+fn upstream_edit_rejects_a_seed_with_an_assembler_input() {
+    if !supported() {
+        return;
+    }
+    let with_helper = |name| {
+        let p = checkout(name);
+        // Only leaf can capture or clone a codegen seed during --lib.
+        let manifest = p.read_file("Cargo.toml");
+        p.change_file(
+            "Cargo.toml",
+            &format!(
+                "{manifest}
+                [workspace]
+                members = ['helper']
+                [dependencies]
+                helper = {{ path = 'helper' }}
+                [profile.dev.package.helper]
+                opt-level = 1
+                "
+            ),
+        );
+        p.change_file(
+            "helper/Cargo.toml",
+            "[package]\nname='helper'\nversion='1.0.0'\nedition='2024'",
+        );
+        p.change_file("helper/src/lib.rs", "//1\npub const VALUE: u8 = b'1';");
+        // The assembler reads byte two of the same source that defines VALUE.
+        // This read is absent from rustc dep-info. With a reused object the
+        // constant can update while the assembled byte remains stale.
+        p.change_file(
+            "src/lib.rs",
+            r##"
+                pub mod large;
+                mod side {
+                    core::arch::global_asm!(r#"
+                        .section .rodata.probe,"a",@progbits
+                        .global probe_byte
+                        probe_byte:
+                        .incbin "helper/src/lib.rs", 2, 1
+                    "#);
+                    unsafe extern "C" { static probe_byte: u8; }
+                    #[inline(never)]
+                    pub fn value() -> u8 {
+                        // SAFETY: probe_byte is one initialized immutable byte.
+                        unsafe { probe_byte }
+                    }
+                }
+                pub fn pair() -> (u8, u8) { (helper::VALUE, side::value()) }
+            "##,
+        );
+        p.change_file(
+            "src/main.rs",
+            r#"fn main() { let (a, b) = leaf::pair(); println!("{} {}", a as char, b as char); }"#,
+        );
+        p
+    };
+    let library = |p: &Project| {
+        let mut cmd = codegen_build(p, BUDGET);
+        cmd.args(&["--lib", "-j1"]);
+        cmd
+    };
+    library(&with_helper("producer"))
+        .with_stderr_contains(PRODUCED)
+        .run();
+    let consumer = with_helper("consumer");
+    library(&consumer)
+        .with_stderr_contains("[..]compiler_hits=2 compiler_misses=0[..]")
+        .with_stderr_does_not_contain(COMPILED)
+        .with_stderr_does_not_contain(CLONED)
+        .run();
+    consumer.change_file("helper/src/lib.rs", "//2\npub const VALUE: u8 = b'2';");
+    library(&consumer)
+        .with_stderr_contains(COMPILED)
+        .with_stderr_contains("[..]no compatible incremental seed[..]")
+        .with_stderr_does_not_contain(CLONED)
+        .with_stderr_does_not_contain(PRODUCED)
+        .run();
+    codegen_build(&consumer, BUDGET)
+        .with_stderr_does_not_contain(COMPILED)
+        .run();
+    consumer
+        .process(consumer.bin("leaf"))
+        .with_stdout_data("2 2\n")
+        .run();
+}
+
+#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
 fn virtual_codegen_edits_rebuild_consumers_and_stay_private() {
     if !supported() {
         return;
