@@ -3093,6 +3093,10 @@ cold session, then copy or reflink its verified files into a private
 incremental directory on the first edit following a cache hit. Rustc decides
 whether it can reuse them. The store in `$CARGO_HOME/.virtual-check-seeds-v1`
 is bounded and never uploaded. Busy or invalid entries are skipped.
+When a new session would displace another, Cargo may try compressing it
+into the remaining space. This can cost extra CPU on capture and restore.
+The store charges the compressed size. Each session must also fit the
+configured byte limit on its own when expanded.
 Incremental metadata can differ from a clean build. All results made with
 existing incremental state stay local, including later edits in the original
 producer checkout. A codegen rebuild after a restore also stays local if
@@ -3416,7 +3420,10 @@ worktree's private incremental directory. Cargo checks its contents before
 installation, and rustc decides what to reuse. The first rebuild after a
 restore stays local even when no session is available. Outputs made with
 existing incremental state stay local. Cargo retains at most 128 sessions within
-the byte limit. Collection respects active readers.
+the byte limit. Collection respects active readers. When space runs low,
+Cargo may compress a new session before evicting another. The store counts
+the compressed size, and each expanded session must fit the configured limit.
+Cargo verifies the expanded files before installing them.
 
 This experiment requires bubblewrap, user namespaces, and stable remaps of
 the workspace and compiler output paths. Symlinks in the workspace root,

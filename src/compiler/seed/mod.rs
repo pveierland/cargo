@@ -6,6 +6,7 @@
 //! Providers never see these files. Only rustc decides whether to use them.
 
 mod history;
+mod packed;
 mod physical;
 mod store;
 
@@ -36,6 +37,8 @@ use store::Record;
 
 const MIN_COMPILE: Duration = Duration::from_millis(100);
 const SESSION: &str = "incremental";
+// Keep compressed files out of the directory raw-only readers recognize.
+const PACKED: &str = "packed-v1";
 
 fn directory(runner: &BuildRunner<'_, '_>) -> PathBuf {
     runner.bcx.gctx.cargo_home().as_path_unlocked().join(
@@ -278,7 +281,7 @@ impl Seed {
         let restore = || -> CargoResult<(u64, u64)> {
             let key = self.key(entry);
             let pin = plan.pin(key)?;
-            let source = pin.path.join(SESSION);
+            let source = pin.source();
             let session = match pin.session(plan.codegen) {
                 Ok(session) => session,
                 Err(error) => {
@@ -287,7 +290,21 @@ impl Seed {
                 }
             };
             let staged = tempfile::tempdir_in(plan.live.parent().unwrap())?;
-            let copy = session.copy(&source, staged.path())?;
+            let copy = match session.copy(&source, staged.path()) {
+                Ok(copy) => copy,
+                Err(error) => {
+                    // Leave usable entries alone on local I/O failures.
+                    if error.downcast_ref::<io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                        )
+                    }) {
+                        pin.finish(plan, None);
+                    }
+                    return Err(error);
+                }
+            };
             if copy.digest != pin.record.digest {
                 pin.finish(plan, None);
                 anyhow::bail!("incremental seed checksum mismatch");
@@ -299,9 +316,10 @@ impl Seed {
             pin.finish(plan, Some(started.elapsed()));
             debug!(
                 %key,
-                bytes = session.bytes,
+                bytes = session.logical_bytes(),
+                stored_bytes = session.bytes,
                 reflinked_bytes = copy.reflinked,
-                streamed_bytes = session.bytes - copy.reflinked,
+                streamed_bytes = session.logical_bytes() - copy.reflinked,
                 fallbacks = copy.fallbacks,
                 copy_us = copy.elapsed.as_micros(),
                 elapsed_us = started.elapsed().as_micros(),
@@ -372,11 +390,7 @@ impl Seed {
             let _session_lock = exclusive(&plan.live.join(&session.lock))?;
             let key = self.key(entry);
             let record = Record::new(key, session.bytes, elapsed)?;
-            let reservation = plan.reserve(record)?;
-            let target = reservation.path().join(SESSION);
-            fs::create_dir(&target)?;
-            let copy = session.copy(&plan.live, &target)?;
-            reservation.publish(plan, copy.digest, started.elapsed())?;
+            let copy = session.capture(plan, record, started)?;
             if let Some(sink) = &plan.observer {
                 sink.send(Event::Seed {
                     observation: SeedObservation::Captured {
@@ -388,6 +402,7 @@ impl Seed {
             debug!(
                 %key,
                 bytes = session.bytes,
+                stored_bytes = copy.stored,
                 streamed_bytes = session.bytes,
                 compile_us = elapsed.as_micros(),
                 copy_us = copy.elapsed.as_micros(),
@@ -432,6 +447,7 @@ fn read_small(file: &File, limit: u64) -> CargoResult<Vec<u8>> {
 enum Origin {
     Compiler,
     Frozen,
+    Packed { expanded: u64 },
 }
 
 /// One crate, one finalized session and its lock. Reject unfamiliar rustc
@@ -468,7 +484,7 @@ impl Session {
                     let metadata = item.metadata()?;
                     // rustc may link its own metadata to the output. Every
                     // file in our frozen copy must have its own inode.
-                    if matches!(origin, Origin::Frozen) {
+                    if !matches!(origin, Origin::Compiler) {
                         #[cfg(unix)]
                         ensure!(std::os::unix::fs::MetadataExt::nlink(&metadata) == 1);
                     }
@@ -523,6 +539,62 @@ impl Session {
         })
     }
 
+    fn logical_bytes(&self) -> u64 {
+        match self.origin {
+            Origin::Packed { expanded } => expanded,
+            _ => self.bytes,
+        }
+    }
+
+    /// On byte pressure, try the unallocated space before displacing
+    /// another session. The rustc session lock spans both attempts.
+    fn capture(
+        &self,
+        plan: &Plan,
+        record: Record,
+        mut started: Instant,
+    ) -> CargoResult<SessionCopy> {
+        let mut reservation = plan.reserve_capture(record)?;
+        if let Some(limit) = reservation.packed_limit() {
+            let target = reservation.path().join(PACKED);
+            match self.transfer(&plan.live, &target, Some(limit), |_| false) {
+                Ok(copy) => {
+                    reservation.publish_packed(
+                        plan,
+                        copy.digest,
+                        started.elapsed(),
+                        copy.stored,
+                    )?;
+                    return Ok(copy);
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::FileTooLarge) =>
+                {
+                    // Free the staging space before ordinary admission.
+                    drop(reservation);
+                    let offer = record.offer(limit);
+                    History::overflow(plan, started.elapsed(), offer);
+                    debug!(
+                        offer,
+                        elapsed_us = started.elapsed().as_micros(),
+                        "incremental seed exceeded packing reservation"
+                    );
+                    // Estimate future raw transfers independently. The
+                    // outer observer still measures the entire capture.
+                    started = Instant::now();
+                    reservation = plan.reserve(record)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let target = reservation.path().join(SESSION);
+        let copy = self.copy(&plan.live, &target)?;
+        reservation.publish(plan, copy.digest, started.elapsed())?;
+        Ok(copy)
+    }
+
     /// Both directions copy into a fresh, unpublished directory. Never
     /// install a hard link or pass a path in the store to the compiler.
     fn copy(&self, source: &Path, target: &Path) -> CargoResult<SessionCopy> {
@@ -539,23 +611,58 @@ impl Session {
         target: &Path,
         recent: impl Fn(&File) -> bool,
     ) -> CargoResult<SessionCopy> {
+        self.transfer(source, target, None, recent)
+    }
+
+    fn transfer(
+        &self,
+        source: &Path,
+        target: &Path,
+        pack_limit: Option<u64>,
+        recent: impl Fn(&File) -> bool,
+    ) -> CargoResult<SessionCopy> {
         let started = Instant::now();
         let mut digest = blake3::Hasher::new_derive_key("cargo.virtual-check.session.v1");
         let mut buffer = vec![0; 256 * 1024];
         let mut reflinked = 0;
         let mut fallbacks = 0;
+        let mut stored = 0;
+        let mut remaining = self.logical_bytes();
         fs::create_dir_all(target.join(&self.dir))?;
         for (file, size) in &self.files {
             let (mut input, metadata) = regular(&source.join(file))?;
             ensure!(metadata.len() == *size);
+            #[cfg(unix)]
+            if !matches!(self.origin, Origin::Compiler) {
+                ensure!(std::os::unix::fs::MetadataExt::nlink(&metadata) == 1);
+            }
+            // Validate each length against the remaining logical budget
+            // before writing any bytes. Empty files stay empty on disk.
+            let logical = if matches!(self.origin, Origin::Packed { .. }) && *size != 0 {
+                packed::read_length(&mut input, *size, remaining)?
+            } else {
+                *size
+            };
+            remaining -= logical;
             let mut output = File::create_new(target.join(file))?;
             let path = file.as_os_str().as_encoded_bytes();
             digest.update(&(path.len() as u64).to_le_bytes());
             digest.update(path);
-            digest.update(&size.to_le_bytes());
+            digest.update(&logical.to_le_bytes());
 
-            match self.origin {
-                Origin::Compiler => {
+            let mut output_size = logical;
+            match (&self.origin, pack_limit) {
+                (Origin::Compiler, Some(limit)) if logical != 0 => {
+                    output_size = packed::encode_file(
+                        &mut input,
+                        &mut output,
+                        logical,
+                        limit - stored,
+                        &mut buffer,
+                        &mut digest,
+                    )?;
+                }
+                (Origin::Compiler, _) => {
                     // Cloning recently written rustc data can wait for a
                     // transaction on ZFS. Hash the exact stream we write.
                     chunks(&mut input, *size, &mut buffer, |chunk| {
@@ -564,9 +671,12 @@ impl Session {
                         Ok(())
                     })?;
                 }
-                Origin::Frozen => {
-                    #[cfg(unix)]
-                    ensure!(std::os::unix::fs::MetadataExt::nlink(&metadata) == 1);
+                (Origin::Packed { .. }, _) => {
+                    if logical != 0 {
+                        packed::decode_file(&mut input, &mut output, *size, logical, &mut buffer)?;
+                    }
+                }
+                (Origin::Frozen, _) => {
                     // Avoid an ioctl for tiny files. Range cloning bounds
                     // the copy even if a file grows after the inventory.
                     let length = NonZeroU64::new(*size).filter(|n| n.get() >= 4096);
@@ -591,19 +701,26 @@ impl Session {
                             output.write_all(chunk)
                         })?;
                     }
-                    // Verify the private destination on both restore paths
-                    // before it becomes visible at rustc's live path.
-                    output.rewind()?;
-                    chunks(&mut output, *size, &mut buffer, |chunk| {
-                        digest.update(chunk);
-                        Ok(())
-                    })?;
                 }
             }
-            ensure!(input.metadata()?.len() == *size && output.metadata()?.len() == *size);
+            if !matches!(self.origin, Origin::Compiler) {
+                // Hash the actual private destination on every restore
+                // before it becomes visible at rustc's live path.
+                output.rewind()?;
+                chunks(&mut output, logical, &mut buffer, |chunk| {
+                    digest.update(chunk);
+                    Ok(())
+                })?;
+            }
+            ensure!(input.metadata()?.len() == *size && output.metadata()?.len() == output_size);
+            stored += output_size;
+        }
+        if remaining != 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
         Ok(SessionCopy {
             digest: digest.finalize().into(),
+            stored,
             reflinked,
             fallbacks,
             elapsed: started.elapsed(),
@@ -613,6 +730,7 @@ impl Session {
 
 struct SessionCopy {
     digest: ContentHash,
+    stored: u64,
     reflinked: u64,
     fallbacks: usize,
     elapsed: Duration,

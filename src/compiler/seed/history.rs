@@ -73,6 +73,10 @@ fn now() -> u64 {
 enum Cost {
     Capture {
         capture_us: u64,
+        // An abandoned compression attempt is only a hint for later
+        // packing. It is not a published seed or an unused capture.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overflow_permille: Option<u16>,
     },
     Edit {
         checkout: Option<u64>,
@@ -151,11 +155,39 @@ impl History {
         });
     }
 
-    pub(super) fn captured(plan: &super::Plan, capture_us: u64) {
+    pub(super) fn captured(plan: &super::Plan, capture_us: u64, overflow_permille: Option<u16>) {
         let mut history = Self::read(&plan.store);
-        history.append(plan.codegen, plan.family, Cost::Capture { capture_us });
+        history.append(
+            plan.codegen,
+            plan.family,
+            Cost::Capture {
+                capture_us,
+                overflow_permille,
+            },
+        );
         if let Err(error) = history.save(&plan.store) {
             debug!(%error, "skipping incremental seed capture feedback");
+        }
+    }
+
+    /// Do not pay for the same failed attempt on every cold compilation.
+    /// Require 2.5 percentage points more room to retry, so that small
+    /// changes in the files do not defeat the backoff. Notes expire with history.
+    pub(super) fn can_pack(&self, family: u64, offer: u16) -> bool {
+        !self.0.iter().any(|s| {
+            s.family == family
+                && matches!(
+                    s.cost,
+                    Cost::Capture { overflow_permille: Some(limit), .. } if limit.saturating_add(25) > offer
+                )
+        })
+    }
+
+    pub(super) fn overflow(plan: &super::Plan, elapsed: Duration, offer: u16) {
+        if plan.budget >= BYTES * 2
+            && let Ok(_guard) = store::lock_store(&plan.store)
+        {
+            Self::captured(plan, super::analysis::micros(elapsed), Some(offer));
         }
     }
 
@@ -192,9 +224,19 @@ impl History {
     /// longer checkout history for warm-session and revert protection.
     fn recent(&self, family: u64) -> Recent {
         let mut recent = Recent::default();
-        for sample in self.0.iter().rev().filter(|s| s.family == family).take(8) {
+        let published = self.0.iter().rev().filter(|s| {
+            s.family == family
+                && !matches!(
+                    s.cost,
+                    Cost::Capture {
+                        overflow_permille: Some(_),
+                        ..
+                    }
+                )
+        });
+        for sample in published.take(8) {
             match sample.cost {
-                Cost::Capture { capture_us } => {
+                Cost::Capture { capture_us, .. } => {
                     if recent.edits == 0 {
                         recent.unused += 1;
                     }
@@ -355,11 +397,40 @@ mod tests {
     }
 
     #[test]
+    fn overflow_backoff_only_affects_packing_with_the_same_or_less_space() {
+        let mut history = History::default();
+        for _ in 0..4 {
+            history.append(
+                false,
+                1,
+                Cost::Capture {
+                    capture_us: 50_000,
+                    overflow_permille: Some(470),
+                },
+            );
+        }
+        assert!(history.admit(1, None));
+        assert_eq!(history.savings(1, 42), 42);
+        assert!(history.can_pack(2, 460));
+        assert!(!history.can_pack(1, 460));
+        assert!(!history.can_pack(1, 470));
+        assert!(!history.can_pack(1, 471));
+        assert!(history.can_pack(1, 495));
+    }
+
+    #[test]
     fn capture_cost_and_unused_producers_can_suppress_admission() {
         let mut history = History::default();
         for _ in 0..4 {
             assert!(history.admit(1, None));
-            history.append(false, 1, Cost::Capture { capture_us: 25_000 });
+            history.append(
+                false,
+                1,
+                Cost::Capture {
+                    capture_us: 25_000,
+                    overflow_permille: None,
+                },
+            );
         }
         assert!(!history.admit(1, None));
         assert!(history.admit(2, None));
@@ -378,7 +449,14 @@ mod tests {
         let mut history = History::default();
         history.append(false, 1, edit(1));
         assert_eq!(history.savings(1, 100_000), 100_000);
-        history.append(false, 1, Cost::Capture { capture_us: 10_000 });
+        history.append(
+            false,
+            1,
+            Cost::Capture {
+                capture_us: 10_000,
+                overflow_permille: None,
+            },
+        );
         history.append(false, 1, edit(2));
         assert_eq!(history.savings(1, 100_000), 35_000);
         assert_eq!(history.savings(1, 10_000), 10_000);
@@ -439,7 +517,14 @@ mod tests {
     fn codegen_bursts_preserve_check_feedback() {
         let mut history = History::default();
         for _ in 0..4 {
-            history.append(false, 1, Cost::Capture { capture_us: 25_000 });
+            history.append(
+                false,
+                1,
+                Cost::Capture {
+                    capture_us: 25_000,
+                    overflow_permille: None,
+                },
+            );
         }
         for _ in 0..MAX_SAMPLES * 2 {
             history.append(true, 2, edit(20));

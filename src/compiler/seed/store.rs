@@ -11,7 +11,7 @@ use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use super::{Origin, Plan, SESSION, Session, exclusive, history, read_small, regular};
+use super::{Origin, PACKED, Plan, SESSION, Session, exclusive, history, read_small, regular};
 use crate::CargoResult;
 use crate::shared_storage::keys::ContentHash;
 use crate::shared_storage::locking::{self, StorageLock};
@@ -32,7 +32,11 @@ pub(super) struct Record {
     // Advisory only. Older records have no local usage history.
     #[serde(default)]
     family: Option<u64>,
+    // Charge stored bytes including the record. Packed sessions also
+    // declare the exact expanded payload size, excluding the record.
     bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    packed_v1: Option<u64>,
     pub(super) compile_us: u64,
     #[serde(default)]
     capture_us: u64,
@@ -46,6 +50,7 @@ impl Record {
         Ok(Self {
             key,
             family: None,
+            packed_v1: None,
             bytes: bytes
                 .checked_add(RECORD_BYTES)
                 .ok_or_else(|| anyhow::anyhow!("oversized seed"))?,
@@ -56,11 +61,22 @@ impl Record {
         })
     }
 
+    /// Compare storage offers independently of small changes in session size.
+    pub(super) fn offer(&self, limit: u64) -> u16 {
+        (1000 * u128::from(limit) / u128::from(self.logical_charge() - RECORD_BYTES)) as u16
+    }
+
+    fn logical_charge(&self) -> u64 {
+        // Record::read rejects an overflowing expanded size.
+        self.packed_v1
+            .map_or(self.bytes, |size| size + RECORD_BYTES)
+    }
+
     /// Estimate an upper bound on one first edit's savings. Charge roughly
     /// 1 KiB/us for unmeasured transfers including hashing. Once a session
     /// has seen reuse, amortize capture over that edit and the next one.
     fn savings(&self) -> u64 {
-        let transfer = self.bytes.div_ceil(1024);
+        let transfer = self.logical_charge().div_ceil(1024);
         let capture = if self.capture_us == 0 {
             transfer
         } else {
@@ -84,6 +100,10 @@ impl Record {
     fn read(file: &File) -> CargoResult<Self> {
         let record: Self = serde_json::from_slice(&read_small(file, RECORD_BYTES)?)?;
         ensure!(record.bytes >= RECORD_BYTES);
+        if let Some(expanded) = record.packed_v1 {
+            ensure!(record.bytes > RECORD_BYTES && record.bytes - RECORD_BYTES < expanded);
+            ensure!(expanded.checked_add(RECORD_BYTES).is_some());
+        }
         Ok(record)
     }
 
@@ -108,12 +128,35 @@ impl Reservation {
         self.staged.path()
     }
 
-    pub(super) fn publish(
+    pub(super) fn packed_limit(&self) -> Option<u64> {
+        self.record
+            .packed_v1
+            .map(|_| self.record.bytes - RECORD_BYTES)
+    }
+
+    pub(super) fn publish_packed(
         mut self,
         plan: &Plan,
         digest: ContentHash,
         elapsed: Duration,
+        stored: u64,
     ) -> CargoResult<()> {
+        ensure!(stored > 0 && self.packed_limit().is_some_and(|limit| stored <= limit));
+        self.record.bytes = stored + RECORD_BYTES;
+        self.finish(plan, digest, elapsed)
+    }
+
+    pub(super) fn publish(
+        self,
+        plan: &Plan,
+        digest: ContentHash,
+        elapsed: Duration,
+    ) -> CargoResult<()> {
+        ensure!(self.record.packed_v1.is_none());
+        self.finish(plan, digest, elapsed)
+    }
+
+    fn finish(mut self, plan: &Plan, digest: ContentHash, elapsed: Duration) -> CargoResult<()> {
         let _guard = plan.lock_membership()?;
         let file = self.writer.file();
         ensure!(locking::is_current(file, &self.staged.path().join(RECORD))?);
@@ -123,7 +166,7 @@ impl Reservation {
         let destination = plan.store.join(self.record.key.to_string());
         fs::rename(self.staged.path(), destination)?;
         if plan.budget >= history::BYTES * 2 {
-            history::History::captured(plan, self.record.capture_us);
+            history::History::captured(plan, self.record.capture_us, None);
         }
         Ok(())
     }
@@ -136,9 +179,21 @@ pub(super) struct Pin {
 }
 
 impl Pin {
+    pub(super) fn source(&self) -> PathBuf {
+        self.path.join(if self.record.packed_v1.is_some() {
+            PACKED
+        } else {
+            SESSION
+        })
+    }
+
     pub(super) fn session(&self, codegen: bool) -> CargoResult<Session> {
         ensure!(fs::read_dir(&self.path)?.take(3).count() == 2);
-        let session = Session::read(&self.path.join(SESSION), Origin::Frozen, codegen)?;
+        let origin = match self.record.packed_v1 {
+            Some(expanded) => Origin::Packed { expanded },
+            None => Origin::Frozen,
+        };
+        let session = Session::read(&self.source(), origin, codegen)?;
         ensure!(session.bytes.checked_add(RECORD_BYTES) == Some(self.record.bytes));
         Ok(session)
     }
@@ -236,9 +291,22 @@ impl Plan {
         }
     }
 
-    pub(super) fn reserve(&self, mut record: Record) -> CargoResult<Reservation> {
+    pub(super) fn reserve(&self, record: Record) -> CargoResult<Reservation> {
+        self.reserve_inner(record, false)
+    }
+
+    pub(super) fn reserve_capture(&self, record: Record) -> CargoResult<Reservation> {
+        self.reserve_inner(record, true)
+    }
+
+    fn reserve_inner(&self, mut record: Record, pack: bool) -> CargoResult<Reservation> {
+        ensure!(record.packed_v1.is_none());
         record.family = Some(self.family);
-        let _guard = self.admit(Some(record))?;
+        let (_guard, packed_charge) = self.admit(Some(record), pack)?;
+        if let Some(charge) = packed_charge {
+            record.packed_v1 = Some(record.bytes - RECORD_BYTES);
+            record.bytes = charge;
+        }
         let staged = tempfile::Builder::new()
             .prefix(RESERVED)
             .tempdir_in(&self.store)?;
@@ -252,7 +320,7 @@ impl Plan {
     }
 
     pub(super) fn pin(&self, key: ContentHash) -> CargoResult<Pin> {
-        let _guard = self.admit(None)?;
+        let (_guard, _) = self.admit(None, false)?;
         let path = self.store.join(key.to_string());
         ensure!(
             path.symlink_metadata().is_ok_and(|m| m.is_dir()),
@@ -267,7 +335,7 @@ impl Plan {
         })?
         .ok_or_else(|| anyhow::anyhow!("incremental seed busy"))?;
         let record = Record::read(reader.file())?;
-        ensure!(record.key == key && record.bytes <= self.budget);
+        ensure!(record.key == key && record.logical_charge() <= self.budget);
         Ok(Pin {
             path,
             record,
@@ -275,7 +343,11 @@ impl Plan {
         })
     }
 
-    fn admit(&self, pending: Option<Record>) -> CargoResult<StorageLock> {
+    fn admit(
+        &self,
+        pending: Option<Record>,
+        pack: bool,
+    ) -> CargoResult<(StorageLock, Option<u64>)> {
         // Reading the small history file is advisory. An older view affects
         // only retention priority, never identity, pins or capacity.
         let history = std::cell::LazyCell::new(|| {
@@ -294,17 +366,22 @@ impl Plan {
         let guard = self.lock_membership()?;
         #[cfg(target_os = "linux")]
         if snapshot.is_some_and(|s| s.current(&self.store).unwrap_or(false)) {
-            return Ok(guard);
+            return Ok((guard, None));
         }
-        self.collect(pending, &history)?;
-        Ok(guard)
+        let charge = self.collect(pending, &history, pack)?;
+        Ok((guard, charge))
     }
 
     /// Inspect only the small records here. The selected session's layout
     /// and exact sizes are checked once, outside the lock. Nobody can start
     /// a new pin while we hold the store lock, so a successful exclusive
     /// probe is enough to establish that a generation can be collected.
-    fn collect(&self, pending: Option<Record>, history: &history::History) -> CargoResult<()> {
+    fn collect(
+        &self,
+        pending: Option<Record>,
+        history: &history::History,
+        pack: bool,
+    ) -> CargoResult<Option<u64>> {
         let started = Instant::now();
         let mut entries = Vec::new();
         let mut remaining = if self.budget >= history::BYTES * 2 {
@@ -313,6 +390,7 @@ impl Plan {
             history::History::remove(&self.store)?;
             self.budget
         };
+        let capacity = remaining;
         let mut slots = MAX_ENTRIES;
         let mut duplicate = false;
         let mut evicted = 0;
@@ -372,6 +450,11 @@ impl Plan {
                 }
                 _ => anyhow::bail!("invalid pinned incremental seed"),
             };
+            if !pinned && record.logical_charge() > self.budget {
+                fs::remove_dir_all(path)?;
+                evicted += 1;
+                continue;
+            }
             duplicate |= pending.is_some_and(|new| new.key == record.key);
             if pinned {
                 remaining = remaining.saturating_sub(record.bytes);
@@ -381,7 +464,23 @@ impl Plan {
             }
         }
         if !duplicate && let Some(record) = pending {
-            entries.push((record, record.value(history)));
+            let value = record.value(history);
+            if pack
+                && record.bytes <= capacity
+                && entries.iter().filter(|(_, v)| *v > 0).count() < slots
+                && let Some(charge) = packing_charge(record, value, &entries, remaining)
+                && history.can_pack(self.family, record.offer(charge - RECORD_BYTES))
+            {
+                // The offer only accounts for useful generations. Release
+                // the rest before reserving their space for the writer.
+                for (old, value) in entries {
+                    if value == 0 {
+                        fs::remove_dir_all(self.store.join(old.key.to_string()))?;
+                    }
+                }
+                return Ok(Some(charge));
+            }
+            entries.push((record, value));
         }
         rank(&mut entries, remaining, slots);
         // Also enforce a newly reduced budget if this candidate cannot fit.
@@ -405,8 +504,35 @@ impl Plan {
         );
         ensure!(!duplicate, "seed already present");
         ensure!(admitted, "seed exceeds retention or transfer budget");
-        Ok(())
+        Ok(None)
     }
+}
+
+/// Try to keep valuable incumbents before ranking or evicting. Leave
+/// headroom for concurrent captures and charge actual bytes on publication.
+fn packing_charge(
+    record: Record,
+    value: u64,
+    entries: &[(Record, u64)],
+    remaining: u64,
+) -> Option<u64> {
+    // Allow about 8 us per KiB for encoding and a subsequent decode.
+    // Do not spend that CPU to protect a generation with no expected savings.
+    if value <= 8 * record.bytes.div_ceil(1024) {
+        return None;
+    }
+    let spare = entries
+        .iter()
+        .filter(|(_, v)| *v > 0)
+        .try_fold(remaining, |left, (r, _)| left.checked_sub(r.bytes))?;
+    if spare >= record.bytes {
+        return None;
+    }
+    // Aim to save at least a third. Small sessions with many headers
+    // and object files may need more than half of their original size.
+    // Leave room for overlapping publications even on tight offers.
+    let charge = (spare - spare.div_ceil(16)).min(record.bytes - record.bytes.div_ceil(3));
+    (charge > RECORD_BYTES && charge >= record.bytes.div_ceil(3)).then_some(charge)
 }
 
 /// A small seed with high savings per byte can leave too little room
@@ -483,6 +609,7 @@ impl Snapshot {
             let record = Record::read(&file)?;
             ensure!(name.to_str() == Some(record.key.to_hex().as_str()));
             ensure!(!pending.is_some_and(|new| new.key == record.key));
+            ensure!(record.logical_charge() <= plan.budget);
             ensure!(record.bytes <= plan.budget - bytes);
             bytes += record.bytes;
             ensure!(entries.insert(name, (file, meta)).is_none());
@@ -528,6 +655,67 @@ mod tests {
         let key = ContentHash::of_bytes(&bytes.to_le_bytes());
         let record = Record::new(key, bytes - RECORD_BYTES, Duration::ZERO).unwrap();
         (record, value)
+    }
+
+    #[test]
+    fn packing_requires_byte_pressure_and_a_plausible_return() {
+        let (pending, _) = entry(12 * 1024, 0);
+        let incumbents = [entry(1024, 100), entry(2048, 200)];
+        let charge = |left, value| packing_charge(pending, value, &incumbents, left);
+        assert_eq!(charge(15 * 1024, 100), None);
+        assert_eq!(charge(14 * 1024, 100), Some(8 * 1024));
+        // A two-thirds gap admits an image a little over half the
+        // original size, with a concurrent reservation still possible.
+        assert_eq!(charge(11 * 1024, 100), Some(7680));
+        assert_eq!(charge(7 * 1024, 100), None);
+        // An unprofitable incumbent cannot block a useful offer.
+        let mixed = [entry(5 * 1024, 0), entry(3 * 1024, 200)];
+        assert_eq!(packing_charge(pending, 100, &mixed, 8 * 1024), Some(4800));
+        assert_eq!(
+            packing_charge(pending, 100, &[entry(3072, 0)], 14 * 1024),
+            None
+        );
+        assert_eq!(charge(1024, 100), None);
+        assert_eq!(charge(8 * 1024, 0), None);
+        assert_eq!(charge(8 * 1024, 96), None);
+        assert_eq!(charge(8 * 1024, 97), Some(4800));
+        let (huge, _) = entry(u64::MAX, 0);
+        assert_eq!(
+            packing_charge(huge, u64::MAX, &[], u64::MAX / 2),
+            Some(u64::MAX / 2 - (u64::MAX / 2).div_ceil(16))
+        );
+    }
+
+    #[test]
+    fn packed_records_preserve_logical_transfer_cost_and_reject_bad_sizes() {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut record = entry(8192, 0).0;
+        record.compile_us = 1000;
+        let savings = record.savings();
+        assert!(
+            serde_json::to_value(record)
+                .unwrap()
+                .get("packed_v1")
+                .is_none()
+        );
+        record.write(&file).unwrap();
+        file.rewind().unwrap();
+        assert!(Record::read(&file).unwrap().packed_v1.is_none());
+
+        record.packed_v1 = Some(record.bytes - RECORD_BYTES);
+        record.bytes = 4096;
+        record.write(&file).unwrap();
+        file.rewind().unwrap();
+        let packed = Record::read(&file).unwrap();
+        assert_eq!(packed.logical_charge(), 8192);
+        assert_eq!(packed.savings(), savings);
+
+        for expanded in [0, record.bytes - RECORD_BYTES, u64::MAX] {
+            record.packed_v1 = Some(expanded);
+            record.write(&file).unwrap();
+            file.rewind().unwrap();
+            assert!(Record::read(&file).is_err());
+        }
     }
 
     #[test]

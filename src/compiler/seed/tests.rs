@@ -53,6 +53,65 @@ fn producer_stream_and_verified_restore_match_the_v1_digest() {
 }
 
 #[test]
+fn packed_sessions_preserve_identity_and_bound_each_output() {
+    let live = tempfile::tempdir().unwrap();
+    let raw = tempfile::tempdir().unwrap();
+    let packed = tempfile::tempdir().unwrap();
+    populate(live.path());
+    let session = Session::read(live.path(), Origin::Compiler, false).unwrap();
+    let expected = session.copy(live.path(), raw.path()).unwrap().digest;
+    let capture = session
+        .transfer(live.path(), packed.path(), Some(64 * 1024), |_| false)
+        .unwrap();
+    assert_eq!(capture.digest, expected);
+    let read = |expanded| Session::read(packed.path(), Origin::Packed { expanded }, false);
+    let stored = read(session.bytes).unwrap();
+    assert_eq!(capture.stored, stored.bytes);
+    assert!(stored.bytes < session.bytes);
+    let target = tempfile::tempdir().unwrap();
+    let copy = stored.copy(packed.path(), target.path()).unwrap();
+    assert_eq!(copy.digest, expected);
+    assert_eq!(copy.reflinked, 0);
+    assert_eq!(
+        fs::metadata(target.path().join(&session.lock))
+            .unwrap()
+            .len(),
+        0
+    );
+    for expanded in [session.bytes - 1, session.bytes + 1] {
+        let target = tempfile::tempdir().unwrap();
+        assert!(
+            read(expanded)
+                .unwrap()
+                .copy(packed.path(), target.path())
+                .is_err()
+        );
+    }
+    let graph = packed.path().join(GRAPH);
+    for length in [0, u64::MAX] {
+        File::options()
+            .write(true)
+            .open(&graph)
+            .unwrap()
+            .write_all(&length.to_le_bytes())
+            .unwrap();
+        let target = tempfile::tempdir().unwrap();
+        assert!(stored.copy(packed.path(), target.path()).is_err());
+        assert!(!target.path().join(GRAPH).exists());
+    }
+    #[cfg(unix)]
+    {
+        fs::hard_link(graph, live.path().join("alias")).unwrap();
+        assert!(read(session.bytes).is_err());
+        assert!(
+            stored
+                .copy(packed.path(), tempfile::tempdir().unwrap().path())
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn only_codegen_sessions_admit_rustc_object_names() {
     let live = tempfile::tempdir().unwrap();
     populate(live.path());
@@ -110,6 +169,98 @@ mod store {
             checkout: Some(1),
             budget,
         }
+    }
+
+    #[test]
+    fn pressure_packs_before_eviction_and_rejects_corrupt_private_state() {
+        let root = tempfile::tempdir().unwrap();
+        if !locking_supported(root.path()) {
+            return;
+        }
+        let mut seed = plan(root.path(), 440 * 1024)
+            .bind(Some(ContentHash::of_bytes(b"context")))
+            .unwrap();
+        let first = ContentHash::of_bytes(b"first");
+        let next = ContentHash::of_bytes(b"next");
+        populate(&seed.plan.live);
+        seed.capture(first, MIN_COMPILE);
+        let first_pin = seed.plan.pin(seed.key(first)).unwrap();
+        assert!(first_pin.source().ends_with(SESSION));
+        seed.capture(next, MIN_COMPILE);
+        let key = seed.key(next);
+        let pin = seed.plan.pin(key).unwrap();
+        assert!(pin.source().ends_with(PACKED));
+        let session = pin.session(false).unwrap();
+        let source = pin.source();
+        assert!(session.bytes < session.logical_bytes());
+        // Keep a reader through a budget change. A smaller-budget reader
+        // cannot restore this generation or remove it while pinned.
+        // The packed record still fits. Its expanded size no longer does.
+        drop(first_pin);
+        seed.plan.budget = 128 * 1024;
+        assert!(seed.plan.pin(key).is_err());
+        assert!(source.exists());
+        drop(pin);
+        assert!(seed.plan.pin(key).is_err());
+        assert!(!source.exists());
+        seed.plan.budget = 440 * 1024;
+        seed.capture(first, MIN_COMPILE);
+        seed.capture(next, MIN_COMPILE);
+        assert!(source.exists());
+        seed.previous = Some(Previous::Seed(next));
+        fs::remove_dir_all(&seed.plan.live).unwrap();
+        assert!(seed.private_session());
+        assert_eq!(
+            fs::read(seed.plan.live.join(GRAPH)).unwrap(),
+            vec![0x57; 256 * 1024 + 7]
+        );
+
+        fs::remove_dir_all(&seed.plan.live).unwrap();
+        File::options()
+            .write(true)
+            .open(source.join(GRAPH))
+            .unwrap()
+            .write_all(&u64::MAX.to_le_bytes())
+            .unwrap();
+        assert!(!seed.private_session());
+        assert!(!seed.plan.live.exists());
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn failed_packing_releases_reservation_before_raw_admission() {
+        let root = tempfile::tempdir().unwrap();
+        if !locking_supported(root.path()) {
+            return;
+        }
+        let seed = plan(root.path(), 440 * 1024)
+            .bind(Some(ContentHash::of_bytes(b"context")))
+            .unwrap();
+        let first = ContentHash::of_bytes(b"first");
+        let next = ContentHash::of_bytes(b"next");
+        populate(&seed.plan.live);
+        seed.capture(first, MIN_COMPILE);
+        let mut noise = vec![0; 256 * 1024];
+        blake3::Hasher::new().finalize_xof().fill(&mut noise);
+        fs::write(seed.plan.live.join(GRAPH), noise).unwrap();
+        let first_pin = seed.plan.pin(seed.key(first)).unwrap();
+        let next_key = seed.key(next);
+        seed.capture(next, Duration::from_secs(3));
+        assert!(seed.plan.pin(next_key).is_err());
+        let history = History::read(&seed.plan.store);
+        assert!(!history.can_pack(seed.plan.family, 400));
+        assert!(history.admit(seed.plan.family, None));
+        assert!(first_pin.source().exists());
+        assert!(!fs::read_dir(&seed.plan.store).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".reserved-")
+        }));
+        drop(first_pin);
+        seed.capture(next, Duration::from_secs(3));
+        assert!(seed.plan.pin(next_key).unwrap().source().ends_with(SESSION));
+        assert!(seed.plan.pin(seed.key(first)).is_err());
     }
 
     #[test]
