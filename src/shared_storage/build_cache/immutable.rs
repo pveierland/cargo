@@ -23,6 +23,7 @@ use crate::{CargoResult, GlobalContext};
 
 #[cfg(unix)]
 use super::ContentHash;
+use super::macros::{Kind, Location};
 
 #[cfg(unix)]
 type LinkerDigest = Arc<Mutex<Option<ContentHash>>>;
@@ -53,6 +54,21 @@ pub(super) struct ImmutableLocation {
     pub(super) path: PathBuf,
     /// What the path leads to.
     pub(super) target: PathBuf,
+}
+
+/// A literal spelling below a protected entry. Its ancestors outside
+/// the entry can still change before the input is recorded.
+pub(super) struct PendingEntry(PathBuf);
+
+impl PendingEntry {
+    fn verify(self) -> Option<ImmutableLocation> {
+        let entry = self.0;
+        let actual = entry.canonicalize().ok()?;
+        (actual.as_os_str() == entry.as_os_str()).then_some(ImmutableLocation {
+            path: entry,
+            target: actual,
+        })
+    }
 }
 
 impl ImmutableRoots {
@@ -210,18 +226,79 @@ impl ImmutableRoots {
     /// files of an entry have the same evidence.
     pub(super) fn locate(&self, path: &Path) -> Option<ImmutableLocation> {
         let (resolved, existing_len) = self.canonical(path)?;
-        let direct = match existing_len {
-            Some(len) => direct_missing(path, &resolved, len),
-            None => path.as_os_str() == resolved.as_os_str(),
-        };
+        let direct = literal(path, &resolved, existing_len);
         let location = self.translate(resolved);
         let entry = self.protected_entry(&location)?;
+        if direct
+            && let Some(evidence) = self
+                .direct_entry(path, existing_len, entry)
+                .and_then(PendingEntry::verify)
+        {
+            return Some(evidence);
+        }
+        Some(self.reduce(path, location))
+    }
+
+    /// Share one resolution between script filtering and recording. Filtering
+    /// can discard this observation, so never establish protection here.
+    pub(super) fn direct_script_input(&self, path: &Path) -> Option<(Location, PendingEntry)> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let root = self.roots().find(|root| path.starts_with(root))?;
+        let Component::Normal(name) = path.strip_prefix(root).ok()?.components().next()? else {
+            return None;
+        };
+        let entry = root.join(name);
+        if !self.entries.lock().unwrap().contains(&entry) {
+            return None;
+        }
+        let (resolved, existing_len) = self.canonical(path)?;
+        if !literal(path, &resolved, existing_len) {
+            return None;
+        }
+        let pending = self.direct_entry(path, existing_len, entry)?;
+        // Match Location::of, including its empty join for an existing path.
+        let location = if existing_len.is_some() {
+            Location {
+                path: path.to_owned(),
+                kind: Kind::Missing,
+            }
+        } else {
+            Location {
+                kind: if resolved.is_dir() {
+                    Kind::Directory
+                } else {
+                    Kind::File
+                },
+                path: resolved.join(""),
+            }
+        };
+        Some((location, pending))
+    }
+
+    /// Check the entry at recording time, after filtering, just as in locate.
+    pub(super) fn script_location(
+        &self,
+        path: &Path,
+        pending: Option<PendingEntry>,
+    ) -> Option<ImmutableLocation> {
+        pending
+            .and_then(PendingEntry::verify)
+            .or_else(|| self.locate(path))
+    }
+
+    fn direct_entry(
+        &self,
+        path: &Path,
+        existing_len: Option<usize>,
+        entry: PathBuf,
+    ) -> Option<PendingEntry> {
         // A literal Linux path under a single root has exactly one possible
         // first protected ancestor. Recheck that entry independently. Never
         // infer a direct spelling from a previous lookup or from Path equality,
         // which normalizes separators and dot components.
         if cfg!(target_os = "linux")
-            && direct
             // Only the literal suffix below an existing entry can be missing.
             && existing_len.is_none_or(|len| entry.as_os_str().len() <= len)
             && self
@@ -233,16 +310,10 @@ impl ImmutableRoots {
                 .filter(|root| path.starts_with(root))
                 .nth(1)
                 .is_none()
-            && entry
-                .canonicalize()
-                .is_ok_and(|actual| actual.as_os_str() == entry.as_os_str())
         {
-            return Some(ImmutableLocation {
-                path: entry.clone(),
-                target: entry,
-            });
+            return Some(PendingEntry(entry));
         }
-        Some(self.reduce(path, location))
+        None
     }
 
     fn reduce(&self, path: &Path, location: PathBuf) -> ImmutableLocation {
@@ -342,6 +413,13 @@ fn missing(path: &Path) -> Option<(PathBuf, usize)> {
         .components()
         .all(|part| matches!(part, Component::Normal(_)));
     (is_absent && is_literal).then(|| (first.join(names.as_path()), parent.as_os_str().len()))
+}
+
+fn literal(path: &Path, resolved: &Path, existing_len: Option<usize>) -> bool {
+    match existing_len {
+        Some(len) => direct_missing(path, resolved, len),
+        None => path.as_os_str() == resolved.as_os_str(),
+    }
 }
 
 /// The synthesized suffix can retain dots and repeated separators. Require
@@ -587,6 +665,104 @@ mod tests {
                 assert_eq!(actual.target.as_os_str(), expected.target.as_os_str());
             }
             assert_eq!(roots.locate(&lib.join("file")).unwrap().path, entry);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn direct_script_inputs_match_separate_lookups() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let entry = root.join("one");
+        let lib = entry.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("file"), "").unwrap();
+        symlink("lib", entry.join("inside")).unwrap();
+        symlink("absent", entry.join("dangling")).unwrap();
+        let mut roots = ImmutableRoots::new([root.clone()]);
+        assert!(roots.direct_script_input(&lib).is_none());
+        assert!(roots.locate(&lib).is_none());
+        protect(&entry, 0o555);
+        let _entry = Writable(&entry);
+        // A filtered observation must not populate the protected entry set.
+        assert!(roots.direct_script_input(&lib).is_none());
+        assert!(roots.entries.lock().unwrap().is_empty());
+        roots.locate(&lib).unwrap();
+        for path in [
+            entry.clone(),
+            lib.join("file"),
+            lib.join("missing"),
+            lib.join("missing/child"),
+        ] {
+            let (location, pending) = roots.direct_script_input(&path).unwrap();
+            let evidence = pending.verify().unwrap();
+            let expected = Location::of(&path);
+            assert_eq!(location.path.as_os_str(), expected.path.as_os_str());
+            assert!(location.kind == expected.kind);
+            let expected = roots.locate(&path).unwrap();
+            assert_eq!(evidence.path.as_os_str(), expected.path.as_os_str());
+            assert_eq!(evidence.target.as_os_str(), expected.target.as_os_str());
+        }
+        for name in [
+            "inside/file",
+            "inside/missing",
+            "dangling",
+            "dangling/child",
+            "lib/../lib/file",
+            "./lib/file",
+            "lib/file/child",
+            "lib/missing/",
+            "lib/missing//child",
+            "lib/missing/./child",
+        ] {
+            assert!(
+                roots.direct_script_input(&entry.join(name)).is_none(),
+                "{name}"
+            );
+        }
+        roots.toolchain = Some((entry.clone(), root.join("elsewhere")));
+        assert!(roots.direct_script_input(&lib).is_none());
+        roots.toolchain = None;
+        roots.roots.push(entry.clone());
+        assert!(roots.direct_script_input(&lib).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn script_recording_rechecks_the_store_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let store = dir.join("store");
+        let moved = dir.join("moved");
+        let other = dir.join("other");
+        let outside = dir.join("mutable");
+        for base in [&store, &other, &outside] {
+            fs::create_dir_all(base.join("one")).unwrap();
+            fs::write(base.join("one/file"), "").unwrap();
+        }
+        let entry = store.join("one");
+        let alternate = other.join("one");
+        protect(&entry, 0o555);
+        let _entry = Writable(&entry);
+        protect(&alternate, 0o555);
+        let _alternate = Writable(&alternate);
+        let roots = ImmutableRoots::new([store.clone(), other.clone()]);
+        for path in [entry.join("file"), entry.join("missing/child")] {
+            let original = roots.locate(&path).unwrap();
+            for target in [&other, &outside] {
+                let (_, pending) = roots.direct_script_input(&path).unwrap();
+                fs::rename(&store, &moved).unwrap();
+                symlink(target, &store).unwrap();
+                let recorded = roots.script_location(&path, Some(pending));
+                let expected = roots.locate(&path);
+                let direct = roots.direct_script_input(&path);
+                fs::remove_file(&store).unwrap();
+                fs::rename(&moved, &store).unwrap();
+                assert!(direct.is_none());
+                assert_ne!(recorded.as_ref(), Some(&original));
+                assert_eq!(recorded, expected);
+                assert_eq!(recorded.is_some(), target == &other);
+            }
         }
     }
 

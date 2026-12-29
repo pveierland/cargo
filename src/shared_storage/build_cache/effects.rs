@@ -30,6 +30,7 @@ use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 
 use super::environment::TEMPORARY_DIRECTORY;
+use super::immutable::PendingEntry;
 use super::macros::{Kind, Location, Program, UncoveredInput, Withheld, is_native_code};
 use super::relocation::{Parents, Relocation, Role};
 use super::{
@@ -647,7 +648,7 @@ impl Surroundings {
                         let bytes = relative_bytes(path, relative)
                             .ok_or_else(|| UncoveredInput::File(path.to_owned()))?;
                         for aspect in [Aspect::Execution, Aspect::Contents] {
-                            let result = self.describe(path, aspect, Some(started), false);
+                            let result = self.describe(path, aspect, Some(started), false, None);
                             let Some(observed) = defer_change(result, &mut changed)? else {
                                 continue;
                             };
@@ -672,7 +673,13 @@ impl Surroundings {
         let mut parents = Parents::default();
         let mut observations = inputs.len();
         for (&(path, aspect, follow), usage) in &used {
-            let location = Location::of(path);
+            let (location, pending) = if aspect != Aspect::Socket
+                && let Some((location, pending)) = self.cache.immutable.direct_script_input(path)
+            {
+                (location, Some(pending))
+            } else {
+                (Location::of(path), None)
+            };
             // Scripts can inspect the mutable roots themselves, for example
             // to copy the permissions of CARGO_MANIFEST_DIR. A probe of a
             // root is not a search for a file above some other root.
@@ -733,7 +740,13 @@ impl Surroundings {
             };
             let check_time = aspect != Aspect::Names || guard_listing();
             let result = self
-                .describe(path, aspect, check_time.then_some(started), directory_probe)
+                .describe(
+                    path,
+                    aspect,
+                    check_time.then_some(started),
+                    directory_probe,
+                    pending,
+                )
                 .and_then(|mut observed| {
                     let raw = observed.len();
                     let original = !fixed && parents.observe(path, relocation, usage.literal);
@@ -1011,10 +1024,11 @@ impl Surroundings {
         aspect: Aspect,
         started: Option<FileTime>,
         directory_probe: bool,
+        pending: Option<PendingEntry>,
     ) -> Result<Vec<ObservedInput>, UncoveredInput> {
         let uncovered = || UncoveredInput::File(path.to_owned());
         if aspect != Aspect::Socket
-            && let Some(location) = self.cache.immutable.locate(path)
+            && let Some(location) = self.cache.immutable.script_location(path, pending)
         {
             let bytes = |path: &Path| {
                 paths::path2bytes(path)
