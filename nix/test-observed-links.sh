@@ -196,6 +196,41 @@ export CARGO_LOG=cargo::build_cache_report=debug
 derive_decision() {
     grep -F '"package":"derive"' "$1" | grep -F "$2" >/dev/null || { cat "$1"; exit 1; }
 }
+# A registry macro may embed its own fixed directory even when the caller
+# supplies a relative setting. Embedding the workspace too must prevent reuse.
+(
+    vendor="$root/vendor/derive"
+    mkdir -p "$vendor/src"
+    cp "$root/derive/Cargo.toml" "$vendor/"
+    printf '\n[features]\nembed-root = []\n' >> "$vendor/Cargo.toml"
+    sed '/^pub fn answer/a\
+    std::hint::black_box(env!("CARGO_MANIFEST_DIR"));\
+    #[cfg(feature = "embed-root")]\
+    std::hint::black_box(env!("TEST_PROJECT_ROOT"));' "$root/derive/src/lib.rs" > "$vendor/src/lib.rs"
+    checksum() { sha256sum | cut -d ' ' -f 1; }
+    printf '{"files":{"Cargo.toml":"%s","src/lib.rs":"%s"},"package":"%s"}\n' \
+        "$(checksum < "$vendor/Cargo.toml")" "$(checksum < "$vendor/src/lib.rs")" \
+        "$(cat "$vendor/Cargo.toml" "$vendor/src/lib.rs" | checksum)" > "$vendor/.cargo-checksum.json"
+    for tree in registry-first registry-fresh registry-embedded; do
+        cp -R "$root/source" "$root/$tree"
+        sed -i 's@^derive = .*@derive = "=0.0.1"@' "$root/$tree/Cargo.toml"
+        printf '\n[source.crates-io]\nreplace-with = "local"\n[source.local]\ndirectory = "%s/vendor"\n' \
+            "$root" >> "$root/$tree/.cargo/config.toml"
+        args=()
+        if [[ $tree == registry-embedded ]]; then
+            args=(--features derive/embed-root)
+        fi
+        # Keep the driver's previous working directory identical across builds.
+        (cd "$root/$tree" && "$cargo" build -v --offline -Zbuild-cache "${args[@]}") > "$root/$tree.log" 2>&1 || {
+            cat "$root/$tree.log"
+            exit 1
+        }
+        [[ $("$root/$tree/target/debug/consumer") == 42 ]]
+    done
+    derive_decision "$root/registry-first.log" '"publication":"local"'
+    derive_decision "$root/registry-fresh.log" '"outcome":"installed"'
+    derive_decision "$root/registry-embedded.log" '"publication":"embedded-path"'
+)
 for mode in direct chdir missing; do
     (
         export TEST_LINK_INPUT=$mode
