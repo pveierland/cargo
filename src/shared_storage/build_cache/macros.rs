@@ -570,6 +570,59 @@ impl Location {
     }
 }
 
+/// The declared package roots and their resolved names for this review.
+/// Dependencies arrive in path order. Links can change that order or give
+/// several declared roots the same location.
+struct SourceRoots<'a> {
+    roots: Vec<(&'a Path, PathBuf)>,
+    disjoint: bool,
+}
+
+impl<'a> SourceRoots<'a> {
+    fn new(roots: impl Iterator<Item = (&'a Path, PathBuf)>) -> Self {
+        let roots: Vec<_> = roots.collect();
+        let disjoint = roots.windows(2).all(|pair| {
+            let (a, first) = &pair[0];
+            let (b, second) = &pair[1];
+            a < b && first < second && !second.starts_with(first)
+        });
+        Self { roots, disjoint }
+    }
+
+    /// In component order a directory and all its descendants are contiguous.
+    /// For sorted disjoint roots only the immediate predecessor can contain
+    /// this name. Keep the original order for aliases and nested packages.
+    fn candidates(&self, real: &Path) -> &[(&'a Path, PathBuf)] {
+        if !self.disjoint {
+            return &self.roots;
+        }
+        let end = self
+            .roots
+            .partition_point(|(_, root)| root.as_path() <= real);
+        &self.roots[end.saturating_sub(1)..end]
+    }
+
+    fn is_ancestor(&self, path: &Path) -> bool {
+        if !self.disjoint {
+            return self
+                .roots
+                .iter()
+                .any(|(root, real)| root.starts_with(path) || real.starts_with(path));
+        }
+        let declared = self.roots.partition_point(|(root, _)| *root < path);
+        let resolved = self
+            .roots
+            .partition_point(|(_, real)| real.as_path() < path);
+        self.roots
+            .get(declared)
+            .is_some_and(|(root, _)| root.starts_with(path))
+            || self
+                .roots
+                .get(resolved)
+                .is_some_and(|(_, real)| real.starts_with(path))
+    }
+}
+
 /// The part of the file system that a request covers. Paths are resolved
 /// unless noted otherwise.
 struct Known<'a> {
@@ -588,7 +641,7 @@ struct Known<'a> {
     projection: Option<PathBuf>,
     /// Resolved registry and Git roots. The dependency identity pins
     /// contents within these trees but cannot pin links leading to them.
-    sources: Vec<(&'a Path, PathBuf)>,
+    sources: SourceRoots<'a>,
     /// Outputs of producers. The compiler searches the directories they are in.
     artifacts: BTreeSet<PathBuf>,
     search: BTreeSet<PathBuf>,
@@ -612,11 +665,12 @@ impl<'a> Known<'a> {
             .into_iter()
             .chain([recipe.target_libdir.clone()])
             .collect();
-        let sources = recipe
-            .dependencies
-            .immutable_sources()
-            .map(|dir| (dir, real(dir)))
-            .collect();
+        let sources = SourceRoots::new(
+            recipe
+                .dependencies
+                .immutable_sources()
+                .map(|dir| (dir, real(dir))),
+        );
         let locations: Vec<_> = [recipe.output.as_path()]
             .into_iter()
             .chain(recipe.incremental.as_deref())
@@ -672,7 +726,6 @@ impl<'a> Known<'a> {
             }
         }
         let mut unresolved: Vec<_> = (locations.into_iter())
-            .chain(recipe.dependencies.immutable_sources())
             .chain(recipe.dependencies.artifacts().filter_map(Path::parent))
             .chain([recipe.package.as_path()])
             .chain(external.iter().map(PathBuf::as_path))
@@ -765,14 +818,15 @@ impl<'a> Known<'a> {
         }
         // A package with its own build script can appear in both lists.
         // Its canonical spelling still goes through the package snapshot.
-        if !(path == real && real.starts_with(&self.package))
-            && self.sources.iter().any(|(_, root)| real.starts_with(root))
-        {
-            return self.sources.iter().any(|(root, resolved)| {
-                real.starts_with(resolved)
-                    && source_path(root, resolved, path, &self.excluded).as_deref()
-                        == Some(real.as_path())
-            });
+        if !(path == real && real.starts_with(&self.package)) {
+            let sources = self.sources.candidates(&real);
+            if sources.iter().any(|(_, root)| real.starts_with(root)) {
+                return sources.iter().any(|(root, resolved)| {
+                    real.starts_with(resolved)
+                        && source_path(root, resolved, path, &self.excluded).as_deref()
+                            == Some(real.as_path())
+                });
+            }
         }
         if literal && self.toolchain.iter().any(|dir| path.starts_with(dir)) {
             return true;
@@ -883,15 +937,16 @@ impl<'a> Known<'a> {
     /// Resolving a covered path inspects each directory and link that leads
     /// to it.
     fn is_ancestor(&self, path: &Path) -> bool {
-        self.unresolved
-            .iter()
-            .chain(&self.toolchain)
-            .any(|known| known.starts_with(path))
+        self.sources.is_ancestor(path)
+            || self
+                .unresolved
+                .iter()
+                .chain(&self.toolchain)
+                .any(|known| known.starts_with(path))
             || self
                 .trees
                 .iter()
                 .map(|(_, tree)| tree)
-                .chain(self.sources.iter().map(|(_, root)| root))
                 .chain(&self.search)
                 .chain([&self.package])
                 .map(PathBuf::as_path)
@@ -1014,6 +1069,61 @@ fn toolchain_storage(libraries: &Path) -> BTreeSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_roots_match_linear_search_including_aliases() {
+        for (names, disjoint) in [
+            (vec![], true),
+            (vec![("a", "pkg/a"), ("b", "pkg/ab"), ("c", "pkg/z")], true),
+            (vec![("a", "pkg/a"), ("b", "pkg/a/sub")], false),
+            (vec![("a", "pkg/a"), ("b", "pkg/a")], false),
+            (vec![("a", "pkg/z"), ("b", "pkg/a")], false),
+            (vec![("b", "pkg/a"), ("a", "pkg/z")], false),
+        ] {
+            let roots = SourceRoots::new(
+                names
+                    .into_iter()
+                    .map(|(a, b)| (Path::new(a), PathBuf::from(b))),
+            );
+            assert_eq!(roots.disjoint, disjoint);
+            for query in [
+                "",
+                "a",
+                "b",
+                "c",
+                "missing",
+                "pkg",
+                "pkg/a",
+                "pkg/a/sub",
+                "pkg/a/sub/file",
+                "pkg/a/./file",
+                "pkg/a/../ab",
+                "pkg/aa",
+                "pkg/ab",
+                "pkg/z/file",
+            ] {
+                let path = Path::new(query);
+                let contains = |(_, real): &&(&Path, PathBuf)| path.starts_with(real);
+                assert_eq!(
+                    roots
+                        .candidates(path)
+                        .iter()
+                        .filter(contains)
+                        .collect::<Vec<_>>(),
+                    roots.roots.iter().filter(contains).collect::<Vec<_>>(),
+                    "{query}"
+                );
+                assert_eq!(
+                    roots.is_ancestor(path),
+                    roots
+                        .roots
+                        .iter()
+                        .any(|(a, b)| a.starts_with(path) || b.starts_with(path)),
+                    "{query}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn changed_input_reports_keep_the_path_local() {
