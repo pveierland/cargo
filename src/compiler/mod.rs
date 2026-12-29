@@ -2663,12 +2663,15 @@ impl OutputOptions {
 /// contains a `Send`-able copy of the manifest information that we need for the
 /// enriched errors.
 struct ManifestErrorContext {
-    /// The path to the manifest.
+    /// JSON compiler messages need the path even without source spans.
     path: PathBuf,
-    /// The locations of various spans within the manifest.
-    spans: Option<Arc<toml::Spanned<toml::de::DeTable<'static>>>>,
-    /// The raw manifest contents.
-    contents: Option<String>,
+    diagnostic: Option<ManifestDiagnostic>,
+}
+
+/// Inputs for pointing an exported private dependency warning at its declaration.
+struct ManifestDiagnostic {
+    spans: Arc<toml::Spanned<toml::de::DeTable<'static>>>,
+    contents: String,
     /// A lookup for all the unambiguous renamings, mapping from the original package
     /// name to the renamed one.
     rename_table: HashMap<InternedString, InternedString>,
@@ -2782,11 +2785,11 @@ fn on_stderr_line_inner(
         // source for "EXPORTED_PRIVATE_DEPENDENCIES".
         static PRIV_DEP_REGEX: LazyLock<Regex> =
             LazyLock::new(|| Regex::new("from private dependency '([A-Za-z0-9-_]+)'").unwrap());
-        if let Some(crate_name) = PRIV_DEP_REGEX.captures(diag).and_then(|m| m.get(1))
-            && let Some(ref contents) = manifest.contents
-            && let Some(span) = manifest.find_crate_span(crate_name.as_str())
+        if let Some(context) = &manifest.diagnostic
+            && let Some(crate_name) = PRIV_DEP_REGEX.captures(diag).and_then(|m| m.get(1))
+            && let Some(span) = context.find_crate_span(crate_name.as_str())
         {
-            let rel_path = pathdiff::diff_paths(&manifest.path, &manifest.cwd)
+            let rel_path = pathdiff::diff_paths(&manifest.path, &context.cwd)
                 .unwrap_or_else(|| manifest.path.clone())
                 .display()
                 .to_string();
@@ -2795,13 +2798,13 @@ fn on_stderr_line_inner(
                 crate_name.as_str()
             )))
             .element(
-                Snippet::source(contents)
+                Snippet::source(&context.contents)
                     .path(rel_path)
                     .annotation(AnnotationKind::Context.span(span)),
             )];
 
             let rendered = Renderer::styled()
-                .term_width(manifest.term_width)
+                .term_width(context.term_width)
                 .render(&report);
             diag.push_str(&rendered);
             diag.push('\n');
@@ -3031,6 +3034,19 @@ fn on_stderr_line_inner(
 
 impl ManifestErrorContext {
     fn new(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> ManifestErrorContext {
+        Self {
+            path: unit.pkg.manifest_path().to_owned(),
+            diagnostic: ManifestDiagnostic::new(build_runner, unit),
+        }
+    }
+}
+
+impl ManifestDiagnostic {
+    fn new(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
+        // Without a retained document there is nowhere to attach the note.
+        // Avoid copying the target cfgs and manifest text for those units.
+        let spans = unit.pkg.manifest().document_rc()?;
+        let contents = unit.pkg.manifest().contents()?;
         let mut duplicates = HashSet::default();
         let mut rename_table = HashMap::default();
 
@@ -3051,10 +3067,9 @@ impl ManifestErrorContext {
         }
 
         let bcx = build_runner.bcx;
-        ManifestErrorContext {
-            path: unit.pkg.manifest_path().to_owned(),
-            spans: unit.pkg.manifest().document_rc(),
-            contents: unit.pkg.manifest().contents().map(String::from),
+        Some(Self {
+            spans,
+            contents: contents.to_owned(),
             rename_table,
             requested_kinds: bcx.target_data.requested_kinds().to_owned(),
             cfgs: bcx
@@ -3071,7 +3086,7 @@ impl ManifestErrorContext {
                 .err_width()
                 .diagnostic_terminal_width()
                 .unwrap_or(cargo_util_terminal::report::renderer::DEFAULT_TERM_WIDTH),
-        }
+        })
     }
 
     fn requested_target_names(&self) -> impl Iterator<Item = &str> {
@@ -3095,13 +3110,10 @@ impl ManifestErrorContext {
     /// baz = { path = "../bar", package = "bar" }
     /// ```
     fn find_crate_span(&self, unrenamed: &str) -> Option<Range<usize>> {
-        let Some(ref spans) = self.spans else {
-            return None;
-        };
-
+        let spans = &self.spans;
         let orig_name = self.rename_table.get(unrenamed)?.as_str();
 
-        if let Some((k, v)) = get_key_value(&spans, &["dependencies", orig_name]) {
+        if let Some((k, v)) = get_key_value(spans, &["dependencies", orig_name]) {
             // We make some effort to find the unrenamed text: in
             //
             // ```
