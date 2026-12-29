@@ -1,9 +1,14 @@
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 
-use super::{Delegates, Observation, Scope};
+use super::{Delegates, OriginTracking, Recording, Scope};
 
 /// Dropping the sender reports that observation is unsupported.
-pub(super) fn attach(_: &mut Command, _: Scope, _: &Delegates) -> Option<Receiver<Observation>> {
+pub(super) fn attach(
+    _: &mut Command,
+    _: Scope,
+    _: &Delegates,
+    _: Option<OriginTracking>,
+) -> Option<Receiver<Recording>> {
     Some(channel().1)
 }

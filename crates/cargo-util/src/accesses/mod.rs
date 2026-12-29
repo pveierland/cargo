@@ -130,6 +130,32 @@ pub enum Observation {
     Unavailable(Unavailable),
 }
 
+/// Evidence about the origin of an observed read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadOrigin {
+    /// No origin was established for this access.
+    #[default]
+    Unknown,
+    /// An open or inspection relative to the command's initial working
+    /// directory without `..` components or a directory descriptor, or
+    /// a listing that can only have come from such an open.
+    InitialDirectory,
+    /// An inspection of a link target. Unlike stat, this
+    /// cannot read the permissions or timestamps of a directory.
+    LinkTarget,
+    /// A lookup made as part of a library search.
+    LibrarySearch,
+}
+
+type Recording = (Observation, Vec<ReadOrigin>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OriginTracking {
+    #[default]
+    Full,
+    LinkTargets,
+}
+
 /// Records the accesses of a command run by
 /// [`ProcessBuilder::exec_with_streaming`].
 ///
@@ -140,7 +166,8 @@ pub enum Observation {
 pub struct AccessRecorder {
     scope: Scope,
     delegates: Delegates,
-    observation: Arc<Mutex<Option<Receiver<Observation>>>>,
+    read_origins: Option<OriginTracking>,
+    observation: Arc<Mutex<Option<Receiver<Recording>>>>,
 }
 
 /// Programs whose requests are recorded separately or omitted.
@@ -163,6 +190,20 @@ impl AccessRecorder {
     /// Record the given kinds of requests instead of [`Scope::Inputs`].
     pub fn scope(mut self, scope: Scope) -> Self {
         self.scope = scope;
+        self
+    }
+
+    /// Collect additional evidence about the origin of reads.
+    /// Only available for [`Scope::Changes`] without delegates.
+    pub fn track_read_origins(mut self) -> Self {
+        self.read_origins = Some(OriginTracking::Full);
+        self
+    }
+
+    /// Identify only link-target inspections, including relative ones.
+    /// Only available for [`Scope::Changes`] without delegates.
+    pub fn track_link_targets(mut self) -> Self {
+        self.read_origins = Some(OriginTracking::LinkTargets);
         self
     }
 
@@ -195,19 +236,34 @@ impl AccessRecorder {
 
     /// Prepare to observe the next process that `command` spawns.
     pub(crate) fn attach(&self, command: &mut Command) {
-        *self.observation.lock().unwrap() = imp::attach(command, self.scope, &self.delegates);
+        let track = self
+            .read_origins
+            .filter(|_| self.scope == Scope::Changes && self.delegates.programs.is_empty());
+        *self.observation.lock().unwrap() =
+            imp::attach(command, self.scope, &self.delegates, track);
     }
 
     /// Return the observation once the command has exited.
     pub fn finish(&self) -> Observation {
+        self.finish_with_read_origins().0
+    }
+
+    /// Return the observation and evidence requested by [`Self::track_read_origins`]
+    /// or [`Self::track_link_targets`].
+    /// Origins use the same indices as accesses. Missing entries mean
+    /// [`ReadOrigin::Unknown`]. At the first attempt to change directory in
+    /// the process tree, only reads known to have completed before the attempt
+    /// can retain [`ReadOrigin::InitialDirectory`]. Later reads cannot acquire it.
+    pub fn finish_with_read_origins(&self) -> (Observation, Vec<ReadOrigin>) {
         let Some(observation) = self.observation.lock().unwrap().take() else {
-            return Observation::Unavailable(Unavailable::NotRun);
+            return (Observation::Unavailable(Unavailable::NotRun), Vec::new());
         };
         observation.recv_timeout(GRACE).unwrap_or_else(|error| {
-            Observation::Unavailable(match error {
+            let reason = match error {
                 RecvTimeoutError::Timeout => Unavailable::Outlived,
                 RecvTimeoutError::Disconnected => Unavailable::Unsupported,
-            })
+            };
+            (Observation::Unavailable(reason), Vec::new())
         })
     }
 }

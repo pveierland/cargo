@@ -6,7 +6,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
-pub use accesses::{Access, AccessRecorder, Observation, Scope, Unavailable};
+pub use accesses::{Access, AccessRecorder, Observation, ReadOrigin, Scope, Unavailable};
 pub use du::du;
 pub use process_builder::{CpuTime, ExecStats, ProcessBuilder, Stdio};
 pub use process_error::{ProcessError, exit_status_to_string, is_simple_exit_code};

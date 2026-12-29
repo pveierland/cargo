@@ -19,7 +19,9 @@ use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
-use super::{Access, Delegates, Observation, Scope, Unavailable};
+use super::{
+    Access, Delegates, Observation, OriginTracking, ReadOrigin, Recording, Scope, Unavailable,
+};
 
 /// `AUDIT_ARCH_X86_64` from `linux/audit.h`.
 const NATIVE_ARCH: u32 = 0xc000_003e;
@@ -142,9 +144,15 @@ pub(super) fn attach(
     command: &mut Command,
     scope: Scope,
     delegates: &Delegates,
-) -> Option<Receiver<Observation>> {
+    read_origins: Option<OriginTracking>,
+) -> Option<Receiver<Recording>> {
     let (sender, observation) = channel();
-    let filter = filter(scope, delegates.track);
+    let filter = filter(
+        scope,
+        delegates.track,
+        read_origins == Some(OriginTracking::Full),
+    );
+    let origins = read_origins.map(|mode| ReadOrigins::new(command, mode));
     let delegates = delegates.clone();
     let Ok((ours, theirs)) = UnixStream::pair() else {
         return Some(observation);
@@ -153,8 +161,11 @@ pub(super) fn attach(
         .name("cargo-observe".into())
         .spawn(move || {
             let observation = match receive_listener(&ours) {
-                Some(listener) => Supervisor::new(listener, delegates, scope).run(),
-                None => Observation::Unavailable(Unavailable::Unsupported),
+                Some(listener) => Supervisor::new(listener, delegates, scope).run(origins),
+                None => (
+                    Observation::Unavailable(Unavailable::Unsupported),
+                    Vec::new(),
+                ),
             };
             let _ = sender.send(observation);
         });
@@ -199,9 +210,25 @@ pub(crate) fn disable_io_uring(command: &mut Command) {
     }
 }
 
+// A second task can share or copy the descriptor table. Other processes
+// can supply descriptors via a socket, a pidfd or an inherited ring.
+const AMBIGUOUS_FDS: &[c_long] = &[
+    libc::SYS_clone,
+    libc::SYS_clone3,
+    libc::SYS_fork,
+    libc::SYS_vfork,
+    libc::SYS_recvmsg,
+    libc::SYS_recvmmsg,
+    libc::SYS_pidfd_getfd,
+    // An inherited ring can be registered after exec and its numeric fd
+    // closed before the first directory open. The later descriptor scan
+    // cannot rule out submissions through the registered ring.
+    libc::SYS_io_uring_enter,
+];
+
 /// Suspend the observed calls and allow every other call of the native ABI.
 /// Suspend all calls of another ABI, since their numbers mean something else.
-fn filter(scope: Scope, track: bool) -> Vec<libc::sock_filter> {
+fn filter(scope: Scope, track: bool, read_origins: bool) -> Vec<libc::sock_filter> {
     const ARCH: u32 = std::mem::offset_of!(libc::seccomp_data, arch) as u32;
     const NUMBER: u32 = std::mem::offset_of!(libc::seccomp_data, nr) as u32;
     let load = |offset| statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, offset);
@@ -243,11 +270,18 @@ fn filter(scope: Scope, track: bool) -> Vec<libc::sock_filter> {
             libc::SYS_chdir,
             libc::SYS_fchdir,
         ]
+    } else if read_origins {
+        &[libc::SYS_chdir, libc::SYS_fchdir]
     } else {
         &[]
     };
     for number in reads.iter().chain(changes).chain(network).chain(tracked) {
         filter.extend([jump(libc::BPF_JEQ, *number as u32, 0, 1), suspend]);
+    }
+    if read_origins {
+        for number in AMBIGUOUS_FDS {
+            filter.extend([jump(libc::BPF_JEQ, *number as u32, 0, 1), suspend]);
+        }
     }
     if !network.is_empty() {
         // Even an unconnected stream can query network interfaces via
@@ -395,6 +429,200 @@ enum PathArgument {
     At { directory: c_int, path: u64 },
 }
 
+/// Only promote a listing when every possible O_DIRECTORY descriptor
+/// comes from the same confirmed relative name. A duplicate is harmless.
+#[derive(Default)]
+enum Listing {
+    #[default]
+    Unseen,
+    Relative(PathBuf),
+    Ambiguous,
+}
+
+impl Listing {
+    /// Only the first O_DIRECTORY open can qualify. Forget any earlier
+    /// candidate even if this request is subsequently cancelled.
+    fn opening(&mut self, request: &libc::seccomp_notif, relative: bool) -> bool {
+        let flags = match c_long::from(request.data.nr) {
+            libc::SYS_open => request.data.args[1],
+            libc::SYS_openat => request.data.args[2],
+            // The flags live in task memory rather than the request.
+            libc::SYS_openat2 => {
+                *self = Self::Ambiguous;
+                return false;
+            }
+            _ => return false,
+        };
+        if flags as c_int & libc::O_DIRECTORY == 0 {
+            return false;
+        }
+        let unseen = matches!(self, Self::Unseen);
+        *self = Self::Ambiguous;
+        unseen && relative && no_directory_descriptors(request.pid)
+    }
+
+    fn matches(&self, task: u32, fd: c_int, path: &Path) -> bool {
+        // A different resolved name could come from a symlink. A plain
+        // open without O_DIRECTORY can also supply a listing descriptor.
+        // The kernel retains O_DIRECTORY in f_flags and F_SETFL cannot
+        // change it. Never infer provenance from the descriptor number.
+        matches!(self, Self::Relative(first) if first == path)
+            && fs::read_to_string(format!("/proc/{task}/fdinfo/{fd}")).is_ok_and(|info| {
+                info.lines()
+                    .find_map(|line| line.strip_prefix("flags:"))
+                    .and_then(|s| u32::from_str_radix(s.trim(), 8).ok())
+                    .is_some_and(|flags| flags & libc::O_DIRECTORY as u32 != 0)
+            })
+    }
+}
+
+// Called once, while the only task is stopped before its first directory
+// open. An inherited directory, or any uncertainty, rules out promotion.
+fn no_directory_descriptors(task: u32) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    fs::read_dir(format!("/proc/{task}/fd")).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.and_then(|e| fs::metadata(e.path())).is_ok_and(|m| {
+                let kind = m.file_type();
+                kind.is_file() || kind.is_fifo() || kind.is_char_device()
+            })
+        })
+    })
+}
+
+#[derive(Default)]
+struct ReadOrigins {
+    mode: OriginTracking,
+    libraries: Vec<PathBuf>,
+    /// Only extend through the last known origin.
+    values: Vec<ReadOrigin>,
+    /// Index of the last potentially outstanding relative read per thread.
+    pending: BTreeMap<u32, usize>,
+    changed_directory: bool,
+    listing: Listing,
+}
+
+impl ReadOrigins {
+    fn new(command: &Command, mode: OriginTracking) -> Self {
+        if mode == OriginTracking::LinkTargets {
+            return Self {
+                mode,
+                ..Self::default()
+            };
+        }
+        let libraries = command
+            .get_envs()
+            .find(|(key, _)| *key == "LD_LIBRARY_PATH")
+            .and_then(|(_, value)| value)
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        Self {
+            libraries,
+            ..Self::default()
+        }
+    }
+
+    /// glibc checks each search directory with a trailing slash after
+    /// failing to open a library in it. A stat from the application or
+    /// libc itself can have the same spelling and a different meaning.
+    fn loader_probe(&self, request: &libc::seccomp_notif, path: &Path) -> bool {
+        let call = &request.data;
+        c_long::from(call.nr) == libc::SYS_newfstatat
+            && call.args[0] as c_int == libc::AT_FDCWD
+            && call.args[3] == 0
+            && path.as_os_str().as_encoded_bytes().ends_with(b"/")
+            && self.libraries.iter().any(|dir| dir == path)
+            && path.is_dir()
+            && from_loader(request.pid, call.instruction_pointer)
+    }
+
+    const MAX_PENDING: usize = 64;
+
+    fn set(&mut self, index: usize, origin: ReadOrigin) {
+        debug_assert!(self.values.len() <= index);
+        self.values.resize(index, ReadOrigin::Unknown);
+        self.values.push(origin);
+    }
+
+    fn relative_read(&mut self, task: u32, index: usize) {
+        // Threads can exit without another notification. Bound retained
+        // task IDs and leave additional reads unclassified if full.
+        if !self.changed_directory && self.pending.len() < Self::MAX_PENDING {
+            self.pending.insert(task, index);
+            self.set(index, ReadOrigin::InitialDirectory);
+        }
+    }
+
+    fn request(&mut self, task: u32, changes_directory: bool) {
+        if self.changed_directory {
+            return;
+        }
+        // CONTINUE releases a thread but does not wait for its path walk.
+        // Its next notification proves that the preceding call is over,
+        // even if this new request is itself a chdir or gets cancelled.
+        self.pending.remove(&task);
+        if changes_directory {
+            self.changed_directory = true;
+            for (_, index) in std::mem::take(&mut self.pending) {
+                self.values[index] = ReadOrigin::Unknown;
+            }
+        }
+    }
+}
+
+/// Only recognize our own glibc interpreter. Other interpreters can be
+/// part of libc itself. A missing mapping, a different image or a static
+/// observer leaves the directory inspection unclassified.
+#[cfg(target_env = "gnu")]
+fn from_loader(task: u32, instruction: u64) -> bool {
+    use std::sync::OnceLock;
+
+    // File identity is independent of address randomization and path aliases.
+    fn image(task: u32, address: u64) -> Option<(String, u64)> {
+        let maps = fs::read_to_string(format!("/proc/{task}/maps")).ok()?;
+        for line in maps.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let (lo, hi) = fields.next()?.split_once('-')?;
+            let range = u64::from_str_radix(lo, 16).ok()?..u64::from_str_radix(hi, 16).ok()?;
+            if range.contains(&address) {
+                let device = fields.nth(2)?;
+                let inode = fields.next()?.parse().ok()?;
+                return (inode != 0).then(|| (device.to_owned(), inode));
+            }
+        }
+        None
+    }
+
+    static LOADER: OnceLock<Option<(String, u64)>> = OnceLock::new();
+    let loader = LOADER.get_or_init(|| {
+        // SAFETY: getauxval with AT_BASE only returns the interpreter's
+        // load address. No pointer from the auxiliary vector is dereferenced.
+        let base = unsafe { libc::getauxval(libc::AT_BASE) };
+        (base != 0).then(|| image(std::process::id(), base))?
+    });
+    loader
+        .as_ref()
+        .is_some_and(|id| image(task, instruction).as_ref() == Some(id))
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn from_loader(_task: u32, _instruction: u64) -> bool {
+    false
+}
+
+/// The caller must remain suspended while we read its paths and mappings.
+/// The origin is provisional until the kernel accepts the reply.
+#[derive(Default)]
+struct Decoded {
+    accesses: Vec<Access>,
+    origin: ReadOrigin,
+    /// A directory open that could establish the origin of a later listing.
+    opening: bool,
+}
+
 struct Supervisor {
     listener: OwnedFd,
     delegates: Delegates,
@@ -414,6 +642,7 @@ struct Supervisor {
     /// The first undecodable request ends recording. The supervisor still
     /// has to let every later call continue.
     accesses: Result<Vec<Access>, Unavailable>,
+    read_origins: Option<ReadOrigins>,
 }
 
 impl Supervisor {
@@ -428,11 +657,13 @@ impl Supervisor {
             delegated: BTreeMap::new(),
             lineages: VecDeque::new(),
             accesses: Ok(Vec::new()),
+            read_origins: None,
         }
     }
 
     /// Serve requests until no process uses the filter.
-    fn run(mut self) -> Observation {
+    fn run(mut self, origins: Option<ReadOrigins>) -> Recording {
+        self.read_origins = origins;
         let listener = self.listener.as_raw_fd();
         loop {
             let mut poll = libc::pollfd {
@@ -457,23 +688,49 @@ impl Supervisor {
             }
             let decoded = self.prepare(&request);
             if self.respond(&request, decoded).is_err() {
-                // The task may still be blocked. Close the listener instead
-                // of waiting for another request that might never come.
-                return Observation::Unavailable(Unavailable::Undecodable);
+                // Closing the listener releases any caller still blocked on
+                // the failed reply. Do not wait for another notification.
+                return (
+                    Observation::Unavailable(Unavailable::Undecodable),
+                    Vec::new(),
+                );
             }
         }
         match self.accesses {
-            Ok(accesses) => Observation::Complete(accesses),
-            Err(reason) => Observation::Unavailable(reason),
+            Ok(accesses) => (
+                Observation::Complete(accesses),
+                self.read_origins.map(|o| o.values).unwrap_or_default(),
+            ),
+            Err(reason) => (Observation::Unavailable(reason), Vec::new()),
         }
     }
 
-    fn prepare(&mut self, request: &libc::seccomp_notif) -> Option<Vec<Access>> {
+    fn prepare(&mut self, request: &libc::seccomp_notif) -> Option<Decoded> {
         if self.accesses.is_err() {
             return None;
         }
+        if let Some(origins) = &mut self.read_origins
+            && origins.mode == OriginTracking::Full
+        {
+            let nr = c_long::from(request.data.nr);
+            if request.data.arch == NATIVE_ARCH && AMBIGUOUS_FDS.contains(&nr) {
+                origins.listing = Listing::Ambiguous;
+                return Some(Decoded::default());
+            }
+            let changes_directory = request.data.arch == NATIVE_ARCH
+                && matches!(
+                    c_long::from(request.data.nr),
+                    libc::SYS_chdir | libc::SYS_fchdir
+                );
+            origins.request(request.pid, changes_directory);
+            if changes_directory {
+                origins.listing = Listing::Ambiguous;
+                return Some(Decoded::default());
+            }
+        }
         let task = request.pid as libc::pid_t;
-        match self.is_delegated(task) {
+        let mut relative = false;
+        let decoded = match self.is_delegated(task) {
             // A setup wrapper can enter the compiler's cwd. Once the
             // compiler starts even an untracked macro can lose the
             // symlink used to reach a subsequent relative input.
@@ -488,19 +745,62 @@ impl Supervisor {
                 Some(Vec::new())
             }
             Some(true) if self.delegates.track => self
-                .decode_streams(request)
+                .decode_streams(request, &mut relative)
                 .map(|events| events.into_iter().map(delegated).collect()),
             Some(true) => self.decode_search(request),
             None if self.delegates.track => None,
-            _ if self.scope == Scope::Changes => self.decode_streams(request),
-            _ => self.decode(request),
+            _ if self.scope == Scope::Changes => self.decode_streams(request, &mut relative),
+            _ => self.decode(request, &mut relative),
+        };
+        let mut result = Decoded::default();
+        if let Some(origins) = &self.read_origins
+            && (!relative || origins.mode == OriginTracking::LinkTargets)
+            && matches!(
+                c_long::from(request.data.nr),
+                libc::SYS_readlink | libc::SYS_readlinkat
+            )
+            && matches!(decoded.as_deref(), Some([Access::Inspect(_)]))
+        {
+            result.origin = ReadOrigin::LinkTarget;
+        } else if let Some(origins) = &mut self.read_origins
+            && origins.mode == OriginTracking::Full
+        {
+            result.opening = origins.listing.opening(request, relative);
+            result.origin = match decoded.as_deref() {
+                Some([Access::Open(path) | Access::Inspect(path)])
+                    if relative
+                        && path.is_absolute()
+                        && !path
+                            .components()
+                            .any(|c| c == std::path::Component::ParentDir) =>
+                {
+                    ReadOrigin::InitialDirectory
+                }
+                Some([Access::List(path)])
+                    if origins.listing.matches(
+                        request.pid,
+                        request.data.args[0] as c_int,
+                        path,
+                    ) =>
+                {
+                    ReadOrigin::InitialDirectory
+                }
+                Some([Access::Inspect(path)])
+                    if !relative && origins.loader_probe(request, path) =>
+                {
+                    ReadOrigin::LibrarySearch
+                }
+                _ => ReadOrigin::Unknown,
+            };
         }
+        result.accesses = decoded?;
+        Some(result)
     }
 
     fn respond(
         &mut self,
         request: &libc::seccomp_notif,
-        decoded: Option<Vec<Access>>,
+        decoded: Option<Decoded>,
     ) -> io::Result<()> {
         let mut response = libc::seccomp_notif_resp {
             id: request.id,
@@ -520,9 +820,29 @@ impl Supervisor {
         Ok(())
     }
 
-    fn record(&mut self, request: &libc::seccomp_notif, decoded: Option<Vec<Access>>) {
+    fn record(&mut self, request: &libc::seccomp_notif, decoded: Option<Decoded>) {
         match (decoded, &mut self.accesses) {
-            (Some(decoded), Ok(accesses)) => accesses.extend(decoded),
+            (Some(decoded), Ok(accesses)) => {
+                if let Some(origins) = &mut self.read_origins {
+                    let index = accesses.len();
+                    match (decoded.origin, decoded.accesses.as_slice()) {
+                        (ReadOrigin::Unknown, _) => {}
+                        (
+                            ReadOrigin::InitialDirectory,
+                            [Access::Open(path) | Access::Inspect(path)],
+                        ) => {
+                            origins.relative_read(request.pid, index);
+                            if decoded.opening
+                                && origins.values.get(index) == Some(&ReadOrigin::InitialDirectory)
+                            {
+                                origins.listing = Listing::Relative(path.clone());
+                            }
+                        }
+                        (origin, _) => origins.set(index, origin),
+                    }
+                }
+                accesses.extend(decoded.accesses);
+            }
             (_, Err(_)) => {}
             (None, accesses) => {
                 let call = &request.data;
@@ -541,7 +861,11 @@ impl Supervisor {
     /// A local stream cannot exchange data before connecting or accepting.
     /// Keep all non-filesystem sockets opaque. A filesystem endpoint is
     /// only useful to the caller when the socket is demonstrably absent.
-    fn decode_streams(&mut self, request: &libc::seccomp_notif) -> Option<Vec<Access>> {
+    fn decode_streams(
+        &mut self,
+        request: &libc::seccomp_notif,
+        relative: &mut bool,
+    ) -> Option<Vec<Access>> {
         let task = request.pid as libc::pid_t;
         let call = &request.data;
         if call.arch != NATIVE_ARCH {
@@ -565,7 +889,7 @@ impl Supervisor {
                 }
                 Some(vec![socket_access(address)])
             }
-            _ => self.decode(request),
+            _ => self.decode(request, relative),
         }
     }
 
@@ -575,7 +899,7 @@ impl Supervisor {
         if self.delegates.search.is_empty() || !SEARCHES.contains(&c_long::from(call.nr)) {
             return Some(Vec::new());
         }
-        let mut accesses = self.decode(request)?;
+        let mut accesses = self.decode(request, &mut false)?;
         let is_searched = |path: &Path| self.delegates.search.iter().any(|dir| dir == path);
         accesses.retain(|access| match access {
             Access::Execute(path) | Access::Inspect(path) => path.parent().is_some_and(is_searched),
@@ -586,13 +910,18 @@ impl Supervisor {
     }
 
     /// Return `None` for a request that cannot be decoded.
-    fn decode(&mut self, request: &libc::seccomp_notif) -> Option<Vec<Access>> {
+    fn decode(
+        &mut self,
+        request: &libc::seccomp_notif,
+        relative: &mut bool,
+    ) -> Option<Vec<Access>> {
         let task = request.pid as libc::pid_t;
         let call = &request.data;
         if call.arch != NATIVE_ARCH {
             return None;
         }
-        let direct = |path: usize| Some(resolve(task, PathArgument::Direct(call.args[path]))?.path);
+        let resolve_direct = |path: usize| resolve(task, PathArgument::Direct(call.args[path]));
+        let direct = |path: usize| Some(resolve_direct(path)?.path);
         let at = |directory: usize| {
             let argument = PathArgument::At {
                 directory: call.args[directory] as c_int,
@@ -608,17 +937,17 @@ impl Supervisor {
             Some(resolve(task, argument)?.path)
         };
         let access = match c_long::from(call.nr) {
-            libc::SYS_open => open(direct(0)?, call.args[1]),
-            libc::SYS_uselib => Access::Open(direct(0)?),
-            libc::SYS_openat => open(at(0)?.path, call.args[2]),
+            libc::SYS_open => open(resolve_direct(0)?.read_path(relative), call.args[1]),
+            libc::SYS_uselib => Access::Open(resolve_direct(0)?.read_path(relative)),
+            libc::SYS_openat => open(at(0)?.read_path(relative), call.args[2]),
             libc::SYS_openat2 => {
                 // The flags are the first member of `struct open_how`.
                 let mut flags = [0; size_of::<u64>()];
                 read_memory(task, call.args[2], &mut flags).filter(|read| *read == flags.len())?;
-                open(at(0)?.path, u64::from_ne_bytes(flags))
+                open(at(0)?.read_path(relative), u64::from_ne_bytes(flags))
             }
             libc::SYS_access | libc::SYS_lstat | libc::SYS_readlink | libc::SYS_stat => {
-                Access::Inspect(direct(0)?)
+                Access::Inspect(resolve_direct(0)?.read_path(relative))
             }
             libc::SYS_faccessat
             | libc::SYS_faccessat2
@@ -630,7 +959,7 @@ impl Supervisor {
                     target: Target::Descriptor,
                     ..
                 } => return Some(Vec::new()),
-                resolved => Access::Inspect(resolved.path),
+                resolved => Access::Inspect(resolved.read_path(relative)),
             },
             libc::SYS_execve => return self.execute(request, direct(0)?),
             libc::SYS_execveat => return self.execute(request, at(0)?.path),
@@ -1000,6 +1329,7 @@ fn attributes(path: PathBuf, flags: u64) -> Access {
 
 enum Target {
     Path,
+    RelativeToCwd,
     /// The descriptor itself, selected by an empty path.
     Descriptor,
 }
@@ -1007,6 +1337,13 @@ enum Target {
 struct Resolved {
     path: PathBuf,
     target: Target,
+}
+
+impl Resolved {
+    fn read_path(self, relative: &mut bool) -> PathBuf {
+        *relative = matches!(self.target, Target::RelativeToCwd);
+        self.path
+    }
 }
 
 /// Make a path absolute without following symbolic links.
@@ -1034,14 +1371,19 @@ fn resolve(task: libc::pid_t, argument: PathArgument) -> Option<Resolved> {
             path: base()?,
             target: Target::Descriptor,
         }
+    } else if path.is_absolute() {
+        Resolved {
+            path,
+            target: Target::Path,
+        }
     } else {
         Resolved {
-            path: if path.is_absolute() {
-                path
+            path: base()?.join(path),
+            target: if directory == libc::AT_FDCWD {
+                Target::RelativeToCwd
             } else {
-                base()?.join(path)
+                Target::Path
             },
-            target: Target::Path,
         }
     })
 }
@@ -1089,18 +1431,23 @@ fn read_memory(task: libc::pid_t, address: u64, buffer: &mut [u8]) -> Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReadOrigin::{InitialDirectory, Unknown};
     use crate::accesses::AccessRecorder;
     use crate::{ProcessBuilder, paths};
     use std::collections::BTreeSet;
 
     fn run(script: &str, recorder: &AccessRecorder) -> Observation {
+        run_recorded(script, recorder);
+        recorder.finish()
+    }
+
+    fn run_recorded(script: &str, recorder: &AccessRecorder) {
         let mut command = ProcessBuilder::new("/bin/sh");
         command.arg("-c").arg(script).cwd("/");
         command.record_accesses(recorder);
         let (_, result) =
             command.exec_with_streaming(&mut |_| Ok(()), &mut |_| Ok(()), true, false);
         result.unwrap();
-        recorder.finish()
     }
 
     fn accesses(script: &str, recorder: &AccessRecorder) -> Vec<Access> {
@@ -1174,6 +1521,313 @@ mod tests {
             modified(Scope::Changes),
             BTreeSet::from(["created", "dir", "link", "moved"].map(path))
         );
+    }
+
+    #[test]
+    fn directory_listing_requires_a_matching_directory_open() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let cwd = std::env::current_dir().unwrap();
+        let plain = fs::File::open(&cwd).unwrap();
+        let directory = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(&cwd)
+            .unwrap();
+        let task = std::process::id();
+        let mut listing = Listing::Relative(cwd.clone());
+        assert!(!listing.matches(task, plain.as_raw_fd(), &cwd));
+        assert!(listing.matches(task, directory.as_raw_fd(), &cwd));
+        assert!(!listing.matches(task, directory.as_raw_fd(), &cwd.join("alias")));
+        // A second open can select the same directory through another name.
+        // SAFETY: all members are integers.
+        let mut request: libc::seccomp_notif = unsafe { zeroed() };
+        request.data.nr = libc::SYS_openat as c_int;
+        request.data.args[2] = libc::O_DIRECTORY as u64;
+        assert!(!listing.opening(&request, true));
+        assert!(!listing.matches(task, directory.as_raw_fd(), &cwd));
+    }
+
+    #[test]
+    fn an_inherited_directory_precludes_a_listing_origin() {
+        use std::process::Stdio;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .stdout(fs::File::open(".").unwrap())
+            .spawn()
+            .unwrap();
+        assert!(!no_directory_descriptors(child.id()));
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn descriptor_transfers_and_cwd_changes_end_listing_evidence() {
+        for &call in AMBIGUOUS_FDS
+            .iter()
+            .chain(&[libc::SYS_chdir, libc::SYS_fchdir])
+        {
+            let listener = UnixStream::pair().unwrap().0.into();
+            let mut supervisor = Supervisor::new(listener, Delegates::default(), Scope::Changes);
+            supervisor.read_origins = Some(ReadOrigins {
+                listing: Listing::Relative("/src".into()),
+                ..ReadOrigins::default()
+            });
+            // SAFETY: all members are integers.
+            let mut request: libc::seccomp_notif = unsafe { zeroed() };
+            request.data.arch = NATIVE_ARCH;
+            request.data.nr = call as c_int;
+            let decoded = supervisor.prepare(&request).unwrap();
+            assert!(decoded.accesses.is_empty());
+            assert!(matches!(
+                supervisor.read_origins.unwrap().listing,
+                Listing::Ambiguous
+            ));
+            assert_eq!(supervisor.accesses, Ok(Vec::new()));
+        }
+    }
+
+    #[test]
+    fn relative_reads_keep_the_original_access_order() {
+        let recorder = AccessRecorder::new()
+            .scope(Scope::Changes)
+            .track_read_origins();
+        run_recorded(
+            ": <dev/null; : </dev/null; : <dev/../dev/null; : >dev/null; test ! -e dev/null/missing",
+            &recorder,
+        );
+        let (observation, origins) = recorder.finish_with_read_origins();
+        let Observation::Complete(accesses) = observation else {
+            panic!("{observation:?}");
+        };
+        let evidence = |wanted: Access| {
+            accesses
+                .iter()
+                .enumerate()
+                .filter(|(_, access)| **access == wanted)
+                .map(|(i, _)| origins.get(i).copied().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            evidence(Access::Open("/dev/null".into())),
+            [InitialDirectory, Unknown]
+        );
+        assert_eq!(evidence(Access::Open("/dev/../dev/null".into())), [Unknown]);
+        assert_eq!(evidence(Access::Modify("/dev/null".into())), [Unknown]);
+        assert_eq!(
+            evidence(Access::Inspect("/dev/null/missing".into())),
+            [InitialDirectory]
+        );
+    }
+
+    #[test]
+    fn link_target_tracking_distinguishes_stats() {
+        use ReadOrigin::LinkTarget;
+        const CHILD: &str = "CARGO_UTIL_TEST_LINK_TARGETS";
+        if let Some(link) = std::env::var_os(CHILD) {
+            let mut buffer = [0_u8; 16];
+            // SAFETY: the path is terminated and the buffer is writable.
+            let len = unsafe {
+                libc::readlinkat(
+                    libc::AT_FDCWD,
+                    c"link".as_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
+            assert_eq!(len, 1);
+            assert!(fs::symlink_metadata("link").unwrap().is_symlink());
+            assert_eq!(fs::read_link(link).unwrap(), Path::new("."));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(".", &link).unwrap();
+        let changes = AccessRecorder::new().scope(Scope::Changes);
+        let links = changes.clone().track_link_targets();
+        for (recorder, expected) in [
+            (links.clone(), [LinkTarget, Unknown, LinkTarget]),
+            (
+                changes.track_read_origins(),
+                [InitialDirectory, InitialDirectory, LinkTarget],
+            ),
+            (AccessRecorder::new().track_link_targets(), [Unknown; 3]),
+            (links.delegate("/unused".into()), [Unknown; 3]),
+        ] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("--exact")
+                .arg("accesses::imp::tests::link_target_tracking_distinguishes_stats")
+                .current_dir(&root)
+                .env(CHILD, &link);
+            recorder.attach(&mut command);
+            let output = command.output().unwrap();
+            drop(command);
+            assert!(output.status.success(), "{output:?}");
+            let (observation, origins) = recorder.finish_with_read_origins();
+            let Observation::Complete(accesses) = observation else {
+                panic!("{observation:?}");
+            };
+            let probes = accesses
+                .iter()
+                .enumerate()
+                .filter(|(_, access)| matches!(access, Access::Inspect(path) if path == &link))
+                .map(|(i, _)| origins.get(i).copied().unwrap_or_default())
+                .collect::<Vec<_>>();
+            assert_eq!(probes, expected);
+        }
+    }
+
+    #[test]
+    fn read_origins_require_opt_in_and_changes_without_delegates() {
+        let changes = AccessRecorder::new().scope(Scope::Changes);
+        for recorder in [
+            changes.clone(),
+            AccessRecorder::new().track_read_origins(),
+            changes.track_read_origins().delegate("/unused".into()),
+        ] {
+            run_recorded(": <dev/null", &recorder);
+            let (observation, origins) = recorder.finish_with_read_origins();
+            assert!(
+                matches!(observation, Observation::Complete(ref accesses)
+                if accesses.contains(&Access::Open("/dev/null".into()))),
+                "{observation:?}"
+            );
+            assert!(origins.is_empty());
+        }
+    }
+
+    #[test]
+    fn relative_reads_before_a_child_changes_directory() {
+        let recorder = AccessRecorder::new()
+            .scope(Scope::Changes)
+            .track_read_origins();
+        // The absolute lookup confirms completion of the first relative one.
+        run_recorded(
+            ": <dev/null; : </dev/null; (cd /dev); : <dev/null",
+            &recorder,
+        );
+        let (observation, origins) = recorder.finish_with_read_origins();
+        let Observation::Complete(accesses) = observation else {
+            panic!("{observation:?}");
+        };
+        let opened = Access::Open("/dev/null".into());
+        let reads = accesses
+            .iter()
+            .enumerate()
+            .filter(|(_, access)| **access == opened)
+            .map(|(i, _)| origins.get(i).copied().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(reads, [InitialDirectory, Unknown, Unknown]);
+    }
+
+    #[test]
+    fn relative_reads_are_revoked_by_fchdir() {
+        const CHILD: &str = "CARGO_UTIL_TEST_RELATIVE_FCHDIR";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(fs::read_to_string("input").unwrap(), "first");
+            let dir = fs::File::open("other").unwrap();
+            // SAFETY: the directory descriptor stays open for the call.
+            assert_eq!(unsafe { libc::fchdir(dir.as_raw_fd()) }, 0);
+            assert_eq!(fs::read_to_string("input").unwrap(), "second");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("other")).unwrap();
+        fs::write(root.join("input"), "first").unwrap();
+        fs::write(root.join("other/input"), "second").unwrap();
+        let recorder = AccessRecorder::new()
+            .scope(Scope::Changes)
+            .track_read_origins();
+        let mut command = ProcessBuilder::new(std::env::current_exe().unwrap());
+        command
+            .arg("--exact")
+            .arg("accesses::imp::tests::relative_reads_are_revoked_by_fchdir")
+            .cwd(&root)
+            .env(CHILD, "1")
+            .record_accesses(&recorder);
+        command
+            .exec_with_streaming(&mut |_| Ok(()), &mut |_| Ok(()), true, false)
+            .1
+            .unwrap();
+        let (observation, origins) = recorder.finish_with_read_origins();
+        let Observation::Complete(accesses) = observation else {
+            panic!("{observation:?}");
+        };
+        let origin = |name: &str| {
+            let opened = Access::Open(root.join(name));
+            let index = accesses.iter().position(|a| a == &opened).unwrap();
+            origins.get(index).copied().unwrap_or_default()
+        };
+        assert_eq!(origin("input"), InitialDirectory);
+        assert_eq!(origin("other"), InitialDirectory);
+        assert_eq!(origin("other/input"), Unknown);
+    }
+
+    #[test]
+    fn relative_reads_only_lose_unconfirmed_origins_on_a_cwd_change_attempt() {
+        for call in [libc::SYS_chdir, libc::SYS_fchdir] {
+            let listener = UnixStream::pair().unwrap().0.into();
+            let mut supervisor = Supervisor::new(listener, Delegates::default(), Scope::Changes);
+            let mut origins = ReadOrigins::default();
+            origins.relative_read(1, 0);
+            origins.relative_read(2, 1);
+            origins.request(2, false);
+            origins.relative_read(2, 2);
+            origins.relative_read(3, 3);
+            supervisor.read_origins = Some(origins);
+            // SAFETY: all members are integers.
+            let mut request: libc::seccomp_notif = unsafe { zeroed() };
+            request.pid = 1;
+            request.data.arch = NATIVE_ARCH;
+            request.data.nr = call as c_int;
+            let decoded = supervisor.prepare(&request).unwrap();
+            assert!(decoded.accesses.is_empty());
+            let mut origins = supervisor.read_origins.unwrap();
+            // Thread 1 has completed its read, as has thread 2's first
+            // request. The latest calls from threads 2 and 3 may still run.
+            origins.request(2, false);
+            origins.relative_read(2, 4);
+            assert_eq!(
+                origins.values,
+                [InitialDirectory, InitialDirectory, Unknown, Unknown]
+            );
+            assert_eq!(supervisor.accesses, Ok(Vec::new()));
+        }
+    }
+
+    #[test]
+    fn relative_reads_leave_overflow_unclassified() {
+        let mut origins = ReadOrigins::default();
+        let limit = ReadOrigins::MAX_PENDING;
+        for i in 0..=limit {
+            origins.relative_read(i as u32 + 1, i);
+        }
+        assert_eq!(origins.pending.len(), limit);
+        origins.request(1, false);
+        origins.relative_read(1, limit + 1);
+        assert_eq!(&origins.values[limit..], &[Unknown, InitialDirectory]);
+        origins.request(2, true);
+        assert_eq!(origins.values[0], InitialDirectory);
+        assert_eq!(origins.values[1], InitialDirectory);
+        assert!(origins.values[2..].iter().all(|origin| *origin == Unknown));
+    }
+
+    #[test]
+    fn relative_reads_exclude_descriptors_even_for_the_current_directory() {
+        let cwd = fs::File::open(".").unwrap();
+        let task = std::process::id() as libc::pid_t;
+        let path = c"input".as_ptr() as u64;
+        let mut relative = false;
+        let resolved = |directory| resolve(task, PathArgument::At { directory, path }).unwrap();
+        let direct = resolved(libc::AT_FDCWD).read_path(&mut relative);
+        assert!(relative);
+        let via_fd = resolved(cwd.as_raw_fd()).read_path(&mut relative);
+        assert!(!relative);
+        assert_eq!(direct, via_fd);
     }
 
     #[test]
@@ -1666,6 +2320,21 @@ mod tests {
         let decoded = supervisor.prepare(&request);
         assert!(decoded.is_some());
         supervisor.respond(&request, decoded).unwrap();
+
+        // An origin for a cancelled access must not consume the next
+        // access index or leave a pending read for a subsequent chdir.
+        supervisor.scope = Scope::Changes;
+        supervisor.read_origins = Some(ReadOrigins::default());
+        request.data.args[0] = libc::AT_FDCWD as u64;
+        request.data.args[1] = c"input".as_ptr() as u64;
+        let decoded = supervisor.prepare(&request).unwrap();
+        assert_eq!(decoded.origin, InitialDirectory);
+        supervisor.respond(&request, Some(decoded)).unwrap();
+        let origins = supervisor.read_origins.take().unwrap();
+        assert!(origins.values.is_empty());
+        assert!(origins.pending.is_empty());
+
+        supervisor.scope = Scope::Inputs;
         request.data.nr = libc::SYS_execve as c_int;
         request.data.args[0] = c"/bin/sh".as_ptr() as u64;
         supervisor.delegates.programs.push("/bin/sh".into());
