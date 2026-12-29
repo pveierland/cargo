@@ -690,7 +690,8 @@ fn rustc(
         Err(Bypass::AuxiliaryOutput)
     };
     let seed = seed::Plan::new(build_runner, unit);
-    let registry_lease = cache_recipe.is_ok() && package_id.source_id().is_registry();
+    let release_on_bypass =
+        cache_recipe.is_ok() && (package_id.source_id().is_registry() || seed.is_some());
     let scripted = unit.pkg.has_custom_build();
     if seed.is_some() && build_runner.files().physical_seeds.is_some() {
         // Bubblewrap always sets PWD after changing directory, even with
@@ -962,9 +963,10 @@ fn rustc(
                 report.publication.set(Some(PublicationStatus::PrivateEdit));
             }
         }
-        if registry_lease && request.is_none() {
-            // The worker rejected this lookup after admission, for example
-            // because its source tree exceeds the snapshot limit.
+        if release_on_bypass && request.is_none() {
+            // A rejected registry snapshot or a private incremental
+            // session cannot publish for a waiting peer. Release only
+            // the speculative cache lease, never the output guard.
             state.forgo_cache_lease();
         }
         let observer = (request.as_ref()).and_then(|request| request.observer(&command_line));

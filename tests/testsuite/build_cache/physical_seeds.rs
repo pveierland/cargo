@@ -48,7 +48,7 @@ pub(crate) fn supported() -> bool {
         && crate::virtual_paths::supported()
 }
 
-fn checkout(dir: &str, binary: bool) -> Project {
+pub(crate) fn checkout(dir: &str, binary: bool) -> Project {
     // Give the compiler enough work for admission to the store.
     let large: String = (0..2048)
         .map(|i| format!("pub fn f{i}(n: u32) -> u32 {{ n + {i} }}\n"))

@@ -91,6 +91,78 @@ fn rejected_snapshot_does_not_hold_up_other_compilers() {
     other.wait_success();
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test(nightly, reason = "uses -Zremap-cwd-prefix")]
+fn private_incremental_edits_do_not_wait_for_each_other() {
+    use crate::build_cache::physical_seeds::{checkout, supported};
+
+    if !locking_supported() || !supported() {
+        return;
+    }
+    // Keep targets outside each package so lease admission can hash
+    // both complete source trees and see the same edit.
+    let compile = |project: &Project, controls: &WrapperControls, target: &str| {
+        let mut cmd = build(project, controls, "same");
+        cmd.env("CARGO_TARGET_DIR", paths::root().join(target))
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .env("CARGO_STORAGE_BUILD_CACHE_SEED_BYTES", "268435456")
+            .env("CARGO_INCREMENTAL", "1")
+            .env(
+                "CARGO_LOG",
+                "cargo::compiler::seed=debug,cargo::compiler::job_queue=debug",
+            );
+        cmd
+    };
+    // A cold publisher must keep its lease until its peer can restore.
+    let producer = WrapperControls::new();
+    let leader = WrapperControls::new();
+    let follower = WrapperControls::new();
+    let a = checkout("first", true);
+    let b = checkout("second", true);
+    let mut cmd = compile(&checkout("producer", true), &producer, "producer-target");
+    cmd.env("WRAPPER_PAUSE", "demo");
+    let mut owner = CargoProcess::spawn(cmd, &producer);
+    owner.wait_entered("demo");
+    let mut waiting = CargoProcess::spawn(compile(&a, &leader, "first-target"), &leader);
+    waiting.wait_for_stderr("waiting for build cache lease");
+    producer.resume("demo");
+    owner.wait_success();
+    waiting.wait_success();
+    compile(&b, &follower, "second-target").run();
+    assert!(!leader.compiled("demo"));
+    assert!(!follower.compiled("demo"));
+
+    let start = |project: &Project, target: &str, controls: &WrapperControls| {
+        project.change_file(
+            "src/main.rs",
+            r#"pub mod large; fn main(){ println!("edited"); }"#,
+        );
+        let mut cmd = compile(project, controls, target);
+        cmd.env("WRAPPER_PAUSE", "demo");
+        let mut process = CargoProcess::spawn(cmd, controls);
+        process.wait_entered("demo");
+        let log = process.stderr();
+        assert!(log.contains("cloned private incremental seed"), "{log}");
+        assert!(!log.contains("lease wait expired"), "{log}");
+        process
+    };
+
+    let first = start(&a, "first-target", &leader);
+    // Both compilers must enter before either resumes. Neither publishes.
+    let second = start(&b, "second-target", &follower);
+    follower.resume("demo");
+    leader.resume("demo");
+    first.wait_success();
+    second.wait_success();
+    for target in ["first-target", "second-target"] {
+        let output = Command::new(paths::root().join(target).join("debug/demo"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"edited\n");
+    }
+}
+
 #[cargo_test]
 fn threshold_checks_do_not_serialize_across_worktrees() {
     if !locking_supported() {
