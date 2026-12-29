@@ -444,13 +444,18 @@ impl Inputs {
 
     /// Path ordering compares components, so an exact match and all its
     /// descendants form a contiguous range starting at the search key.
-    pub(super) fn is_artifact_or_ancestor(&self, path: &Path) -> bool {
+    fn artifacts_from(&self, path: &Path) -> impl Iterator<Item = &Path> {
         use std::ops::Bound::{Included, Unbounded};
 
         self.artifacts
             .range::<Path, _>((Included(path), Unbounded))
+            .map(|(artifact, _)| artifact.as_path())
+    }
+
+    pub(super) fn is_artifact_or_ancestor(&self, path: &Path) -> bool {
+        self.artifacts_from(path)
             .next()
-            .is_some_and(|(artifact, _)| artifact.starts_with(path))
+            .is_some_and(|artifact| artifact.starts_with(path))
     }
 
     /// Direct externs have already been checked against the artifact map.
@@ -488,12 +493,14 @@ impl Inputs {
                 let view = dir.path().join(index.to_string());
                 std::fs::create_dir(&view)?;
                 let source = Path::new(source);
-                for path in self
-                    .artifacts
-                    .keys()
-                    .filter(|path| path.parent() == Some(source))
-                {
-                    std::os::unix::fs::symlink(path, view.join(path.file_name().unwrap()))?;
+                for path in self.artifacts_from(source) {
+                    if path.parent() == Some(source) {
+                        std::os::unix::fs::symlink(path, view.join(path.file_name().unwrap()))?;
+                    } else if !path.starts_with(source) {
+                        // Nested entries may precede a direct child. Only stop
+                        // when we leave the source directory altogether.
+                        break;
+                    }
                 }
                 args[index] = "dependency=".into();
                 args[index].push(view);
@@ -747,6 +754,13 @@ mod tests {
                     inputs.artifacts().any(|dep| dep.starts_with(path)),
                     "{path:?}"
                 );
+                assert!(
+                    inputs
+                        .artifacts_from(path)
+                        .take_while(|dep| dep.starts_with(path))
+                        .eq(inputs.artifacts().filter(|dep| dep.starts_with(path))),
+                    "{path:?}"
+                );
             }
         };
         check(&inputs);
@@ -797,6 +811,11 @@ mod tests {
         fs::write(&metadata, "expected").unwrap();
         fs::write(source.join("libdep.rlib"), "archive").unwrap();
         fs::write(source.join("libshadow.rmeta"), "shadow").unwrap();
+        // A nested artifact sorts before the direct child. Skip it without
+        // stopping the search or exposing it in the parent view.
+        let nested = source.join("child/libnested.rmeta");
+        fs::create_dir(source.join("child")).unwrap();
+        fs::write(&nested, "nested").unwrap();
         let inputs = Inputs {
             consumption: Consumption::Metadata,
             required: BTreeSet::new(),
@@ -808,7 +827,10 @@ mod tests {
             script_outputs: BTreeMap::new(),
             generated: BTreeMap::new(),
             native: native::Directories::default(),
-            artifacts: BTreeMap::from([(metadata, PathBuf::from("producer/libdep.rmeta"))]),
+            artifacts: BTreeMap::from([
+                (metadata, PathBuf::from("producer/libdep.rmeta")),
+                (nested, PathBuf::from("producer/child/libnested.rmeta")),
+            ]),
         };
         let mut cmd = ProcessBuilder::new("rustc");
         cmd.arg("-L")
