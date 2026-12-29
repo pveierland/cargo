@@ -44,14 +44,20 @@ impl<N: Clone + Ord, E: Clone> Default for OrderedMap<N, E> {
 impl<N: Clone + Ord, E: Clone> OrderedMap<N, E> {
     /// Keep small adjacency lists in trees, but bound the cost of copying
     /// shared lists when backtracking over nodes with many neighbors.
-    fn link(&mut self, key: N) -> &mut E
-    where
-        E: Default,
-    {
+    fn promote_if_large(&mut self) {
         if let Self::Tree(edges) = self
             && edges.len() >= 32
         {
             *self = Self::Persistent(edges.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        }
+    }
+
+    fn link(&mut self, key: N, backtracking: bool) -> &mut E
+    where
+        E: Default,
+    {
+        if backtracking {
+            self.promote_if_large();
         }
         self.entry_or_default(key)
     }
@@ -110,11 +116,14 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
         }
     }
 
-    /// Move the outer tree into a persistent map before the first snapshot.
-    /// Each node keeps its existing adjacency list and edge values.
+    /// Move the outer tree and large adjacency lists into persistent maps
+    /// before either side of the first snapshot can modify them.
     pub(crate) fn prepare_for_backtracking(&mut self) {
         if let OrderedMap::Tree(nodes) = &mut self.nodes {
-            let nodes = std::mem::take(Rc::make_mut(nodes));
+            let mut nodes = std::mem::take(Rc::make_mut(nodes));
+            for edges in nodes.values_mut() {
+                edges.promote_if_large();
+            }
             self.nodes = OrderedMap::Persistent(nodes.into_iter().collect());
         }
     }
@@ -124,7 +133,8 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
     }
 
     pub fn link(&mut self, node: N, child: N) -> &mut E {
-        self.nodes.entry_or_default(node).link(child)
+        let backtracking = matches!(self.nodes, OrderedMap::Persistent(_));
+        self.nodes.entry_or_default(node).link(child, backtracking)
     }
 
     /// Like link, but the caller can finish updating the edge in place.
@@ -133,10 +143,10 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
     pub(crate) fn update_edge(&mut self, node: N, child: N, update: impl FnOnce(&mut E)) {
         if let OrderedMap::Persistent(nodes) = &mut self.nodes {
             if let Some(edges) = nodes.get_mut(&node) {
-                update(edges.link(child));
+                update(edges.link(child, true));
             } else {
                 let mut edges = OrderedMap::default();
-                update(edges.link(child));
+                update(edges.link(child, true));
                 nodes.insert(node, edges);
             }
         } else {
@@ -151,9 +161,10 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
         node: N,
         children: impl IntoIterator<Item = Result<N, Err>>,
     ) -> Result<(), Err> {
+        let backtracking = matches!(self.nodes, OrderedMap::Persistent(_));
         let edges = self.nodes.entry_or_default(node);
         for child in children {
-            edges.link(child?);
+            edges.link(child?, backtracking);
         }
         Ok(())
     }
@@ -388,10 +399,15 @@ fn preparing_for_backtracking_preserves_order_and_snapshots() {
     }
     let before = graph.clone();
     assert!(matches!(before.nodes, OrderedMap::Tree(_)));
+    assert!(matches!(before.nodes[&1], OrderedMap::Tree(_)));
     graph.prepare_for_backtracking();
     let frame = graph.clone();
     graph.prepare_for_backtracking();
     assert!(matches!(frame.nodes, OrderedMap::Persistent(_)));
+    for g in [&frame, &graph] {
+        assert!(matches!(g.nodes[&1], OrderedMap::Persistent(_)));
+        assert!(matches!(g.nodes[&2], OrderedMap::Tree(_)));
+    }
     assert_eq!(before, reference);
     assert_eq!(frame, reference);
     assert!(
@@ -460,9 +476,14 @@ fn completed_graph_preserves_order_and_snapshot() {
             *graph.link(0, i) = i;
         }
         *graph.link(0, 1) = 42;
-        let children = [Ok(2), Err("invalid"), Ok(3)];
+        let children = (2..=48).rev().map(Ok).chain([Err("invalid"), Ok(49)]);
         assert_eq!(graph.try_add_edges(1, children), Err("invalid"));
     }
+    for node in [0, 1] {
+        assert!(matches!(completed.nodes[&node], OrderedMap::Tree(_)));
+        assert!(matches!(persistent.nodes[&node], OrderedMap::Persistent(_)));
+    }
+    assert!(completed.edges(&1).map(|(&child, _)| child).eq(2..=48));
     assert_eq!(completed, persistent);
     assert!(completed.iter().copied().eq(0..=64));
     assert_eq!(completed.sort(), persistent.sort());
