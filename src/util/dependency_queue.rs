@@ -9,9 +9,16 @@
 //! some nodes may only require one of the outputs and can start before the
 //! whole node is finished.
 
+use std::collections::BinaryHeap;
 use std::hash::Hash;
 
 use cargo_util::collections::{HashMap, HashSet};
+
+use crate::util::Unhashed;
+
+// The old linear scan chose the last maximum in dep_map iteration order.
+// Preserve that tie break even when jobs become ready in a different order.
+type Rank = (usize, usize); // (priority, dep_map index)
 
 #[derive(Debug)]
 pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
@@ -33,7 +40,11 @@ pub struct DependencyQueue<N: Hash + Eq, E: Hash + Eq, V> {
     reverse_dep_map: HashMap<N, HashMap<E, HashSet<N>>>,
 
     /// The relative priority of this package. Higher values should be scheduled sooner.
-    priority: HashMap<N, usize>,
+    priority: HashMap<N, Rank>,
+
+    /// Each node enters once, when its last dependency is satisfied.
+    /// Ranks are unique, so the node itself need not implement Ord.
+    ready: BinaryHeap<(Rank, Unhashed<N>)>,
 
     /// An expected cost for building this package. Used to determine priority.
     cost: HashMap<N, usize>,
@@ -52,6 +63,7 @@ impl<N: Hash + Eq, E: Hash + Eq, V> DependencyQueue<N, E, V> {
             dep_map: HashMap::default(),
             reverse_dep_map: HashMap::default(),
             priority: HashMap::default(),
+            ready: BinaryHeap::new(),
             cost: HashMap::default(),
         }
     }
@@ -138,6 +150,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
         let mut consumers = Vec::new();
         self.priority.clear();
         self.priority.reserve(nodes.len());
+        self.ready.clear();
         while let Some(root) = ready.pop() {
             let (key, cost, deps) = nodes[root];
             let start = members.len();
@@ -165,8 +178,11 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
                 }
             }
             ranges[root] = start..members.len();
-            self.priority
-                .insert(key.clone(), total + bonus(key, &consumers));
+            let rank = (total + bonus(key, &consumers), root);
+            self.priority.insert(key.clone(), rank);
+            if deps.is_empty() {
+                self.ready.push((rank, Unhashed(key.clone())));
+            }
             for (dep, _) in deps {
                 if let Some(&i) = indices.get(dep) {
                     remaining[i] -= 1;
@@ -182,7 +198,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
     /// Reuse the transitive cost computed by `queue_finished` before
     /// dequeuing any work. Querying a priority never changes readiness.
     pub(crate) fn priority(&self, key: &N) -> usize {
-        self.priority[key]
+        self.priority[key].0
     }
 
     /// Dequeues a package that is ready to be built.
@@ -190,12 +206,7 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
     /// A package is ready to be built when it has 0 un-built dependencies. If
     /// `None` is returned then no packages are ready to be built.
     pub fn dequeue(&mut self) -> Option<(N, V, usize)> {
-        let (key, priority) = self
-            .dep_map
-            .iter()
-            .filter(|(_, (deps, _))| deps.is_empty())
-            .map(|(key, _)| (key.clone(), self.priority[key]))
-            .max_by_key(|(_, priority)| *priority)?;
+        let ((priority, _), Unhashed(key)) = self.ready.pop()?;
         let (_, data) = self.dep_map.remove(&key).unwrap();
         Some((key, data, priority))
     }
@@ -230,6 +241,11 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
             let edges = &mut self.dep_map.get_mut(dep).unwrap().0;
             assert!(edges.remove(&key));
             if edges.is_empty() {
+                // An external input can arrive before queue_finished. In that
+                // case the planning pass will enqueue this dependency.
+                if let Some(&rank) = self.priority.get(dep) {
+                    self.ready.push((rank, Unhashed(dep.clone())));
+                }
                 result.push(dep);
             }
         }
@@ -240,6 +256,70 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
 #[cfg(test)]
 mod test {
     use super::DependencyQueue;
+
+    #[test]
+    fn external_input_finishes_before_planning() {
+        let mut q = DependencyQueue::new();
+        q.queue(1, (), [(0, ())], 1);
+        assert_eq!(q.finish(&0, &()), [&1]);
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((1, (), 2)));
+        assert_eq!(q.dequeue(), None);
+    }
+
+    #[test]
+    fn ties_follow_map_order_across_wakeups_and_replanning() {
+        let mut q = DependencyQueue::new();
+        q.queue(0, (), [], 1);
+        for i in 1..32 {
+            q.queue(i, (), [(0, i), (0, i)], 1);
+        }
+        q.queue_finished();
+        q.queue_finished();
+        assert_eq!(q.dequeue(), Some((0, (), 33)));
+        let expected: Vec<_> = q.dep_map.keys().copied().collect();
+        for &i in expected.iter().rev() {
+            assert_eq!(q.finish(&0, &i), [&i]);
+        }
+        for i in expected.into_iter().rev() {
+            assert_eq!(q.dequeue(), Some((i, (), 2)));
+        }
+        assert_eq!(q.dequeue(), None);
+    }
+
+    #[test]
+    fn ready_order_matches_scan_with_interleaved_outputs() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(42);
+        for size in 1..64 {
+            let mut q = DependencyQueue::new();
+            for i in 0..size {
+                let deps = (0..i)
+                    .flat_map(|j| [(j, false), (j, true)])
+                    .filter(|_| rng.random_ratio(1, 12));
+                q.queue(i, i, deps, i % 4);
+            }
+            q.queue_finished();
+            let mut pending = Vec::new();
+            while !q.is_empty() || !pending.is_empty() {
+                let expected = q
+                    .dep_map
+                    .iter()
+                    .filter(|(_, (deps, _))| deps.is_empty())
+                    .map(|(&k, (_, v))| (k, *v, q.priority(&k)))
+                    .max_by_key(|&(_, _, priority)| priority);
+                assert_eq!(q.dequeue(), expected);
+                if let Some((k, _, _)) = expected {
+                    pending.extend([(k, false), (k, true)]);
+                }
+                if expected.is_none() || rng.random_bool(0.5) {
+                    let (key, edge) = pending.swap_remove(rng.random_range(0..pending.len()));
+                    q.finish(&key, &edge);
+                }
+            }
+        }
+    }
 
     #[test]
     fn distinct_consumers_across_outputs_and_diamonds() {
