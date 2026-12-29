@@ -361,6 +361,15 @@ impl Turn {
                 return Ok(None);
             }
             None => {
+                // Another build may hold the lock just to read a previous
+                // forgo marker. This hint only skips the wait. The caller
+                // still looks up the result before running the script.
+                if path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() != 0)
+                {
+                    return Ok(None);
+                }
                 notify();
                 locking::lock(&path, flock::lock_exclusive)?
             }
@@ -495,6 +504,13 @@ mod tests {
         });
         assert!(take().is_none());
         assert_eq!(waiting.load(Ordering::SeqCst), 2);
+        // Another build may still hold the lock while it reads the
+        // marker. There is no result to wait for in this case either.
+        let path = prepare(leases, key).unwrap();
+        let _reader = locking::try_lock_exclusive(&path).unwrap().unwrap();
+        let turn = Turn::acquire(leases, key, true, || panic!("waiting for a local result"));
+        assert!(turn.unwrap().is_none());
+
         let other = ContentHash::of_bytes(b"other");
         let turn = || Turn::acquire(leases, other, true, || panic!("unexpected wait")).unwrap();
         // A shared result ends the turn without a trace.
