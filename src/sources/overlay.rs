@@ -1,9 +1,10 @@
-use cargo_util::collections::HashSet;
+use cargo_util::collections::{HashMap, HashSet};
+use semver::Version;
 use tracing::debug;
 
 use super::source::{MaybePackage, Source};
 use crate::sources::IndexSummary;
-use crate::workspace::PackageId;
+use crate::util::interning::InternedString;
 
 /// A `Source` that overlays one source over another, pretending that the packages
 /// available in the overlay are actually available in the other one.
@@ -77,7 +78,7 @@ impl<'gctx> Source for DependencyConfusionThreatOverlaySource<'gctx> {
         Ok(())
     }
 
-    fn retain_index_entries(&mut self, pending: &[PackageId]) {
+    fn retain_index_entries(&mut self, pending: &HashMap<InternedString, Vec<&Version>>) {
         self.local.retain_index_entries(pending);
         self.remote.retain_index_entries(pending);
     }

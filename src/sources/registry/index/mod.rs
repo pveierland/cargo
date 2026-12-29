@@ -498,18 +498,9 @@ impl<'gctx> RegistryIndex<'gctx> {
         self.cache_manager.preload(names, jobs);
     }
 
-    pub(super) fn retain_entries(&mut self, pending: &[PackageId]) {
-        if self.summaries_cache.get_mut().is_empty() {
-            return;
-        }
-        // A replacement or overlay can download the same name and version
-        // from a different source. Keep all of those possibilities.
-        let mut needed = HashMap::<_, Vec<_>>::default();
-        for id in pending {
-            needed.entry(id.name()).or_default().push(id.version());
-        }
+    pub(super) fn retain_entries(&mut self, pending: &HashMap<InternedString, Vec<&Version>>) {
         self.summaries_cache.get_mut().retain(|name, rows| {
-            let Some(versions) = needed.get(name) else {
+            let Some(versions) = pending.get(name) else {
                 return false;
             };
             if let Some(rows) = Rc::get_mut(rows) {
@@ -602,7 +593,32 @@ impl Summaries {
     /// Only `RegistryIndex::hash` can still use these rows. It matches the
     /// full version and takes the first parseable row in the original order.
     fn retain_checksums(&mut self, versions: &[&Version]) {
-        let needed = |v: &Version| versions.contains(&v);
+        // A cached unique match already excludes duplicate rows, including
+        // unparsed ones. Its position may change when the other rows go away.
+        if let [version] = versions
+            && let Some(i) = self.unique_lock.get()
+            && &self.versions[i].0 == *version
+        {
+            if matches!(self.versions[i].1.get_mut(), MaybeIndexSummary::Unparsed(_)) {
+                return;
+            }
+            if self.versions.len() > 1 {
+                self.versions.swap(0, i);
+                self.versions.truncate(1);
+                self.versions.shrink_to_fit();
+                self.unique_lock.set(Some(0));
+            }
+            self.raw_data = Vec::new();
+            return;
+        }
+        // PackageSet sorts each group once. Other callers of Source may not.
+        if !versions.is_sorted() {
+            return;
+        }
+        let needed = |v: &Version| match versions {
+            [one] => *one == v,
+            _ => versions.binary_search(&v).is_ok(),
+        };
         if self
             .versions
             .iter_mut()
@@ -1169,7 +1185,12 @@ fn release_preserves_same_name_download_fallback() -> CargoResult<()> {
         ],
         ..SummariesCache::default()
     };
-    let (rows, _) = Summaries::parse_cache(cache.serialize("fixture"))?;
+    let (mut rows, _) = Summaries::parse_cache(cache.serialize("fixture"))?;
+    // A cached ordinal alone is not sufficient to discard the input.
+    assert_eq!(rows.unique_locked_row(b.version()), Some(3));
+    rows.retain_checksums(&[b.version()]);
+    assert_eq!(rows.versions.len(), 4);
+    assert!(!rows.raw_data.is_empty());
     source
         .index
         .summaries_cache
@@ -1179,7 +1200,24 @@ fn release_preserves_same_name_download_fallback() -> CargoResult<()> {
         block_on(source.index.hash(b, &*source.ops))?,
         "b".repeat(64)
     );
-    source.index.retain_entries(&[a, b, absent]);
+    let mut single = Summaries::parse_cache(cache.serialize("fixture"))?.0;
+    assert_eq!(single.unique_locked_row(b.version()), Some(3));
+    single.versions[3]
+        .1
+        .get_mut()
+        .parse(&single.raw_data, id, gctx.cli_unstable())?;
+    single.retain_checksums(&[absent.version(), b.version()]);
+    assert_eq!(single.versions.len(), 4);
+    for _ in 0..2 {
+        single.retain_checksums(&[b.version()]);
+        assert_eq!(single.unique_lock.get(), Some(0));
+        assert_eq!(single.versions.len(), 1);
+        assert_eq!(&single.versions[0].0, b.version());
+        assert_eq!(single.raw_data.capacity(), 0);
+    }
+    let mut pending = HashMap::default();
+    pending.insert(a.name(), vec![a.version(), b.version(), absent.version()]);
+    source.index.retain_entries(&pending);
     assert_eq!(
         block_on(source.index.hash(a, &*source.ops))?,
         "a".repeat(64)
@@ -1188,10 +1226,11 @@ fn release_preserves_same_name_download_fallback() -> CargoResult<()> {
     // A waiter still owns the original rows. Once it goes away, compact
     // the remaining parsed version and invalidate its old cached ordinal.
     let held = source.index.summaries_cache.get_mut()[&a.name()].clone();
-    source.index.retain_entries(&[b, absent]);
+    pending.insert(b.name(), vec![b.version(), absent.version()]);
+    source.index.retain_entries(&pending);
     assert_eq!(held.versions.len(), 4);
     drop(held);
-    source.index.retain_entries(&[b, absent]);
+    source.index.retain_entries(&pending);
     let kept = &source.index.summaries_cache.get_mut()[&b.name()];
     assert_eq!(kept.versions.len(), 1);
     assert_eq!(kept.raw_data.capacity(), 0);
@@ -1200,7 +1239,8 @@ fn release_preserves_same_name_download_fallback() -> CargoResult<()> {
         "b".repeat(64)
     );
 
-    source.index.retain_entries(&[absent]);
+    pending.insert(absent.name(), vec![absent.version()]);
+    source.index.retain_entries(&pending);
     assert!(
         source.index.summaries_cache.get_mut()[&absent.name()]
             .versions

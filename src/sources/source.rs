@@ -4,9 +4,11 @@ use std::fmt;
 use std::rc::Rc;
 
 use cargo_util::collections::HashMap;
+use semver::Version;
 
 use crate::sources::IndexSummary;
 use crate::util::CargoResult;
+use crate::util::interning::InternedString;
 use crate::workspace::SourceId;
 use crate::workspace::{Dependency, Package, PackageId};
 
@@ -75,7 +77,10 @@ pub trait Source {
     /// downloads of the listed packages, verification and fingerprinting are
     /// needed. Preserve their checksums without triggering an index update.
     /// Replacements and overlays can change the source of a download.
-    fn retain_index_entries(&mut self, _pending: &[PackageId]) {}
+    /// Group pending versions by name across all sources and pass each list
+    /// in ascending order without duplicates. The registry keeps the full
+    /// history for a name if its list is unsorted.
+    fn retain_index_entries(&mut self, _pending: &HashMap<InternedString, Vec<&Version>>) {}
 
     /// Ensure that the source is fully up-to-date for the current session on the next query.
     fn invalidate_cache(&self);
@@ -214,7 +219,7 @@ impl<'a, T: Source + ?Sized + 'a> Source for &'a mut T {
         (**self).preload_locked(names, jobs)
     }
 
-    fn retain_index_entries(&mut self, pending: &[PackageId]) {
+    fn retain_index_entries(&mut self, pending: &HashMap<InternedString, Vec<&Version>>) {
         (**self).retain_index_entries(pending)
     }
 
@@ -298,7 +303,10 @@ impl<'src> SourceMap<'src> {
         self.map.iter().map(|(a, b)| (a, &**b))
     }
 
-    pub(crate) fn retain_index_entries(&mut self, pending: &[PackageId]) {
+    pub(crate) fn retain_index_entries(
+        &mut self,
+        pending: &HashMap<InternedString, Vec<&Version>>,
+    ) {
         for source in self.map.values_mut() {
             if let Some(source) = Rc::get_mut(source) {
                 source.retain_index_entries(pending);

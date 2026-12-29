@@ -192,11 +192,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use cargo_util::collections::HashSet;
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util::paths;
 use cargo_util_terminal::report::Level;
 use flate2::read::GzDecoder;
 use futures::FutureExt as _;
+use semver::Version;
 use serde::Deserialize;
 use serde::Serialize;
 use tar::{Archive, EntryType};
@@ -915,7 +916,7 @@ impl<'gctx> Source for RegistrySource<'gctx> {
         self.index.preload_locked(names, jobs)
     }
 
-    fn retain_index_entries(&mut self, pending: &[PackageId]) {
+    fn retain_index_entries(&mut self, pending: &HashMap<InternedString, Vec<&Version>>) {
         self.index.retain_entries(pending);
     }
 

@@ -3,7 +3,10 @@ use crate::sources::source::MaybePackage;
 use crate::sources::source::QueryKind;
 use crate::sources::source::Source;
 use crate::util::errors::CargoResult;
+use crate::util::interning::InternedString;
 use crate::workspace::{Dependency, Package, PackageId, SourceId};
+use cargo_util::collections::HashMap;
+use semver::Version;
 
 /// A source that replaces one source with the other. This manages the [source
 /// replacement] feature.
@@ -99,7 +102,7 @@ impl<'gctx> Source for ReplacedSource<'gctx> {
         self.inner.preload_locked(names, jobs)
     }
 
-    fn retain_index_entries(&mut self, pending: &[PackageId]) {
+    fn retain_index_entries(&mut self, pending: &HashMap<InternedString, Vec<&Version>>) {
         self.inner.retain_index_entries(pending);
     }
 

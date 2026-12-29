@@ -850,11 +850,18 @@ impl<'gctx> PackageSet<'gctx> {
     /// from the index. Use only for a private build after the last query and
     /// after the set of packages that may be downloaded is final.
     pub(crate) fn release_unused_index_entries(&mut self) {
-        let pending: Vec<_> = self
-            .packages
-            .iter()
-            .filter_map(|(id, slot)| slot.get().is_none().then_some(*id))
-            .collect();
+        // Group once for all sources. A replacement or overlay can download
+        // the same name and version from a different source.
+        let mut pending = HashMap::<_, Vec<_>>::default();
+        for (id, slot) in &self.packages {
+            if slot.get().is_none() {
+                pending.entry(id.name()).or_default().push(id.version());
+            }
+        }
+        for versions in pending.values_mut() {
+            versions.sort_unstable();
+            versions.dedup();
+        }
         self.sources.get_mut().retain_index_entries(&pending);
     }
 
