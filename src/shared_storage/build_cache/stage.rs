@@ -6,7 +6,10 @@ use tempfile::TempDir;
 
 use super::*;
 
-pub(crate) struct Staged {
+use crate::shared_storage::store::DirectPaths;
+
+pub(crate) struct Staged<'a> {
+    direct_paths: Option<DirectPaths<'a>>,
     pub(crate) entry: ContentHash,
     pub(crate) bytes: u64,
     pub(crate) metadata_only: bool,
@@ -22,12 +25,12 @@ pub(crate) struct Staged {
     messages: Vec<String>,
 }
 
-impl Staged {
+impl Staged<'_> {
     pub(crate) fn install(
         self,
         output: &Path,
         dep_info: &Path,
-        translate: impl FnOnce(&Path, &Path) -> CargoResult<()>,
+        translate: impl FnOnce(&Path, &Path, Option<&DirectPaths<'_>>) -> CargoResult<()>,
         write_companions: impl FnOnce(&Path) -> CargoResult<()>,
     ) -> CargoResult<Option<Vec<String>>> {
         match dep_info.symlink_metadata() {
@@ -41,7 +44,7 @@ impl Staged {
         }
         let translated =
             tempfile::NamedTempFile::new_in(dep_info.parent().unwrap())?.into_temp_path();
-        translate(&self.raw, &translated)?;
+        translate(&self.raw, &translated, self.direct_paths.as_ref())?;
         write_companions(self.dir.path())?;
         #[cfg(target_os = "linux")]
         if let Some(retained) = self.retained {
@@ -66,7 +69,7 @@ impl Request {
         cmd: &ProcessBuilder,
         dep_info: &Path,
         measurement: Option<&report::Measurement>,
-    ) -> CargoResult<Restore<Staged>> {
+    ) -> CargoResult<Restore<Staged<'_>>> {
         let recipe = &self.recipe;
         // Sample before lookup too. A background import can finish between
         // opening an empty index and asking whether the reader is active.
@@ -134,6 +137,7 @@ impl Request {
         };
         let dir = tempfile::tempdir_in(recipe.output.parent().unwrap())?;
         let mut bytes = 0;
+        let mut direct_paths = None;
         let metadata_only = recipe.metadata_only();
         for (name, file) in &manifest.files {
             if recipe.unpacked && dwo::companion(name) {
@@ -156,7 +160,13 @@ impl Request {
             let store = &recipe.cache.store;
             bytes += match manifest.local_rlib_v1.get(name) {
                 Some(archive) => archive.restore(store, file, &dst)?,
-                None => store.populate_output(file, &dst)?,
+                None => {
+                    let (len, paths) = store.populate_output(file, &dst)?;
+                    if recipe.registry {
+                        direct_paths = paths;
+                    }
+                    len
+                }
             };
         }
         if recipe.unpacked {
@@ -186,6 +196,7 @@ impl Request {
         let messages = manifest.diagnostics.lines(&locations)?;
         recipe.cache.store.touch_index(key);
         Ok(Restore::Staged(Staged {
+            direct_paths,
             entry,
             bytes,
             metadata_only,
@@ -355,4 +366,73 @@ impl Request {
         }
         Ok(text)
     }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[test]
+fn restored_registry_paths_preserve_dep_info() -> CargoResult<()> {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let pkg = root.join("pkg");
+    let build = pkg.join("build");
+    fs::create_dir_all(&build)?;
+    fs::write(root.join("outside"), "outside")?;
+    fs::write(build.join("generated"), "generated")?;
+    let store = Store::open(&root.join("objects"))?;
+    let hash = ContentHash::of_bytes(b"inside");
+    store.store_buffer(hash, b"inside")?;
+    let file = StoredFile {
+        hash,
+        mode: Some(0o644),
+    };
+    let leaf = pkg.join("leaf");
+    let (_, paths) = store.populate_output(&file, &leaf)?;
+    let Some(paths) = paths else {
+        // A portable open (including unavailable procfs) supplies no proof.
+        return Ok(());
+    };
+    assert!(paths.is_direct(&leaf));
+    symlink("..", pkg.join("parent"))?;
+    symlink("leaf", pkg.join("alias"))?;
+    let raw = root.join("raw.d");
+    let encoded = root.join("encoded");
+    let translate = |direct| -> CargoResult<_> {
+        let names = fingerprint::translate_dep_info(
+            &raw,
+            &encoded,
+            &pkg,
+            &pkg,
+            &build,
+            &root,
+            &ProcessBuilder::new("rustc"),
+            false,
+            None,
+            &Default::default(),
+            direct,
+        )?;
+        Ok((fs::read(&encoded)?, names))
+    };
+    for name in [
+        "leaf",
+        "alias",
+        "parent/outside",
+        "build/generated",
+        "build/../leaf",
+        "missing",
+    ] {
+        assert_eq!(
+            paths.is_direct(&pkg.join(name)),
+            matches!(name, "leaf" | "build/generated")
+        );
+        fs::write(&raw, format!("out: {name}\n# env-dep:TRACKED=value\n"))?;
+        assert_eq!(translate(Some(&paths))?, translate(None)?);
+    }
+    fs::remove_file(&leaf)?;
+    symlink("../outside", &leaf)?;
+    assert!(!paths.is_direct(&leaf));
+    fs::write(&raw, "out: leaf\n")?;
+    assert_eq!(translate(Some(&paths))?, translate(None)?);
+    Ok(())
 }

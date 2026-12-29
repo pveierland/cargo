@@ -424,7 +424,10 @@ impl EncodedDepInfo {
 /// defined in `[env]` table of the `config.toml`.
 ///
 /// Return the names of the variables that the compiler inherited.
-pub fn translate_dep_info(
+///
+/// Only a restored registry unit can supply `direct_paths` for a fresh
+/// symlink-free lookup of package inputs that would be discarded.
+pub(crate) fn translate_dep_info(
     rustc_dep_info: &Path,
     cargo_dep_info: &Path,
     rustc_cwd: &Path,
@@ -435,6 +438,7 @@ pub fn translate_dep_info(
     allow_package: bool,
     track_links: Option<&super::SourcePolicy>,
     env_config: &Arc<HashMap<String, OsString>>,
+    direct_paths: Option<&crate::shared_storage::store::DirectPaths<'_>>,
 ) -> CargoResult<Vec<String>> {
     let depinfo = parse_rustc_dep_info(rustc_dep_info)?;
 
@@ -488,6 +492,16 @@ pub fn translate_dep_info(
         // The path may be absolute or relative, canonical or not. Make sure
         // it is canonicalized so we are comparing the same kinds of paths.
         let abs_file = rustc_cwd.join(file);
+        // A direct registry path canonicalizes to itself. Preserve the
+        // build-root precedence below even when it nests in the package.
+        if let Some(paths) = direct_paths
+            && !allow_package
+            && abs_file.starts_with(&pkg_root)
+            && !abs_file.starts_with(&build_root)
+            && paths.is_direct(&abs_file)
+        {
+            return None;
+        }
         // If canonicalization fails, just use the abs path. There is currently
         // a bug where --remap-path-prefix is affecting .d files, causing them
         // to point to non-existent paths.

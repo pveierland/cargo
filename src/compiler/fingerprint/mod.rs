@@ -448,7 +448,7 @@ pub use self::dep_info::Checksum;
 pub(crate) use self::dep_info::confined_file;
 pub use self::dep_info::parse_dep_info;
 pub use self::dep_info::parse_rustc_dep_info;
-pub use self::dep_info::translate_dep_info;
+pub(crate) use self::dep_info::translate_dep_info;
 pub use self::dirty_reason::DirtyReason;
 pub use self::rustdoc::RustdocFingerprint;
 use self::unit::UnitFingerprintPublisher;

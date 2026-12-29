@@ -675,7 +675,7 @@ impl Store {
     /// Distinguish a digest mismatch from a transient failure to read.
     pub(super) fn verify_object(&self, hash: ContentHash) -> io::Result<bool> {
         self.open_object(hash)
-            .and_then(|(file, size)| {
+            .and_then(|(file, size, _)| {
                 let hasher = hash_for_verification(file, size)
                     .inspect_err(|err| self.object_read_error(err))?;
                 if hasher.count() != size {
@@ -686,19 +686,30 @@ impl Store {
             .map(|actual| self.matches_object(hash, actual))
     }
 
-    fn open_object(&self, hash: ContentHash) -> io::Result<(File, u64)> {
+    fn open_object(&self, hash: ContentHash) -> io::Result<(File, u64, Option<DirectPaths<'_>>)> {
         #[cfg(target_os = "linux")]
         if let Some(objects) = &self.objects
             && let Some(result) = open_pinned(objects, hash)
         {
-            return result.inspect_err(|err| self.object_read_error(err));
+            return result
+                .map(|(file, len)| {
+                    #[cfg(target_env = "gnu")]
+                    let paths = Some(DirectPaths {
+                        objects,
+                        _worker: std::marker::PhantomData,
+                    });
+                    #[cfg(not(target_env = "gnu"))]
+                    let paths = None;
+                    (file, len, paths)
+                })
+                .inspect_err(|err| self.object_read_error(err));
         }
         let path = self.layout.object_path(hash);
         check_partition(&path)
             .and_then(|()| open_regular(&path))
             .and_then(|file| {
                 let len = file.metadata()?.len();
-                Ok((file, len))
+                Ok((file, len, None))
             })
             .inspect_err(|err| self.object_read_error(err))
     }
@@ -807,7 +818,7 @@ impl Store {
     /// before installation because a build may have hard links to the source.
     pub(crate) fn materialize_object(&self, file: &StoredFile, dst: &Path) -> CargoResult<u64> {
         self.materialize_with(file, dst, |out| {
-            let (source, len) = self.open_object(file.hash)?;
+            let (source, len, _) = self.open_object(file.hash)?;
             let (hasher, _) = self
                 .copies
                 .materialize_and_hash(source, len, out)
@@ -859,16 +870,23 @@ impl Store {
         modified: std::time::SystemTime,
     ) -> CargoResult<(u64, bool)> {
         self.populate_private(file, dst, Some(modified))
+            .map(|(len, copied, _)| (len, copied))
     }
 
     /// Compiler outputs are also staged as a unit. Preserve their ordinary
     /// creation timestamps, and retain the portable path for modeless files.
-    pub(super) fn populate_output(&self, file: &StoredFile, dst: &Path) -> CargoResult<u64> {
+    pub(super) fn populate_output(
+        &self,
+        file: &StoredFile,
+        dst: &Path,
+    ) -> CargoResult<(u64, Option<DirectPaths<'_>>)> {
         #[cfg(target_os = "linux")]
         if file.mode.is_some() {
-            return self.populate_private(file, dst, None).map(|(len, _)| len);
+            return self
+                .populate_private(file, dst, None)
+                .map(|(len, _, paths)| (len, paths));
         }
-        self.materialize_object(file, dst)
+        self.materialize_object(file, dst).map(|len| (len, None))
     }
 
     #[cfg(target_os = "linux")]
@@ -877,14 +895,14 @@ impl Store {
         file: &StoredFile,
         dst: &Path,
         modified: Option<std::time::SystemTime>,
-    ) -> CargoResult<(u64, bool)> {
+    ) -> CargoResult<(u64, bool, Option<DirectPaths<'_>>)> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         let mode = file
             .mode
             .filter(|m| *m <= 0o777)
             .ok_or_else(|| anyhow::anyhow!("invalid stored mode"))?;
-        let (source, len) = self.open_object(file.hash)?;
+        let (source, len, paths) = self.open_object(file.hash)?;
         let mut output = File::options()
             .read(true)
             .write(true)
@@ -911,7 +929,7 @@ impl Store {
         if mode & 0o111 != 0 {
             locking::ensure_no_writers(&File::open(dst)?)?;
         }
-        Ok((len, kernel_copy))
+        Ok((len, kernel_copy, paths))
     }
 
     pub(crate) fn write_manifest<T: Serialize>(
@@ -1117,17 +1135,46 @@ impl Store {
     }
 }
 
-/// Resolve both components under the directory held for this store's GC
-/// pin. O_PATH lets us check the inode before opening a possible device.
-/// Reopen that exact inode, even if a writer replaces its name. Use the
-/// portable checked path when openat2 or procfs is unavailable.
+/// Evidence that this worker opened a pinned object with openat2 and procfs.
+/// Keep the same directory descriptor and syscall flags. A sandbox may block
+/// this syscall on other threads. Each lookup still resolves the whole path.
+pub(crate) struct DirectPaths<'a> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    objects: &'a File,
+    _worker: std::marker::PhantomData<(&'a (), *const ())>,
+}
+
+impl DirectPaths<'_> {
+    pub(crate) fn is_direct(&self, path: &Path) -> bool {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            let Some(parts) = bytes.strip_prefix(b"/") else {
+                return false;
+            };
+            if parts
+                .split(|&b| b == b'/')
+                .any(|s| matches!(s, b"" | b"." | b".."))
+            {
+                return false;
+            }
+            // Absolute paths ignore the directory descriptor. Reject links
+            // in every component, including the final name.
+            std::ffi::CString::new(bytes)
+                .is_ok_and(|name| open_no_links(self.objects, &name).is_ok())
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        {
+            let _ = path;
+            false
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn open_pinned(objects: &File, hash: ContentHash) -> Option<io::Result<(File, u64)>> {
+fn open_no_links(objects: &File, path: &std::ffi::CStr) -> io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
 
-    let hex = hash.to_hex();
-    let (prefix, name) = hex.as_str().split_at(2);
-    let path = std::ffi::CString::new(format!("{prefix}/{name}")).unwrap();
     // SAFETY: open_how is a plain integer structure. Unused fields must
     // be zero. The path, options and directory are live for the syscall.
     let fd = unsafe {
@@ -1143,14 +1190,32 @@ fn open_pinned(objects: &File, hash: ContentHash) -> Option<io::Result<(File, u6
         )
     };
     if fd < 0 {
-        let error = io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ENOSYS | libc::EPERM | libc::EINVAL) => None,
-            _ => Some(Err(error)),
-        };
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: a successful openat2 returns a new owned descriptor.
-    let pin = unsafe { File::from_raw_fd(fd as _) };
+    Ok(unsafe { File::from_raw_fd(fd as _) })
+}
+
+/// Resolve both components under the directory held for this store's GC
+/// pin. O_PATH lets us check the inode before opening a possible device.
+/// Reopen that exact inode, even if a writer replaces its name. Use the
+/// portable checked path when openat2 or procfs is unavailable.
+#[cfg(target_os = "linux")]
+fn open_pinned(objects: &File, hash: ContentHash) -> Option<io::Result<(File, u64)>> {
+    use std::os::fd::AsRawFd;
+
+    let hex = hash.to_hex();
+    let (prefix, name) = hex.as_str().split_at(2);
+    let path = std::ffi::CString::new(format!("{prefix}/{name}")).unwrap();
+    let pin = match open_no_links(objects, &path) {
+        Ok(pin) => pin,
+        Err(error) => {
+            return match error.raw_os_error() {
+                Some(libc::ENOSYS | libc::EPERM | libc::EINVAL) => None,
+                _ => Some(Err(error)),
+            };
+        }
+    };
     let meta = match pin.metadata() {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Some(Err(io::ErrorKind::InvalidData.into())),
@@ -1863,7 +1928,7 @@ mod tests {
         };
         let private = tempfile::tempdir_in(root.path())?;
         let output = private.path().join("output");
-        assert_eq!(store.populate_output(&file, &output)?, bytes.len() as u64);
+        assert_eq!(store.populate_output(&file, &output)?.0, bytes.len() as u64);
         assert_eq!(output.metadata()?.permissions().mode() & 0o7777, 0o755);
         assert!(store.populate_output(&file, &output).is_err());
         fs::write(store.layout.object_path(hash), vec![8; bytes.len()])?;

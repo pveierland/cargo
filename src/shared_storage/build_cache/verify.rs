@@ -115,7 +115,7 @@ impl Request {
         &self,
         cmd: &ProcessBuilder,
         package: PackageId,
-        restored: &Staged,
+        restored: &Staged<'_>,
     ) -> Option<Comparison> {
         let verification = self.recipe.cache.verification.as_ref()?;
         match verification.selection {
@@ -153,7 +153,7 @@ impl Request {
     fn rebuild(
         &self,
         original: &ProcessBuilder,
-        restored: &Staged,
+        restored: &Staged<'_>,
         environment: Environment,
     ) -> CargoResult<Comparison> {
         let recipe = &self.recipe;
@@ -233,7 +233,7 @@ impl Request {
         Ok(Comparison::Equal)
     }
 
-    fn prepare_sources(&self, copy: &Copy, restored: &Staged) -> CargoResult<()> {
+    fn prepare_sources(&self, copy: &Copy, restored: &Staged<'_>) -> CargoResult<()> {
         let recipe = &self.recipe;
         self.copy_package(copy)?;
         // The compiler reads the source of some macros of a dependency. An
@@ -388,7 +388,7 @@ impl Request {
         &self,
         cmd: &mut ProcessBuilder,
         copy: Option<&Copy>,
-        restored: &Staged,
+        restored: &Staged<'_>,
     ) -> CargoResult<()> {
         cmd.env(
             "CARGO_BUILD_CACHE_VERIFICATION",

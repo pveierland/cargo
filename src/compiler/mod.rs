@@ -92,6 +92,7 @@ use crate::compiler::future_incompat::FutureIncompatReport;
 use crate::compiler::timings::SectionTiming;
 use crate::context::FingerprintMethod;
 use crate::diagnostics::get_key_value;
+use crate::shared_storage::store::DirectPaths;
 use crate::util::OnceExt;
 use crate::util::errors::{CargoResult, VerboseError};
 use crate::util::interning::InternedString;
@@ -762,27 +763,29 @@ fn rustc(
             }
             Ok(())
         };
-        let translate = |raw: &Path, dest: &Path| -> CargoResult<()> {
-            let inherited = fingerprint::translate_dep_info(
-                raw,
-                dest,
-                &cwd,
-                &pkg_root,
-                &build_dir,
-                &ws_root,
-                &rustc,
-                // Registry source files do not enter the local fingerprint.
-                is_local,
-                track_links.as_ref(),
-                &env_config,
-            )?;
-            environment.request(
-                Recipient::WorkspaceWrapper,
-                &package_name,
-                inherited.iter().map(String::as_str),
-            );
-            Ok(())
-        };
+        let translate =
+            |raw: &Path, dest: &Path, direct_paths: Option<&DirectPaths<'_>>| -> CargoResult<()> {
+                let inherited = fingerprint::translate_dep_info(
+                    raw,
+                    dest,
+                    &cwd,
+                    &pkg_root,
+                    &build_dir,
+                    &ws_root,
+                    &rustc,
+                    // Registry source files do not enter the local fingerprint.
+                    is_local,
+                    track_links.as_ref(),
+                    &env_config,
+                    direct_paths,
+                )?;
+                environment.request(
+                    Recipient::WorkspaceWrapper,
+                    &package_name,
+                    inherited.iter().map(String::as_str),
+                );
+                Ok(())
+            };
         let prepare = state
             .measurement
             .as_ref()
@@ -1100,7 +1103,7 @@ fn rustc(
             if let Some((seed, _)) = &seed {
                 seed.unmap_dep_info(&rustc_dep_info_loc)?;
             }
-            translate(&rustc_dep_info_loc, &dep_info_loc).with_context(|| {
+            translate(&rustc_dep_info_loc, &dep_info_loc, None).with_context(|| {
                 internal(format!(
                     "could not parse/generate dep info at: {}",
                     rustc_dep_info_loc.display()
@@ -1935,6 +1938,7 @@ fn rustdoc(
                 is_local,
                 track_links.as_ref(),
                 &env_config,
+                None,
             )
             .with_context(|| {
                 internal(format_args!(

@@ -943,7 +943,7 @@ impl Request {
         let store = &self.recipe.surroundings.cache.store;
         let mut bytes = 0;
         for (name, file) in &files {
-            bytes += store.populate_output(file, &out.join(name))?;
+            bytes += store.populate_output(file, &out.join(name))?.0;
         }
         ensure!(
             script::matches_tree(&out, &directories, &files),
