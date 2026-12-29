@@ -18,6 +18,12 @@ use crate::util::{GlobalContext, IntoUrl};
 use crate::workspace::GitReference;
 use crate::workspace::SourceId;
 
+/// Keep replacements concrete until the registry can retain a typed query handle.
+pub(crate) enum ConfiguredSource<'gctx> {
+    Direct(Box<dyn Source + 'gctx>),
+    Replaced(ReplacedSource<'gctx>),
+}
+
 /// Represents the entire [`[source]` replacement table][1] in Cargo configuration.
 ///
 /// [1]: https://doc.rust-lang.org/nightly/cargo/reference/config.html#source
@@ -123,6 +129,15 @@ impl<'gctx> SourceConfigMap<'gctx> {
 
     /// Gets the [`Source`] for a given [`SourceId`].
     pub fn load(&self, id: SourceId) -> CargoResult<Box<dyn Source + 'gctx>> {
+        Ok(match self.load_configured(id)? {
+            ConfiguredSource::Direct(source) => source,
+            ConfiguredSource::Replaced(source) => Box::new(source),
+        })
+    }
+
+    pub(crate) fn load_configured(&self, id: SourceId) -> CargoResult<ConfiguredSource<'gctx>> {
+        use ConfiguredSource::{Direct, Replaced};
+
         debug!("loading: {}", id);
 
         // A frozen portable graph replaces all remote sources with its
@@ -141,14 +156,14 @@ impl<'gctx> SourceConfigMap<'gctx> {
                 "bundled Git dependency requires a locked revision"
             );
             let vendor = SourceId::for_directory(&directory)?.with_precise_from(id);
-            return Ok(Box::new(ReplacedSource::new(
+            return Ok(Replaced(ReplacedSource::new(
                 id,
                 vendor,
                 vendor.load(self.gctx)?,
             )));
         }
         let Some(mut name) = self.id2name.get(&id) else {
-            return self.load_overlaid(id);
+            return self.load_overlaid(id).map(Direct);
         };
         let mut cfg_loc = "";
         let orig_name = name;
@@ -173,7 +188,7 @@ impl<'gctx> SourceConfigMap<'gctx> {
                     name = s;
                     cfg_loc = c;
                 }
-                None if id == cfg.id => return self.load_overlaid(id),
+                None if id == cfg.id => return self.load_overlaid(id).map(Direct),
                 None => {
                     break cfg.id.with_precise_from(id);
                 }
@@ -218,7 +233,7 @@ restore the source replacement configuration to continue the build
             );
         }
 
-        Ok(Box::new(ReplacedSource::new(id, new_id, new_src)))
+        Ok(Replaced(ReplacedSource::new(id, new_id, new_src)))
     }
 
     /// Gets the [`Source`] for a given [`SourceId`] without performing any source replacement.

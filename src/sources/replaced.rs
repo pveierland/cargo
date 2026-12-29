@@ -42,6 +42,27 @@ impl<'gctx> ReplacedSource<'gctx> {
     fn is_builtin_replacement(&self) -> bool {
         self.replace_with.is_crates_io() && self.to_replace.is_crates_io()
     }
+
+    /// Query the replacement without rewriting its result rows. The registry
+    /// can then reuse mapping and locking together for the same index entry.
+    pub(crate) async fn query_unmapped(
+        &self,
+        dep: &Dependency,
+        kind: QueryKind,
+        f: &mut dyn FnMut(IndexSummary),
+    ) -> CargoResult<()> {
+        let dep = dep.clone().map_source(self.to_replace, self.replace_with);
+        self.inner.query(&dep, kind, f).await.map_err(|e| {
+            if self.is_builtin_replacement() {
+                e
+            } else {
+                e.context(format!(
+                    "failed to query replaced source {}",
+                    self.to_replace
+                ))
+            }
+        })
+    }
 }
 
 #[async_trait::async_trait(?Send)]
@@ -68,24 +89,10 @@ impl<'gctx> Source for ReplacedSource<'gctx> {
         kind: QueryKind,
         f: &mut dyn FnMut(IndexSummary),
     ) -> CargoResult<()> {
-        let (replace_with, to_replace) = (self.replace_with, self.to_replace);
-        let dep = dep.clone().map_source(to_replace, replace_with);
-
-        self.inner
-            .query(&dep, kind, &mut |summary| {
-                f(summary.map_summary(|s| s.map_source(replace_with, to_replace)))
-            })
-            .await
-            .map_err(|e| {
-                if self.is_builtin_replacement() {
-                    e
-                } else {
-                    e.context(format!(
-                        "failed to query replaced source {}",
-                        self.to_replace
-                    ))
-                }
-            })
+        self.query_unmapped(dep, kind, &mut |summary| {
+            f(summary.map_summary(|s| s.map_source(self.replace_with, self.to_replace)))
+        })
+        .await
     }
 
     fn preload_locked(&self, names: &[&str], jobs: usize) {

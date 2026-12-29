@@ -268,8 +268,12 @@ impl<'src> SourceMap<'src> {
 
     /// Like `HashMap::insert`, but derives the [`SourceId`] key from the [`Source`].
     pub fn insert(&mut self, source: Box<dyn Source + 'src>) {
+        self.insert_shared(source.into());
+    }
+
+    pub(crate) fn insert_shared(&mut self, source: Rc<dyn Source + 'src>) {
         let id = source.source_id();
-        self.map.insert(id, source.into());
+        self.map.insert(id, source);
     }
 
     /// Like `HashMap::len`.

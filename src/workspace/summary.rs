@@ -65,6 +65,14 @@ impl fmt::Display for MissingDependencyError {
 }
 
 impl Summary {
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub(super) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
+    }
+
     #[tracing::instrument(skip_all)]
     pub fn new(
         pkg_id: PackageId,
