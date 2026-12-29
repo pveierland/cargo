@@ -47,12 +47,14 @@ struct Inner {
     public: bool,
     default_features: bool,
     features: Vec<InternedString>,
-    // The presence of this information turns a dependency into an artifact dependency.
-    artifact: Option<Artifact>,
+
+    // Most declarations have neither field. Keep these values out of line
+    // and share them when remapping or locking a cached index dependency.
+    artifact: Option<Arc<Artifact>>,
 
     // This dependency should be used only for this platform.
     // `None` means *all platforms*.
-    platform: Option<Platform>,
+    platform: Option<Arc<Platform>>,
 }
 
 #[derive(Serialize)]
@@ -182,8 +184,8 @@ impl Dependency {
             optional: self.is_optional(),
             uses_default_features: self.uses_default_features(),
             features: self.features().to_vec(),
-            artifact: self.inner.artifact.clone(),
-            target: self.inner.platform.clone(),
+            artifact: self.artifact().cloned(),
+            target: self.platform().cloned(),
             registry: self.registry_id().as_ref().map(|sid| sid.url().to_string()),
             path: self.source_id().local_path(),
             public: if unstable_flags.public_dependency
@@ -284,7 +286,7 @@ impl Dependency {
     /// If none, this dependencies must be built for all platforms.
     /// If some, it must only be built for the specified platform.
     pub fn platform(&self) -> Option<&Platform> {
-        self.inner.platform.as_ref()
+        self.inner.platform.as_deref()
     }
 
     /// The renamed name of this dependency, if any.
@@ -350,7 +352,7 @@ impl Dependency {
     }
 
     pub fn set_platform(&mut self, platform: Option<Platform>) -> &mut Dependency {
-        Arc::make_mut(&mut self.inner).platform = platform;
+        Arc::make_mut(&mut self.inner).platform = platform.map(Arc::new);
         self
     }
 
@@ -453,11 +455,11 @@ impl Dependency {
     }
 
     pub(crate) fn set_artifact(&mut self, artifact: Artifact) {
-        Arc::make_mut(&mut self.inner).artifact = Some(artifact);
+        Arc::make_mut(&mut self.inner).artifact = Some(Arc::new(artifact));
     }
 
     pub fn artifact(&self) -> Option<&Artifact> {
-        self.inner.artifact.as_ref()
+        self.inner.artifact.as_deref()
     }
 
     /// Dependencies are potential rust libs if they are not artifacts or they are an
@@ -466,6 +468,39 @@ impl Dependency {
     pub(crate) fn maybe_lib(&self) -> bool {
         self.artifact().map(|a| a.is_lib).unwrap_or(true)
     }
+}
+
+#[test]
+fn remapped_dependency_preserves_platform_and_artifact() -> CargoResult<()> {
+    let source = SourceId::from_url("registry+https://example.com/index")?;
+    let mirror = SourceId::from_url("registry+https://example.com/mirror")?;
+    let mut dep = Dependency::parse("tool", Some("1"), source)?;
+    dep.set_kind(DepKind::Build)
+        .set_platform(Some("cfg(not(windows))".parse()?));
+    dep.set_artifact(Artifact::parse(&["bin:tool"], true, Some("target"), false)?);
+
+    let mut mapped = dep.clone().map_source(source, mirror);
+    mapped.lock_to(
+        PackageId::try_new("tool", "1.2.0", mirror)?,
+        VersionReqMatchMode::Default,
+    );
+    assert_eq!(mapped.platform(), dep.platform());
+    assert_eq!(mapped.artifact(), dep.artifact());
+    mapped.set_platform(None);
+    mapped.set_artifact(Artifact::parse(&["cdylib"], false, None, false)?);
+    assert!(mapped.platform().is_none());
+    assert!(!mapped.maybe_lib());
+
+    let original =
+        serde_json::to_value(dep.serialized(&CliUnstable::default(), &Features::default()))?;
+    assert_eq!(original["target"], "cfg(not(windows))");
+    assert_eq!(
+        original["artifact"],
+        serde_json::json!({
+            "kinds": ["bin:tool"], "lib": true, "target": "target"
+        })
+    );
+    Ok(())
 }
 
 /// The presence of an artifact turns an ordinary dependency into an Artifact dependency.
