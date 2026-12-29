@@ -402,10 +402,11 @@ pub fn resolve_features<'b>(
         if dep.is_optional() && !reqs.deps.contains_key(&dep.name_in_toml()) {
             continue;
         }
-        valid_dep_names.insert(dep.name_in_toml());
-        // So we want this dependency. Move the features we want from
-        // `feature_deps` to `ret` and register ourselves as using this
-        // name.
+        // Only roots need the command-line dependency check below.
+        if parent.is_none() {
+            valid_dep_names.insert(dep.name_in_toml());
+        }
+        // Combine requested features with those declared on the dependency.
         let mut base = reqs
             .deps
             .get(&dep.name_in_toml())
