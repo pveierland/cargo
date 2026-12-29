@@ -86,6 +86,165 @@ const GENERATE: &str = r#"
 const INCLUDE: &str = r#"include!(concat!(env!("OUT_DIR"), "/dir/value.rs"));"#;
 
 #[cargo_test]
+fn silent_script_validates_inputs_before_skipping_the_package_scan() {
+    let p = project()
+        .file("Cargo.toml", MANIFEST)
+        .file("src/lib.rs", "pub fn lib() {}")
+        .file("src/main.rs", "fn main() {}")
+        .file("input", "ok")
+        .file(
+            "build.rs",
+            r#"fn main() {
+            assert_eq!(std::fs::read_to_string("input").unwrap(), "ok");
+        }"#,
+        )
+        .build();
+    executes(&p);
+    p.change_file("src/main.rs", "fn main() { member::lib(); }");
+    cargo(&p, "check")
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain(
+            "[RUNNING] `rustc --crate-name member --edition[..]src/lib.rs[..]",
+        )
+        .with_stderr_contains("[RUNNING] `rustc --crate-name member --edition[..]src/main.rs[..]")
+        .run();
+    p.change_file("input", "bad");
+    cargo(&p, "check")
+        .with_status(101)
+        .with_stderr_contains(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn silent_script_rechecks_environment_and_metadata() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!("{MANIFEST}\n[dependencies]\ndep = {{ path = 'dep' }}"),
+        )
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"fn main() {
+            assert!(std::env::var("DEP_NATIVE_FLAG").unwrap() == "ok", "changed native flag");
+            assert!(std::env::var_os("SCRIPT_OPTION").is_none(), "changed script option");
+        }"#,
+        )
+        .file(
+            "dep/Cargo.toml",
+            r#"
+            [package]
+            name = "dep"
+            version = "0.1.0"
+            edition = "2021"
+            links = "native"
+        "#,
+        )
+        .file("dep/src/lib.rs", "")
+        .file(
+            "dep/build.rs",
+            r#"fn main() {
+            println!("cargo::rerun-if-changed=mode");
+            println!("cargo::metadata=flag={}", std::fs::read_to_string("mode").unwrap());
+        }"#,
+        )
+        .file("dep/mode", "ok")
+        .build();
+    executes(&p);
+    cargo(&p, "check")
+        .with_stderr_contains("[FRESH] member [..]")
+        .run();
+    p.change_file("new-input", "changed");
+    cargo(&p, "check")
+        .env("SCRIPT_OPTION", "changed")
+        .with_status(101)
+        .with_stderr_contains("  changed script option")
+        .run();
+    cargo(&p, "check").run();
+    p.change_file("dep/mode", "bad");
+    cargo(&p, "check")
+        .with_status(101)
+        .with_stderr_contains("  changed native flag")
+        .run();
+}
+
+#[cargo_test]
+fn silent_script_keeps_ordinary_freshness() {
+    for (name, body) in [
+        (
+            "withheld",
+            r#"std::fs::write("../outside", "effect").unwrap();"#,
+        ),
+        ("collected", ""),
+        ("changed", ""),
+    ] {
+        let p = project()
+            .at(name)
+            .file("Cargo.toml", MANIFEST)
+            .file("src/lib.rs", "")
+            .file("build.rs", &format!("fn main() {{ {body} }}"))
+            .build();
+        executes(&p);
+        if name == "collected" {
+            p.cargo("clean gc -Zgc --max-shared-storage-size=0")
+                .args(&["-Zbuild-cache", "-Zshared-object-storage"])
+                .masquerade_as_nightly_cargo(&["gc", "build-cache", "shared-object-storage"])
+                .run();
+        } else if name == "changed" {
+            p.change_file("build.rs", r#"fn main() { println!("ordinary output"); }"#);
+            cargo(&p, "check").with_stderr_contains(RUN).run();
+        }
+        cargo(&p, "check")
+            .with_stderr_contains("[FRESH] member [..]")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn silent_script_uses_overridden_metadata() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!("{MANIFEST}\n[dependencies]\ndep = {{ path = 'dep' }}"),
+        )
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"fn main() {
+            assert_eq!(std::env::var("DEP_NATIVE_FLAG").unwrap(), "ok");
+        }"#,
+        )
+        .file(
+            "dep/Cargo.toml",
+            r#"
+            [package]
+            name = "dep"
+            version = "0.1.0"
+            edition = "2021"
+            links = "native"
+        "#,
+        )
+        .file("dep/src/lib.rs", "")
+        .file("dep/build.rs", "invalid")
+        .file(
+            ".cargo/config.toml",
+            &format!(
+                "[target.{}.native]\nflag = 'ok'",
+                cargo_test_support::rustc_host()
+            ),
+        )
+        .build();
+    executes(&p);
+    cargo(&p, "check")
+        .with_stderr_contains("[FRESH] member [..]")
+        .run();
+    p.change_file("new-input", "changed");
+    cargo(&p, "check")
+        .with_stderr_contains("[FRESH] member [..]")
+        .run();
+}
+
+#[cargo_test]
 fn generated_source() {
     let first = worktree("first", GENERATE, INCLUDE);
     executes(&first);

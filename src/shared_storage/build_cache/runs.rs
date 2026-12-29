@@ -436,6 +436,25 @@ impl Request {
             .collect()
     }
 
+    /// A local build may keep a silent script fresh if a normal cache lookup
+    /// would install exactly the same empty result at the same location.
+    pub(crate) fn matches_empty(&self, cmd: &ProcessBuilder, out: &Path) -> bool {
+        if self.previous != PreviousFiles::Absent {
+            return false;
+        }
+        let Some(Match::Finished(run)) = self.find(cmd) else {
+            return false;
+        };
+        let output = run.output;
+        run.missing_programs.is_empty()
+            && output.out == out
+            && output.stdout.is_empty()
+            && output.stderr.is_empty()
+            && output.files.is_empty()
+            && output.tree.directories.is_empty()
+            && output.tree.links.is_empty()
+    }
+
     fn find(&self, cmd: &ProcessBuilder) -> Option<Match> {
         let store = &self.recipe.surroundings.cache.store;
         let mut requires_folder = None;

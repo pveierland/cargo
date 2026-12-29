@@ -480,6 +480,10 @@ fn prepare_fingerprint_update(
     let metadata = build_runner.get_run_build_script_metadata(unit);
     let gen_local = build_script_local_fingerprints(build_runner, unit)?;
     let output_path = script_output_path(build_runner, unit);
+    let scanned_package = build_runner
+        .build_explicit_deps
+        .get(unit)
+        .and_then(|deps| deps.scanned_package.clone());
     Ok(Box::new(move |fingerprint: &Fingerprint| {
         let outputs = build_script_outputs.lock().unwrap();
         let output = outputs
@@ -492,9 +496,16 @@ fn prepare_fingerprint_update(
         // `build_script_local_fingerprints` for the whole-package case.
         let new_local = (gen_local)(&deps, None)?;
         let mut local = fingerprint.local.lock().unwrap();
-        match new_local {
-            Some(new_local) => *local = new_local,
-            None => local.retain(|item| !matches!(item, LocalFingerprint::SharedOutDir { .. })),
+        match (new_local, scanned_package) {
+            (Some(new_local), _) => *local = new_local,
+            // A dependency can force a new run even after observing a
+            // reusable result. Publish the current package scan in that case.
+            (None, Some(package)) => {
+                *local = vec![LocalFingerprint::Precalculated(package)];
+            }
+            (None, None) => {
+                local.retain(|item| !matches!(item, LocalFingerprint::SharedOutDir { .. }))
+            }
         }
         local.extend(LocalFingerprint::from_shared_out_dir(&deps));
         Ok(())
@@ -1319,6 +1330,17 @@ impl Fingerprint {
                         };
                     }
                 }
+                (
+                    LocalFingerprint::SharedOutDir { path: a },
+                    LocalFingerprint::SharedOutDir { path: b },
+                ) => {
+                    if a != b {
+                        return DirtyReason::PrecalculatedComponentsChanged {
+                            old: b.display().to_string(),
+                            new: a.display().to_string(),
+                        };
+                    }
+                }
                 (a, b) => {
                     return DirtyReason::LocalFingerprintTypeChanged {
                         old: b.kind().to_owned(),
@@ -1920,6 +1942,62 @@ fn identify_environment(
     Ok((gctx.build_environment()?).identify(recipient, gctx.env_config()?))
 }
 
+/// Keep ordinary freshness when no published evidence is available. Only
+/// substitute an equivalent, previously accepted scan when a package changed
+/// and a normal restore would reproduce the installed silent output. The
+/// ordinary short fingerprint and dependency comparisons still run.
+fn equivalent_scan(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    current: &str,
+    out: &Path,
+) -> Option<String> {
+    if runner.unit_cache.is_none() || runner.locks.keys().is_some() || !unit.is_local() {
+        return None;
+    }
+    let marker = runner.files().fingerprint_file_path(unit, "");
+    let old: Fingerprint =
+        serde_json::from_slice(&paths::read_bytes(&marker.with_extension("json")).ok()?).ok()?;
+    let local = old.local.lock().unwrap();
+    let [
+        LocalFingerprint::Precalculated(previous),
+        LocalFingerprint::SharedOutDir { path },
+    ] = local.as_slice()
+    else {
+        return None;
+    };
+    if current == previous || out != path {
+        return None;
+    }
+    let previous = previous.clone();
+    drop(local);
+    if util::to_hex(old.hash_u64()) != paths::read(&marker).ok()?
+        || silent_folder(&runner.build_explicit_deps[unit])? != out
+        || !super::custom_build::matches_silent_run(runner, unit, out)
+    {
+        return None;
+    }
+    Some(previous)
+}
+
+fn silent_folder(deps: &BuildDeps) -> Option<&Path> {
+    let out = deps.shared_out_dir.as_deref()?;
+    if deps.rerun_if_changed.is_empty()
+        && deps.rerun_if_env_changed.is_empty()
+        && fs::metadata(&deps.build_script_output).ok()?.len() == 0
+        && fs::metadata(deps.build_script_output.with_file_name("stderr"))
+            .ok()?
+            .len()
+            == 0
+        && fs::symlink_metadata(out).ok()?.is_dir()
+        && fs::read_dir(out).ok()?.next().is_none()
+    {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 fn script_inputs(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
@@ -1976,7 +2054,7 @@ fn calculate_run_custom_build(
     // the whole crate.
     let previous = &build_runner.previous_runs[unit];
     let overridden = matches!(previous, PreviousRun::Overridden);
-    let local = match previous {
+    let mut local = match previous {
         // Install the real inputs at dispatch. In particular, do not
         // infer a whole-package scan from a busy lock.
         PreviousRun::Unavailable => Vec::new(),
@@ -1984,6 +2062,15 @@ fn calculate_run_custom_build(
             script_inputs(build_runner, unit, &build_runner.build_explicit_deps[unit])?
         }
     };
+    if let [
+        LocalFingerprint::Precalculated(current),
+        LocalFingerprint::SharedOutDir { path },
+    ] = local.as_mut_slice()
+        && let Some(previous) = equivalent_scan(build_runner, unit, current, path)
+    {
+        let deps = build_runner.build_explicit_deps.get_mut(unit).unwrap();
+        deps.scanned_package = Some(std::mem::replace(current, previous));
+    }
     let output = script_output_path(build_runner, unit);
 
     // Include any dependencies of our execution, which is typically just the

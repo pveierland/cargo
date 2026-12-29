@@ -236,6 +236,9 @@ pub struct BuildScripts {
 /// a recompile of itself.
 #[derive(Debug)]
 pub struct BuildDeps {
+    /// The actual scan when planning reused an older, equivalent package state.
+    /// A dirty dependency can still force this script to run.
+    pub(super) scanned_package: Option<String>,
     /// Absolute path to the file in the target directory that stores the
     /// output of the build script.
     pub build_script_output: PathBuf,
@@ -460,6 +463,132 @@ pub(super) fn plan_generators(runner: &mut BuildRunner<'_, '_>) -> usize {
     skipped
 }
 
+/// Add native dependency metadata and plugin paths. Planning can use the same
+/// command as dispatch when all the required build outputs are available.
+fn script_environment(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> impl FnOnce(&mut cargo_util::ProcessBuilder, &BuildScriptOutputs) -> CargoResult<()> + use<> {
+    let bcx = build_runner.bcx;
+    let dependencies = build_runner.unit_deps(unit);
+    let any_build_script_metadata = bcx.gctx.cli_unstable().any_build_script_metadata;
+
+    // Gather the set of native dependencies that this package has along with
+    // some other variables to close over.
+    //
+    // This information will be used at build-time later on to figure out which
+    // sorts of variables need to be discovered at that time.
+    let lib_deps = dependencies
+        .iter()
+        .filter_map(|dep| {
+            if dep.unit.mode.is_run_custom_build() {
+                let dep_metadata = build_runner.get_run_build_script_metadata(&dep.unit);
+
+                let dep_name = dep.dep_name.unwrap_or(dep.unit.pkg.name());
+
+                Some((
+                    dep_name,
+                    dep.unit
+                        .pkg
+                        .manifest()
+                        .links()
+                        .map(|links| links.to_string()),
+                    dep.unit.pkg.package_id(),
+                    dep_metadata,
+                ))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let host_target_root = build_runner.files().host_dest().map(|v| v.to_path_buf());
+    let build_scripts = build_runner.build_scripts.get(unit).cloned();
+    move |cmd, build_script_outputs| {
+        for (name, links, dep_id, dep_metadata) in lib_deps {
+            let script_output = build_script_outputs.get(dep_metadata).ok_or_else(|| {
+                internal(format!(
+                    "failed to locate build state for env vars: {}/{}",
+                    dep_id, dep_metadata
+                ))
+            })?;
+            let data = &script_output.metadata;
+            for (key, value) in data.iter() {
+                if let Some(ref links) = links {
+                    cmd.env(
+                        &format!("DEP_{}_{}", super::envify(&links), super::envify(key)),
+                        value,
+                    );
+                }
+                if any_build_script_metadata {
+                    cmd.env(
+                        &format!("CARGO_DEP_{}_{}", super::envify(&name), super::envify(key)),
+                        value,
+                    );
+                }
+            }
+        }
+        if let Some(build_scripts) = build_scripts
+            && let Some(ref host_target_root) = host_target_root
+        {
+            super::add_plugin_deps(cmd, build_script_outputs, &build_scripts, host_target_root)?;
+        }
+        Ok(())
+    }
+}
+
+/// Reading the executable here requires exclusive build directory access.
+fn can_check_silent_run(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    unit.is_local()
+        && runner.unit_cache.is_some()
+        && runner.locks.keys().is_none()
+        && !runner.planned_scripts.contains_key(unit)
+        && runner
+            .unit_deps(unit)
+            .iter()
+            .any(|dep| !dep.unit.mode.is_run_custom_build() && dep.unit.target.is_custom_build())
+        && crate::shared_storage::build_cache::script::Recipe::prepare(runner, unit).is_none()
+}
+
+pub(super) fn matches_silent_run(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> bool {
+    use crate::shared_storage::build_cache::runs;
+    if !can_check_silent_run(runner, unit) {
+        return false;
+    }
+    let Some(recipe) = runs::Recipe::prepare(runner, unit) else {
+        return false;
+    };
+    let Ok(mut cmd) = script_command(runner, unit) else {
+        return false;
+    };
+    // Keep all dependency edges. If any producer changes the normal dirty
+    // propagation still runs this script with the updated metadata.
+    let mut outputs = BuildScriptOutputs::default();
+    let plugins = runner.build_scripts.get(unit);
+    for (dep, run) in &runner.previous_runs {
+        let id = runner.get_run_build_script_metadata(dep);
+        if plugins.is_some_and(|s| s.plugins.contains(&(dep.pkg.package_id(), id)))
+            || runner.unit_deps(unit).iter().any(|d| d.unit == *dep)
+        {
+            let output = match run {
+                PreviousRun::Observed(Ok(output)) => Some(output.clone()),
+                PreviousRun::Overridden => {
+                    runner.build_script_outputs.lock().unwrap().get(id).cloned()
+                }
+                _ => None,
+            };
+            if let Some(output) = output {
+                outputs.outputs.insert(id, output);
+            }
+        }
+    }
+    if script_environment(runner, unit)(&mut cmd, &outputs).is_err() {
+        return false;
+    }
+    recipe
+        .request(&cmd, &runner.files().out_dir(unit))
+        .is_some_and(|request| request.matches_empty(&cmd, out))
+}
+
 fn script_command(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
@@ -618,7 +747,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         .is_err()
         .then(|| runs::Recipe::prepare(build_runner, unit))
         .flatten();
-    let dependencies = build_runner.unit_deps(unit);
+    let add_environment = script_environment(build_runner, unit);
     let script_out_dir = build_runner.files().out_dir(unit);
     let mut cmd = script_command(build_runner, unit)?;
     let planned = build_runner
@@ -626,44 +755,12 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         .get(unit)
         .map(|plan| plan.entry);
 
-    let any_build_script_metadata = bcx.gctx.cli_unstable().any_build_script_metadata;
-
-    // Gather the set of native dependencies that this package has along with
-    // some other variables to close over.
-    //
-    // This information will be used at build-time later on to figure out which
-    // sorts of variables need to be discovered at that time.
-    let lib_deps = dependencies
-        .iter()
-        .filter_map(|dep| {
-            if dep.unit.mode.is_run_custom_build() {
-                let dep_metadata = build_runner.get_run_build_script_metadata(&dep.unit);
-
-                let dep_name = dep.dep_name.unwrap_or(dep.unit.pkg.name());
-
-                Some((
-                    dep_name,
-                    dep.unit
-                        .pkg
-                        .manifest()
-                        .links()
-                        .map(|links| links.to_string()),
-                    dep.unit.pkg.package_id(),
-                    dep_metadata,
-                ))
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
     let library_name = unit.pkg.library().map(|t| t.crate_name());
     let pkg_descr = unit.pkg.to_string();
     let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
     let id = unit.pkg.package_id();
     let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
     let timestamp_file = build_runner.files().timestamp_file(unit);
-    let host_target_root = build_runner.files().host_dest().map(|v| v.to_path_buf());
-    let build_scripts = build_runner.build_scripts.get(unit).cloned();
     let json_messages = bcx.build_config.emit_json();
     let extra_verbose = bcx.gctx.extra_verbose();
     let verbosity = bcx.gctx.shell().verbosity();
@@ -704,39 +801,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         // native dynamic libraries.
         {
             let build_script_outputs = build_script_outputs.lock().unwrap();
-            for (name, links, dep_id, dep_metadata) in lib_deps {
-                let script_output = build_script_outputs.get(dep_metadata).ok_or_else(|| {
-                    internal(format!(
-                        "failed to locate build state for env vars: {}/{}",
-                        dep_id, dep_metadata
-                    ))
-                })?;
-                let data = &script_output.metadata;
-                for (key, value) in data.iter() {
-                    if let Some(ref links) = links {
-                        cmd.env(
-                            &format!("DEP_{}_{}", super::envify(&links), super::envify(key)),
-                            value,
-                        );
-                    }
-                    if any_build_script_metadata {
-                        cmd.env(
-                            &format!("CARGO_DEP_{}_{}", super::envify(&name), super::envify(key)),
-                            value,
-                        );
-                    }
-                }
-            }
-            if let Some(build_scripts) = build_scripts
-                && let Some(ref host_target_root) = host_target_root
-            {
-                super::add_plugin_deps(
-                    &mut cmd,
-                    &build_script_outputs,
-                    &build_scripts,
-                    host_target_root,
-                )?;
-            }
+            add_environment(&mut cmd, &build_script_outputs)?;
         }
 
         // Only the fully assembled command under write admission is authoritative.
@@ -1673,6 +1738,7 @@ impl BuildDeps {
     /// build script output path and the content.
     pub fn new(output_file: &Path, output: Option<&BuildOutput>) -> BuildDeps {
         BuildDeps {
+            scanned_package: None,
             build_script_output: output_file.to_path_buf(),
             rerun_if_changed: output
                 .map(|p| &p.rerun_if_changed)
