@@ -37,6 +37,7 @@ jobs:
           persist-credentials: false
       - run: python3 -m unittest discover -s ci/benchmarks
       - run: node --check ci/benchmarks/report.js
+      - run: node --test ci/benchmarks/test_chart.js
       - id: plan
         run: echo "matrix=$(python3 ci/benchmarks/suite.py "$TIER")" >> "$GITHUB_OUTPUT"
 

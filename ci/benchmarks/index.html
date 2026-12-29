@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="only light">
-  <title>Cargo build cache benchmarks</title>
+  <title>pveierland/cargo · Benchmarks</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&amp;display=swap">
@@ -13,8 +13,8 @@
 <body>
 <aside>
   <div>
-    <h1>Cargo build cache benchmarks</h1>
-    <p>Compare upstream Cargo with Casita using physical and virtual paths across worktrees.</p>
+    <h1>pveierland/cargo</h1>
+    <p>Compare Cargo builds across projects, storage backends and filesystem layouts.</p>
   </div>
   <div class="run">
     <label>Suite <select id="tiers"></select></label>
@@ -33,7 +33,10 @@
   <noscript>Enable JavaScript to explore measurements or <a href="history.json">download all runs</a>.</noscript>
   <div class="title">
     <h2 id="scenario"></h2>
-    <div id="measures" role="group" aria-label="Measure"></div>
+    <div class="controls">
+      <div id="measures" role="group" aria-label="Measure"></div>
+      <div id="scales" role="group" aria-label="Time scale"></div>
+    </div>
   </div>
   <p id="command"></p>
 
@@ -43,6 +46,7 @@
       <label class="pair">Compare <select id="pair"></select></label>
     </div>
     <div id="phase-chart"></div>
+    <p id="delta" class="fine"></p>
   </section>
 
   <section aria-labelledby="tools-title">
@@ -71,6 +75,7 @@
   </footer>
 </main>
 <script type="application/json" id="data">/*DATA*/</script>
+<script>/*CHART*/</script>
 <script>/*SCRIPT*/</script>
 </body>
 </html>

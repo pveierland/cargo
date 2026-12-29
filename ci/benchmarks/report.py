@@ -498,6 +498,7 @@ def render(site, history):
     ).replace("<", r"\u003c")
     html = (HERE / "index.html").read_text()
     html = html.replace("/*STYLE*/", (HERE / "style.css").read_text())
+    html = html.replace("/*CHART*/", (HERE / "chart.js").read_text())
     html = html.replace("/*SCRIPT*/", (HERE / "report.js").read_text())
     (site / "index.html").write_text(html.replace("/*DATA*/", payload))
 
