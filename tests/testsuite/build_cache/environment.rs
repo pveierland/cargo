@@ -45,6 +45,107 @@ fn track_computed_macro_input() {
 }
 
 #[cargo_test]
+fn macro_observes_configured_output_spelling() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    // Unlike env! this reads the bytes without a rustc env-dep record.
+    for (tree, configured, expected, reuse) in [
+        ("mapped", None, 12, false),
+        ("mapped-peer", None, 12, true),
+        ("dot", Some("/cargo/build/."), 14, false),
+        ("dot-peer", Some("/cargo/build/."), 14, true),
+        ("slash", Some("/cargo/build/"), 13, false),
+        // The original mapping and this override have identical bytes.
+        ("exact", Some("/cargo/build"), 12, true),
+    ] {
+        let p = macro_worktree(
+            tree,
+            r#"std::env::var("CARGO_TARGET_DIR").unwrap().len() as u32"#,
+        );
+        let mut cmd = crate::virtual_paths::virtual_cargo(&p, "build -v -Zbuild-cache");
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .env("CARGO_TARGET_DIR", p.build_dir())
+            .args(&["--config", "virtual-paths.output-env=true"]);
+        if let Some(value) = configured {
+            let config = paths::root().join("override.toml");
+            std::fs::write(
+                &config,
+                format!("[env]\nCARGO_TARGET_DIR={{value='{value}',force=true}}\n"),
+            )
+            .unwrap();
+            cmd.arg("--config").arg(config);
+        }
+        if reuse {
+            cmd.with_stderr_does_not_contain(CONSUMER);
+        } else {
+            cmd.with_stderr_contains(CONSUMER);
+        }
+        cmd.run();
+        assert_value(&p, expected);
+    }
+}
+
+#[cargo_test]
+fn macro_observes_effective_configured_value() {
+    for (tree, caller, expected, reuse) in [
+        ("base", None, 42, false),
+        ("override", Some("17"), 17, false),
+        ("different", Some("23"), 23, false),
+        ("same", Some("23"), 23, true),
+        ("back", None, 42, true),
+    ] {
+        let p = macro_worktree(tree, COMPUTED);
+        let mut cmd = cached(&p, "build");
+        cmd.args(&["--config", "env.PROBE_LIMIT='42'"]);
+        if let Some(value) = caller {
+            cmd.env("PROBE_LIMIT", value);
+        } else {
+            cmd.env_remove("PROBE_LIMIT");
+        }
+        if reuse {
+            cmd.with_stderr_does_not_contain(CONSUMER);
+        } else {
+            cmd.with_stderr_contains(CONSUMER);
+        }
+        cmd.run();
+        assert_value(&p, expected);
+    }
+}
+
+#[cargo_test]
+fn macro_verification_preserves_configured_input_paths() {
+    let p = macro_worktree(
+        "project",
+        r#"
+        let name = ["PROBE", "DIR"].join("_");
+        std::env::var_os(name).unwrap().len() as u32
+    "#,
+    );
+    p.change_file(
+        ".cargo/config.toml",
+        "[env]\nPROBE_DIR = { value = 'consumer', relative = true }",
+    );
+    let build = || {
+        let mut cmd = cached(&p, "build");
+        cmd.env_remove("PROBE_DIR");
+        cmd
+    };
+    build().run();
+    build()
+        .args(&[
+            "--target-dir",
+            "verify",
+            "--config",
+            "build-cache.verify='macros'",
+        ])
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 0 equal, 0 different, 1 not comparable",
+        )
+        .run();
+}
+
+#[cargo_test]
 fn track_computed_script_input() {
     exercise_tracking(
         |root, body| script_worktree(root, &format!("let value: u32 = {{{body}}};")),

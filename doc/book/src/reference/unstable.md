@@ -4069,8 +4069,17 @@ the clock or a random number can still produce equal results by chance.
 Compilers and build scripts inherit every variable of the shell that runs
 Cargo. Most of them have nothing to do with the build, but a program could use
 any of them. Cargo cannot see which ones it reads, so it looks for their names
-in the files of the program. This compares some variables without a reason, and
-misses names that a program computes.
+in the files of the program. This can compare unused variables and miss names
+that a program computes.
+
+For shared compiler results that use procedural macros, Cargo also compares
+the effective values of [`[env]`](config.md#env) settings, including caller
+values that override non-forced settings, even when the names appear nowhere
+in the macro. With `virtual-paths.output-env = true`,
+this includes the three output variables and Cargo's active output directory
+guard. A macro can read the spelling of a path, so even a relative setting
+that resolves differently in another worktree can prevent reuse. Other
+computed names in the inherited environment still need an explicit declaration.
 
 To cover a computed name without changing what programs inherit, declare
 the caller inputs in your Cargo home configuration on Unix with `-Zbuild-cache`:

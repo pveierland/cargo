@@ -200,6 +200,8 @@ pub(crate) struct UnitCache {
     environment: Arc<BuildEnvironment>,
     /// The variables that the `[env]` table adds.
     configured: Arc<HashMap<String, OsString>>,
+    /// Exact command inputs for macros, including settings overridden by the caller.
+    macro_environment: BTreeSet<String>,
     /// Variables configured as relative paths, excluding literals and inherited overrides.
     relative_environment: BTreeSet<String>,
     verification: Option<verify::Verification>,
@@ -259,16 +261,26 @@ impl UnitCache {
             // A configured provider can be offline. It expects whole objects.
             && super::tier::Destination::configured(gctx)?.is_none();
         let configured = runner.compilation.guarded_env_config()?;
-        let relative_environment = if configured.is_empty() {
-            BTreeSet::new()
-        } else {
-            gctx.get::<crate::context::EnvConfig>(["env"])?
-                .into_iter()
-                .filter_map(|(name, value)| {
-                    (value.is_relative() && configured.contains_key(&name)).then_some(name)
-                })
-                .collect()
-        };
+        let mut relative_environment = BTreeSet::new();
+        // guarded_env_config includes the active output guard but omits
+        // non-forced settings when an inherited value takes precedence.
+        let mut macro_environment: BTreeSet<_> = configured.keys().cloned().collect();
+        for (name, value) in gctx.get::<crate::context::EnvConfig>(["env"])? {
+            if value.is_relative() && configured.contains_key(&name) {
+                relative_environment.insert(name.clone());
+            }
+            macro_environment.insert(name);
+        }
+        if gctx.maps_output_env() && !gctx.build_environment()?.is_closed() {
+            macro_environment.extend(
+                [
+                    "CARGO_TARGET_DIR",
+                    "CARGO_BUILD_TARGET_DIR",
+                    "CARGO_BUILD_BUILD_DIR",
+                ]
+                .map(String::from),
+            );
+        }
         Ok(Some(Self {
             check,
             report: report::Report::enabled(),
@@ -304,6 +316,7 @@ impl UnitCache {
             mentions: environment::Mentions::default(),
             environment: gctx.build_environment()?.clone(),
             configured,
+            macro_environment,
             relative_environment,
             verification: verify::Verification::new(gctx)?,
         }))

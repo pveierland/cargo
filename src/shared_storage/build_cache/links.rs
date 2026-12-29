@@ -78,7 +78,7 @@ impl Recipe {
         .into_iter()
         .filter_map(|name| {
             let value = cmd.get_env(name)?;
-            self.virtual_output(name, &value)?;
+            self.virtual_output(cmd, name, &value)?;
             Some(PathBuf::from(value))
         })
         .collect();

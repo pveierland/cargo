@@ -259,6 +259,7 @@ mod tests {
                 tracked: Vec::new(),
             }),
             configured: Arc::default(),
+            macro_environment: BTreeSet::new(),
             relative_environment: BTreeSet::new(),
             verification: None,
         });

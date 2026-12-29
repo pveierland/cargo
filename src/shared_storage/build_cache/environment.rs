@@ -7,8 +7,9 @@
 //! reveal it. The library of a macro does contain every name that its source
 //! spells out. Add the values of these variables to the request.
 //!
-//! This misses names assembled at run time and macros that enumerate the whole
-//! environment. A name can also match a part of an unrelated text, which only
+//! Macro consumers also compare configured variables and, with virtual
+//! output mapping enabled, the output variables. Other computed names and
+//! enumeration can escape the file search. An unrelated text match only
 //! adds a condition.
 
 use std::cell::OnceCell;
@@ -27,6 +28,8 @@ use super::{BuildEnvironment, ContentHash, KeyHasher, Recipe, Recipient, UnitCac
 use crate::util::hash_u64;
 
 const TRACKED_ENV: &str = "tracked-env-v1";
+const CONFIGURED_MACRO_INPUTS: &str = "configured-macro-inputs-v1";
+const CONFIGURED_VALUE: &str = "configured-value-v1";
 
 /// Variables that the compiler reads without listing them in dep-info.
 pub(crate) const COMPILER_ENVIRONMENT: [&str; 10] = [
@@ -461,6 +464,11 @@ impl Recipe {
             self.cache.environment.hash_kind(hash);
             self.cache.hash_tracked(hash, cmd);
         }
+        if !self.dependencies.macros().is_empty() {
+            // Older requests could omit a configured variable whose name
+            // was computed. Exclude these even after the setting is removed.
+            hash.field(CONFIGURED_MACRO_INPUTS, b"");
+        }
         let locations = OnceCell::new();
         for name in self.compared_environment(cmd)? {
             // The name can be set for Cargo and removed for the compiler.
@@ -483,8 +491,17 @@ impl Recipe {
                 relocated_workspace = true;
                 continue;
             }
-            if let Some(logical) = self.virtual_output(name.to_str()?, &value) {
+            if let Some(logical) = self.virtual_output(cmd, name.to_str()?, &value) {
                 hash.field("virtual-output-v2", logical.as_os_str().as_encoded_bytes());
+                continue;
+            }
+            // Macros can derive output from the spelling of even a relative
+            // [env] setting or Cargo's active-output guard. Compare the
+            // final value, including any rustc-env override.
+            if !self.dependencies.macros().is_empty()
+                && self.cache.macro_environment.contains(name.to_str()?)
+            {
+                hash.field(CONFIGURED_VALUE, value.as_encoded_bytes());
                 continue;
             }
             if name == SEARCH_PATH || !cmd.get_envs().contains_key(name.to_str()?) {
@@ -502,7 +519,7 @@ impl Recipe {
                 continue;
             }
             let (root, value) = self.relocate(&value);
-            hash.field(root, value.as_encoded_bytes());
+            hash.field(root, value);
         }
         Some(relocated_workspace)
     }
@@ -511,7 +528,12 @@ impl Recipe {
     /// aliases, configured settings and environments visible to macros exact.
     /// rustc's env! still records the original value in dep-info and the
     /// physical output paths are scanned before publication.
-    pub(super) fn virtual_output(&self, name: &str, value: &OsStr) -> Option<&Path> {
+    pub(super) fn virtual_output(
+        &self,
+        cmd: &ProcessBuilder,
+        name: &str,
+        value: &OsStr,
+    ) -> Option<&Path> {
         let layout = self.cache.virtual_paths.as_ref()?;
         let logical = match name {
             "CARGO_TARGET_DIR" | "CARGO_BUILD_TARGET_DIR" => layout.target(),
@@ -522,6 +544,9 @@ impl Recipe {
             && self.dependencies.macros().is_empty()
             && !self.cache.environment.is_closed()
             && !self.cache.configured.contains_key(name)
+            // An explicit command override can come from rustc-env. Its
+            // bytes belong to the script even when they equal a host path.
+            && !cmd.get_envs().contains_key(name)
             && value == layout.host(logical).as_os_str())
         .then_some(logical)
     }
@@ -551,6 +576,9 @@ impl Recipe {
         if macros.is_empty() {
             return Some(compared);
         }
+        // A macro can also assemble the name of a configured variable
+        // at runtime. Do not require its name to occur in the library.
+        compared.extend(self.cache.macro_environment.iter().map(OsString::from));
         let digest = |path: &Path| {
             let storage = &self.cache.store.layout.root;
             self.cache.artifacts.digest(path, storage)
@@ -577,23 +605,64 @@ impl Recipe {
     /// Cargo describes locations of this worktree in variables such as
     /// `CARGO_MANIFEST_DIR`. Observation covers the files found through them,
     /// and publication rejects outputs that contain them.
-    fn relocate<'a>(&self, value: &'a OsStr) -> (&'static str, &'a OsStr) {
+    fn relocate<'a>(&self, value: &'a OsStr) -> (&'static str, &'a [u8]) {
+        let bytes = value.as_encoded_bytes();
         for (name, root) in [
             ("build", &self.build),
             ("package", &self.package),
             ("workspace", &self.cwd),
         ] {
-            if let Ok(relative) = Path::new(value).strip_prefix(root) {
-                return (name, relative.as_os_str());
+            // Linker-only requests compare filesystem locations. Procedural
+            // macros can observe separators and "." components, so preserve
+            // the raw suffix there. CONFIGURED_MACRO_INPUTS separates those
+            // requests from records produced before this distinction.
+            if self.dependencies.macros().is_empty() {
+                if let Ok(relative) = Path::new(value).strip_prefix(root) {
+                    return (name, relative.as_os_str().as_encoded_bytes());
+                }
+            } else if let Some(suffix) = environment_suffix(bytes, root) {
+                return (name, suffix);
             }
         }
-        ("value", value)
+        ("value", bytes)
     }
+}
+
+fn environment_suffix<'a>(value: &'a [u8], root: &Path) -> Option<&'a [u8]> {
+    let separator = std::path::MAIN_SEPARATOR_STR.as_bytes();
+    let mut prefix = root.as_os_str().as_encoded_bytes();
+    // The selected directory itself can have a trailing separator.
+    // Trim only the prefix, preserving every separator in the value.
+    while let Some(rest) = prefix.strip_suffix(separator) {
+        prefix = rest;
+    }
+    if prefix.is_empty() {
+        return None;
+    }
+    let suffix = value.strip_prefix(prefix)?;
+    (suffix.is_empty() || suffix.starts_with(separator)).then_some(suffix)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_root_preserves_suffix_spelling() {
+        for root in ["/target", "/target/", "/target//"] {
+            let root = Path::new(root);
+            for tail in ["", "/", "/.", "//debug/out", "/./debug/out", "/debug/out"] {
+                let value = format!("/target{tail}");
+                assert_eq!(
+                    environment_suffix(value.as_bytes(), root),
+                    Some(tail.as_bytes())
+                );
+            }
+            assert_eq!(environment_suffix(b"/target2/debug", root), None);
+        }
+        assert_eq!(environment_suffix(b"/unrelated", Path::new("/")), None);
+    }
 
     #[test]
     fn readers() {

@@ -157,6 +157,14 @@ impl Request {
         environment: Environment,
     ) -> CargoResult<Comparison> {
         let recipe = &self.recipe;
+        let exact_inputs = || {
+            recipe
+                .cache
+                .environment
+                .tracked()
+                .iter()
+                .chain(&recipe.cache.macro_environment)
+        };
         let Some(evidence) = Evidence::select(recipe) else {
             return Ok(Comparison::Unavailable);
         };
@@ -187,7 +195,7 @@ impl Request {
                 // The verifier must use the private source tree. Neither
                 // handing out an original path nor changing an exact input
                 // is a valid comparison. This includes inherited values.
-                for name in recipe.cache.environment.tracked() {
+                for name in exact_inputs() {
                     if let Some(value) = original.get_env(name)
                         && copy.path(recipe, Path::new(&value)).is_some()
                     {
@@ -208,7 +216,7 @@ impl Request {
         // Never relax isolation to reproduce a caller input. For example,
         // a physical verifier needs a private TMPDIR. If that changes a
         // declared input, the two results cannot meaningfully be compared.
-        for name in recipe.cache.environment.tracked() {
+        for name in exact_inputs() {
             if original.get_env(name) != cmd.get_env(name) {
                 return Ok(Comparison::Unavailable);
             }
