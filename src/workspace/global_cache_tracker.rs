@@ -1959,20 +1959,22 @@ impl DeferredGlobalLastUse {
         );
     }
 
-    /// Flushes all of the `registry_crate_timestamps` to the database,
-    /// clearing `registry_index_timestamps`.
+    /// Flushes `registry_crate_timestamps` to the database and clears the batch.
     fn insert_registry_crate_from_cache(&mut self, conn: &Connection) -> CargoResult<()> {
+        const SQL: &str = "INSERT INTO registry_crate (registry_id, name, size, timestamp)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT DO UPDATE SET timestamp=excluded.timestamp
+                    WHERE timestamp < ?5
+                 ";
+        let mut cached = None;
         let registry_crate_timestamps = std::mem::take(&mut self.registry_crate_timestamps);
         for (registry_crate, timestamp) in registry_crate_timestamps {
             trace!(target: "gc", "insert registry crate {registry_crate:?} {timestamp}");
             let registry_id = self.registry_id(conn, registry_crate.encoded_registry_name)?;
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO registry_crate (registry_id, name, size, timestamp)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT DO UPDATE SET timestamp=excluded.timestamp
-                    WHERE timestamp < ?5
-                 ",
-            )?;
+            let stmt = match &mut cached {
+                Some(stmt) => stmt,
+                None => cached.insert(conn.prepare_cached(SQL)?),
+            };
             stmt.execute(params![
                 registry_id,
                 registry_crate.crate_filename,
@@ -1984,20 +1986,22 @@ impl DeferredGlobalLastUse {
         Ok(())
     }
 
-    /// Flushes all of the `registry_src_timestamps` to the database,
-    /// clearing `registry_index_timestamps`.
+    /// Flushes `registry_src_timestamps` to the database and clears the batch.
     fn insert_registry_src_from_cache(&mut self, conn: &Connection) -> CargoResult<()> {
+        const SQL: &str = "INSERT INTO registry_src (registry_id, name, size, timestamp)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT DO UPDATE SET timestamp=excluded.timestamp
+                    WHERE timestamp < ?5
+                 ";
+        let mut cached = None;
         let registry_src_timestamps = std::mem::take(&mut self.registry_src_timestamps);
         for (registry_src, timestamp) in registry_src_timestamps {
             trace!(target: "gc", "insert registry src {registry_src:?} {timestamp}");
             let registry_id = self.registry_id(conn, registry_src.encoded_registry_name)?;
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO registry_src (registry_id, name, size, timestamp)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT DO UPDATE SET timestamp=excluded.timestamp
-                    WHERE timestamp < ?5
-                 ",
-            )?;
+            let stmt = match &mut cached {
+                Some(stmt) => stmt,
+                None => cached.insert(conn.prepare_cached(SQL)?),
+            };
             stmt.execute(params![
                 registry_id,
                 registry_src.package_dir,
@@ -2231,6 +2235,8 @@ fn empty_source_batches_do_not_prepare_sql() -> CargoResult<()> {
     let mut pending = DeferredGlobalLastUse::new();
     pending.insert_registry_index_from_cache(&conn)?;
     pending.insert_git_db_from_cache(&conn)?;
+    pending.insert_registry_crate_from_cache(&conn)?;
+    pending.insert_registry_src_from_cache(&conn)?;
 
     sqlite::migrate(&mut conn, &migrations())?;
     pending.mark_registry_index_used(RegistryIndex {
