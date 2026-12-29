@@ -1,6 +1,7 @@
 """Pinned inputs and the matrix shared by the driver, worker and report."""
 
 import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,6 +9,8 @@ import fixtures
 
 REGEX_CLIENT = Path(__file__).with_name("regex-client")
 CLIENT_FILES = ("Cargo.toml", "Cargo.lock", "src/main.rs")
+# Generated workspace including stress.lock, independent of commit time.
+STRESS_TREE = "00d2087eb88bd0a429024b7c3c5bedd204a506c2"
 CHECK_PAIRS = ("build-check", "check-build")
 REUSE = (*CHECK_PAIRS, "build-test")
 
@@ -135,6 +138,8 @@ PROJECTS = {
     ),
 }
 
+PUBLISHED = ("quick", "weekly")
+TIERS = (*PUBLISHED, "candidate")
 HEADLINE = ("ripgrep", "omp-diff", "worktree-stress")
 QUICK = (*HEADLINE, *fixtures.FIXTURES)
 LARGE = ("cargo", "rust-analyzer", "helix")
@@ -169,7 +174,7 @@ TOOLS = {
 
 def cases(tier, project):
     """Independent sequences. Scale on the bounded fixture, not on eight copies of Cargo."""
-    weekly = tier == "weekly"
+    weekly = tier in ("weekly", "candidate")
     if project == "regex-client":
         return list(CHECK_PAIRS) if weekly else []
     if project == "repeat-check":
@@ -185,7 +190,29 @@ def cases(tier, project):
     return result
 
 
+def selection(name, default):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    items = tuple(v.strip() for v in raw.split(","))
+    if "" in items or len(items) != len(set(items)):
+        raise ValueError(f"{name} requires unique nonempty entries")
+    return items
+
+
+def candidate_tools():
+    """Select only fork configurations. Always measure a live upstream control."""
+    selected = selection("BENCH_VARIANTS", CASITA)
+    if selected == ("all",):
+        return CORE
+    if set(selected) - set(CORE[1:]):
+        raise ValueError(f"unknown BENCH_VARIANTS, choose all or {', '.join(CORE[1:])}")
+    return ("cargo", *(tool for tool in CORE[1:] if tool in selected))
+
+
 def tools(tier, project, case):
+    if tier == "candidate":
+        return candidate_tools() + (REPLAY if case == "repeat" else ())
     if project == "repeat-check":
         return CORE + REPLAY
     if tier == "quick" and project not in fixtures.FIXTURES:
@@ -196,6 +223,13 @@ def tools(tier, project, case):
         # A single target is already shared by the two upstream commands.
         return CORE + tuple(t for t in CACHES if t != "shared") + COMPILERS
     return CORE + CACHES + COMPILERS
+
+
+def needs_all_targets(tier, project, case):
+    # Mitts can resolve other platforms even for a Linux build. Candidates
+    # must use their weekly job's inputs regardless of the selected variants.
+    plan = "weekly" if tier == "candidate" else tier
+    return "mitts" in tools(plan, project, case)
 
 
 def rounds(tier, project, case):
@@ -226,15 +260,43 @@ def launcher(tool):
 
 
 def matrix(tier):
-    return [
+    if tier not in TIERS:
+        raise ValueError("unknown benchmark tier")
+    jobs = [
         {"project": name, "case": case}
         for name in (QUICK if tier == "quick" else PROJECTS)
         for case in cases(tier, name)
     ]
+    if tier != "candidate":
+        return jobs
+    candidate_tools()  # Validate dispatch inputs before starting any builds.
+    selected = selection("BENCH_WORKLOADS", ("all",))
+    if selected == ("all",):
+        return jobs
+    # Expand whole projects or individual project/case pairs in weekly order.
+    result = []
+    matched = set()
+    for job in jobs:
+        project = job["project"]
+        match = {project, f"{project}/{job['case']}"} & set(selected)
+        if len(match) > 1:
+            raise ValueError(f"overlapping BENCH_WORKLOADS for {project}")
+        if match:
+            result.append(job)
+            matched.update(match)
+    if unknown := set(selected) - matched:
+        raise ValueError(f"unknown BENCH_WORKLOADS {sorted(unknown)}")
+    return result
 
 
 if __name__ == "__main__":
     import json
     import sys
 
-    print(json.dumps({"include": matrix(sys.argv[1])}))
+    tier = sys.argv[1]
+    if tier != "candidate" and (os.getenv("BENCH_VARIANTS") or os.getenv("BENCH_WORKLOADS")):
+        sys.exit("Workload and variant filters apply only to the candidate tier")
+    try:
+        print(json.dumps({"include": matrix(tier)}))
+    except ValueError as error:
+        sys.exit(str(error))

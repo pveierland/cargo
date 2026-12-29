@@ -269,7 +269,7 @@ function notes(all) {
   if (all.some(g => ["forge", "whizzler"].includes(g.tool))) add("Forge and Whizzler can change code generation.");
   if (all.some(g => g.rows.some(r => r.status !== "ok"))) {
     add("Tools with excluded rounds have no median or ratio.");
-    if (!reuse(job)) add("These jobs prefetch only Linux dependencies. A tool that fetches other targets can fail offline.");
+    if (!job.all_target_archives) add("These jobs prefetch only Linux dependencies. A tool that fetches other targets can fail offline.");
   }
   if (job.rows.some(r => r.diagnostics && !r.diagnostics.installed)) {
     add("The diagnostic checkout restored no units. See the cache decision counts in the raw results.", "warning");
@@ -337,7 +337,7 @@ function pastRuns() {
   const body = table.createTBody();
   for (const previous of archive.filter(r => r.tier === run.tier)) {
     const j = previous.jobs.find(j => key(j) === key(job));
-    if (!j || j.revision !== job.revision) continue;
+    if (!j || j.revision !== job.revision || j.all_target_archives !== job.all_target_archives) continue;
     const base = series(j, baseline, phase, metric);
     const fork = series(j, candidate, phase, metric, baseline);
     if (!base.complete || !fork.complete) continue;

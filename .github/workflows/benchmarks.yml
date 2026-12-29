@@ -10,20 +10,30 @@ on:
     inputs:
       tier:
         type: choice
-        options: [quick, weekly]
+        options: [quick, candidate, weekly]
         default: quick
         required: true
+      workloads:
+        description: "Candidate only. Comma-separated projects or project/case pairs, e.g. ripgrep/worktree,repeat-check. Empty runs all."
+        type: string
+        required: false
+      variants:
+        description: "Candidate only. Choose all or a list of bare, local, local-virtual, casita, virtual. Empty runs casita,virtual."
+        type: string
+        required: false
 
 permissions:
   contents: read
 
-# Serialize reads and writes of the combined Pages archive across both tiers.
+# Only publishers need the shared Pages queue. Candidates use standalone artifacts.
 concurrency:
-  group: benchmarks-${{ github.ref }}
+  group: benchmarks-${{ github.ref }}${{ inputs.tier == 'candidate' && format('-candidate-{0}', github.run_id) || '' }}
   queue: max
 
 env:
   TIER: ${{ inputs.tier || (github.event_name == 'schedule' && 'weekly' || 'quick') }}
+  BENCH_WORKLOADS: ${{ inputs.workloads || '' }}
+  BENCH_VARIANTS: ${{ inputs.variants || '' }}
 
 jobs:
   plan:
@@ -39,7 +49,9 @@ jobs:
       - run: node --check ci/benchmarks/report.js
       - run: node --test ci/benchmarks/test_chart.js
       - id: plan
-        run: echo "matrix=$(python3 ci/benchmarks/suite.py "$TIER")" >> "$GITHUB_OUTPUT"
+        run: |
+          matrix=$(python3 ci/benchmarks/suite.py "$TIER")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
     needs: plan
@@ -159,7 +171,7 @@ jobs:
     needs: measure
     runs-on: ubuntu-24.04
     env:
-      PUBLISH: ${{ github.ref == 'refs/heads/master' && github.event_name != 'pull_request' }}
+      PUBLISH: ${{ inputs.tier != 'candidate' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -172,14 +184,19 @@ jobs:
       - name: Validate and render
         run: |
           history=()
-          if [[ $PUBLISH == true ]]; then
-            status=$(curl -sSL --retry 3 -o previous.json -w '%{http_code}' \
-              "https://pveierland.github.io/cargo/history.json?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
-            case "$status" in
-              200) history=(--history previous.json) ;;
-              404) echo "No previous report" ;;
-              *) echo "Cannot load history ($status)"; exit 1 ;;
-            esac
+          if [[ $PUBLISH == true || $TIER == candidate ]]; then
+            if ! status=$(curl -sSL --retry 3 --max-time 45 -o previous.json -w '%{http_code}' \
+                "https://pveierland.github.io/cargo/history.json?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"); then
+              status=000
+            fi
+            if [[ $status == 200 ]]; then
+              history=(--history previous.json)
+            elif [[ $status == 404 || $TIER == candidate ]]; then
+              echo "Prior results unavailable ($status)"
+            else
+              echo "Cannot load history ($status)"
+              exit 1
+            fi
           fi
           python3 ci/benchmarks/report.py "$TIER" "${history[@]}" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -193,7 +210,7 @@ jobs:
 
   publish:
     needs: report
-    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    if: inputs.tier != 'candidate' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
     permissions:
       pages: write
       id-token: write

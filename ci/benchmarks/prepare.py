@@ -9,21 +9,19 @@ import sys
 from pathlib import Path
 
 from fixtures import FIXTURES
-from suite import CLIENT_FILES, PROJECTS, REGEX_CLIENT, REUSE
+from suite import CLIENT_FILES, PROJECTS, REGEX_CLIENT, needs_all_targets
 
 
 def run(*command):
     subprocess.run(command, check=True, cwd="source")
 
 
-def fetch_dependencies(case):
-    # Some tools resolve the entire lockfile even for a single host binary.
-    # Keep the original matrix's Linux-only inputs stable for historical runs.
-    target = () if case in REUSE else ("--target", "x86_64-unknown-linux-gnu")
+def fetch_dependencies(tier, name, case):
+    target = () if needs_all_targets(tier, name, case) else ("--target", "x86_64-unknown-linux-gnu")
     run("cargo", "fetch", "-q", "--locked", *target)
 
 
-def prepare(name, case):
+def prepare(tier, name, case):
     project = PROJECTS[name]
     os.environ.update(
         HOME=str(Path.cwd()),
@@ -72,8 +70,8 @@ def prepare(name, case):
             project.revision,
         )
         run("git", "checkout", "-q", "--detach", "FETCH_HEAD")
-    fetch_dependencies(case)
+    fetch_dependencies(tier, name, case)
 
 
 if __name__ == "__main__":
-    prepare(sys.argv[1], sys.argv[2])
+    prepare(sys.argv[1], sys.argv[2], sys.argv[3])

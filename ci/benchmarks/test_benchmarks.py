@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import prepare
+import reference
 import report
 import run
 import suite
@@ -114,13 +115,14 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
         "sha": "local",
         "rows": rows,
         "revision": suite.PROJECTS[project].revision,
+        "contract": reference.contract(),
         "versions": versions,
         "environment": "/nix/store/test-bench",
         "rustc": "nightly",
         "lock": project,
         "cpu": project,
         "jobs": count,
-        **({"all_target_archives": 5} if case in suite.REUSE else {}),
+        **({"all_target_archives": 5} if suite.needs_all_targets(tier, project, case) else {}),
     }
 
 
@@ -440,12 +442,12 @@ class FixtureTests(unittest.TestCase):
 
 class MatrixTests(unittest.TestCase):
     @patch("run.output")
-    def test_reuse_rejects_stale_source_before_checking_the_registry(self, output):
+    def test_reject_stale_source_before_checking_the_registry(self, output):
         output.side_effect = ["dirty", "", "wrong-commit"]
         with self.assertRaisesRegex(ValueError, "local changes"):
-            run.verify_reuse_inputs(Path("inputs"), "ripgrep")
+            run.verify_all_target_inputs(Path("inputs"), "ripgrep")
         with self.assertRaisesRegex(ValueError, "wrong prepared source"):
-            run.verify_reuse_inputs(Path("inputs"), "ripgrep")
+            run.verify_all_target_inputs(Path("inputs"), "ripgrep")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name in suite.CLIENT_FILES:
@@ -454,15 +456,15 @@ class MatrixTests(unittest.TestCase):
                 path.write_text("stale")
             output.side_effect = ["", "\n".join(suite.CLIENT_FILES)]
             with self.assertRaisesRegex(ValueError, "wrong prepared source"):
-                run.verify_reuse_inputs(root, "regex-client")
+                run.verify_all_target_inputs(root, "regex-client")
 
     @patch.dict(os.environ, BENCH_ENV="/nix/store/test/bin/bench")
     @patch("run.subprocess.run")
-    def test_preparation_receives_project_and_case(self, invoke):
-        run.prepare_inputs("/inputs", "ripgrep", "check-build")
+    def test_preparation_receives_tier_project_and_case(self, invoke):
+        run.prepare_inputs("/inputs", "candidate", "ripgrep", "worktree")
         self.assertEqual(
-            invoke.call_args.args[0][-3:],
-            [run.HERE / "prepare.py", "ripgrep", "check-build"],
+            invoke.call_args.args[0][-4:],
+            [run.HERE / "prepare.py", "candidate", "ripgrep", "worktree"],
         )
 
     def test_reuse_requires_locked_archives_and_extracted_sources(self):
@@ -492,23 +494,72 @@ class MatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "all targets"):
                 run.verify_archives(root)
 
-    def test_reuse_rejects_missing_input_evidence(self):
-        job = job_for("regex-client", "check-build", "weekly")
-        del job["all_target_archives"]
-        with self.assertRaisesRegex(ValueError, "all-target inputs"):
-            report.validate(job, "weekly", "local", "1")
+    @patch("run.output")
+    def test_generated_stress_job_verifies_the_tree_before_archives(self, output):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lock = root / "source/Cargo.lock"
+        lock.parent.mkdir()
+        lock.write_bytes((run.HERE / "stress.lock").read_bytes())
+        output.side_effect = ["", "other-tree", "", suite.STRESS_TREE]
+        with self.assertRaisesRegex(ValueError, "wrong generated worktree stress"):
+            run.verify_all_target_inputs(root, "worktree-stress")
+        with self.assertRaisesRegex(ValueError, "prepare dependencies for all targets"):
+            run.verify_all_target_inputs(root, "worktree-stress")
+        self.assertEqual(output.call_args.args[-2:], ("rev-parse", "HEAD^{tree}"))
 
+    def test_reject_unverified_git_dependencies(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lock = root / "source/Cargo.lock"
+        lock.parent.mkdir()
+        lock.write_text(
+            '[[package]]\nname = "other"\nversion = "0.1.0"\n'
+            'source = "git+https://example.invalid/other#123456"\n'
+        )
+        with self.assertRaisesRegex(ValueError, "cannot verify .*other-0.1.0"):
+            run.verify_archives(root)
+
+    @patch.dict(os.environ, BENCH_VARIANTS="bare", BENCH_WORKLOADS="")
+    def test_missing_or_unexpected_archive_evidence(self):
+        for tier in ("weekly", "candidate"):
+            for project, case in (
+                ("regex-client", "check-build"),
+                ("ripgrep", "worktree"),
+                ("just", "release"),
+                ("helix", "worktree"),
+                ("worktree-stress", "4"),
+            ):
+                with self.subTest(tier=tier, project=project, case=case):
+                    job = job_for(project, case, tier)
+                    del job["all_target_archives"]
+                    with self.assertRaisesRegex(ValueError, "missing all-target inputs"):
+                        report.validate(job, tier, "local", "1")
+        for tier, project in (("quick", "ripgrep"), ("candidate", "cargo")):
+            job = job_for(project, "worktree", tier)
+            job["all_target_archives"] = 54
+            with self.assertRaisesRegex(ValueError, "unexpected all-target inputs"):
+                report.validate(job, tier, "local", "1")
+
+    @patch.dict(os.environ, BENCH_VARIANTS="bare", BENCH_WORKLOADS="")
     @patch("prepare.run")
-    def test_reuse_prefetches_all_targets_before_network_isolation(self, run):
-        for entry in suite.matrix("weekly"):
-            case = entry["case"]
-            with self.subTest(case=case):
-                prepare.fetch_dependencies(case)
-                expected = ["cargo", "fetch", "-q", "--locked"]
-                if case not in ("build-check", "check-build", "build-test"):
-                    expected += ["--target", "x86_64-unknown-linux-gnu"]
-                run.assert_called_once_with(*expected)
-                run.reset_mock()
+    def test_prefetch_matches_weekly_for_candidates_and_keeps_quick_linux_only(self, run):
+        for tier in suite.TIERS:
+            for entry in suite.matrix(tier):
+                name, case = entry["project"], entry["case"]
+                with self.subTest(tier=tier, project=name, case=case):
+                    prepare.fetch_dependencies(tier, name, case)
+                    expected = ["cargo", "fetch", "-q", "--locked"]
+                    if tier == "quick" or "mitts" not in suite.tools("weekly", name, case):
+                        expected += ["--target", "x86_64-unknown-linux-gnu"]
+                    run.assert_called_once_with(*expected)
+                    run.reset_mock()
+
+    def test_switch_and_worktree_need_the_same_archives(self):
+        worktree = job_for("ripgrep", "worktree", "weekly")
+        command = job_for("ripgrep", "build-test", "weekly")
+        report.validate_collection([worktree, command])
+        worktree["all_target_archives"] += 1
+        with self.assertRaisesRegex(ValueError, "archives ripgrep"):
+            report.validate_collection([worktree, command])
 
     def test_reuse_sequences_switch_commands_without_switching_projects(self):
         weekly = suite.matrix("weekly")

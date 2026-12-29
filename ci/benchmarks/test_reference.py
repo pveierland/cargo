@@ -72,6 +72,17 @@ class ReferenceTests(unittest.TestCase):
         self.assertIn("Mitts (5/5 mtime misses) 2 / 2", medians)
         self.assertFalse(any("preserved_mtime" in r for r in self.job["rows"]))
 
+    def test_worktree_reference_requires_the_same_offline_archives(self):
+        weekly = job_for("ripgrep", "worktree", "weekly")
+        live = job_for("ripgrep", "worktree", "candidate")
+        for job in (weekly, live):
+            job.update(repo=suite.PROJECTS["ripgrep"].repo, kernel="linux", filesystem="ext4")
+        self.assertTrue(reference.compatible(weekly, live))
+        weekly["all_target_archives"] += 1
+        self.assertFalse(reference.compatible(weekly, live))
+        del weekly["all_target_archives"]
+        self.assertFalse(reference.compatible(weekly, live))
+
     def test_require_exact_context(self):
         for field in (
             "cpu", "jobs", "kernel", "filesystem", "environment", "rustc", "contract",

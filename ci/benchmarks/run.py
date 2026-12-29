@@ -12,6 +12,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+import reference
 import suite
 from suite import trial_order
 
@@ -22,16 +23,16 @@ def output(*cmd):
     return subprocess.check_output(cmd, text=True).strip()
 
 
-def prepare_inputs(directory, project, case):
+def prepare_inputs(directory, tier, project, case):
     subprocess.run(
-        [os.environ["BENCH_ENV"], "python3", HERE / "prepare.py", project, case],
+        [os.environ["BENCH_ENV"], "python3", HERE / "prepare.py", tier, project, case],
         cwd=directory,
         env={"PATH": "", "LANG": "C.UTF-8"},
         check=True,
     )
 
 
-def verify_reuse_inputs(inputs, project):
+def verify_all_target_inputs(inputs, project):
     source = inputs / "source"
     git = ["git", "--no-optional-locks", "-C", source]
     if output(*git, "status", "--porcelain"):
@@ -40,6 +41,11 @@ def verify_reuse_inputs(inputs, project):
         if set(output(*git, "ls-files").splitlines()) != set(suite.CLIENT_FILES):
             raise ValueError("wrong regex client files")
         revision = suite.client_revision(source)
+    elif project == "worktree-stress":
+        # The generated files have a separate pin from the generator revision.
+        if output(*git, "rev-parse", "HEAD^{tree}") != suite.STRESS_TREE:
+            raise ValueError("wrong generated worktree stress tree")
+        return verify_archives(inputs)
     else:
         revision = output(*git, "rev-parse", "HEAD")
     if revision != suite.PROJECTS[project].revision:
@@ -48,15 +54,17 @@ def verify_reuse_inputs(inputs, project):
 
 
 def verify_archives(inputs):
-    """Reject incomplete offline inputs before timing either command order."""
+    """Reject incomplete offline inputs before timing any tool."""
     registry = inputs / "cargo/registry"
     archives = {p.name: p for p in (registry / "cache").glob("*/*.crate")}
     packages = tomllib.loads((inputs / "source/Cargo.lock").read_text())["package"]
     count = 0
     for package in packages:
-        if "checksum" not in package:
-            continue
         name = f"{package['name']}-{package['version']}"
+        if "checksum" not in package:
+            if "source" in package:
+                raise ValueError(f"cannot verify unchecksummed dependency {name}")
+            continue
         path = archives.get(name + ".crate")
         if not path or not (registry / "src" / path.parent.name / name / ".cargo-ok").is_file():
             raise ValueError(f"missing {name}, prepare dependencies for all targets")
@@ -200,12 +208,13 @@ def metadata(args, inputs):
         "case": args.case,
         "sha": os.getenv("GITHUB_SHA", "local"),
         "run": os.getenv("GITHUB_RUN_ID", "0"),
+        "contract": reference.contract(),
         "repo": project.repo,
         "revision": project.revision,
         "lock": hashlib.sha256((inputs / "source/Cargo.lock").read_bytes()).hexdigest(),
         **(
-            {"all_target_archives": verify_reuse_inputs(inputs, args.project)}
-            if args.case in suite.REUSE
+            {"all_target_archives": verify_all_target_inputs(inputs, args.project)}
+            if suite.needs_all_targets(args.tier, args.project, args.case)
             else {}
         ),
         "cpu": cpu,
@@ -278,7 +287,7 @@ def run(args, inputs):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tier", choices=("quick", "weekly"))
+    parser.add_argument("tier", choices=suite.TIERS)
     parser.add_argument("project", choices=suite.PROJECTS)
     parser.add_argument("case")
     parser.add_argument("--tools", type=Path, default=Path("tools"))
@@ -294,8 +303,8 @@ if __name__ == "__main__":
         "--input", type=Path, help="Reuse a prepared directory for local tests"
     )
     args = parser.parse_args()
-    if args.case not in suite.cases(args.tier, args.project):
-        parser.error("case not available for this tier and project")
+    if {"project": args.project, "case": args.case} not in suite.matrix(args.tier):
+        parser.error("case not available for this plan and project")
     if "BENCH_ENV" not in os.environ:
         parser.error("run through the Nix benchmark-env launcher (see README.md)")
     if args.jobs < 1:
@@ -303,5 +312,5 @@ if __name__ == "__main__":
     args.tools = args.tools.resolve()
     with tempfile.TemporaryDirectory() as temp:
         if not args.input:
-            prepare_inputs(temp, args.project, args.case)
+            prepare_inputs(temp, args.tier, args.project, args.case)
         run(args, args.input.resolve() if args.input else Path(temp))

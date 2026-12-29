@@ -12,10 +12,10 @@ from pathlib import Path
 from statistics import median
 
 import fixtures
+import reference
 import suite
 
 HERE = Path(__file__).resolve().parent
-TIERS = ("quick", "weekly")
 
 
 def require(ok, message):
@@ -33,9 +33,12 @@ def validate(job, tier, sha, run):
         f"unexpected job {name} {case}",
     )
     require(job["revision"] == suite.PROJECTS[name].revision, "wrong revision")
-    if case in suite.REUSE:
+    require(job.get("contract") == reference.contract(), "wrong benchmark contract")
+    if suite.needs_all_targets(tier, name, case):
         archives = job.get("all_target_archives")
         require(type(archives) is int and archives > 0, "missing all-target inputs")
+    else:
+        require("all_target_archives" not in job, "unexpected all-target inputs")
     count = suite.rounds(tier, name, case)
     expected = {
         (tool, i + 1) for tool in suite.tools(tier, name, case) for i in range(count)
@@ -274,7 +277,7 @@ def validate_collection(jobs):
         values[f"lock {project}"] = job.get("lock")
         for key, value in values.items():
             require(isinstance(value, str) and value.strip(), f"missing {key} for {label}")
-        if case in suite.REUSE:
+        if suite.needs_all_targets(job["tier"], project, case):
             values[f"archives {project}"] = job["all_target_archives"]
         for key, value in values.items():
             first, prior = pins.setdefault(key, (label, value))
@@ -310,10 +313,10 @@ def collect(directory, tier):
 
 def merge(history, current):
     # The workflow serializes publishers. A rerun replaces its own entry.
-    archive = {tier: [] for tier in TIERS}
+    archive = {tier: [] for tier in suite.PUBLISHED}
     for item in [current, *history]:
         tier, run = item["tier"], item["run"]
-        require(re.fullmatch(r"[0-9]+", run) and tier in TIERS, "bad archive key")
+        require(re.fullmatch(r"[0-9]+", run) and tier in suite.PUBLISHED, "bad archive key")
         require(re.fullmatch(r"[0-9a-f]{40}|local", item["sha"]), "bad revision")
         bucket = archive[tier]
         if all(old["run"] != run for old in bucket):
@@ -548,7 +551,7 @@ def probe_summary(rows):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tier", choices=TIERS)
+    parser.add_argument("tier", choices=suite.TIERS)
     parser.add_argument("--samples", type=Path, default=Path("samples"))
     parser.add_argument("--site", type=Path, default=Path("site"))
     parser.add_argument("--history", type=Path)
@@ -562,9 +565,23 @@ if __name__ == "__main__":
         validate_collection([job])
         raise SystemExit(0)
     current = collect(args.samples, args.tier)
-    previous = json.loads(args.history.read_text()) if args.history else []
-    render(args.site, merge(previous, current))
+    previous = []
+    if args.history:
+        try:
+            previous = json.loads(args.history.read_text())
+        except (OSError, ValueError, RecursionError):
+            if args.tier != "candidate":
+                raise
+    # Candidates are standalone artifacts. Never merge their rows with Pages.
+    candidate = args.tier == "candidate"
+    render(args.site, [current] if candidate else merge(previous, current))
     print("\n".join(comparison_table(current)))
+    if candidate:
+        context = reference.summary(current, previous)
+        if not context:
+            context = "No compatible weekly peer results are available for this candidate."
+        (args.site / "reference.md").write_text(context + "\n")
+        print("\n" + context)
     rows = [row for job in current["jobs"] for row in job["rows"]]
     excluded = sum(row["status"] != "ok" for row in rows)
     print(
