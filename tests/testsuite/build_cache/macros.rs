@@ -130,7 +130,7 @@ fn pure_macro() {
 fn file_inside_the_package() {
     const BODY: &str = r#"
         let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        let path = std::path::Path::new(&root).join("limit");
+        let path = std::path::Path::new(&root).join("src/../limit");
         std::fs::read_to_string(path).unwrap().parse().unwrap()
     "#;
     let input = |p: &Project, _: &str| p.change_file("consumer/limit", "42");
@@ -142,6 +142,133 @@ fn file_inside_the_package() {
         .with_stderr_contains(CONSUMER)
         .run();
     assert_value(&changed, 17);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn symlinked_workspace_checks_relative_dep_info_spellings() {
+    let p = worktree(
+        "source",
+        r#"std::fs::read_to_string("consumer/src/../../settings/limit").unwrap().parse().unwrap()"#,
+    );
+    p.change_file(
+        "consumer/src/lib.rs",
+        r#"
+        pub fn value() -> u32 { probe::value!() }
+        pub const LIMIT: &str = include_str!("../../settings/limit");
+    "#,
+    );
+    check_linked_checkout(&p);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn symlinked_workspace_checks_relative_macro_link_and_payload() {
+    let p = worktree(
+        "source",
+        r#"
+            let link = std::fs::read_to_string("consumer/limit").unwrap();
+            assert_eq!(link, std::fs::read_to_string("settings/limit").unwrap());
+            link.parse().unwrap()
+        "#,
+    );
+    std::os::unix::fs::symlink("../settings/limit", p.root().join("consumer/limit")).unwrap();
+    check_linked_checkout(&p);
+}
+
+#[cfg(unix)]
+fn check_linked_checkout(p: &Project) {
+    let alias = paths::root().join("link");
+    std::os::unix::fs::symlink(p.root(), &alias).unwrap();
+    for (name, value, reuse) in [
+        ("first", 17, Reuse::Local),
+        ("second", 17, Reuse::Shared),
+        ("changed", 23, Reuse::Local),
+    ] {
+        let target = paths::root().join(name);
+        p.change_file("settings/limit", &value.to_string());
+        let mut cmd = cargo(p, "build");
+        cmd.arg("--manifest-path")
+            .arg(alias.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target);
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        p.process(target.join("debug/app"))
+            .with_stdout_data(&format!("{value}\n"))
+            .run();
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn links_inside_ignored_directories_are_not_in_the_package_snapshot() {
+    for (name, target, value) in [("first", "limit", 17), ("second", "replacement", 23)] {
+        let p = worktree(
+            name,
+            r#"
+            let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            let path = std::path::Path::new(&root).join(".git/alias");
+            std::fs::read_to_string(path).unwrap().parse().unwrap()
+        "#,
+        );
+        p.change_file("consumer/limit", "17");
+        p.change_file("consumer/replacement", "23");
+        std::fs::create_dir(p.root().join("consumer/.git")).unwrap();
+        std::os::unix::fs::symlink(format!("../{target}"), p.root().join("consumer/.git/alias"))
+            .unwrap();
+        cargo(&p, "build")
+            .with_stderr_contains(CONSUMER)
+            .with_stderr_contains(
+                "[..]is not shared because its macro [..] used [..]/.git/alias[..]",
+            )
+            .run();
+        assert_value(&p, value);
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn git_build_script_does_not_pin_checkout_metadata() {
+    let (repo, _) = cargo_test_support::git::new_repo("checkout", |p| {
+        p.file("Cargo.toml", "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nprobe={path='probe'}")
+         .file("build.rs","fn main() {}")
+         .file("src/lib.rs", "pub fn value() -> u32 {probe::value!()}")
+         .file("limit","17")
+         .file("replacement","23")
+         .file("probe/Cargo.toml","[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true")
+         .file("probe/src/lib.rs",r#"
+             #[proc_macro]
+             pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                 let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+                 std::fs::read_to_string(std::path::Path::new(&root).join(".git/alias")).unwrap().parse().unwrap()
+             }
+         "#)
+    });
+    for (name, target, value) in [("first", "limit", 17), ("second", "replacement", 23)] {
+        let p = worktree(name, "0");
+        p.change_file(
+            "Cargo.toml",
+            &p.read_file("Cargo.toml").replace(
+                r#"consumer = { path = "consumer" }"#,
+                &format!("consumer = {{ git = '{}' }}", repo.url()),
+            ),
+        );
+        p.cargo("fetch").run();
+        let only_child =
+            |dir: std::path::PathBuf| dir.read_dir().unwrap().next().unwrap().unwrap().path();
+        let checkout = only_child(only_child(paths::cargo_home().join("git/checkouts")));
+        let alias = checkout.join(".git/alias");
+        std::os::unix::fs::symlink(format!("../{target}"), &alias).unwrap();
+        cargo(&p, "build")
+            .with_stderr_contains(CONSUMER)
+            .with_stderr_contains(
+                "[..]is not shared because its macro [..] used [..]/.git/alias[..]",
+            )
+            .run();
+        assert_value(&p, value);
+        std::fs::remove_file(alias).unwrap();
+    }
 }
 
 #[cargo_test]
@@ -399,6 +526,480 @@ const RULES: &str = r#"
 "#;
 
 #[cargo_test]
+fn untrimmed_registry_macro_source_with_parent_in_both_layouts() {
+    Package::new("rules", "0.1.0")
+        .file("src/lib.rs", "include!(\"../data/rules.rs\");")
+        .file("data/rules.rs", RULES)
+        .publish();
+    let build = |name, virtual_layout, reuse| {
+        let p = worktree(name, "42");
+        let manifest = p.read_file("Cargo.toml");
+        let manifest = if virtual_layout {
+            manifest.replace(r#"trim-paths = "all""#, "")
+        } else {
+            format!("{manifest}\n[profile.dev.package.rules]\ntrim-paths = 'none'\n")
+        };
+        p.change_file("Cargo.toml", &manifest);
+        p.change_file(
+            "consumer/Cargo.toml",
+            &format!("{}\nrules = '0.1'\n", p.read_file("consumer/Cargo.toml")),
+        );
+        p.change_file("consumer/src/lib.rs", EXPAND_LAST);
+        let mut cmd = cargo(&p, "build");
+        if virtual_layout {
+            cmd.arg("-Zvirtual-paths")
+                .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"]);
+        }
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, 42);
+    };
+    build("producer", false, Reuse::Local);
+    build("other", false, Reuse::Shared);
+    if crate::virtual_paths::supported() {
+        build("virtual", true, Reuse::Local);
+        build("virtual-other", true, Reuse::Shared);
+    }
+}
+
+#[cargo_test]
+fn trimmed_registry_macro_source_in_a_virtual_layout() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    Package::new("rules", "0.1.0")
+        .file("src/lib.rs", "include!(\"../data/rules.rs\");")
+        .file("data/rules.rs", RULES)
+        .publish();
+    let build = |name: &str, source: &str, reuse| {
+        let p = worktree(name, "42");
+        let mut manifest = p.read_file("consumer/Cargo.toml");
+        if !source.contains("probe::") {
+            manifest = manifest.replace("probe = { path = \"../probe\" }", "");
+        }
+        p.change_file(
+            "consumer/Cargo.toml",
+            &format!("{manifest}\nrules = '0.1'\n"),
+        );
+        p.change_file("consumer/src/lib.rs", source);
+        let mut cmd = cargo(&p, "build");
+        cmd.arg("-Zvirtual-paths")
+            .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"]);
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, 42);
+    };
+    for (name, source) in [
+        ("first", EXPAND_FIRST),
+        ("last", EXPAND_LAST),
+        (
+            "declarative",
+            "rules::function!(text); pub fn value() -> u32 { 42 }",
+        ),
+    ] {
+        build(name, source, Reuse::Local);
+        build(&format!("{name}-other"), source, Reuse::Shared);
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn virtual_registry_link_into_a_covered_dependency_must_not_escape_review() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    Package::new("rules", "0.1.0")
+        .file("src/lib.rs", RULES)
+        .file("value", "17")
+        .publish();
+    let fetch = worktree("fetch", "0");
+    let add = |p: &Project| {
+        p.change_file(
+            "consumer/Cargo.toml",
+            &format!("{}\nrules = '0.1'\n", p.read_file("consumer/Cargo.toml")),
+        )
+    };
+    add(&fetch);
+    fetch.cargo("fetch").run();
+    let registry = paths::cargo_home().join("registry");
+    let package = std::fs::read_dir(registry.join("src"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("rules-0.1.0"))
+        .find(|root| root.join("value").is_file())
+        .unwrap();
+    let alias = registry.join("0123456789abcdef");
+    std::os::unix::fs::symlink(package.strip_prefix(&registry).unwrap(), &alias).unwrap();
+    let build = |name, path: &str, reuse, value| {
+        let p = worktree(
+            name,
+            &format!(
+                r#"
+            std::fs::read_to_string("{path}").map_or(42, |value| value.parse().unwrap())
+        "#
+            ),
+        );
+        add(&p);
+        let mut cmd = cargo(&p, "build");
+        cmd.arg("-Zvirtual-paths")
+            .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"]);
+        if path.starts_with("/alternate/") {
+            cmd.args(&["--config", "virtual-paths.root='/alternate'"]);
+        }
+        expect(&mut cmd, CONSUMER, reuse);
+        if value == 17 {
+            cmd.with_stderr_contains(
+                "[..]is not shared because its macro [..] used [..]/registry/[..]/value[..]",
+            );
+        }
+        cmd.run();
+        assert_value(&p, value);
+    };
+    let literal = "/cargo/registry/0123456789abcdef/value";
+    let through_parent = "../registry/0123456789abcdef/value";
+    let custom = "/alternate/registry/0123456789abcdef/value";
+    let current = "/cargo/registry/current/value";
+    let current_alias = registry.join("current");
+    std::os::unix::fs::symlink(package.strip_prefix(&registry).unwrap(), &current_alias).unwrap();
+    // A dep-info digest covers this exact spelling. It cannot validate
+    // a second alias pointing to the same file during compilation.
+    let recorded = |name, read: &str, reuse, value| {
+        let p = worktree(
+            name,
+            &format!(r#"std::fs::read_to_string("{read}").unwrap().parse().unwrap()"#),
+        );
+        add(&p);
+        p.change_file(
+            "consumer/src/lib.rs",
+            &format!(
+                r#"pub fn value() -> u32 {{ probe::value!() }}
+               pub const DATA: &str = include_str!("{current}");"#
+            ),
+        );
+        let mut cmd = cargo(&p, "build");
+        cmd.arg("-Zvirtual-paths")
+            .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"]);
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, value);
+    };
+    recorded("recorded", current, Reuse::Local, 17);
+    recorded("recorded-again", current, Reuse::Shared, 17);
+    let alternate = registry.join("alternate");
+    std::os::unix::fs::symlink(package.strip_prefix(&registry).unwrap(), &alternate).unwrap();
+    recorded(
+        "different",
+        "/cargo/registry/alternate/value",
+        Reuse::Local,
+        17,
+    );
+    recorded(
+        "different-again",
+        "/cargo/registry/alternate/value",
+        Reuse::Local,
+        17,
+    );
+    std::fs::remove_file(alternate).unwrap();
+
+    std::fs::remove_file(&current_alias).unwrap();
+    std::fs::create_dir(registry.join("replacement")).unwrap();
+    std::fs::write(registry.join("replacement/value"), "23").unwrap();
+    std::os::unix::fs::symlink("replacement", &current_alias).unwrap();
+    recorded("retargeted", current, Reuse::Local, 23);
+    std::fs::remove_file(&current_alias).unwrap();
+    std::os::unix::fs::symlink(package.strip_prefix(&registry).unwrap(), &current_alias).unwrap();
+
+    build("custom", custom, Reuse::Local, 17);
+    build("current", current, Reuse::Local, 17);
+    build("linked", literal, Reuse::Local, 17);
+    build("parent", through_parent, Reuse::Local, 17);
+    std::fs::remove_file(current_alias).unwrap();
+    std::fs::remove_file(alias).unwrap();
+    build("custom-missing", custom, Reuse::Local, 42);
+    build("current-missing", current, Reuse::Local, 42);
+    build("parent-missing", through_parent, Reuse::Local, 42);
+    build("missing", literal, Reuse::Local, 42);
+    build("other", literal, Reuse::Shared, 42);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn ordinary_external_alias_must_be_checked_by_its_recorded_name() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    for (name, target, value) in [("first", "data", 17), ("other", "replacement", 23)] {
+        let p = worktree(
+            name,
+            r#"std::fs::read_to_string("/cargo/source/inputs/alternate").unwrap().parse().unwrap()"#,
+        );
+        p.change_file("inputs/data", "17");
+        p.change_file("inputs/replacement", "23");
+        std::os::unix::fs::symlink("data", p.root().join("inputs/current")).unwrap();
+        std::os::unix::fs::symlink(target, p.root().join("inputs/alternate")).unwrap();
+        p.change_file(
+            "consumer/src/lib.rs",
+            r#"
+            pub fn value() -> u32 { probe::value!() }
+            pub const DATA: &str = include_str!("/cargo/source/inputs/current");
+        "#,
+        );
+        let mut cmd = crate::virtual_paths::virtual_cargo(&p, "build -v -Zbuild-cache");
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        expect(&mut cmd, CONSUMER, Reuse::Local);
+        cmd.with_stderr_contains(
+            "[..]is not shared because its macro [..] used [..]/inputs/alternate[..]",
+        );
+        cmd.run();
+        assert_value(&p, value);
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn outside_link_into_the_package_does_not_authorize_macro_reads() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    for (name, target, value) in [("first", "limit", 17), ("other", "replacement", 23)] {
+        let p = worktree(
+            name,
+            r#"std::fs::read_to_string("/cargo/source/alternate").unwrap().parse().unwrap()"#,
+        );
+        p.change_file("consumer/limit", "17");
+        p.change_file("consumer/replacement", "23");
+        std::os::unix::fs::symlink(format!("consumer/{target}"), p.root().join("alternate"))
+            .unwrap();
+        let mut cmd = crate::virtual_paths::virtual_cargo(&p, "build -v -Zbuild-cache");
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        expect(&mut cmd, CONSUMER, Reuse::Local);
+        cmd.with_stderr_contains(
+            "[..]is not shared because its macro [..] used [..]/source/alternate[..]",
+        );
+        cmd.run();
+        assert_value(&p, value);
+    }
+}
+
+#[cargo_test]
+fn external_path_declarative_macro_rechecks_trimmed_prefix() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    let rules = project()
+        .at("external-rules")
+        .file("Cargo.toml", RULES_MANIFEST)
+        .file(
+            "src/lib.rs",
+            &format!("{RULES}\npub const PLACE: &str = file!();"),
+        )
+        .build();
+    for (name, reuse, shadow) in [
+        ("producer", Reuse::Local, false),
+        ("other", Reuse::Shared, false),
+        ("shadow", Reuse::Local, true),
+    ] {
+        let p = worktree(name, "0");
+        p.change_file("consumer/Cargo.toml", &format!(
+            "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nrules={{path='{}'}}\n",
+            rules.root().display()
+        ));
+        p.change_file("consumer/src/lib.rs", r#"rules::function!(text); pub fn value() -> u32 {assert!(rules::PLACE.starts_with("/cargo/deps/rules-0.1.0/")); 42}"#);
+        let mut cmd = crate::virtual_paths::virtual_cargo(&p, "vfs --session");
+        cmd.args(&["--config", "virtual-paths.inputs.rules='../external-rules'"]);
+        cmd.args(&[
+            "--",
+            "sh",
+            "-ec",
+            if shadow {
+                r#"mkdir -p /cargo/deps/rules-0.1.0; exec "$CARGO" build -v -Zbuild-cache"#
+            } else {
+                r#"exec "$CARGO" build -v -Zbuild-cache"#
+            },
+        ]);
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        if shadow {
+            cmd.with_stderr_contains("[..]is not shared because the remapped source prefix `/cargo/deps/rules-0.1.0` could not be verified as absent");
+        }
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, 42);
+    }
+}
+
+#[cargo_test]
+fn virtual_package_fixture_with_a_hash_name_is_still_covered() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    for (name, reuse) in [("producer", Reuse::Local), ("other", Reuse::Shared)] {
+        let p = worktree(name, "42");
+        p.change_file("consumer/fixtures/0123456789abcdef/data", "hello");
+        p.change_file(
+            "consumer/src/lib.rs",
+            r#"pub fn value() -> u32 {
+                assert_eq!(include_str!("../fixtures/0123456789abcdef/data"), "hello");
+                probe::value!()
+            }"#,
+        );
+        let mut cmd = cargo(&p, "build");
+        cmd.arg("-Zvirtual-paths")
+            .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"]);
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, 42);
+    }
+}
+
+#[cargo_test]
+fn declarative_macros_check_the_compilers_actual_remap_prefix() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    let rules = format!("{RULES}\npub const PLACE: &str = file!();\n");
+    let checksum = Package::new("rules", "0.1.0")
+        .file("src/lib.rs", &rules)
+        .publish();
+    let (repo, _) = cargo_test_support::git::new_repo("rules-git", |p| {
+        p.file("Cargo.toml", RULES_MANIFEST)
+            .file("src/lib.rs", &rules)
+    });
+    for (kind, directory, dependency) in [
+        ("registry", "registry", "'0.1'".to_owned()),
+        (
+            "git",
+            "git/checkouts",
+            format!("{{ git = '{}' }}", repo.url()),
+        ),
+    ] {
+        let build = |name: &str, custom: bool, reuse| {
+            let p = worktree(&format!("{kind}-{name}"), "0");
+            p.change_file("consumer/Cargo.toml", &format!(
+                "[package]\nname = 'consumer'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\nrules = {dependency}\n"
+            ));
+            p.change_file(
+                "consumer/src/lib.rs",
+                "rules::function!(text); pub fn value() -> &'static str { rules::PLACE }",
+            );
+            let mut cmd = cargo(&p, "build");
+            cmd.arg("-Zvirtual-paths")
+                .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"]);
+            if custom {
+                cmd.args(&["--config", "virtual-paths.root='/alternate'"]);
+            }
+            if name == "present" {
+                cmd.with_stderr_contains(&format!("[..]is not shared because the remapped source prefix `/cargo/{kind}/[..]` could not be verified as absent"));
+            }
+            expect(&mut cmd, CONSUMER, reuse);
+            cmd.run();
+            let output = p.process(p.bin("app")).exec_with_output().unwrap();
+            let filename = String::from_utf8(output.stdout).unwrap();
+            let relative = filename.strip_prefix(&format!("/cargo/{kind}/")).unwrap();
+            let hash = relative.split('/').next().unwrap();
+            assert_eq!(hash.len(), 16);
+            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            hash.to_string()
+        };
+        let hash = build("producer", false, Reuse::Local);
+        assert_eq!(build("other", false, Reuse::Shared), hash);
+        std::fs::create_dir(paths::cargo_home().join(directory).join(&hash)).unwrap();
+        assert_eq!(build("present", false, Reuse::Local), hash);
+        // The shadow now exists under /alternate rather than /cargo.
+        // The compiler still emits and looks for the same literal name.
+        assert_eq!(build("custom", true, Reuse::Local), hash);
+        assert_eq!(build("custom-other", true, Reuse::Shared), hash);
+        if kind == "registry" {
+            // A vendored package outside the workspace uses /cargo/deps.
+            // The existing registry shadow cannot affect this case.
+            let vendor = project()
+                .at("packages")
+                .file("rules/Cargo.toml", RULES_MANIFEST)
+                .file("rules/src/lib.rs", &rules)
+                .file(
+                    "rules/.cargo-checksum.json",
+                    &format!(r#"{{"files":{{}},"package":"{checksum}"}}"#),
+                )
+                .build();
+            for (name, reuse) in [("vendor", Reuse::Local), ("other-vendor", Reuse::Shared)] {
+                let p = worktree(name, "0");
+                p.change_file(".cargo/config.toml", &format!("[source.crates-io]\nreplace-with = 'local'\n[source.local]\ndirectory = '{}'\n",vendor.root().display()));
+                p.change_file("consumer/Cargo.toml", "[package]\nname='consumer'\nversion='0.2.0'\nedition='2021'\n[dependencies]\nrules='0.1'\n");
+                p.change_file("consumer/src/lib.rs", r#"rules::function!(text); pub fn value() -> u32 {assert!(rules::PLACE.starts_with("/cargo/deps/rules-0.1.0/")); 42}"#);
+                let mut cmd = cargo(&p, "build");
+                cmd.arg("-Zvirtual-paths")
+                    .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"]);
+                expect(&mut cmd, CONSUMER, reuse);
+                cmd.run();
+                assert_value(&p, 42);
+            }
+        }
+    }
+}
+
+#[cargo_test]
+fn virtual_git_probe_rechecks_the_first_component_before_following_parents() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    let checkouts = paths::cargo_home().join("git/checkouts");
+    std::fs::create_dir_all(&checkouts).unwrap();
+    std::fs::write(checkouts.join("value"), "17").unwrap();
+    let build = |name, reuse, value| {
+        let p = worktree(
+            name,
+            r#"
+            std::fs::read_to_string("/cargo/git/0123456789abcdef/../value")
+                .map_or(42, |value| value.parse().unwrap())
+        "#,
+        );
+        let mut cmd = cargo(&p, "build");
+        cmd.arg("-Zvirtual-paths")
+            .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"]);
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, value);
+    };
+    build("producer", Reuse::Local, 42);
+    build("other", Reuse::Shared, 42);
+    std::fs::create_dir(checkouts.join("0123456789abcdef")).unwrap();
+    build("present", Reuse::Local, 17);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn virtual_registry_probe_is_rechecked_even_for_a_dangling_link() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    const BODY: &str = r#"
+        let path = "/cargo/registry/0123456789abcdef/package/src/lib.rs";
+        std::fs::read_to_string(path).map_or(42, |value| value.parse().unwrap())
+    "#;
+    let registry = paths::cargo_home().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    let root = registry.join("0123456789abcdef");
+    let build = |name, reuse, value| {
+        let p = worktree(name, BODY);
+        let mut cmd = cargo(&p, "build");
+        cmd.arg("-Zvirtual-paths")
+            .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache"]);
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, value);
+    };
+    build("producer", Reuse::Local, 42);
+    build("restored", Reuse::Shared, 42);
+    std::os::unix::fs::symlink("replacement", &root).unwrap();
+    build("dangling", Reuse::Local, 42);
+    std::fs::create_dir_all(registry.join("replacement/package/src")).unwrap();
+    std::fs::write(root.join("package/src/lib.rs"), "17").unwrap();
+    build("linked", Reuse::Local, 17);
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir_all(root.join("package/src")).unwrap();
+    std::fs::write(root.join("package/src/lib.rs"), "99").unwrap();
+    build("present", Reuse::Local, 99);
+}
+
+#[cargo_test]
 fn macro_declared_in_the_workspace() {
     for source in [EXPAND_FIRST, EXPAND_LAST] {
         let input = |p: &Project, _: &str| {
@@ -502,6 +1103,7 @@ fn linked_registry() {
         .publish();
     Package::new("expander", "1.0.0")
         .edition("2021")
+        .file("build.rs", "fn main() {}")
         .dep("derive", "1.0.0")
         .file(
             "src/lib.rs",
@@ -845,17 +1447,16 @@ fn verify_registry_package(extra: &str) {
             "#,
         )
         .publish();
-    let mut expander = Package::new("expander", "1.0.0");
-    if !extra.is_empty() {
-        expander.file(
-            "build.rs",
-            r#"fn main() {
+    let script = if extra.is_empty() {
+        "fn main() {}"
+    } else {
+        r#"fn main() {
             println!("cargo::rustc-env=SCRIPT_DIR={}", env!("CARGO_MANIFEST_DIR"));
-        }"#,
-        );
-    }
-    expander
+        }"#
+    };
+    Package::new("expander", "1.0.0")
         .edition("2021")
+        .file("build.rs", script)
         .dep("derive", "1.0.0")
         .dep("rules", "1.0.0")
         .file(
@@ -961,4 +1562,48 @@ fn text_of_path() {
     };
     assert_value(&build("producer", None), 0);
     assert_value(&build("other", Some("some-marker")), 1);
+}
+
+#[cargo_test]
+fn virtual_macro_rechecks_absent_output_roots() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    for (name, reuse, value, setup) in [
+        ("producer", Reuse::Local, 42, ":"),
+        ("other", Reuse::Shared, 42, ":"),
+        (
+            "shadow",
+            Reuse::Local,
+            17,
+            "mkdir /cargo/native-out && echo -n 17 >/cargo/native-out/value",
+        ),
+        (
+            "build",
+            Reuse::Local,
+            23,
+            "mkdir /cargo/build-dir && echo -n 23 >/cargo/build-dir/value",
+        ),
+    ] {
+        let p = worktree(
+            name,
+            r#"
+                ["/cargo/native-out/value", "/cargo/build-dir/value"]
+                    .into_iter()
+                    .find_map(|path| std::fs::read_to_string(path).ok())
+                    .map_or(42, |value| value.parse().unwrap())
+            "#,
+        );
+        let mut cmd = crate::virtual_paths::virtual_cargo(&p, "vfs --session");
+        cmd.args(&[
+            "--",
+            "sh",
+            "-ec",
+            &format!(r#"{setup}; exec "$CARGO" build -v -Zbuild-cache"#),
+        ]);
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, value);
+    }
 }

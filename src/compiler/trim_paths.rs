@@ -206,6 +206,18 @@ fn sysroot_remap(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> RemapPair {
 
 /// Path prefix remap rules for dependencies.
 fn package_remap(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Vec<RemapPair> {
+    match dependency_remap(build_runner, unit) {
+        Some(pair) => vec![pair],
+        None => workspace_remap(build_runner, unit),
+    }
+}
+
+/// The absolute remap rule also tells the build cache where rustc will
+/// probe for source files. Workspace rules use the workspace layout.
+pub(crate) fn dependency_remap(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> Option<RemapPair> {
     let pkg_root = unit.pkg.root();
     let ws_root = build_runner.bcx.ws.root();
     let source_id = unit.pkg.package_id().source_id();
@@ -215,7 +227,7 @@ fn package_remap(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Vec<RemapPa
             const GIT_OID_LEN: usize = 7; // This matches MIN_ABBREV_LEN in git source
             let repo = hex::short_hash(source_id.canonical_url());
             let rev = &rev[..rev.len().min(GIT_OID_LEN)];
-            return vec![(from.to_path_buf(), format!("/cargo/git/{repo}/{rev}"))];
+            return Some((from.to_path_buf(), format!("/cargo/git/{repo}/{rev}")));
         }
     } else if source_id.is_registry() {
         let registry_src = build_runner.bcx.gctx.registry_source_path();
@@ -223,17 +235,17 @@ fn package_remap(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Vec<RemapPa
         let from = pkg_root.parent().unwrap();
         if from.starts_with(registry_src) {
             let registry = hex::short_hash(&source_id);
-            return vec![(from.to_path_buf(), format!("/cargo/registry/{registry}"))];
+            return Some((from.to_path_buf(), format!("/cargo/registry/{registry}")));
         }
     }
 
     // Handle path local dependencies and abnormal reg/git deps source location.
     if pkg_root.strip_prefix(ws_root).is_ok() {
-        workspace_remap(build_runner, unit)
+        None
     } else {
         let from = pkg_root.to_path_buf();
         let to = format!("/cargo/deps/{}-{}", unit.pkg.name(), unit.pkg.version());
-        vec![(from, to)]
+        Some((from, to))
     }
 }
 

@@ -2416,6 +2416,22 @@ impl Request {
         if !self.unchanged() {
             return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
         }
+        for path in recipe
+            .dependencies
+            .trimmed_sources
+            .union(&reviewed.remap_probes)
+        {
+            if !recipe.missing_remap_prefix(path, Some(started)) {
+                return Ok(Capture::Withheld(macros::Withheld {
+                    program: macros::Program::Macros(Vec::new()),
+                    input: macros::UncoveredInput::File(path.clone()),
+                }));
+            }
+            inputs.push(CandidateFile {
+                path: RootedPath::Absolute(paths::path2bytes(path)?.to_vec()),
+                digest: InputDigest::Absent,
+            });
+        }
         for macros::Immutable { path, target } in reviewed.immutable {
             inputs.push(CandidateFile {
                 path,

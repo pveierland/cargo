@@ -115,6 +115,16 @@ pub(crate) struct Withheld {
 
 impl fmt::Display for Withheld {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Program::Macros(names) = &self.program
+            && names.is_empty()
+            && let UncoveredInput::File(path) = &self.input
+        {
+            return write!(
+                f,
+                "the remapped source prefix `{}` could not be verified as absent",
+                path.display()
+            );
+        }
         write!(f, "{} {}", self.program, self.input)
     }
 }
@@ -277,6 +287,13 @@ impl Request {
             .unwrap_or(accesses.len());
         let mut accesses = accesses.into_iter();
         for access in accesses.by_ref().take(loaded) {
+            if self
+                .recipe
+                .remap_probe(&access, &mut reviewed)
+                .map_err(withheld)?
+            {
+                continue;
+            }
             if let Some(UncoveredInput::File(path)) = known.uncovered(access) {
                 reviewed.files.extend(known.dependency_file(&path));
             }
@@ -285,6 +302,13 @@ impl Request {
         let mut uncovered = accesses
             .filter(|access| seen.insert(access.clone()))
             .filter_map(|access| {
+                // Check the literal spelling first. A symlink through
+                // the remap prefix can resolve into an immutable tree.
+                match self.recipe.remap_probe(&access, &mut reviewed) {
+                    Ok(true) => return None,
+                    Ok(false) => {}
+                    Err(input) => return Some(input),
+                }
                 let input = known.uncovered(access.clone())?;
                 if let UncoveredInput::File(path) = &input {
                     if let Some(file) = known.dependency_file(path) {
@@ -324,7 +348,96 @@ impl Request {
 pub(super) struct Reviewed {
     /// Files of dependencies, which can change.
     pub(super) files: BTreeSet<RootedPath>,
+    pub(super) remap_probes: BTreeSet<PathBuf>,
     pub(super) immutable: BTreeSet<Immutable>,
+}
+
+impl Recipe {
+    /// rustc looks for the remapped source when expanding format strings.
+    /// The registry and Git mounts contain real sources at other names.
+    /// Only the absence of the first remapped component covers these reads.
+    fn remap_probe(
+        &self,
+        access: &Access,
+        reviewed: &mut Reviewed,
+    ) -> Result<bool, UncoveredInput> {
+        let (Access::Open(path) | Access::Inspect(path)) = access else {
+            return Ok(false);
+        };
+        if self.cache.virtual_paths.is_some()
+            && let Some(root) = remap_prefix(path)
+        {
+            if !reviewed.remap_probes.contains(&root) {
+                if !self.missing_remap_prefix(&root, None) {
+                    return Err(UncoveredInput::File(path.clone()));
+                }
+                reviewed.remap_probes.insert(root);
+            }
+            return Ok(true);
+        }
+        // Physical builds also probe trimmed names. A present root might
+        // be a real mount, so leave those accesses to ordinary review.
+        if let Some(root) = remap_root(path) {
+            if reviewed.remap_probes.contains(root) {
+                return Ok(true);
+            }
+            if self.missing_remap_prefix(root, None) {
+                reviewed.remap_probes.insert(root.to_owned());
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn missing_remap_prefix(
+        &self,
+        path: &Path,
+        started: Option<filetime::FileTime>,
+    ) -> bool {
+        if !is_remap_prefix(path) {
+            return false;
+        }
+        // A custom virtual root does not change rustc's remap target.
+        // Check the literal path from the top down, rejecting links and
+        // requiring the directory containing the missing name to be stable.
+        let mut parent = Path::new("/");
+        let ancestors: Vec<_> = path.ancestors().collect();
+        for part in ancestors.into_iter().rev().skip(1) {
+            match part.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => parent = part,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return started.is_none_or(|time| paths::mtime(parent).is_ok_and(|m| m < time));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+fn is_hash(name: &std::ffi::OsStr) -> bool {
+    let hash = name.as_encoded_bytes();
+    hash.len() == 16 && hash.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(super) fn is_remap_prefix(path: &Path) -> bool {
+    remap_root(path).is_some_and(|root| root.as_os_str() == path.as_os_str())
+        || remap_prefix(path).is_some_and(|prefix| prefix.as_os_str() == path.as_os_str())
+}
+
+pub(super) fn remap_prefix(path: &Path) -> Option<PathBuf> {
+    // Preserve the kernel's component order. Even a subsequent ".."
+    // cannot be followed if the hash component does not exist.
+    let deps = Path::new("/cargo/deps");
+    for root in [Path::new("/cargo/registry"), Path::new("/cargo/git"), deps] {
+        if let Ok(tail) = path.strip_prefix(root)
+            && let Some(Component::Normal(name)) = tail.components().next()
+            && (root == deps || is_hash(name))
+        {
+            return Some(root.join(name));
+        }
+    }
+    None
 }
 
 /// A path to a location that never changes.
@@ -403,12 +516,17 @@ struct Known<'a> {
     excluded: Vec<PathBuf>,
     /// Trees that are immutable, private to this compilation or recorded in
     /// the request together with their file names.
-    trees: Vec<PathBuf>,
+    trees: Vec<(PathBuf, PathBuf)>,
+    /// Cargo's private search view contains links to the selected artifacts.
+    projection: Option<PathBuf>,
+    /// Resolved registry and Git roots. The dependency identity pins
+    /// contents within these trees but cannot pin links leading to them.
+    sources: Vec<(&'a Path, PathBuf)>,
     /// Outputs of producers. The compiler searches the directories they are in.
     artifacts: BTreeSet<PathBuf>,
     search: BTreeSet<PathBuf>,
     libraries: BTreeSet<PathBuf>,
-    /// Files outside the package that are recorded with the result.
+    /// Only the spelling recorded by dep-info is checked on restoration.
     external: BTreeSet<PathBuf>,
 }
 
@@ -416,7 +534,7 @@ impl<'a> Known<'a> {
     fn new(
         request: &'a Request,
         projection: Option<&Path>,
-        external: &BTreeSet<RootedPath>,
+        recorded: &BTreeSet<RootedPath>,
     ) -> Self {
         let real = |path: &Path| Location::of(path).path;
         let recipe: &Recipe = &request.recipe;
@@ -427,31 +545,67 @@ impl<'a> Known<'a> {
             .into_iter()
             .chain([recipe.target_libdir.clone()])
             .collect();
+        let sources = recipe
+            .dependencies
+            .immutable_sources()
+            .map(|dir| (dir, real(dir)))
+            .collect();
         let locations: Vec<_> = [recipe.output.as_path()]
             .into_iter()
             .chain(recipe.incremental.as_deref())
             .chain(projection)
-            .chain(recipe.dependencies.immutable_sources())
             .chain(recipe.dependencies.generated_trees())
             .collect();
         let trees = (locations.iter().copied())
             .chain(toolchain.iter().map(PathBuf::as_path))
-            .map(real)
+            .map(|dir| (dir.to_owned(), real(dir)))
             // A packaged toolchain can link each library into the sysroot.
-            .chain(toolchain_storage(&recipe.target_libdir))
+            .chain(
+                toolchain_storage(&recipe.target_libdir)
+                    .into_iter()
+                    .map(|p| (p.clone(), p)),
+            )
             .collect();
-        let mut external: Vec<_> = (external.iter())
-            .filter_map(|path| recipe.recorded_path(path))
-            .collect();
-        if matches!(recipe.links, Some(super::SourceLinks::Workspace { .. })) {
-            // Each target is a plain file validated by the source walk.
-            // A macro can resolve the link and then read the target under
-            // its own name. Cover that path and inspections of its parents.
-            external.extend(request.sources.links.iter().map(|(link, payload)| {
-                paths::normalize_path(&recipe.package.join(link).parent().unwrap().join(payload))
-            }));
+        let mut external = BTreeSet::new();
+        for file in recorded {
+            if let Some(path) = recipe.recorded_path(file) {
+                // The recorder expands a relative access from /proc/<pid>/cwd.
+                // Resolve the working directory alone, keeping every link and
+                // parent component of the reported name intact.
+                if matches!(file, RootedPath::Cwd(_))
+                    && let Ok(relative) = path.strip_prefix(&recipe.cwd)
+                {
+                    external.insert(real(&recipe.cwd).join(relative));
+                }
+                external.insert(path);
+            }
+        }
+        if let Some(super::SourceLinks::Workspace { root, .. }) = &recipe.links
+            && !request.sources.links.is_empty()
+        {
+            // workspace_file checked that all components below the
+            // workspace are plain except the final link. Resolve only
+            // the workspace so relative reads retain that exact name.
+            let resolved = root.canonicalize().ok();
+            // The source walk verifies the payload and the plain target.
+            // Both exact names cover reads, without authorizing other links
+            // that happen to resolve to the same file.
+            for (link, payload) in &request.sources.links {
+                let link = recipe.package.join(link);
+                let target = paths::normalize_path(&link.parent().unwrap().join(payload));
+                for name in [link, target] {
+                    if let Some(resolved) = &resolved
+                        && resolved != root
+                        && let Ok(relative) = name.strip_prefix(root)
+                    {
+                        external.insert(resolved.join(relative));
+                    }
+                    external.insert(name);
+                }
+            }
         }
         let mut unresolved: Vec<_> = (locations.into_iter())
+            .chain(recipe.dependencies.immutable_sources())
             .chain(recipe.dependencies.artifacts().filter_map(Path::parent))
             .chain([recipe.package.as_path()])
             .chain(external.iter().map(PathBuf::as_path))
@@ -469,15 +623,22 @@ impl<'a> Known<'a> {
             toolchain,
             unresolved,
             package: real(&recipe.package),
-            excluded: recipe.excluded.iter().map(|path| real(path)).collect(),
+            excluded: recipe
+                .excluded
+                .iter()
+                .map(|path| real(path))
+                .chain([real(&recipe.package).join(".git")])
+                .collect(),
             trees,
+            projection: projection.map(Path::to_owned),
+            sources,
             search: artifacts
                 .iter()
                 .filter_map(|path| path.parent().map(Path::to_owned))
                 .collect(),
             artifacts,
             libraries: recipe.dependencies.macros().libraries().map(real).collect(),
-            external: external.iter().map(|path| real(path)).collect(),
+            external,
         }
     }
 
@@ -523,7 +684,7 @@ impl<'a> Known<'a> {
         } else {
             path
         };
-        if is_virtual(path) || is_neutral_device(path) {
+        if is_neutral_device(path) {
             return true;
         }
         let Location { path: real, kind } = Location::of(path);
@@ -531,22 +692,67 @@ impl<'a> Known<'a> {
             return false;
         }
         let literal = !path.components().any(|part| part == Component::ParentDir);
-        if (literal && self.toolchain.iter().any(|dir| path.starts_with(dir)))
-            || self.artifacts.contains(&real)
-            || self.external.contains(&real)
-            || self.search.contains(&real)
-            || (kind == Kind::Missing
-                && real
-                    .parent()
-                    .is_some_and(|parent| self.search.contains(parent)))
-            || self.trees.iter().any(|tree| real.starts_with(tree))
+        // A second alias can retarget independently of the recorded name.
+        if self.external.contains(path) {
+            return true;
+        }
+        // A package with its own build script can appear in both lists.
+        // Its canonical spelling still goes through the package snapshot.
+        if !(path == real && real.starts_with(&self.package))
+            && self.sources.iter().any(|(_, root)| real.starts_with(root))
+        {
+            return self.sources.iter().any(|(root, resolved)| {
+                real.starts_with(resolved)
+                    && source_path(root, resolved, path, &self.excluded).as_deref()
+                        == Some(real.as_path())
+            });
+        }
+        if literal && self.toolchain.iter().any(|dir| path.starts_with(dir)) {
+            return true;
+        }
+        let covered = |root: &Path, resolved: &Path, excluded: &[PathBuf]| {
+            real.starts_with(resolved)
+                && (path == real
+                    || source_path(root, resolved, path, excluded).as_ref() == Some(&real)
+                    || (root != resolved
+                        && source_path(resolved, resolved, path, excluded).as_ref() == Some(&real)))
+        };
+        if self
+            .trees
+            .iter()
+            .any(|(root, resolved)| covered(root, resolved, &[]))
         {
             return true;
+        }
+        let dependencies = &self.request.recipe.dependencies;
+        if self.artifacts.contains(&real) {
+            return path == real
+                || dependencies.contains(path)
+                || (literal
+                    && self
+                        .projection
+                        .as_ref()
+                        .is_some_and(|view| path.starts_with(view)));
+        }
+        let search = if kind == Kind::Missing {
+            path.parent()
+        } else {
+            Some(path)
+        };
+        if search.is_some_and(|dir| {
+            self.search.contains(dir) || dependencies.artifacts().any(|p| p.parent() == Some(dir))
+        }) {
+            return true;
+        }
+        // Only links below the declared package root are in the snapshot.
+        // An outside alias can retarget between two unchanged files.
+        if !covered(&self.request.recipe.package, &self.package, &self.excluded) {
+            return false;
         }
         let Ok(relative) = real.strip_prefix(&self.package) else {
             return false;
         };
-        if self.excluded.iter().any(|path| real.starts_with(path)) || relative.starts_with(".git") {
+        if self.excluded.iter().any(|path| real.starts_with(path)) {
             return false;
         }
         match kind {
@@ -610,18 +816,76 @@ impl<'a> Known<'a> {
     /// Resolving a covered path inspects each directory and link that leads
     /// to it.
     fn is_ancestor(&self, path: &Path) -> bool {
-        let real = Location::of(path).path;
-        (self.unresolved.iter().chain(&self.toolchain)).any(|known| known.starts_with(path))
+        self.unresolved
+            .iter()
+            .chain(&self.toolchain)
+            .any(|known| known.starts_with(path))
             || self
                 .trees
                 .iter()
+                .map(|(_, tree)| tree)
+                .chain(self.sources.iter().map(|(_, root)| root))
                 .chain(&self.search)
-                .chain(&self.external)
                 .chain([&self.package])
                 .map(PathBuf::as_path)
                 .chain(self.request.recipe.cache.immutable.roots())
-                .any(|known| known.starts_with(&real))
+                .any(|known| known.starts_with(path))
     }
+}
+
+/// A source identity covers a path starting at the declared package root,
+/// including an internally linked file or an include such as src/../data.
+/// Resolve each link in order: checking just the final canonical path would
+/// also accept a detour through a mutable directory outside the package.
+fn source_path(root: &Path, resolved: &Path, path: &Path, excluded: &[PathBuf]) -> Option<PathBuf> {
+    let mut tail = path.strip_prefix(root).ok()?.to_owned();
+    let mut current = resolved.to_owned();
+    // Linux follows at most 40 links in a single path lookup.
+    'links: for _ in 0..=40 {
+        let mut parts = tail.components();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::CurDir => continue,
+                Component::ParentDir if current != resolved => {
+                    current.pop();
+                    continue;
+                }
+                // A Git revision does not pin the checkout's administrative
+                // files, including links pointing back to tracked contents.
+                Component::Normal(name) if name != ".git" => current.push(name),
+                _ => return None,
+            }
+            // The package snapshot omits links inside output directories.
+            if excluded.contains(&current) {
+                return None;
+            }
+            match current.symlink_metadata() {
+                Ok(meta) if meta.is_symlink() => {
+                    let target = current.read_link().ok()?;
+                    current.pop();
+                    // An absolute link resets resolution to the filesystem
+                    // root. Even a target inside this checkout can become
+                    // external when the package moves to another cache.
+                    if target.is_absolute() {
+                        return None;
+                    }
+                    tail = target.join(parts.as_path());
+                    continue 'links;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let rest = parts.as_path();
+                    return rest
+                        .components()
+                        .all(|p| matches!(p, Component::Normal(_)))
+                        .then(|| current.join(rest));
+                }
+                Err(_) => return None,
+            }
+        }
+        return Some(current);
+    }
+    None
 }
 
 /// Return the relative path of a file that no link or parent component leads
@@ -636,9 +900,8 @@ fn direct_file<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
     (kind == Kind::File && real == Location::of(root).path.join(relative)).then_some(relative)
 }
 
-/// Trimmed metadata names the sources of dependencies by paths that do not
-/// exist. The compiler still tries to read them.
-fn is_virtual(path: &Path) -> bool {
+/// Literal compiler remap destinations that may be absent in either layout.
+fn remap_root(path: &Path) -> Option<&'static Path> {
     [
         "/cargo/build-dir",
         "/cargo/deps",
@@ -650,7 +913,7 @@ fn is_virtual(path: &Path) -> bool {
     ]
     .into_iter()
     .map(Path::new)
-    .any(|root| !root.exists() && paths::normalize_path(path).starts_with(root))
+    .find(|root| path.starts_with(root))
 }
 
 /// A program without input or output often gets the null device. The compiler
@@ -707,17 +970,99 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pinned_sources_follow_internal_links_and_bounded_parents() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pkg");
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("data/item"), "value").unwrap();
+        let declared = dir.path().join("linked-home");
+        symlink(&root, &declared).unwrap();
+        symlink("../data", root.join("src/link")).unwrap();
+        symlink("src/link", root.join("nested")).unwrap();
+        symlink(root.join("data"), root.join("absolute")).unwrap();
+        symlink("pkg/data", dir.path().join("outside")).unwrap();
+        symlink("../outside", root.join("detour")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref").unwrap();
+        symlink("../data", root.join(".git/alias")).unwrap();
+        symlink(".git/alias", root.join("admin")).unwrap();
+        let resolved = root.canonicalize().unwrap();
+        let locate = |path: &Path| source_path(&declared, &resolved, path, &[]);
+        for tail in ["src/../data/item", "src/link/item", "nested/item"] {
+            assert_eq!(
+                locate(&declared.join(tail)),
+                Some(resolved.join("data/item")),
+                "{tail}"
+            );
+        }
+        for tail in [
+            "../pkg/data/item",
+            "detour/item",
+            "absolute/item",
+            "nested/../../pkg/data/item",
+            "loop",
+            "missing/../data/item",
+            ".git/HEAD",
+            ".git/alias/item",
+            "admin/item",
+        ] {
+            assert_eq!(locate(&declared.join(tail)), None, "{tail}");
+        }
+        assert_eq!(locate(&dir.path().join("outside/item")), None);
+        assert_eq!(
+            source_path(
+                &declared,
+                &resolved,
+                &declared.join("nested/item"),
+                &[resolved.join("src")]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn registry_remaps_are_one_fixed_width_hash_below_the_mount() {
+        let base = Path::new("/cargo/registry");
+        let prefix = base.join("0123456789abcdef");
+        for tail in ["a/src/lib.rs", "a/src/../x.rs", "../other"] {
+            assert_eq!(remap_prefix(&prefix.join(tail)), Some(prefix.clone()));
+        }
+        for path in [
+            "src/index/a",
+            "123",
+            "0123456789abcdef0",
+            "0123456789abcdeF",
+            "0123456789abcdeg",
+            "/cargo/other/0123456789abcdef",
+        ] {
+            assert_eq!(remap_prefix(&base.join(path)), None, "{path}");
+        }
+    }
+
     #[test]
     fn virtual_sources() {
-        assert!(is_virtual(Path::new(
-            "/cargo/registry/1/a-1.0.0/src/lib.rs"
-        )));
-        assert!(is_virtual(Path::new(
-            "/cargo/registry/1/a-1.0.0/src/../data/b"
-        )));
-        assert!(is_virtual(Path::new("/cargo/build-dir/debug/out/a.rs")));
-        assert!(is_virtual(Path::new("/cargo/deps/a-1.0.0/src/lib.rs")));
-        assert!(!is_virtual(Path::new("/cargo/registry/../other")));
-        assert!(!is_virtual(Path::new("/other")));
+        for root in [
+            "/cargo/build-dir",
+            "/cargo/deps",
+            "/cargo/git",
+            "/cargo/native-out",
+            "/cargo/out",
+            "/cargo/registry",
+            "/rustc",
+        ] {
+            let root = Path::new(root);
+            assert!(is_remap_prefix(root));
+            let child = root.join("a/src/../data/b");
+            assert_eq!(remap_root(&child), Some(root));
+            assert!(!is_remap_prefix(&child));
+        }
+        assert_eq!(remap_root(Path::new("/cargo/outside")), None);
     }
 }

@@ -184,9 +184,11 @@ impl Request {
                 InputDigest::Blake3(digest) => digest,
                 // Additional evidence from a macro or link is not a source input.
                 InputDigest::Immutable(_) => continue,
+                // Recheck failed macro and linker probes after
+                // materialization. Neither is a makefile input.
                 InputDigest::Absent
-                    if self.recipe.observes_link()
-                        && matches!(file.path, RootedPath::Absolute(_)) =>
+                    if matches!(file.path, RootedPath::Absolute(_))
+                        && self.recipe.matches_recorded_file(file, cmd) =>
                 {
                     continue;
                 }

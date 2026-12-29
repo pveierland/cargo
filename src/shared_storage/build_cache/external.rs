@@ -81,9 +81,15 @@ impl Recipe {
         match (&file.path, &file.digest) {
             (RootedPath::Program(_) | RootedPath::SearchPath, _) => searches::is_current(file, cmd),
             (RootedPath::Build(_) | RootedPath::Pkg(_), _) => true,
-            (RootedPath::Absolute(_), InputDigest::Absent) if self.observes_link() => self
-                .recorded_path(&file.path)
-                .is_some_and(|path| super::links::absent(&path)),
+            (path @ RootedPath::Absolute(_), InputDigest::Absent) => {
+                self.recorded_path(path).is_some_and(|path| {
+                    if super::macros::is_remap_prefix(&path) {
+                        self.missing_remap_prefix(&path, None)
+                    } else {
+                        self.observes_link() && super::links::absent(&path)
+                    }
+                })
+            }
             (path, InputDigest::Blake3(expected)) => (self.recorded_path(path))
                 .and_then(|path| self.cache.artifacts.digest(&path, self.storage()))
                 .is_some_and(|digest| digest == *expected),

@@ -108,6 +108,9 @@ pub(super) struct Inputs {
     macros: Macros,
     /// Package roots whose contents a registry or Git revision pins.
     immutable_sources: BTreeSet<PathBuf>,
+    /// A declarative macro can make rustc look up a trimmed source name
+    /// even in a compilation with no procedural macro observer.
+    pub(super) trimmed_sources: BTreeSet<PathBuf>,
     /// Package roots of libraries that can change between builds.
     mutable_sources: BTreeSet<PathBuf>,
     /// Output directories of the build scripts of other packages, which only
@@ -180,6 +183,7 @@ impl Inputs {
             producers: BTreeSet::new(),
             macros: Macros::default(),
             immutable_sources: BTreeSet::new(),
+            trimmed_sources: BTreeSet::new(),
             mutable_sources: BTreeSet::new(),
             script_outputs: BTreeMap::new(),
             artifacts: BTreeMap::new(),
@@ -226,6 +230,16 @@ impl Inputs {
                     },
                 );
                 continue;
+            }
+            // External path packages also have an absolute /cargo/deps
+            // remap. A declarative macro has no procedural observer.
+            if !dep.profile.trim_paths.is_none()
+                && runner.bcx.gctx.virtual_paths.is_some()
+                && let Some((_, target)) =
+                    crate::compiler::trim_paths::dependency_remap(runner, dep)
+            {
+                let prefix = super::macros::remap_prefix(Path::new(&target))?;
+                inputs.trimmed_sources.insert(prefix);
             }
             let source = dep.pkg.package_id().source_id();
             if source.is_registry() || source.is_git() {
@@ -457,6 +471,24 @@ impl Inputs {
         }
     }
 
+    fn hash_macro_inputs(&self, hash: &mut KeyHasher, virtual_layout: bool) {
+        if !self.macros.is_empty() {
+            // Older clients also published results they had not reviewed, and
+            // ignored variables whose names occur in the standard library.
+            hash.str_field("macro-inputs", MACRO_REVIEW);
+            // Previous reviews accepted unrecorded links to covered files.
+            hash.field("macro-source-spellings", b"");
+            // Both layouts previously trusted missing remap roots without
+            // checking that they were still absent on restoration.
+            hash.field("macro-remap-roots", b"");
+            if virtual_layout {
+                // Older virtual clients could follow an untracked remap
+                // alias into an otherwise covered dependency tree.
+                hash.field("virtual-macro-probes", b"");
+            }
+        }
+    }
+
     pub(super) fn snapshot(&self, cache: &UnitCache) -> Option<Snapshot> {
         if !self
             .required
@@ -468,10 +500,9 @@ impl Inputs {
             Consumption::Metadata => RUSTC_METADATA_DEPENDENCIES_DOMAIN,
             Consumption::Objects => LIBRARY_DEPENDENCIES_DOMAIN,
         });
-        if !self.macros.is_empty() {
-            // Older clients also published results they had not reviewed, and
-            // ignored variables whose names occur in the standard library.
-            hash.str_field("macro-inputs", MACRO_REVIEW);
+        self.hash_macro_inputs(&mut hash, cache.virtual_paths.is_some());
+        for path in &self.trimmed_sources {
+            hash.field("trimmed-source-prefix", path.as_os_str().as_encoded_bytes());
         }
         for (path, relative) in &self.artifacts {
             hash.hash_field(
@@ -647,6 +678,31 @@ mod tests {
     }
 
     #[test]
+    fn macro_inputs_invalidate_old_physical_and_virtual_requests() {
+        use crate::workspace::{PackageId, SourceId};
+        let dir = tempfile::tempdir().unwrap();
+        let source = SourceId::for_path(dir.path()).unwrap();
+        let package = PackageId::new("probe".into(), semver::Version::new(1, 0, 0), source);
+        let mut inputs = Inputs::empty(Consumption::Metadata);
+        inputs.macros.insert(package, dir.path().join("probe.so"));
+        let key = |inputs: &Inputs, virtual_layout| {
+            let mut hash = KeyHasher::new(RUSTC_METADATA_DEPENDENCIES_DOMAIN);
+            inputs.hash_macro_inputs(&mut hash, virtual_layout);
+            hash.finish_hash()
+        };
+        for virtual_layout in [false, true] {
+            let mut old = KeyHasher::new(RUSTC_METADATA_DEPENDENCIES_DOMAIN);
+            old.str_field("macro-inputs", "reviewed-v1");
+            old.field("macro-source-spellings", b"");
+            if virtual_layout {
+                old.field("virtual-macro-probes", b"");
+            }
+            assert_ne!(key(&inputs, virtual_layout), old.finish_hash());
+        }
+        assert_ne!(key(&inputs, true), key(&inputs, false));
+    }
+
+    #[test]
     fn search_projection_exposes_only_selected_artifacts_in_order() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("producer");
@@ -661,6 +717,7 @@ mod tests {
             producers: BTreeSet::new(),
             macros: Macros::default(),
             immutable_sources: BTreeSet::new(),
+            trimmed_sources: BTreeSet::new(),
             mutable_sources: BTreeSet::new(),
             script_outputs: BTreeMap::new(),
             generated: BTreeMap::new(),
