@@ -6493,6 +6493,157 @@ fn embed_metadata_rlib_dep() {
         .run();
 }
 
+#[cfg(unix)]
+#[cargo_test]
+fn embed_metadata_rustc_compatibility() {
+    // Override only the version query. Compile and link with the real rustc.
+    let p = project()
+        .executable(
+            "compiler",
+            r#"#!/bin/sh
+if [ "$1" = -vV ]; then
+    printf 'rustc %s\nhost: %s\nrelease: %s\n' "$RELEASE" "$HOST_TRIPLE" "$RELEASE"
+    exit 0
+fi
+exec rustc "$@"
+"#,
+        )
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[dependencies.bar]\npath = 'bar'",
+                basic_manifest("foo", "0.1.0")
+            ),
+        )
+        .file("src/main.rs", "extern crate bar; fn main() { bar::f() }")
+        .file("bar/Cargo.toml", &basic_lib_manifest("bar"))
+        .file("bar/src/lib.rs", "pub fn f() {}")
+        .build();
+    let cargo = |command: &str, version: &str| {
+        let mut cmd = p.cargo(command);
+        cmd.env("RUSTC", p.root().join("compiler"))
+            .env("HOST_TRIPLE", rustc_host())
+            .env("RELEASE", version)
+            .env("CARGO_CACHE_RUSTC_INFO", "0");
+        cmd
+    };
+    for (kind, types) in [
+        ("lib", "['lib']"),
+        ("dylib", "['dylib']"),
+        ("mixed", "['rlib', 'dylib']"),
+    ] {
+        p.change_file(
+            "bar/Cargo.toml",
+            &format!("{}\ncrate-type = {types}", basic_lib_manifest("bar")),
+        );
+        for (version, supported) in [
+            ("1.100.0", false),
+            ("1.101.0-nightly", false),
+            ("1.101.0", true),
+            ("1.102.0-nightly", true),
+        ] {
+            // Exercise both default channels, including the nightly dylib default.
+            // Keep the additional check and test modes on the plain dependency.
+            for (channel, command) in [
+                ("stable", "build"),
+                ("stable", "check"),
+                ("stable", "test --no-run"),
+                ("nightly", "build"),
+                ("nightly", "check"),
+                ("nightly", "test --no-run"),
+            ] {
+                if kind != "lib" && command != "build" {
+                    continue;
+                }
+                let mut cmd = cargo(command, version);
+                if channel == "nightly" {
+                    cmd.masquerade_as_nightly_cargo(&["embed-metadata defaults"]);
+                }
+                let output = cmd
+                    .arg("-v")
+                    .arg("--message-format=json")
+                    .arg("--target-dir")
+                    .arg(format!("target/{version}/{kind}/{channel}/{command}"))
+                    .run();
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                let bar = stderr
+                    .lines()
+                    .find(|line| line.contains("--crate-name bar "))
+                    .unwrap();
+                let split = supported
+                    && command != "check"
+                    && (kind == "lib" || channel == "nightly" && version.ends_with("-nightly"));
+                assert_eq!(bar.contains("-C embed-metadata=no"), split, "{bar}");
+                assert_eq!(bar.contains("embed-metadata"), split, "{bar}");
+                // Pipelining still requires metadata for ordinary libraries.
+                let metadata = kind == "lib" || split;
+                assert_eq!(bar.contains("--emit=dep-info,metadata"), metadata, "{bar}");
+                let artifacts: Vec<_> = String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .filter(|msg| msg["reason"] == "compiler-artifact")
+                    .collect();
+                for artifact in &artifacts {
+                    let files = artifact["filenames"].as_array().unwrap();
+                    assert!(!files.is_empty());
+                    for file in files {
+                        assert!(PathBuf::from(file.as_str().unwrap()).is_file(), "{file}");
+                    }
+                }
+                let artifact = artifacts
+                    .iter()
+                    .find(|msg| msg["target"]["name"] == "bar")
+                    .unwrap();
+                let files = artifact["filenames"].as_array().unwrap();
+                assert_eq!(
+                    files
+                        .iter()
+                        .any(|f| f.as_str().unwrap().ends_with(".rmeta")),
+                    metadata,
+                    "{artifact}"
+                );
+            }
+        }
+    }
+
+    p.change_file("bar/Cargo.toml", &basic_lib_manifest("bar"));
+    let old = |command: &str| {
+        let mut cmd = cargo(command, "1.100.0");
+        cmd.masquerade_as_nightly_cargo(&["-Z embed-metadata"]);
+        cmd
+    };
+    // Make the eligible library fresh before requesting an unsupported split.
+    old("build").run();
+    old("build")
+        .arg("-Zembed-metadata=no")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] `-Zembed-metadata=no` requires rustc 1.101.0 or newer, found 1.100.0",
+        )
+        .run();
+
+    p.change_file(".cargo/config.toml", "[unstable]\nembed-metadata = false");
+    for command in [
+        "metadata --format-version 1",
+        "tree",
+        "fetch",
+        "check",
+        "clean -p bar",
+    ] {
+        old(command).run();
+    }
+    old("build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] `-Zembed-metadata=no` requires rustc 1.101.0 or newer, found 1.100.0",
+        )
+        .run();
+    p.change_file("Cargo.toml", &basic_manifest("foo", "0.1.0"));
+    p.change_file("src/main.rs", "fn main() {}");
+    old("build").run();
+}
+
 // Make sure that cargo passes --extern=<dep>.rmeta even if <dep>
 // is compiled as a dylib.
 #[cargo_test]

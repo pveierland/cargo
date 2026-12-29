@@ -513,6 +513,18 @@ fn inspect(
             .warn(r#"ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`"#)?;
     }
     if !unit.skip_non_compile_time_dep {
+        // Target discovery also serves commands like metadata and clean.
+        // Reject an explicit request only for a scheduled build that would
+        // use the option, before reusing a previously embedded artifact.
+        if bcx.gctx.cli_unstable().embed_metadata == Some(false)
+            && unit.benefits_from_no_embed_metadata()
+            && !bcx.target_data.info(unit.kind).supports_split_metadata
+        {
+            anyhow::bail!(
+                "`-Zembed-metadata=no` requires rustc 1.101.0 or newer, found {}",
+                bcx.rustc().version
+            );
+        }
         let index = bcx.unit_to_index[unit];
         if !build_runner.locks.is_busy(index) {
             fingerprint::prepare_init(build_runner, unit)?;

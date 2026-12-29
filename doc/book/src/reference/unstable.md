@@ -1994,9 +1994,15 @@ whether documentations are required to re-generate. This can be combined with
 * Original Pull Request: [#15378](https://github.com/rust-lang/cargo/pull/15378)
 * Tracking Issue: [#15495](https://github.com/rust-lang/cargo/issues/15495)
 
-Since Rust 1.103.0,
-Cargo passes `-Cembed-metadata=no` to the compiler by default,
-except dylibs.
+Since Cargo 1.103.0, Cargo passes `-Cembed-metadata=no` by default for
+rlibs built without a dylib in the same invocation.
+This requires the stable rustc 1.101.0 release or newer. Cargo treats
+1.101.0 prereleases, including nightly, beta and dev builds, as older
+compilers because some predate the compiler option.
+
+With older compilers Cargo keeps metadata embedded. An explicit
+`-Zembed-metadata=no` request produces an error only when a build
+includes a unit that would use the compiler option.
 
 If you pass `-Zembed-metadata=no` to Cargo,
 it will also pass `-Cembed-metadata=no` for dylib artifacts:
@@ -2005,7 +2011,8 @@ it will also pass `-Cembed-metadata=no` for dylib artifacts:
 cargo +nightly -Zembed-metadata=no build
 ```
 
-This is already the default when both Cargo and rustc are nightly.
+Splitting dylib metadata is the default when both Cargo and rustc are
+nightly and rustc meets the version requirement (for example, 1.102.0-nightly).
 
 > Note that this flag is planned to be removed in the future, as the `no` behavior should become the default.
 

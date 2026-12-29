@@ -64,6 +64,8 @@ pub struct TargetInfo {
     pub rustflags: Rc<[String]>,
     /// Extra flags to pass to `rustdoc`, see [`extra_args`].
     pub rustdocflags: Rc<[String]>,
+    /// Whether rustc supports `-Cembed-metadata`.
+    pub(in crate::compiler) supports_split_metadata: bool,
     /// Should metadata be embedded in dylib files?
     /// Corresponds to `-Zembed-metadata`.
     pub should_embed_metadata: bool,
@@ -362,11 +364,14 @@ impl TargetInfo {
                 }
             }
 
-            let should_embed_metadata = match gctx.cli_unstable().embed_metadata {
-                Some(v) => v,
-                // Enable -Zembed-metadata=no by default if both cargo and rustc are nightly
-                None => !features::is_nightly_toolchain(&rustc.version),
-            };
+            // Use the first stable release with -Cembed-metadata. Earlier
+            // nightlies of the same release may only have the -Z option.
+            let supports_split_metadata = rustc.version >= semver::Version::new(1, 101, 0);
+            let should_embed_metadata = !supports_split_metadata
+                || gctx
+                    .cli_unstable()
+                    .embed_metadata
+                    .unwrap_or_else(|| !features::is_nightly_toolchain(&rustc.version));
 
             let rustdocflags = extra_args(
                 gctx,
@@ -386,6 +391,7 @@ impl TargetInfo {
                 sysroot_target_libdir,
                 rustflags: rustflags.into(),
                 rustdocflags: rustdocflags.into(),
+                supports_split_metadata,
                 should_embed_metadata,
             });
         }
@@ -644,7 +650,7 @@ impl TargetInfo {
         }
         if !result.is_empty() {
             if self.splits_metadata(target_kind) {
-                // Add .rmeta when we apply -Zembed-metadata=no to the unit.
+                // Add .rmeta when we apply -Cembed-metadata=no to the unit.
                 result.push(FileType::new_rmeta());
             } else if !crate_types.iter().any(|ct| ct.requires_upstream_objects()) {
                 // Only add rmeta if pipelining
@@ -676,10 +682,14 @@ impl TargetInfo {
         if !kind.benefits_from_no_embed_metadata() {
             return false;
         }
-        // dylibs are still uplifted as final artifacts,
+        // On supported compilers dylibs are still uplifted as final artifacts,
         // so keep their metadata unless `-Zembed-metadata=no` or on nightly.
         let has_dylib = kind.rustc_crate_types().contains(&CrateType::Dylib);
-        !has_dylib || !self.should_embed_metadata
+        if has_dylib {
+            !self.should_embed_metadata
+        } else {
+            self.supports_split_metadata
+        }
     }
 }
 
