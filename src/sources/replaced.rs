@@ -3,6 +3,7 @@ use crate::sources::source::MaybePackage;
 use crate::sources::source::QueryKind;
 use crate::sources::source::Source;
 use crate::util::errors::CargoResult;
+use crate::util::interning::InternedString;
 use crate::workspace::{Dependency, Package, PackageId, SourceId};
 
 /// A source that replaces one source with the other. This manages the [source
@@ -97,6 +98,10 @@ impl<'gctx> Source for ReplacedSource<'gctx> {
 
     fn preload_locked(&self, names: &[&str], jobs: usize) {
         self.inner.preload_locked(names, jobs)
+    }
+
+    fn retain_index_entries(&mut self, keep: &dyn Fn(InternedString) -> bool) {
+        self.inner.retain_index_entries(keep);
     }
 
     fn invalidate_cache(&self) {

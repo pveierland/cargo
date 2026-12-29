@@ -915,6 +915,10 @@ impl<'gctx> Source for RegistrySource<'gctx> {
         self.index.preload_locked(names, jobs)
     }
 
+    fn retain_index_entries(&mut self, keep: &dyn Fn(InternedString) -> bool) {
+        self.index.retain_entries(keep);
+    }
+
     fn invalidate_cache(&self) {
         self.index.clear_summaries_cache();
         self.ops.invalidate_cache();

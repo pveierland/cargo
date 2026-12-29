@@ -7,6 +7,7 @@ use cargo_util::collections::HashMap;
 
 use crate::sources::IndexSummary;
 use crate::util::CargoResult;
+use crate::util::interning::InternedString;
 use crate::workspace::SourceId;
 use crate::workspace::{Dependency, Package, PackageId};
 
@@ -70,6 +71,10 @@ pub trait Source {
     /// on the same source before releasing the lock, including on error or
     /// unwind. This joins any outstanding reads and discards unused data.
     fn preload_locked(&self, _names: &[&str], _jobs: usize) {}
+
+    /// Release index entries after resolution for a private build. Keep every
+    /// name that may still be downloaded. This must not trigger an update.
+    fn retain_index_entries(&mut self, _keep: &dyn Fn(InternedString) -> bool) {}
 
     /// Ensure that the source is fully up-to-date for the current session on the next query.
     fn invalidate_cache(&self);
@@ -208,6 +213,10 @@ impl<'a, T: Source + ?Sized + 'a> Source for &'a mut T {
         (**self).preload_locked(names, jobs)
     }
 
+    fn retain_index_entries(&mut self, keep: &dyn Fn(InternedString) -> bool) {
+        (**self).retain_index_entries(keep)
+    }
+
     fn invalidate_cache(&self) {
         (**self).invalidate_cache()
     }
@@ -286,6 +295,14 @@ impl<'src> SourceMap<'src> {
     /// Like `HashMap::iter`.
     pub fn iter<'a>(&'a self) -> impl Iterator<Item = (&'a SourceId, &'a (dyn Source + 'src))> {
         self.map.iter().map(|(a, b)| (a, &**b))
+    }
+
+    pub(crate) fn retain_index_entries(&mut self, keep: &dyn Fn(InternedString) -> bool) {
+        for source in self.map.values_mut() {
+            if let Some(source) = Rc::get_mut(source) {
+                source.retain_index_entries(keep);
+            }
+        }
     }
 
     /// Merge the given map into self.

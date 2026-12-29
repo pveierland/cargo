@@ -3,6 +3,7 @@ use tracing::debug;
 
 use super::source::{MaybePackage, Source};
 use crate::sources::IndexSummary;
+use crate::util::interning::InternedString;
 
 /// A `Source` that overlays one source over another, pretending that the packages
 /// available in the overlay are actually available in the other one.
@@ -74,6 +75,11 @@ impl<'gctx> Source for DependencyConfusionThreatOverlaySource<'gctx> {
         self.remote.query(dep, kind, &mut remote_callback).await?;
 
         Ok(())
+    }
+
+    fn retain_index_entries(&mut self, keep: &dyn Fn(InternedString) -> bool) {
+        self.local.retain_index_entries(keep);
+        self.remote.retain_index_entries(keep);
     }
 
     fn invalidate_cache(&self) {

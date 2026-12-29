@@ -846,6 +846,20 @@ impl<'gctx> PackageSet<'gctx> {
         self.sources.borrow()
     }
 
+    /// Resolution is complete. Only empty slots can still need a checksum
+    /// from the index. Keep the entire name across versions and replacement
+    /// sources since the on-disk index may no longer contain the same rows.
+    pub(crate) fn release_unused_index_entries(&mut self) {
+        let pending: HashSet<_> = self
+            .packages
+            .iter()
+            .filter_map(|(id, slot)| slot.get().is_none().then_some(id.name()))
+            .collect();
+        self.sources
+            .get_mut()
+            .retain_index_entries(&|name| pending.contains(&name));
+    }
+
     /// Merge the given set into self.
     pub fn add_set(&mut self, set: PackageSet<'gctx>) {
         for (pkg_id, p_cell) in set.packages {

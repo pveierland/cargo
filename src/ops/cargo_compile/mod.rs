@@ -235,11 +235,17 @@ fn compile_ws<'a>(
         None
     };
 
-    let bcx = create_bcx_with_rustc(ws, options, &interner, logger.as_ref(), rustc)?;
+    let mut bcx = create_bcx_with_rustc(ws, options, &interner, logger.as_ref(), rustc)?;
 
     if options.build_config.unit_graph {
         unit_graph::emit_serialized_unit_graph(&bcx.roots, &bcx.unit_graph, ws.gctx())?;
         return Compilation::new(&bcx);
+    }
+    // The default compiler only needs the resolved packages and their
+    // sources for verification and fingerprints. Custom executors can
+    // still query the index through the build context.
+    if exec.is_none() && !options.build_config.dry_run {
+        bcx.packages.release_unused_index_entries();
     }
     crate::workspace::gc::auto_gc(bcx.gctx);
     let runner = BuildRunner::new(&bcx)?;

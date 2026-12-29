@@ -498,6 +498,10 @@ impl<'gctx> RegistryIndex<'gctx> {
         self.cache_manager.preload(names, jobs);
     }
 
+    pub(super) fn retain_entries(&mut self, keep: &dyn Fn(InternedString) -> bool) {
+        self.summaries_cache.get_mut().retain(|name, _| keep(*name));
+    }
+
     /// Clears the in-memory summaries cache.
     pub fn clear_summaries_cache(&self) {
         self.summaries_cache.borrow_mut().clear();
@@ -1048,4 +1052,63 @@ fn unique_locked_row_requires_one_full_version_match() {
     assert_eq!(lookup("1.0.0"), Some(3));
     assert_eq!(lookup("1.0.0+c"), None);
     assert_eq!(lookup("1.0.0+b"), Some(1));
+}
+
+#[test]
+fn release_keeps_pending_checksums_through_source_replacement() -> CargoResult<()> {
+    use crate::sources::overlay::DependencyConfusionThreatOverlaySource;
+    use crate::sources::source::SourceMap;
+    use crate::sources::{RegistrySource, ReplacedSource};
+    use crate::workspace::PackageSet;
+    use cargo_util_terminal::Shell;
+
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let mut gctx = GlobalContext::new(Shell::new(), root.into(), root.join(".cargo"));
+    gctx.set_env(Default::default());
+    let original = SourceId::for_local_registry(&root.join("original"))?;
+    let local = SourceId::for_local_registry(&root.join("local"))?;
+    let remote = SourceId::for_local_registry(&root.join("remote"))?;
+    let mut a = RegistrySource::local(local, &root.join("local"), &gctx);
+    let mut b = RegistrySource::local(remote, &root.join("remote"), &gctx);
+    // Model a successful query whose best-effort write to disk failed.
+    let checksum = "a".repeat(64);
+    let row = serde_json::json!({
+        "name": "pending", "vers": "1.0.0", "cksum": checksum,
+        "deps": [], "features": {}, "yanked": false,
+    })
+    .to_string();
+    let unused = Rc::new(Summaries::default());
+    for source in [&mut a, &mut b] {
+        let rows = source.index.seed("pending", row.as_bytes()).unwrap();
+        let cache = source.index.summaries_cache.get_mut();
+        cache.insert("pending".into(), Rc::new(rows));
+        cache.insert("unused".into(), unused.clone());
+    }
+    {
+        let overlay =
+            DependencyConfusionThreatOverlaySource::new(Box::new(&mut a), Box::new(&mut b));
+        let mut sources = SourceMap::new();
+        sources.insert(Box::new(ReplacedSource::new(
+            original,
+            remote,
+            Box::new(overlay),
+        )));
+        let pending = PackageId::try_new("pending", "1.0.0", original)?;
+        let mut packages = PackageSet::new(&[pending], sources, &gctx)?;
+        let shared = packages.sources().get(original).unwrap().clone();
+        packages.release_unused_index_entries();
+        assert_eq!(Rc::strong_count(&unused), 3);
+        drop(shared);
+        packages.release_unused_index_entries();
+        assert_eq!(Rc::strong_count(&unused), 1);
+    }
+    for (source, id) in [(a, local), (b, remote)] {
+        let pending = PackageId::try_new("pending", "1.0.0", id)?;
+        assert_eq!(
+            crate::util::block_on(source.index.hash(pending, &*source.ops))?,
+            checksum
+        );
+    }
+    Ok(())
 }
