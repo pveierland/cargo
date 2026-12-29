@@ -434,7 +434,7 @@ use super::Unit;
 use super::UnitIndex;
 use super::custom_build::{BuildDeps, PreviousRun};
 use super::inspection::UnitRead;
-use crate::compiler::build_environment::{BuildEnvironment, Recipient};
+use crate::compiler::build_environment::{BuildEnvironment, OUTPUT_VARIABLES, Recipient};
 use crate::compiler::unit_graph::UnitDep;
 use crate::context::FingerprintMethod;
 use crate::util;
@@ -1929,8 +1929,30 @@ fn calculate_normal(
                         .is_some_and(|args| !args.is_empty())))
         && !gctx.build_environment()?.is_closed()
     {
-        let mounts = gctx.build_environment()?.output_mounts(gctx)?;
-        ("virtual-compiler-outputs-v1", mounts).hash(&mut config);
+        let environment = gctx.build_environment()?;
+        let mounts = environment.output_mounts(gctx)?;
+        let configured = gctx.env_config()?;
+        let inherited = environment.variables(Recipient::Compiler);
+        // A missing mapping may mean an override, a different spelling
+        // or an absent variable. Keep the exact bytes in each case. A
+        // later rustc-env override is covered by the script dependency.
+        let outputs = OUTPUT_VARIABLES.map(|name| {
+            let mounted = mounts
+                .iter()
+                .find_map(|&(key, path)| (key == name).then_some(path.as_os_str()));
+            let value = mounted
+                .or_else(|| configured.get(name).map(OsString::as_os_str))
+                .or_else(|| inherited.get_env_os(name));
+            (mounted.is_some(), value)
+        });
+        // A macro can inspect the guard, including an ancestor's paths,
+        // independently of the selected output directories.
+        (
+            "virtual-compiler-outputs-v2",
+            outputs,
+            &build_runner.compilation.active_outputs,
+        )
+            .hash(&mut config);
     }
 
     let compile_kind = unit.kind.fingerprint_hash();

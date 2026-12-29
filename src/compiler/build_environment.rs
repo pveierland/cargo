@@ -90,6 +90,12 @@ pub(crate) enum Recipient {
 /// its own parent's output locks, even when starting plain Cargo.
 pub(crate) const ACTIVE_OUTPUTS: &str = "__CARGO_VIRTUAL_ACTIVE_OUTPUTS";
 
+pub(super) const OUTPUT_VARIABLES: [&str; 3] = [
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_BUILD_DIR",
+];
+
 impl GlobalContext {
     pub(super) fn inherited_output_dirs(&self) -> CargoResult<BTreeSet<PathBuf>> {
         self.get_env_os(ACTIVE_OUTPUTS)
@@ -203,11 +209,7 @@ impl BuildEnvironment {
         }
         let configured = gctx.env_config()?;
         let mut outputs = Vec::new();
-        for key in [
-            "CARGO_TARGET_DIR",
-            "CARGO_BUILD_TARGET_DIR",
-            "CARGO_BUILD_BUILD_DIR",
-        ] {
+        for key in OUTPUT_VARIABLES {
             if !configured.contains_key(key)
                 && let Some(logical) = self.output_mount(layout, key)
             {

@@ -87,6 +87,48 @@ fn macro_observes_configured_output_spelling() {
 }
 
 #[cargo_test]
+fn virtual_macro_freshness_tracks_output_spellings_and_guard() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    let p = macro_worktree(
+        "same",
+        r#"
+        let target = std::env::var("CARGO_TARGET_DIR").unwrap();
+        let active = std::env::var_os("__CARGO_VIRTUAL_ACTIVE_OUTPUTS").unwrap();
+        let nested = std::env::split_paths(&active).any(|p| p == std::path::Path::new("/beta"));
+        target.len() as u32 + if nested { 100 } else { 0 }
+    "#,
+    );
+    // Keep the sources and the target in place. A local freshness check
+    // must notice the change before any shared lookup can run.
+    let config = paths::root().join("caller.toml");
+    let build = |ancestor: &str| {
+        let mut cmd = crate::virtual_paths::virtual_cargo(&p, "build -v");
+        cmd.env("CARGO_TARGET_DIR", p.build_dir())
+            .env("__CARGO_VIRTUAL_ACTIVE_OUTPUTS", ancestor)
+            .args(&["--config", "virtual-paths.output-env=true", "--config"])
+            .arg(&config);
+        cmd
+    };
+    for (value, ancestor, expected) in [
+        ("/cargo/build", "/alfa", 12),
+        ("/cargo/build/.", "/alfa", 14),
+        ("/cargo/build/", "/alfa", 13),
+        ("/cargo/build/", "/beta", 113),
+    ] {
+        std::fs::write(
+            &config,
+            format!("[env]\nCARGO_TARGET_DIR={{value='{value}',force=true}}\n"),
+        )
+        .unwrap();
+        build(ancestor).with_stderr_contains(CONSUMER).run();
+        assert_value(&p, expected);
+        build(ancestor).with_stderr_does_not_contain(CONSUMER).run();
+    }
+}
+
+#[cargo_test]
 fn macro_observes_effective_configured_value() {
     for (tree, caller, expected, reuse) in [
         ("base", None, 42, false),
