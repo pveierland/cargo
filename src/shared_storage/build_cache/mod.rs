@@ -9,6 +9,7 @@ mod components;
 mod compressed;
 mod dependencies;
 mod diagnostics;
+mod dwo;
 mod effects;
 pub(crate) mod environment;
 mod external;
@@ -347,6 +348,9 @@ impl UnitCache {
             let mut keys = Vec::new();
             for unit in ready.into_iter().chain(waiting) {
                 let key = if let Ok(lookup) = lookup(runner, unit) {
+                    if unit.profile.incremental && dwo::supported(unit, lookup.product) {
+                        continue;
+                    }
                     if let Some(hint) = prefetch::Source::new(unit) {
                         hints.insert(lookup.key, hint);
                     }
@@ -631,6 +635,10 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         Product::ProcMacro => key.str_field("product", "proc-macro"),
     }
     key.str_field("version", &compiler.verbose_version);
+    if unit.profile.incremental && dwo::supported(unit, product) {
+        // A separate local index must never merge with a remote generation.
+        key.field("local-unpacked-v1", b"");
+    }
     key.str_field("unit", &runner.files().metadata(unit).unit_id().to_string());
     Ok(Lookup {
         key: key.finish_key(),
@@ -686,6 +694,24 @@ impl Product {
                 [CrateType::Lib | CrateType::Rlib]
             )
         {
+            // DWARF skeletons can reference loose .dwo files next to an
+            // rlib even when rustc includes copies in the archive. Apple
+            // targets instead use object files in the archive directly.
+            if unit.profile.debuginfo.is_turned_on()
+                && let Some(split) = unit.profile.split_debuginfo
+                && split.as_str() == "unpacked"
+                && runner
+                    .bcx
+                    .target_data
+                    .info(unit.kind)
+                    .supports_debuginfo_split(split)
+                && !cargo_platform::CfgExpr::matches_key(
+                    r#"cfg(target_vendor = "apple")"#,
+                    runner.bcx.target_data.cfg(unit.kind),
+                )
+            {
+                return Err(Bypass::HostOutputLayout);
+            }
             return Ok(Self::Library);
         }
         let product = if unit.target.is_custom_build() {
@@ -717,13 +743,15 @@ impl Product {
         if !is_native || host != SUPPORTED {
             return Err(Bypass::HostPlatform);
         }
-        // GNU DWARF is embedded by default. Split debug companions
-        // and runtime paths require additional output and path checks.
+        // Only a trimmed executable can carry a checked set of loose GNU
+        // split DWARF files. Its dependencies must not need such companions.
         if unit.profile.rpath
-            || unit
-                .profile
-                .split_debuginfo
-                .is_some_and(|mode| mode.as_str() != "off")
+            || (unit.profile.debuginfo.is_turned_on()
+                && unit
+                    .profile
+                    .split_debuginfo
+                    .is_some_and(|mode| mode.as_str() != "off")
+                && !dwo::supported(unit, product))
         {
             return Err(Bypass::HostOutputLayout);
         }
@@ -736,10 +764,11 @@ impl Product {
             if (dep.mode != CompileMode::Build && !dep.mode.is_run_custom_build())
                 || options::classify(dep).is_none()
                 || dep.profile.codegen_backend.is_some()
-                || dep
-                    .profile
-                    .split_debuginfo
-                    .is_some_and(|mode| mode.as_str() != "off")
+                || (dep.profile.debuginfo.is_turned_on()
+                    && dep
+                        .profile
+                        .split_debuginfo
+                        .is_some_and(|mode| mode.as_str() != "off"))
                 || (dep.profile.debuginfo.is_turned_on()
                     && !matches!(dep.profile.trim_paths, TomlTrimPaths::All)
                     && !virtual_source(runner, dep))
@@ -786,6 +815,7 @@ pub(crate) struct Recipe {
     build: PathBuf,
     output: PathBuf,
     outputs: BTreeSet<PathBuf>,
+    unpacked: bool,
     sysroot: PathBuf,
     target_libdir: PathBuf,
     trim: TomlTrimPaths,
@@ -898,6 +928,7 @@ impl Recipe {
             cwd,
             cache,
             outputs,
+            unpacked: dwo::supported(unit, product),
             key,
             package: unit.pkg.root().to_owned(),
             resolved_package: unit.pkg.root().canonicalize().ok()?,
@@ -969,7 +1000,20 @@ impl Recipe {
         &self.cache.store.layout.root
     }
 
+    fn occupied_debug_output(&self) -> bool {
+        self.unpacked
+            && match fs::read_dir(&self.output) {
+                Ok(mut entries) => entries.next().is_some(),
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
+    }
+
     fn prepare_request(self, cmd: &ProcessBuilder) -> Option<Request> {
+        // Incremental compilations can refer to companions of earlier
+        // sessions. Leave existing files and their consumers to rustc.
+        if self.occupied_debug_output() {
+            return None;
+        }
         if cmd.get_cwd()? != self.cwd
             || self.output.to_str()?.contains(['\n', '\r'])
             || self.package.to_str()?.contains(['\n', '\r', '='])
@@ -987,6 +1031,16 @@ impl Recipe {
             &self.cache.store.layout.root,
         )?;
         let mut hash = KeyHasher::new(RUSTC_REQUEST_DOMAIN);
+        if self.unpacked {
+            hash.field(
+                "unpacked-output-v1",
+                self.output
+                    .strip_prefix(&self.build)
+                    .ok()?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+        }
         hash.hash_field("index", b"", self.key.as_hash());
         hash.hash_field("compiler", b"", compiler);
         if !self.dependencies.is_empty() {
@@ -1074,7 +1128,18 @@ impl Recipe {
             hash.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
         }
         let digest = hash.finish_hash();
+        // rustc randomizes part of the companion name for incremental
+        // codegen. Independent producers would withdraw each other's
+        // executable, even when all inputs match. Keep one local writer
+        // from lookup to index publication, including large packages that
+        // cannot use the scheduler's advisory coalescing.
+        let local_turn = if self.unpacked && self.incremental.is_some() {
+            lease::try_unpacked(&self.cache.store.layout.leases, digest)
+        } else {
+            None
+        };
         Some(Request {
+            local_turn,
             components: components::Components {
                 compiler,
                 dependencies: dependency_key,
@@ -1741,6 +1806,7 @@ pub(crate) enum Capture {
 }
 
 pub(crate) struct Request {
+    local_turn: Option<super::locking::StorageLock>,
     components: components::Components,
     recipe: Recipe,
     dependencies: dependencies::Snapshot,
@@ -1943,7 +2009,7 @@ impl Request {
     }
 
     pub(crate) fn record(
-        self,
+        mut self,
         cmd: &ProcessBuilder,
         dep_info: &Path,
         started: filetime::FileTime,
@@ -2033,6 +2099,14 @@ impl Request {
             .dependencies
             .producers
             .is_subset(&recipe.cache.pipeline.lock().unwrap().completed);
+        if recipe.unpacked && recipe.incremental.is_some() {
+            if self.local_turn.is_none() {
+                return Ok(Capture::Rejected(PublicationStatus::WriterUnavailable));
+            }
+            if provisional {
+                return Ok(Capture::Rejected(PublicationStatus::PipelineInputs));
+            }
+        }
         if !self.unchanged() {
             return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
         }
@@ -2095,10 +2169,18 @@ impl Request {
         }
         env.sort_by(|a, b| a.name.cmp(&b.name));
         let store = &recipe.cache.store;
+        if self.local_turn.is_some() && !dwo::can_publish(recipe, request, &inputs, &env)? {
+            return Ok(Capture::Rejected(PublicationStatus::CandidateRetained));
+        }
         let mut files = BTreeMap::new();
         let mut local_rlib_v1 = BTreeMap::new();
         let scanner = artifact_scanner(recipe);
-        for name in &recipe.outputs {
+        let companions = if recipe.unpacked {
+            dwo::collect(recipe)?
+        } else {
+            BTreeSet::new()
+        };
+        for name in recipe.outputs.iter().chain(&companions) {
             let path = recipe.output.join(name);
             if !path.symlink_metadata()?.is_file() {
                 return Ok(Capture::Rejected(PublicationStatus::OutputLayout));
@@ -2129,6 +2211,7 @@ impl Request {
         let (entry, _pin) = store.write_manifest(&manifest)?;
         let _ = self.components.remember(store, manifest.request);
         Ok(Capture::Prepared(Publication {
+            local_turn: self.local_turn.take(),
             cache: recipe.cache.clone(),
             key: recipe.key,
             validation: provisional.then(|| pipeline::Validation::capture(self)),
@@ -2317,6 +2400,7 @@ fn scan_artifact(
 /// The store's shared lock keeps the manifest and its objects alive until
 /// the writer publishes the local fingerprint and commits this index update.
 pub(crate) struct Publication {
+    local_turn: Option<super::locking::StorageLock>,
     validation: Option<Box<pipeline::Validation>>,
     cache: Arc<UnitCache>,
     key: LookupKey,
@@ -2345,6 +2429,16 @@ impl Publication {
         let attempt = self.cache.admission.read().unwrap();
         if matches!(*attempt, pipeline::Attempt::Abandoned) {
             return PublicationStatus::Abandoned;
+        }
+        if let Some(_turn) = self.local_turn {
+            debug_assert!(self.validation.is_none());
+            return match self.cache.store.update_index(self.key, self.candidate) {
+                Ok(()) => PublicationStatus::Local,
+                Err(error) => {
+                    tracing::debug!(%error, "failed to publish local split DWARF");
+                    PublicationStatus::IndexError
+                }
+            };
         }
         if let Some(validation) = self.validation {
             return self

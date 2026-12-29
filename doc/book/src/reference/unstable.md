@@ -3321,7 +3321,16 @@ can opt into reusing applications, examples, tests, benchmarks, build script
 executables and procedural macros compiled for the host with
 `trim-paths = "all"`. [Virtual paths](#virtual-paths) also satisfy the path
 requirement for mapped sources. Embedded debug information is supported.
-Split debug information and runtime library paths prevent reuse. Set
+Cargo can also reuse executables built with `split-debuginfo = "unpacked"`
+and `trim-paths = "all"` when debug information is enabled and retained.
+Dependencies must not use split debug information. For incremental builds,
+the executable's output directory must be free of prior `.dwo` files. Cargo
+restores the executable and its debug files together. Incremental builds of
+these executables use only the local cache because rustc randomizes part
+of the debug filenames. Concurrent builds can compile independently, but
+only one can publish a given request at a time. Libraries with
+loose `.dwo` files compile locally. Other split debug layouts and runtime
+library paths prevent reuse of linked programs. Set
 `storage.build-cache-host-link-id` in Cargo home configuration, via
 `CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID` or on the command line. A project
 cannot set this value.

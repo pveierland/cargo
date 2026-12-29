@@ -236,6 +236,7 @@ mod tests {
             });
             let publish = |validation| {
                 Publication {
+                    local_turn: None,
                     cache: cache.clone(),
                     key,
                     candidate: candidate.clone(),

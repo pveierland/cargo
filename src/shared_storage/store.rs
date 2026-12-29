@@ -561,6 +561,11 @@ impl Store {
     }
 
     pub(crate) fn object_present(&self, hash: ContentHash) -> bool {
+        self.verify_object(hash).unwrap_or(false)
+    }
+
+    /// Distinguish a digest mismatch from a transient failure to read.
+    pub(super) fn verify_object(&self, hash: ContentHash) -> io::Result<bool> {
         self.open_object(hash)
             .and_then(|(file, size)| {
                 let mut hasher = blake3::Hasher::new();
@@ -572,7 +577,7 @@ impl Store {
                 }
                 Ok(ContentHash::from_blake3(hasher.finalize()))
             })
-            .is_ok_and(|actual| self.matches_object(hash, actual))
+            .map(|actual| self.matches_object(hash, actual))
     }
 
     fn open_object(&self, hash: ContentHash) -> io::Result<(File, u64)> {

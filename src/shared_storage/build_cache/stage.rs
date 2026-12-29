@@ -66,7 +66,11 @@ impl Request {
                 .outputs
                 .iter()
                 .map(|path| path.as_os_str())
-                .eq(manifest.files.keys().map(|path| path.as_os_str())),
+                .eq(manifest
+                    .files
+                    .keys()
+                    .filter(|path| !recipe.unpacked || !dwo::companion(path))
+                    .map(|path| path.as_os_str())),
             "unexpected compiler outputs"
         );
         anyhow::ensure!(
@@ -82,7 +86,9 @@ impl Request {
         let mut bytes = 0;
         let metadata_only = recipe.metadata_only();
         for (name, file) in &manifest.files {
-            if matches!(recipe.product, Product::BuildScript | Product::Executable) {
+            if recipe.unpacked && dwo::companion(name) {
+                anyhow::ensure!(dwo::valid_name(recipe, name), "invalid split DWARF file");
+            } else if matches!(recipe.product, Product::BuildScript | Product::Executable) {
                 anyhow::ensure!(
                     file.mode.is_some_and(|mode| mode & 0o100 != 0),
                     "non-executable program"
@@ -98,6 +104,9 @@ impl Request {
                 Some(archive) => archive.restore(store, file, &dst)?,
                 None => store.populate_output(file, &dst)?,
             };
+        }
+        if recipe.unpacked {
+            dwo::verify(recipe, dir.path())?;
         }
         let contents = self.dep_info(&manifest, cmd, dep_info, metadata_only)?;
         let raw = dir.path().join(dep_info.file_name().unwrap());

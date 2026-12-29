@@ -62,6 +62,8 @@ pub(crate) enum PublicationStatus {
     MacroInputs,
     UnsupportedScript,
     PipelineInputs,
+    WriterUnavailable,
+    CandidateRetained,
     Deferred,
     Abandoned,
     RecordError,

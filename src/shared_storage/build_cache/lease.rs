@@ -19,6 +19,7 @@ use crate::util::flock;
 
 const RUSTC_LEASE_DOMAIN: &str = "cargo-rustc-lease-v1";
 const SCRIPT_LEASE_DOMAIN: &str = "cargo-script-lease-v1";
+const UNPACKED_LEASE_DOMAIN: &str = "cargo-local-unpacked-lease-v1";
 
 pub(crate) enum Probe {
     Proceed,
@@ -89,6 +90,11 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
     // Coordination probes must not report another compiler eligibility decision.
     let cache = runner.unit_cache.clone()?;
     let recipe = Recipe::from_lookup(runner, unit, cache, super::lookup(runner, unit).ok()?)?;
+    // Predict what prepare_out_dir will preserve. The worker still checks
+    // the entire directory after cleanup, including unexpected new files.
+    if recipe.unpacked && unit.profile.incremental && has_retained_debug_files(&recipe.output) {
+        return None;
+    }
     let index = recipe.cache.store.current_index(recipe.key).ok()?;
     let sources = source_evidence(&recipe.package)?;
     let mut key = KeyHasher::new(RUSTC_LEASE_DOMAIN);
@@ -129,6 +135,24 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
         hash_environment(&mut key, &index.candidates, |name| env_digest(&cmd, name));
     }
     Some(key.finish_hash())
+}
+
+fn has_retained_debug_files(output: &Path) -> bool {
+    match output.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => return false,
+        Err(error) => return error.kind() != io::ErrorKind::NotFound,
+        Ok(_) => {}
+    }
+    let Ok(mut entries) = output.read_dir() else {
+        return true;
+    };
+    entries.any(|entry| match entry {
+        Ok(entry) => {
+            super::dwo::companion(&entry.path())
+                && entry.file_type().ok().is_none_or(|kind| kind.is_file())
+        }
+        Err(_) => true,
+    })
 }
 
 /// The script command and the effects declared by stdout are only available
@@ -223,6 +247,24 @@ fn try_acquire(leases: &Path, key: ContentHash) -> io::Result<Option<locking::St
     locking::try_lock_exclusive(&prepare(leases, key)?)
 }
 
+/// A contending compiler can still run, but it cannot publish an independent
+/// generation of incremental split DWARF under the same local request.
+pub(super) fn try_unpacked(leases: &Path, request: ContentHash) -> Option<locking::StorageLock> {
+    if !is_supported(leases) {
+        tracing::debug!("local split DWARF leases unavailable on this filesystem");
+        return None;
+    }
+    let mut key = KeyHasher::new(UNPACKED_LEASE_DOMAIN);
+    key.hash_field("request", b"", request);
+    match try_acquire(leases, key.finish_hash()) {
+        Ok(turn) => turn,
+        Err(error) => {
+            tracing::debug!(%error, "could not acquire local split DWARF lease");
+            None
+        }
+    }
+}
+
 /// Return the path of a lease after creating its directory.
 fn prepare(leases: &Path, key: ContentHash) -> io::Result<PathBuf> {
     check_directory(leases.parent().unwrap())?;
@@ -279,6 +321,35 @@ mod tests {
     use std::fs::File;
 
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn incremental_cleanup_only_retains_regular_companions() {
+        let output = tempfile::tempdir().unwrap();
+        let root = output.path();
+        fs::write(root.join(".trim-paths.json"), "stale").unwrap();
+        fs::create_dir(root.join("dir.dwo")).unwrap();
+        std::os::unix::fs::symlink(".trim-paths.json", root.join("link.dwo")).unwrap();
+        assert!(!has_retained_debug_files(root));
+        fs::write(root.join("unit.dwo"), "live").unwrap();
+        assert!(has_retained_debug_files(root));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn exclusive_unpacked_writer() {
+        let root = tempfile::tempdir().unwrap();
+        if !flock::test_support::locking_supported(root.path()) {
+            return;
+        }
+        let leases = root.path().join("leases");
+        let key = ContentHash::of_bytes(b"one request");
+        let owner = try_unpacked(&leases, key).unwrap();
+        assert!(try_unpacked(&leases, key).is_none());
+        assert!(try_unpacked(&leases, ContentHash::of_bytes(b"another request")).is_some());
+        drop(owner);
+        assert!(try_unpacked(&leases, key).is_some());
+    }
 
     #[test]
     fn source_evidence_requires_a_complete_bounded_snapshot() {

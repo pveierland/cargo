@@ -568,6 +568,11 @@ impl Copy {
         drop(originals);
         // The last matching rule applies.
         args.append(&mut relocated);
+        if recipe.unpacked {
+            let mapped =
+                Path::new("/cargo/build-dir").join(recipe.output.strip_prefix(&recipe.build)?);
+            args.push(remap(&self.output, &mapped));
+        }
         cmd.args_replace(&args).cwd(&self.cwd);
         for (name, value) in environment {
             cmd.env(&name, value);
