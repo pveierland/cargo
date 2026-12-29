@@ -1028,7 +1028,7 @@ impl LocalFingerprint {
         build_root: &Path,
         ws_root: &Path,
         cargo_exe: &Path,
-        gctx: &GlobalContext,
+        compilation: &super::Compilation<'_>,
     ) -> CargoResult<Option<StaleItem>> {
         let pkg_root = pkg.root();
         match self {
@@ -1044,7 +1044,7 @@ impl LocalFingerprint {
             } => {
                 let dep_info = build_root.join(dep_info);
                 let track_links = match fingerprint {
-                    FingerprintMethod::Mtime => track_source_changes(gctx, pkg)?,
+                    FingerprintMethod::Mtime => track_source_changes(compilation.gctx, pkg)?,
                     FingerprintMethod::Content => None,
                 };
                 let Some(info) = parse_dep_info(
@@ -1062,6 +1062,11 @@ impl LocalFingerprint {
                         path: info.incomplete_directory.unwrap_or(dep_info),
                     }));
                 }
+                let configured = if info.env.is_empty() {
+                    None
+                } else {
+                    Some(compilation.compiler_env_config()?)
+                };
                 for (key, previous) in info.env.iter() {
                     if let Some(value) = pkg.manifest().metadata().env_var(key.as_str()) {
                         if Some(value.as_ref()) == previous.as_deref() {
@@ -1077,11 +1082,12 @@ impl LocalFingerprint {
                             )
                         })?)
                     } else {
-                        if let Some(value) = gctx.env_config()?.get(key) {
+                        if let Some(value) = configured.as_ref().and_then(|values| values.get(key))
+                        {
                             value.to_str()
                         } else {
                             // Other compilers ignore the variables of a wrapper.
-                            let environment = gctx.build_environment()?;
+                            let environment = compilation.gctx.build_environment()?;
                             environment
                                 .variables(Recipient::WorkspaceWrapper)
                                 .get_env(key)
@@ -1395,7 +1401,7 @@ impl Fingerprint {
         build_root: &Path,
         ws_root: &Path,
         cargo_exe: &Path,
-        gctx: &GlobalContext,
+        compilation: &super::Compilation<'_>,
         timestamp_file: &Path,
     ) -> CargoResult<FsStatus> {
         let pkg_root = pkg.root();
@@ -1475,7 +1481,7 @@ impl Fingerprint {
                 build_root,
                 ws_root,
                 cargo_exe,
-                gctx,
+                compilation,
             )? {
                 item.log();
                 return Ok(FsStatus::StaleItem(item));
@@ -1705,7 +1711,7 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
             &build_root,
             ws_root,
             cargo_exe,
-            build_runner.bcx.gctx,
+            &build_runner.compilation,
             &timestamp_file,
         )?;
 
@@ -1877,6 +1883,27 @@ fn calculate_normal(
         environment.hash(&mut config);
     }
 
+    // Procedural macros and custom linkers can read variables without
+    // generating an env-dep record. Ordinary rustc reads are tracked by
+    // dep-info, including when compiling an otherwise unused build script.
+    let gctx = build_runner.bcx.gctx;
+    if gctx.maps_output_env()
+        && (macros == Macros::Reachable
+            || is_any_doc_gen && !rustdoc_depinfo_enabled
+            || is_linked
+                && (linker.is_some()
+                    || !unit.rustflags.is_empty()
+                    || !unit.profile.rustflags.is_empty()
+                    || build_runner
+                        .bcx
+                        .extra_args_for(unit)
+                        .is_some_and(|args| !args.is_empty())))
+        && !gctx.build_environment()?.is_closed()
+    {
+        let mounts = gctx.build_environment()?.output_mounts(gctx)?;
+        ("virtual-compiler-outputs-v1", mounts).hash(&mut config);
+    }
+
     let compile_kind = unit.kind.fingerprint_hash();
     let mut declared_features = unit.pkg.summary().features().keys().collect::<Vec<_>>();
     declared_features.sort(); // to avoid useless rebuild if the user orders it's features
@@ -1935,7 +1962,20 @@ fn identify_environment(
     recipient: Recipient,
 ) -> CargoResult<Option<u64>> {
     let gctx = build_runner.bcx.gctx;
-    Ok((gctx.build_environment()?).identify(recipient, gctx.env_config()?))
+    let environment = gctx.build_environment()?;
+    let selected = environment.identify(recipient, gctx.env_config()?);
+    if (recipient == Recipient::BuildScript || environment.is_closed())
+        && let Some(active) = &build_runner.compilation.active_outputs
+    {
+        // Keep the full closed environment identity. The additional lock
+        // marker is supplied to closed processes too.
+        return Ok(Some(util::hash_u64(&(
+            "virtual-active-outputs-v1",
+            selected,
+            active,
+        ))));
+    }
+    Ok(selected)
 }
 
 /// Keep ordinary freshness when no published evidence is available. Only
@@ -2146,7 +2186,8 @@ fn build_script_local_fingerprints(
 
     let pkg_root = unit.pkg.root().to_path_buf();
     let build_dir = build_root(build_runner);
-    let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+    // Watch the actual command values for rerun-if-env-changed.
+    let env_config = build_runner.compilation.compiler_env_config()?;
     let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
     let calculate =
         move |deps: &BuildDeps, pkg_fingerprint: Option<&dyn Fn() -> CargoResult<String>>| {

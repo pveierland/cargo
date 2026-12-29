@@ -30,6 +30,7 @@ pub(super) struct Options {
     relative_graph: Option<String>,
     pub commands: Option<Vec<String>>,
     pub seed_budget: Option<u64>,
+    pub output_env: bool,
     pub restricted: bool,
     pub host_inputs: Option<Vec<PathBuf>>,
     pub clean_home: bool,
@@ -62,6 +63,7 @@ impl Options {
             // source selection, input bindings or isolation requirements.
             for (key, active) in [
                 ("restricted", options.restricted),
+                ("output-env", options.output_env),
                 ("host-inputs", options.host_inputs.is_some()),
                 ("clean-home", options.clean_home),
                 ("pass-env", !options.pass_env.is_empty()),
@@ -373,6 +375,7 @@ impl VirtualPaths {
             entries: Vec::new(),
             seed_budget: options.seed_budget.filter(|n| *n > 0),
             restricted: options.restricted,
+            output_env: options.output_env,
             host_policy: super::HostPolicy::from_options(options)?,
             setup_us: 0,
             launch: None,

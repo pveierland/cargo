@@ -11,10 +11,12 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use cargo_util::collections::HashMap;
 use cargo_util::{ProcessBuilder, paths};
 use cargo_util_terminal::report::{Group, Level};
 use regex::Regex;
 
+use super::{BuildContext, Compilation, CompileKind};
 use crate::config::Env;
 use crate::shared_storage::build_cache::environment::{
     COMPILER_ENVIRONMENT, SEARCH_PATH, STANDARD_LIBRARY, TEMPORARY_DIRECTORY,
@@ -80,6 +82,93 @@ pub(crate) enum Recipient {
     BuildScript,
 }
 
+/// Prevent descendants of an active compiler or script from waiting on
+/// its own parent's output locks, even when starting plain Cargo.
+pub(super) const ACTIVE_OUTPUTS: &str = "__CARGO_VIRTUAL_ACTIVE_OUTPUTS";
+
+impl GlobalContext {
+    pub(super) fn inherited_output_dirs(&self) -> CargoResult<BTreeSet<PathBuf>> {
+        self.get_env_os(ACTIVE_OUTPUTS)
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .map(|path| {
+                if let Some(bytes) = path.to_str().and_then(|s| s.strip_prefix("hex-")) {
+                    return Ok(paths::bytes2path(&hex::decode(bytes)?)?);
+                }
+                Ok(path)
+            })
+            .collect()
+    }
+
+    pub(crate) fn maps_output_env(&self) -> bool {
+        self.virtual_paths
+            .as_ref()
+            .is_some_and(|layout| layout.output_env)
+    }
+}
+
+impl Compilation<'_> {
+    /// Plan the guard once per build, before the unit cache is created.
+    /// Even a cross build acquires the host layout. Plain nested builds
+    /// keep their ancestors' locks and add their own, even in a closed
+    /// environment. Sort targets to give each command a stable identity.
+    pub(super) fn active_output_paths(bcx: &BuildContext<'_, '_>) -> CargoResult<Option<OsString>> {
+        let inherited = bcx.gctx.get_env_os(ACTIVE_OUTPUTS);
+        if inherited.is_none() && !bcx.gctx.maps_output_env() {
+            return Ok(None);
+        }
+        let mut active = bcx.gctx.inherited_output_dirs()?;
+        let dest = bcx.profiles.get_dir_name();
+        for kind in std::iter::once(&CompileKind::Host).chain(&bcx.all_kinds) {
+            let target = match kind {
+                CompileKind::Host => None,
+                CompileKind::Target(target) => Some(*target),
+            };
+            let (artifacts, build) = super::layout::profile_roots(bcx.ws, target);
+            for root in [artifacts, build] {
+                active.insert(root.join(&*dest).into_path_unlocked());
+            }
+        }
+        let mut paths = Vec::with_capacity(active.len());
+        for path in active {
+            // A plain nested command can choose any absolute output path,
+            // including a Unix path containing the list separator.
+            if std::env::join_paths([&path]).is_err() {
+                paths.push(format!("hex-{}", hex::encode(paths::path2bytes(&path)?)).into());
+            } else {
+                paths.push(path);
+            }
+        }
+        Ok(Some(std::env::join_paths(paths)?))
+    }
+
+    pub(super) fn mark_active_outputs(&self, cmd: &mut ProcessBuilder) {
+        if let Some(paths) = &self.active_outputs {
+            cmd.env(ACTIVE_OUTPUTS, paths);
+        }
+    }
+
+    /// A closed compiler can enumerate all the names Cargo supplies, even
+    /// the lock guard. Keep the guard in shared and local comparisons.
+    pub(crate) fn guarded_env_config(&self) -> CargoResult<Arc<HashMap<String, OsString>>> {
+        let mut configured = Arc::clone(self.gctx.env_config()?);
+        if let Some(paths) = &self.active_outputs {
+            Arc::make_mut(&mut configured).insert(ACTIVE_OUTPUTS.into(), paths.clone());
+        }
+        Ok(configured)
+    }
+
+    /// Keep the selected compiler variables in dep-info and compare the same
+    /// values during local freshness checks and speculative cache lookup.
+    pub(crate) fn compiler_env_config(&self) -> CargoResult<Arc<HashMap<String, OsString>>> {
+        let mut configured = self.guarded_env_config()?;
+        for (key, path) in self.gctx.build_environment()?.output_mounts(self.gctx)? {
+            Arc::make_mut(&mut configured).insert(key.to_owned(), path.into());
+        }
+        Ok(configured)
+    }
+}
+
 impl BuildEnvironment {
     pub(crate) fn new(gctx: &GlobalContext) -> CargoResult<Self> {
         let user = gctx.env_snapshot();
@@ -92,6 +181,56 @@ impl BuildEnvironment {
             Some(selection) => Self::Closed(Closed::new(user, &selection)),
             None => Self::Open(user),
         })
+    }
+
+    /// Give build programs the selected output mounts, just as PWD names
+    /// the logical package. Only translate exact inherited host spellings.
+    /// An explicit [env] setting, a hidden variable or a different path
+    /// (e.g. the caller's default overridden by --target-dir) stays intact.
+    pub(crate) fn output_mounts<'a>(
+        &self,
+        gctx: &'a GlobalContext,
+    ) -> CargoResult<Vec<(&'static str, &'a Path)>> {
+        let Some(layout) = gctx.virtual_paths.as_ref().filter(|p| p.output_env) else {
+            return Ok(Vec::new());
+        };
+        if self.is_closed() {
+            return Ok(Vec::new());
+        }
+        let configured = gctx.env_config()?;
+        let mut outputs = Vec::new();
+        for key in [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+        ] {
+            if !configured.contains_key(key)
+                && let Some(logical) = self.output_mount(layout, key)
+            {
+                outputs.push((key, logical));
+            }
+        }
+        Ok(outputs)
+    }
+
+    pub(crate) fn output_mount<'a>(
+        &self,
+        layout: &'a crate::context::VirtualPaths,
+        key: &str,
+    ) -> Option<&'a Path> {
+        let Self::Open(user) = self else { return None };
+        if !layout.output_env {
+            return None;
+        }
+        let logical = match key {
+            "CARGO_TARGET_DIR" | "CARGO_BUILD_TARGET_DIR" => layout.target(),
+            "CARGO_BUILD_BUILD_DIR" => layout.build(),
+            _ => return None,
+        };
+        let value = user.get_env_os(key)?;
+        // A nested command can already see this layout's logical spelling.
+        (value == logical.as_os_str() || value == layout.host(logical).as_os_str())
+            .then_some(logical)
     }
 
     pub(crate) fn is_closed(&self) -> bool {

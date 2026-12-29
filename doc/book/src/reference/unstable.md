@@ -2331,11 +2331,40 @@ root = "/cargo" # choose a free, single top-level directory
 
 Cargo sets `PWD` and `TMPDIR` for build programs. Observed build scripts
 receive separate subdirectories under `/cargo/tmp`. Paths in `[env]` entries
-marked `relative = true` use the logical source roots. An explicit `--sysroot`
-takes precedence. Existing host locations such as `/nix/store` remain
-available. Outside an explicit session, nested virtual Cargo commands can
-use a separate target directory to avoid waiting on the outer build's
-locks. For an unrestricted, unbundled frozen workspace, use the same
+marked `relative = true` use the logical source roots.
+
+Set `virtual-paths.output-env = true` to give build scripts, rustc,
+rustdoc and their children logical output paths in an open environment.
+This includes procedural macros and compile-time `env!` values. Cargo
+maps inherited `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and
+`CARGO_BUILD_BUILD_DIR` only when the value exactly matches the selected
+absolute host path. Relative paths, alternate spellings, different defaults
+overridden by `--target-dir`, effective `[env]` settings and closed
+environments keep their values. A build script's `rustc-env` directives
+still take precedence for its package and doctests. Programs launched by
+`cargo run` keep their original runtime values. A compiled-in logical path requires a
+compatible virtual layout to be usable.
+
+This option requires a fixed layout. A nested virtual command can adopt
+the existing workspace and mounts. Replacing them could redirect relative
+paths or configuration files, so Cargo rejects a change of layout before
+remounting. Even a command excluded by `virtual-paths.commands` can
+require a remount to use separate outputs with an existing frozen
+workspace. Disable `virtual-paths.output-env` on the outer command for
+such builds. For live inputs, plain Cargo can use separate target and
+build directories or a profile with a different output directory.
+Cargo passes the active build and artifact directories to scripts and
+compilers, including those with closed environments. Nested Cargo
+rejects reuse of these directories to avoid waiting for the parent.
+Cross-compilation also locks the host profile directory.
+
+An explicit `--sysroot` takes precedence. Existing host locations such as `/nix/store` remain
+available.
+
+When the outer command has `virtual-paths.output-env` disabled and runs
+outside an explicit session, nested virtual Cargo commands can use a
+separate target directory to avoid waiting on the outer build's locks.
+For an unrestricted, unbundled frozen workspace, use the same
 layout settings, including any custom `virtual-paths.root`. When the outer
 build uses the default root, the nested command can also leave all layout
 settings at their defaults apart from `commands`. The nested build keeps

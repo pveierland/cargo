@@ -11,7 +11,7 @@
 //! whose name follows from the inputs of the first run.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -74,6 +74,19 @@ pub(crate) fn native_output_candidate(unit: &Unit) -> bool {
     unit.mode.is_run_custom_build()
         && unit.pkg.package_id().source_id().is_registry()
         && unit.pkg.manifest().links().is_some()
+}
+
+impl super::UnitCache {
+    /// Translating an inherited variable only changes its spelling. Keep the
+    /// usual conditions on declared and observed names for such values.
+    pub(super) fn translated_output(&self, name: &str, value: Option<&OsStr>) -> bool {
+        self.virtual_paths
+            .as_ref()
+            .and_then(|layout| self.environment.output_mount(layout, name))
+            .is_some_and(|path| {
+                value == Some(path.as_os_str()) && !self.configured.contains_key(name)
+            })
+    }
 }
 
 impl Recipe {
@@ -144,7 +157,13 @@ impl Recipe {
         hash.hash_field("index", b"", self.key.as_hash());
         hash.hash_field("program", b"", self.digest(&program)?);
         for (name, value) in cmd.get_envs() {
-            if VOLATILE.contains(&name.as_str()) || name == paths::dylib_path_envvar() {
+            if VOLATILE.contains(&name.as_str())
+                || name == paths::dylib_path_envvar()
+                || self
+                    .surroundings
+                    .cache
+                    .translated_output(name, value.as_deref())
+            {
                 continue;
             }
             hash.str_field("env", name);
@@ -650,9 +669,17 @@ impl Request {
 
     /// Return the variables that the script inherits from the user.
     fn inherited_names(&self, cmd: &ProcessBuilder) -> BTreeSet<OsString> {
-        (self.recipe.surroundings.cache.environment)
+        let cache = &self.recipe.surroundings.cache;
+        cache
+            .environment
             .relevant(Recipient::BuildScript)
-            .filter(|name| valid_env_name(name) && !cmd.get_envs().contains_key(*name))
+            .filter(|name| {
+                valid_env_name(name)
+                    && cmd
+                        .get_envs()
+                        .get(*name)
+                        .is_none_or(|value| cache.translated_output(name, value.as_deref()))
+            })
             .map(OsString::from)
             .collect()
     }

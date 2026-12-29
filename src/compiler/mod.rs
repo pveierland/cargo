@@ -680,8 +680,9 @@ fn rustc(
         rustc.env("PWD", &cwd);
     }
     let downstream = seed::Downstream::new(build_runner, unit);
-    let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+    let mut env_config = build_runner.compilation.compiler_env_config()?;
     let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
+    let maps_outputs = build_runner.bcx.gctx.maps_output_env() && !environment.is_closed();
     let package_name = unit.pkg.name();
     return Ok(Work::new(move |state| {
         prepare_out_dir(&root, incremental)?;
@@ -717,6 +718,7 @@ fn rustc(
                 &script_outputs,
                 script_metadatas,
                 &script_variables,
+                maps_outputs.then_some(&mut env_config),
             )?;
         }
 
@@ -1526,6 +1528,7 @@ fn prepare_rustdoc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
     let bcx = build_runner.bcx;
     // script_metadata is not needed here, it is only for tests.
     let mut rustdoc = build_runner.compilation.rustdoc_process(unit, None)?;
+    build_runner.compilation.mark_active_outputs(&mut rustdoc);
     // A documentation test gets the whole environment, because it also runs.
     (bcx.gctx.build_environment()?).apply(&mut rustdoc, Recipient::Compiler);
     let wants_json_output = build_runner.bcx.build_config.intent.wants_doc_json_output();
@@ -1703,8 +1706,9 @@ fn rustdoc(
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let is_local = unit.is_local();
     let track_links = fingerprint::track_source_changes(build_runner.bcx.gctx, &unit.pkg)?;
-    let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+    let mut env_config = build_runner.compilation.compiler_env_config()?;
     let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
+    let maps_outputs = build_runner.bcx.gctx.maps_output_env() && !environment.is_closed();
     let package_name = unit.pkg.name();
     let capture_rusage = build_runner.bcx.capture_rusage();
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
@@ -1752,6 +1756,7 @@ fn rustdoc(
             &build_script_outputs.lock().unwrap(),
             script_metadatas,
             &script_variables,
+            maps_outputs.then_some(&mut env_config),
         )?;
 
         // Add the output of scraped examples to the rustdoc command.
@@ -2416,6 +2421,7 @@ fn add_custom_flags(
     build_script_outputs: &BuildScriptOutputs,
     metadata_vec: Option<Vec<UnitHash>>,
     script_variables: &[(String, UnitHash)],
+    mut configured: Option<&mut Arc<HashMap<String, OsString>>>,
 ) -> CargoResult<()> {
     // Only a finished script has a permanent folder.
     for (variable, script) in script_variables {
@@ -2436,6 +2442,17 @@ fn add_custom_flags(
                 }
                 for (name, value) in output.env.iter() {
                     cmd.env(name, value);
+                    // This variable now belongs to the build script. Its
+                    // fingerprint already accounts for the script output.
+                    if let Some(values) = configured.as_deref_mut()
+                        && values.contains_key(name)
+                        && matches!(
+                            name.as_str(),
+                            "CARGO_TARGET_DIR" | "CARGO_BUILD_TARGET_DIR" | "CARGO_BUILD_BUILD_DIR"
+                        )
+                    {
+                        Arc::make_mut(values).remove(name);
+                    }
                 }
             }
         }

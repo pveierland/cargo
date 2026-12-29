@@ -214,6 +214,21 @@ pub struct Layout {
     _legacy_lock: LockOpen,
 }
 
+/// Both the lock owner and the environment of its children must use
+/// the same target-specific parent of the profile directories.
+pub(super) fn profile_roots(
+    ws: &Workspace<'_>,
+    target: Option<CompileTarget>,
+) -> (Filesystem, Filesystem) {
+    let mut root = ws.target_dir();
+    let mut build = ws.build_dir();
+    if let Some(target) = target {
+        root.push(target.short_name());
+        build.push(target.short_name());
+    }
+    (root, build)
+}
+
 impl Layout {
     /// Calculate the paths for build output, lock the build directory, and return as a Layout.
     ///
@@ -228,14 +243,17 @@ impl Layout {
         artifact_dir_use: ArtifactDirUse,
         build_dir_use: BuildDirUse,
     ) -> CargoResult<Layout> {
-        let mut root = ws.target_dir();
-        let mut build_root = ws.build_dir();
-        if let Some(target) = target {
-            root.push(target.short_name());
-            build_root.push(target.short_name());
-        }
+        let (root, build_root) = profile_roots(ws, target);
         let build_dest = build_root.join(dest);
         let dest = root.join(dest);
+        for parent in ws.gctx().inherited_output_dirs()? {
+            for dir in [dest.as_path_unlocked(), build_dest.as_path_unlocked()] {
+                anyhow::ensure!(
+                    parent != dir && !same_file::is_same_file(&parent, dir).unwrap_or(false),
+                    "nested Cargo would use the active parent's output directory; use a separate profile or separate target and build directories"
+                );
+            }
+        }
         // If the root directory doesn't already exist go ahead and create it
         // here. Use this opportunity to exclude it from backups as well if the
         // system supports it since this is a freshly created folder.

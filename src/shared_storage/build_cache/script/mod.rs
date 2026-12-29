@@ -308,7 +308,7 @@ impl Recipe {
             if matches!(self.generator, Generator::Closed(_)) && name == "NUM_JOBS" {
                 continue;
             }
-            if !location_specific(name) {
+            if !location_specific(name) && !self.cache.translated_output(name, value.as_deref()) {
                 hash.opt_str_field(
                     "env",
                     name,

@@ -396,7 +396,7 @@ impl Reuse {
             &build_root(runner),
             bcx.ws.root(),
             bcx.gctx.cargo_exe()?,
-            bcx.gctx,
+            &runner.compilation,
             &runner.files().timestamp_file(unit),
         )?;
         Ok(status.up_to_date())

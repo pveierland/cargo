@@ -197,6 +197,17 @@ impl GlobalContext {
                 return Ok(());
             }
             ensure!(
+                !(existing.output_env && excluded && reuse_inputs),
+                "an excluded command needs a remount to preserve the frozen workspace with separate outputs; disable virtual-paths.output-env on the outer command"
+            );
+            // Output variables use the parent's logical paths. Replaying
+            // arguments or configuration in a replacement namespace could
+            // silently redirect those paths, or trigger repeated re-entry.
+            ensure!(
+                !existing.output_env,
+                "virtual-paths.output-env requires a fixed layout; match the workspace, output directories and virtual-paths settings, run plain Cargo without -Zvirtual-paths with a separate profile or separate target and build directories, or disable virtual-paths.output-env on the outer command"
+            );
+            ensure!(
                 existing.root == layout.root && !existing.restricted,
                 "nested Cargo requires the same virtual prefix and a compatible layout"
             );

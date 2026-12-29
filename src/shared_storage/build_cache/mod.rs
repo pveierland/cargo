@@ -233,7 +233,7 @@ impl UnitCache {
             && gctx
                 .get::<Option<bool>>(["build-cache", "local-archives"])?
                 .unwrap_or(false);
-        let configured = gctx.env_config()?.clone();
+        let configured = runner.compilation.guarded_env_config()?;
         let relative_environment = if configured.is_empty() {
             BTreeSet::new()
         } else {
@@ -487,14 +487,18 @@ impl UnitCache {
             // script could supply its own values, so leave those graphs to
             // the final command check. Windows names are case insensitive.
             let inherited = self.environment.variables(Recipient::Compiler).clone();
-            let overrides = runner.bcx.gctx.env_config().ok().cloned().filter(|values| {
-                (!cfg!(windows) || values.is_empty())
-                    && !runner
-                        .bcx
-                        .unit_graph
-                        .keys()
-                        .any(|unit| unit.mode.is_run_custom_build())
-            });
+            let overrides = runner
+                .compilation
+                .compiler_env_config()
+                .ok()
+                .filter(|values| {
+                    (!cfg!(windows) || values.is_empty())
+                        && !runner
+                            .bcx
+                            .unit_graph
+                            .keys()
+                            .any(|unit| unit.mode.is_run_custom_build())
+                });
             // If a lookup key has several consumers, one full consumer
             // takes precedence over all the metadata-only ones.
             let mut metadata = BTreeSet::new();

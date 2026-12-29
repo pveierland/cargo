@@ -146,6 +146,8 @@ pub(crate) struct VirtualPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relative: Option<relative::Relative>,
     seed_budget: Option<u64>,
+    #[serde(default)]
+    pub(crate) output_env: bool,
     restricted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_policy: Option<HostPolicy>,

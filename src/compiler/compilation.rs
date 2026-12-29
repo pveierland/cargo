@@ -128,7 +128,8 @@ pub struct Compilation<'gctx> {
     /// The target host tuple.
     pub host: String,
 
-    gctx: &'gctx GlobalContext,
+    pub(super) gctx: &'gctx GlobalContext,
+    pub(super) active_outputs: Option<OsString>,
 
     /// Rustc process to be used by default
     rustc_process: ProcessBuilder,
@@ -211,6 +212,7 @@ impl<'gctx> Compilation<'gctx> {
             rustdocflags,
             host,
             gctx: bcx.gctx,
+            active_outputs: Self::active_output_paths(bcx)?,
             rustc_process,
             rustc_workspace_wrapper_process,
             primary_rustc_process,
@@ -252,6 +254,7 @@ impl<'gctx> Compilation<'gctx> {
         if self.gctx.extra_verbose() {
             rustc.display_env_vars();
         }
+        self.mark_active_outputs(&mut rustc);
         let cmd = fill_rustc_tool_env(rustc, unit);
         self.fill_env(cmd, &unit.pkg, None, unit.kind, ToolKind::Rustc)
     }
@@ -304,7 +307,9 @@ impl<'gctx> Compilation<'gctx> {
         } else {
             ProcessBuilder::new(cmd)
         };
-        (self.gctx.build_environment()?).apply(&mut builder, Recipient::BuildScript);
+        let environment = self.gctx.build_environment()?;
+        environment.apply(&mut builder, Recipient::BuildScript);
+        self.mark_active_outputs(&mut builder);
         self.fill_env(builder, pkg, None, CompileKind::Host, ToolKind::HostProcess)
     }
 
@@ -529,6 +534,16 @@ impl<'gctx> Compilation<'gctx> {
             cmd.env("PWD", pkg.root()).env("TMPDIR", layout.temporary());
         }
 
+        if matches!(tool_kind, ToolKind::HostProcess)
+            || (tool_kind.is_rustc_tool() && self.gctx.maps_output_env())
+        {
+            for (key, path) in self.gctx.build_environment()?.output_mounts(self.gctx)? {
+                // Doctests have already applied any rustc-env directives.
+                if !cmd.get_envs().contains_key(key) {
+                    cmd.env(key, path);
+                }
+            }
+        }
         apply_env_config(self.gctx, &mut cmd)?;
 
         Ok(cmd)

@@ -4542,3 +4542,650 @@ fn live_members_nested_syntax_error() {
         .with_stderr_contains("[..]--> Cargo.toml:1:[..]")
         .run();
 }
+
+#[cargo_test]
+fn virtual_script_output_environment() {
+    if !supported() {
+        return;
+    }
+    let p=project()
+        .file("build.rs",r#"
+            fn main(){
+                for key in ["CARGO_TARGET_DIR","CARGO_BUILD_TARGET_DIR","CARGO_BUILD_BUILD_DIR"] {
+                    println!("cargo::rerun-if-env-changed={key}");
+                    println!("cargo::rustc-env=SCRIPT_{key}={}",std::env::var(key).unwrap());
+                }
+            }
+        "#)
+        .file("src/main.rs",r#"
+            fn main(){
+                assert_eq!(env!("CARGO_TARGET_DIR"),env!("SCRIPT_CARGO_TARGET_DIR"));
+                println!("{} {} {}",env!("SCRIPT_CARGO_TARGET_DIR"),env!("SCRIPT_CARGO_BUILD_TARGET_DIR"),env!("SCRIPT_CARGO_BUILD_BUILD_DIR"));
+            }
+        "#).build();
+    let run = |name: &str| {
+        let mut cmd = virtual_cargo(&p, "run -Zbuild-cache");
+        let root = cargo_test_support::paths::root().join(name);
+        cmd.args(&[
+            "--config",
+            "virtual-paths.output-env=true",
+            "--config",
+            "virtual-paths.root='/custom-output'",
+        ])
+        .env("CARGO_TARGET_DIR", root.join("final"))
+        .env("CARGO_BUILD_TARGET_DIR", root.join("final"))
+        .env("CARGO_BUILD_BUILD_DIR", root.join("intermediate"))
+        .env("CARGO_LOG", "cargo::shared_storage::build_cache=debug");
+        cmd
+    };
+    let expected = "/custom-output/target /custom-output/target /custom-output/build\n";
+    run("a").with_stdout_data(expected).run();
+    run("b")
+        .with_stdout_data(expected)
+        .with_stderr_contains("[..]script_hits=1 script_misses=0[..]")
+        .run();
+    run("b")
+        .arg("--target-dir")
+        .arg(cargo_test_support::paths::root().join("override"))
+        .with_stdout_data("[ROOT]/b/final [ROOT]/b/final /custom-output/build\n")
+        .run();
+    p.change_file(
+        ".cargo/config.toml",
+        "[env]\nCARGO_TARGET_DIR = { value='literal', force=true }",
+    );
+    run("b")
+        .with_stdout_data("literal /custom-output/target /custom-output/build\n")
+        .run();
+}
+
+#[cargo_test]
+fn virtual_script_nested_profile_locks() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("nested/Cargo.toml", "[workspace]\n[package]\nname='inner'\nversion='0.1.0'\nedition='2024'")
+        .file("nested/src/lib.rs", "")
+        .file("nested/build.rs", r#"
+            fn main() {
+                let guard = std::env::var_os("__CARGO_VIRTUAL_ACTIVE_OUTPUTS").unwrap();
+                for path in ["/cargo/build/debug", "/cargo/build/release"] {
+                    assert!(std::env::split_paths(&guard).any(|p| p == std::path::Path::new(path)), "{guard:?}");
+                }
+                let result = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+                    .args(["check", "--release"]).output().unwrap();
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(!result.status.success() && stderr.contains("active parent's output directory"), "{stderr}");
+            }
+        "#)
+        .file("build.rs", r#"
+            fn main() {
+                let child = |args: &[&str]| {
+                    std::process::Command::new(std::env::var_os("CARGO").unwrap())
+                        .current_dir("nested").args(args).output().unwrap()
+                };
+                let result = child(&["check", "--release"]);
+                assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+                let active = std::env::var_os("__CARGO_VIRTUAL_ACTIVE_OUTPUTS").unwrap();
+                for dir in ["/cargo/build/debug", "/cargo/target/debug"] {
+                    assert!(std::env::split_paths(&active).any(|path| path == std::path::Path::new(dir)), "{:?}", active);
+                }
+                for root in ["/cargo/build", "/cargo/target"] {
+                    let cross = std::path::Path::new(root).join(std::env::var_os("TARGET").unwrap()).join("debug");
+                    assert!(std::env::split_paths(&active).any(|path| path == cross), "{:?}", active);
+                }
+                for args in [
+                    &["check", "--target-dir", "other"][..],
+                    &["check", "--config", "build.build-dir='other'"],
+                    &["check", "--target-dir", "../alias", "--config", "build.build-dir='other'"],
+                ] {
+                    let busy = child(args);
+                    let stderr = String::from_utf8_lossy(&busy.stderr);
+                    assert!(!busy.status.success() && stderr.contains("active parent's output directory"), "{}", stderr);
+                }
+            }
+        "#)
+        .build();
+    let root = cargo_test_support::paths::root();
+    let output = root.join("artifacts");
+    std::os::unix::fs::symlink(&output, p.root().join("alias")).unwrap();
+    virtual_cargo(&p, "check")
+        .args(&["--config", "virtual-paths.output-env=true", "--target"])
+        .arg(cargo_test_support::rustc_host())
+        .env("CARGO_TARGET_DIR", output)
+        .env("CARGO_BUILD_BUILD_DIR", root.join("build"))
+        .run();
+}
+
+#[cargo_test]
+fn virtual_script_inherited_guard_with_path_separator() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("build.rs", r#"
+            fn main() {
+                let result = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+                    .arg("check").output().unwrap();
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(!result.status.success() && stderr.contains("active parent's output directory"), "{}", stderr);
+            }
+        "#)
+        .build();
+    // The inherited marker belongs to an ancestor in a virtual layout.
+    // Both commands here are ordinary Cargo. The target is a real Unix path.
+    p.cargo("check")
+        .env("__CARGO_VIRTUAL_ACTIVE_OUTPUTS", "/cargo/build/debug")
+        .env("CARGO_TARGET_DIR", p.root().join("some:other"))
+        .run();
+}
+
+#[cargo_test]
+fn virtual_script_requires_fixed_outputs() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs","")
+        .file("nested/Cargo.toml","[workspace]\n[package]\nname='inner'\nversion='0.1.0'\nedition='2024'")
+        .file("nested/src/main.rs","fn main() {}")
+        .file("build.rs",r#"
+            fn main() {
+                assert_eq!(std::env::var("CARGO_TARGET_DIR").unwrap(), "/cargo/build");
+                let child = |args: &[&str]| {
+                    std::process::Command::new(std::env::var_os("CARGO").unwrap()).args(args).output().unwrap()
+                };
+                let rejected = |args: &[&str], expected: &str| {
+                    let result = child(args);
+                    let stderr = String::from_utf8_lossy(&result.stderr);
+                    assert!(!result.status.success() && stderr.contains(expected),"{}",stderr);
+                };
+                let fixed = "virtual-paths.output-env requires a fixed layout";
+                rejected(&["check","-Zvirtual-paths","--manifest-path","nested/Cargo.toml","--target-dir","other"],fixed);
+                rejected(&["check","-Zvirtual-paths","--target-dir","../build/generated"],fixed);
+                rejected(&["check","-Zvirtual-paths","--config","build.build-dir='/cargo/build/generated'"],fixed);
+                rejected(&["check","-Zvirtual-paths"],"virtual-paths settings");
+                let filtered = child(&["build","-Zvirtual-paths","--config","virtual-paths.commands=['check']","--manifest-path","nested/Cargo.toml","--target-dir","filtered"]);
+                assert!(filtered.status.success(),"{}",String::from_utf8_lossy(&filtered.stderr));
+                let busy = "nested Cargo would use the active parent's output directory";
+                rejected(&["check","-Zvirtual-paths","--config","virtual-paths.output-env=true"],busy);
+                rejected(&["check","--manifest-path","nested/Cargo.toml"],busy);
+                let result=child(&["check","--manifest-path","nested/Cargo.toml","--target-dir","other"]);
+                assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+            }
+        "#)
+        .build();
+    virtual_cargo(&p, "check")
+        .args(&["--config", "virtual-paths.output-env=true"])
+        .env("CARGO_TARGET_DIR", p.build_dir())
+        .run();
+}
+
+#[cargo_test]
+fn virtual_compiler_rustdoc_tracks_output_environment() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", r#"#![doc = env!("CARGO_TARGET_DIR")]"#)
+        .build();
+    for enabled in [false, true, false] {
+        virtual_cargo(&p, "doc")
+            .arg("--config")
+            .arg(format!("virtual-paths.output-env={enabled}"))
+            .env("CARGO_TARGET_DIR", p.build_dir())
+            .run();
+        let html = p.read_file("target/doc/foo/index.html");
+        assert_eq!(html.contains("/cargo/build"), enabled);
+    }
+}
+
+#[cargo_test]
+fn virtual_script_ignores_unread_output_settings() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "build.rs",
+            r#"fn main(){println!("cargo::rerun-if-changed=build.rs");}"#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+    let first = cargo_test_support::paths::root().join("one");
+    let second = cargo_test_support::paths::root().join("two");
+    let check = || {
+        let mut cmd = virtual_cargo(&p, "check -Zbuild-cache");
+        cmd.args(&["--config", "virtual-paths.output-env=true"])
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=debug")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR");
+        cmd
+    };
+    check().env("CARGO_TARGET_DIR", &first).run();
+    check()
+        .arg("--target-dir")
+        .arg(&first)
+        .with_stderr_does_not_contain("[COMPILING] foo [..]")
+        .run();
+    check()
+        .arg("--target-dir")
+        .arg(&second)
+        .with_stderr_contains("[..]script_hits=1 script_misses=0[..]")
+        .run();
+}
+
+#[cargo_test]
+fn virtual_compiler_output_environment() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", "[package]\nname='foo'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nreader={path='reader'}")
+        .file("reader/Cargo.toml", "[package]\nname='reader'\nversion='1.0.0'\nedition='2024'\n[lib]\nproc-macro=true")
+        .file("reader/src/lib.rs", r#"
+            extern crate proc_macro;
+            #[proc_macro]
+            pub fn target(_:proc_macro::TokenStream)->proc_macro::TokenStream {
+                format!("{:?}",std::env::var("CARGO_TARGET_DIR").unwrap()).parse().unwrap()
+            }
+        "#)
+        .file("src/main.rs", r#"
+            fn main() {
+                println!("{} {} {} {} {}", reader::target!(), env!("CARGO_TARGET_DIR"),
+                    env!("CARGO_BUILD_TARGET_DIR"), env!("CARGO_BUILD_BUILD_DIR"),
+                    std::env::var("CARGO_TARGET_DIR").unwrap());
+            }
+        "#)
+        .build();
+    let run = |name: &str, enabled: bool| {
+        let mut cmd = virtual_cargo(&p, "run -Zbuild-cache");
+        let root = cargo_test_support::paths::root().join(name);
+        cmd.arg("--config")
+            .arg(format!("virtual-paths.output-env={enabled}"))
+            .env("CARGO_TARGET_DIR", root.join("final"))
+            .env("CARGO_BUILD_TARGET_DIR", root.join("final"))
+            .env("CARGO_BUILD_BUILD_DIR", root.join("intermediate"));
+        cmd
+    };
+    let host =
+        "[ROOT]/a/final [ROOT]/a/final [ROOT]/a/final [ROOT]/a/intermediate [ROOT]/a/final\n";
+    let logical = "/cargo/target /cargo/target /cargo/target /cargo/build [ROOT]/a/final\n";
+    run("a", false).with_stdout_data(host).run();
+    run("a", true).with_stdout_data(logical).run();
+    run("a", true)
+        .with_stderr_does_not_contain("[COMPILING] foo [..]")
+        .with_stdout_data(logical)
+        .run();
+    run("b", true)
+        .with_stdout_data("/cargo/target /cargo/target /cargo/target /cargo/build [ROOT]/b/final\n")
+        .run();
+    run("a", false).with_stdout_data(host).run();
+
+    let root = cargo_test_support::paths::root();
+    std::os::unix::fs::symlink(root.join("a/final"), root.join("alias")).unwrap();
+    run("a", true)
+        .arg("--target-dir")
+        .arg(root.join("a/final"))
+        .env("CARGO_TARGET_DIR", root.join("alias"))
+        .with_stdout_data("[ROOT]/alias [ROOT]/alias /cargo/target /cargo/build [ROOT]/alias\n")
+        .run();
+    p.change_file(
+        ".cargo/config.toml",
+        "[env]\nCARGO_TARGET_DIR = { value='literal', force=true }",
+    );
+    run("a", true)
+        .with_stdout_data("literal literal /cargo/target /cargo/build literal\n")
+        .run();
+}
+
+#[cargo_test]
+fn virtual_compiler_tracks_mapped_env_without_linker() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "src/lib.rs",
+            r#"pub const OUTPUT: &str = env!("CARGO_BUILD_TARGET_DIR");"#,
+        )
+        .build();
+    let target = p.build_dir();
+    let check = || {
+        let mut cmd = virtual_cargo(&p, "check");
+        cmd.args(&["--config", "virtual-paths.output-env=true"])
+            .arg("--target-dir")
+            .arg(&target)
+            .env_remove("CARGO_TARGET_DIR");
+        cmd
+    };
+    check().env("CARGO_BUILD_TARGET_DIR", &target).run();
+    check()
+        .env("CARGO_BUILD_TARGET_DIR", &target)
+        .with_stderr_does_not_contain("[CHECKING] foo [..]")
+        .run();
+    check()
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] environment variable `CARGO_BUILD_TARGET_DIR` not defined at compile time",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn virtual_compiler_respects_script_environment() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "build.rs",
+            r#"fn main(){
+            println!("cargo::rerun-if-changed=build.rs");
+            println!("cargo::rustc-env=CARGO_TARGET_DIR=script-value");
+        }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+            /// ```
+            /// assert_eq!(env!("CARGO_TARGET_DIR"),"script-value");
+            /// assert_eq!(foo::VALUE,"script-value");
+            /// ```
+            pub const VALUE: &str = env!("CARGO_TARGET_DIR");
+        "#,
+        )
+        .build();
+    let doc = || {
+        let mut cmd = virtual_cargo(&p, "test --doc");
+        cmd.args(&["--config", "virtual-paths.output-env=true"])
+            .env("CARGO_TARGET_DIR", p.build_dir())
+            .with_stdout_contains("[..]1 passed[..]");
+        cmd
+    };
+    doc().run();
+    doc()
+        .with_stderr_does_not_contain("[COMPILING] foo [..]")
+        .run();
+}
+
+#[cargo_test]
+fn virtual_compiler_output_environment_for_host_linker() {
+    if !supported() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let p = project()
+        .file(
+            "build.rs",
+            r#"fn main(){println!("cargo::rerun-if-changed=build.rs");}"#,
+        )
+        .file("src/lib.rs", "")
+        .file(
+            "host-linker",
+            "#!/bin/sh\necho \"$CARGO_TARGET_DIR\" >> host-trace\nexec cc \"$@\"\n",
+        )
+        .build();
+    let linker = p.root().join("host-linker");
+    std::fs::set_permissions(&linker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.change_file(
+        ".cargo/config.toml",
+        &format!("target-applies-to-host=false\n[host]\nlinker={linker:?}"),
+    );
+    let check = || {
+        let mut cmd = virtual_cargo(&p, "check -Ztarget-applies-to-host -Zhost-config");
+        cmd.masquerade_as_nightly_cargo(&[
+            "virtual-paths",
+            "target-applies-to-host",
+            "host-config",
+        ])
+        .args(&["--config", "virtual-paths.output-env=true"])
+        .arg("--target-dir")
+        .arg(p.build_dir());
+        cmd
+    };
+    check().env("CARGO_TARGET_DIR", p.build_dir()).run();
+    check().env_remove("CARGO_TARGET_DIR").run();
+    assert_eq!(p.read_file("host-trace"), "/cargo/build\n\n");
+}
+
+#[cargo_test]
+fn virtual_compiler_output_environment_for_extra_linkers() {
+    if !supported() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    for selection in ["profile", "rustc"] {
+        let p = project()
+            .at(selection)
+            .file("src/main.rs", "fn main() {}")
+            .file(
+                "linker",
+                "#!/bin/sh\necho \"$CARGO_TARGET_DIR\" >> trace\nexec cc \"$@\"\n",
+            )
+            .build();
+        let linker = p.root().join("linker");
+        std::fs::set_permissions(&linker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let flag = format!("-Clinker={}", linker.display());
+        if selection == "profile" {
+            p.change_file("Cargo.toml", &format!("cargo-features=['profile-rustflags']\n[package]\nname='foo'\nversion='1.0.0'\nedition='2024'\n[profile.dev]\nrustflags=[{flag:?}]"));
+        }
+        for present in [true, false] {
+            let mut cmd = virtual_cargo(&p, "rustc");
+            cmd.masquerade_as_nightly_cargo(&["virtual-paths", "profile-rustflags"])
+                .args(&["--config", "virtual-paths.output-env=true"])
+                .arg("--target-dir")
+                .arg(p.build_dir());
+            if selection == "rustc" {
+                cmd.arg("--").arg(&flag);
+            }
+            if present {
+                cmd.env("CARGO_TARGET_DIR", p.build_dir());
+            } else {
+                cmd.env_remove("CARGO_TARGET_DIR");
+            }
+            cmd.run();
+        }
+        assert_eq!(p.read_file("trace"), "/cargo/build\n\n");
+    }
+}
+
+#[cargo_test]
+fn virtual_compiler_session_accepts_already_logical_output() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "src/main.rs",
+            r#"fn main() {assert_eq!(env!("CARGO_TARGET_DIR"),"/cargo/build");}"#,
+        )
+        .build();
+    virtual_cargo(&p, "vfs --session")
+        .args(&[
+            "--config",
+            "virtual-paths.output-env=true",
+            "--",
+            "sh",
+            "-ec",
+            r#"
+            "$CARGO" run
+            CARGO_TARGET_DIR=/cargo/build "$CARGO" run
+        "#,
+        ])
+        .env("CARGO_TARGET_DIR", p.build_dir())
+        .run();
+}
+
+#[cargo_test]
+fn virtual_script_frozen_filtered_commands_require_remount() {
+    if !supported() {
+        return;
+    }
+    let p = project().file("src/lib.rs", "").build();
+    virtual_cargo(&p, "vfs")
+        .args(&[
+            "--config",
+            "virtual-paths.output-env=true",
+            "--config",
+            "virtual-paths.snapshot=true",
+            "--",
+        ])
+        .arg(crate::utils::cargo_exe())
+        .args(&[
+            "build",
+            "-Zvirtual-paths",
+            "--target-dir",
+            "other",
+            "--config",
+            "virtual-paths.commands=['check']",
+        ])
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]an excluded command needs a remount to preserve the frozen workspace[..]",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn virtual_script_closed_outputs_keep_physical_defaults_and_guard_active_locks() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/main.rs",r#"fn main(){println!("{}",env!("CARGO_TARGET_DIR"));}"#)
+        .file("build.rs",r#"
+            fn main() {
+                assert_eq!(std::env::var("CARGO_TARGET_DIR").unwrap(), std::env::var("EXPECTED").unwrap());
+                assert!(std::env::var_os("__CARGO_VIRTUAL_ACTIVE_OUTPUTS").is_some());
+                let child = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+                    .args(["check","--target-dir","/cargo/build"]).output().unwrap();
+                let stderr = String::from_utf8_lossy(&child.stderr);
+                assert!(!child.status.success() && stderr.contains("active parent's output directory"),"{stderr}");
+            }
+        "#)
+        .build();
+    virtual_cargo(&p, "run -Zbuild-cache")
+        .args(&["--config", "virtual-paths.output-env=true"])
+        .env(
+            "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PATH",
+            std::env::var_os("PATH").unwrap(),
+        )
+        .env(
+            "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PASS",
+            "CARGO_TARGET_DIR EXPECTED",
+        )
+        .env("EXPECTED", p.build_dir())
+        .env("CARGO_TARGET_DIR", p.build_dir())
+        .with_stdout_data("[ROOT]/foo/target\n")
+        .run();
+}
+
+#[cargo_test]
+fn closed_child_preserves_ancestor_output_locks() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("src/lib.rs", "")
+        .file("nested/Cargo.toml", "[workspace]\n[package]\nname='inner'\nversion='0.1.0'\nedition='2024'")
+        .file("nested/src/lib.rs", "")
+        .file("build.rs", r#"
+            fn main() {
+                let result = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+                    .current_dir("nested")
+                    .args(["check", "-Zbuild-cache", "--target-dir", "other"])
+                    .env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PATH", std::env::var_os("PATH").unwrap())
+                    .output().unwrap();
+                assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            }
+        "#)
+        .file("nested/build.rs", r#"
+            fn main() {
+                // Check first so a lost guard fails the test instead of hanging.
+                let paths = std::env::var_os("__CARGO_VIRTUAL_ACTIVE_OUTPUTS").unwrap();
+                assert!(std::env::split_paths(&paths).any(|p| p == std::path::Path::new("/cargo/build/debug")));
+                let result = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+                    .args(["check", "--target-dir", "/cargo/build"]).output().unwrap();
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(!result.status.success() && stderr.contains("active parent's output directory"), "{stderr}");
+            }
+        "#)
+        .build();
+    virtual_cargo(&p, "check")
+        .args(&["--config", "virtual-paths.output-env=true"])
+        .env("CARGO_TARGET_DIR", p.build_dir())
+        .run();
+}
+
+#[cargo_test]
+fn closed_macro_cache_includes_active_outputs() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "consumer"
+            version = "1.0.0"
+            edition = "2024"
+            [dependencies]
+            probe = { path = "probe" }
+            [profile.dev]
+            debug = false
+            incremental = false
+            trim-paths = "all"
+        "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", probe::present!()); }"#,
+        )
+        .file(
+            "probe/Cargo.toml",
+            r#"
+            [package]
+            name = "probe"
+            version = "1.0.0"
+            edition = "2024"
+            [lib]
+            proc-macro = true
+        "#,
+        )
+        .file(
+            "probe/src/lib.rs",
+            r#"
+            #[proc_macro]
+            pub fn present(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                let found = std::env::vars_os()
+                    .any(|(name, _)| name.to_string_lossy().ends_with("ACTIVE_OUTPUTS"));
+                found.to_string().parse().unwrap()
+            }
+        "#,
+        )
+        .build();
+    for (dir, enabled, expected) in [
+        ("first", false, "false\n"),
+        ("second", true, "true\n"),
+        ("third", false, "false\n"),
+    ] {
+        virtual_cargo(&p, "run -Zbuild-cache")
+            .arg("--target-dir")
+            .arg(cargo_test_support::paths::root().join(dir))
+            .arg("--config")
+            .arg(format!("virtual-paths.output-env={enabled}"))
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .env(
+                "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PATH",
+                std::env::var_os("PATH").unwrap(),
+            )
+            .with_stdout_data(expected)
+            .run();
+    }
+}
