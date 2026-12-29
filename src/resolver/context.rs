@@ -223,7 +223,7 @@ impl ResolverContext {
     }
 
     pub fn graph(&self) -> Graph<PackageId, HashSet<Dependency>> {
-        let mut graph: Graph<PackageId, HashSet<Dependency>> = Graph::new();
+        let mut graph: Graph<PackageId, HashSet<Dependency>> = Graph::for_resolve();
         self.activations
             .values()
             .for_each(|(r, _)| graph.add(r.package_id()));

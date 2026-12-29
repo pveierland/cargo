@@ -291,7 +291,7 @@ pub fn into_resolve(
         })
     };
 
-    let mut g = Graph::new();
+    let mut g = Graph::for_resolve();
 
     for (id, pkg) in live_pkgs.values() {
         let children = pkg

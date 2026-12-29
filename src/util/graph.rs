@@ -4,60 +4,89 @@ use std::fmt;
 use std::rc::Rc;
 
 pub struct Graph<N: Clone, E: Clone> {
-    nodes: im_rc::OrdMap<N, Edges<N, E>>,
+    nodes: OrderedMap<N, OrderedMap<N, E>>,
 }
 
-/// Most nodes have few neighbors. A small sorted tree reduces allocation
-/// for them, but copying a large tree per live resolver backtrack frame
-/// would cost quadratic time and memory. Switch to persistent subtrees
-/// before that happens.
+/// Both variants share storage on clone and iterate in key order.
+/// A tree is cheaper to build and traverse when it stays unshared during
+/// construction. Persistent maps can share subtrees across writes.
 #[derive(Clone)]
-enum Edges<N: Clone, E: Clone> {
-    Small(Rc<BTreeMap<N, E>>),
-    Large(im_rc::OrdMap<N, E>),
+enum OrderedMap<N: Clone, E: Clone> {
+    Tree(Rc<BTreeMap<N, E>>),
+    Persistent(im_rc::OrdMap<N, E>),
 }
 
-impl<N: Clone + Ord, E: Clone + Eq> PartialEq for Edges<N, E> {
+impl<N: Clone + Ord, E: Clone + Eq> PartialEq for OrderedMap<N, E> {
     fn eq(&self, other: &Self) -> bool {
         self.iter().eq(other.iter())
     }
 }
 
-impl<N: Clone + Ord, E: Clone + Eq> Eq for Edges<N, E> {}
+impl<N: Clone + Ord, E: Clone + Eq> Eq for OrderedMap<N, E> {}
 
-impl<N: Clone + Ord, E: Clone> Default for Edges<N, E> {
-    fn default() -> Self {
-        Self::Small(Rc::default())
+impl<N: Clone + Ord, E: Clone> std::ops::Index<&N> for OrderedMap<N, E> {
+    type Output = E;
+
+    fn index(&self, node: &N) -> &E {
+        match self {
+            Self::Tree(nodes) => &nodes[node],
+            Self::Persistent(nodes) => &nodes[node],
+        }
     }
 }
 
-impl<N: Clone + Ord, E: Clone> Edges<N, E> {
+impl<N: Clone + Ord, E: Clone> Default for OrderedMap<N, E> {
+    fn default() -> Self {
+        Self::Tree(Rc::default())
+    }
+}
+
+impl<N: Clone + Ord, E: Clone> OrderedMap<N, E> {
+    /// Keep small adjacency lists in trees, but bound the cost of copying
+    /// shared lists when backtracking over nodes with many neighbors.
     fn link(&mut self, key: N) -> &mut E
     where
         E: Default,
     {
-        if let Self::Small(edges) = self
+        if let Self::Tree(edges) = self
             && edges.len() >= 32
         {
-            *self = Self::Large(edges.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+            *self = Self::Persistent(edges.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
         }
+        self.entry_or_default(key)
+    }
+
+    fn entry_or_default(&mut self, key: N) -> &mut E
+    where
+        E: Default,
+    {
         match self {
-            Self::Small(edges) => Rc::make_mut(edges).entry(key).or_default(),
-            Self::Large(edges) => edges.entry(key).or_default(),
+            Self::Tree(edges) => Rc::make_mut(edges).entry(key).or_default(),
+            Self::Persistent(edges) => edges.entry(key).or_default(),
         }
     }
 
-    fn get(&self, key: &N) -> Option<&E> {
+    fn len(&self) -> usize {
         match self {
-            Self::Small(edges) => edges.get(key),
-            Self::Large(edges) => edges.get(key),
+            Self::Tree(map) => map.len(),
+            Self::Persistent(map) => map.len(),
+        }
+    }
+
+    fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&E>
+    where
+        N: Borrow<Q>,
+    {
+        match self {
+            Self::Tree(edges) => edges.get(key),
+            Self::Persistent(edges) => edges.get(key),
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = (&N, &E)> {
         match self {
-            Self::Small(edges) => itertools::Either::Left(edges.iter()),
-            Self::Large(edges) => itertools::Either::Right(edges.iter()),
+            Self::Tree(edges) => itertools::Either::Left(edges.iter()),
+            Self::Persistent(edges) => itertools::Either::Right(edges.iter()),
         }
     }
 
@@ -69,16 +98,24 @@ impl<N: Clone + Ord, E: Clone> Edges<N, E> {
 impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
     pub fn new() -> Graph<N, E> {
         Graph {
-            nodes: im_rc::OrdMap::new(),
+            nodes: OrderedMap::Persistent(im_rc::OrdMap::new()),
+        }
+    }
+
+    /// For the graph built once and then only read by a Resolve. Do not
+    /// use for backtracking: a write after cloning copies the outer tree.
+    pub(crate) fn for_resolve() -> Self {
+        Self {
+            nodes: OrderedMap::default(),
         }
     }
 
     pub fn add(&mut self, node: N) {
-        self.nodes.entry(node).or_default();
+        self.nodes.entry_or_default(node);
     }
 
     pub fn link(&mut self, node: N, child: N) -> &mut E {
-        self.nodes.entry(node).or_default().link(child)
+        self.nodes.entry_or_default(node).link(child)
     }
 
     /// Add a node and link its children with a single lookup of the parent.
@@ -88,7 +125,7 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
         node: N,
         children: impl IntoIterator<Item = Result<N, Err>>,
     ) -> Result<(), Err> {
-        let edges = self.nodes.entry(node).or_default();
+        let edges = self.nodes.entry_or_default(node);
         for child in children {
             edges.link(child?);
         }
@@ -114,7 +151,7 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
         N: Borrow<Q>,
         Q: Ord + Eq,
     {
-        self.nodes.contains_key(k)
+        self.nodes.get(k).is_some()
     }
 
     pub fn edge(&self, from: &N, to: &N) -> Option<&E> {
@@ -313,8 +350,8 @@ fn backtracking_over_large_fan_in() {
         frames.push(graph.clone());
         *graph.link(0, child) = child;
     }
-    assert!(matches!(frames[32].nodes[&0], Edges::Small(_)));
-    assert!(matches!(frames[33].nodes[&0], Edges::Large(_)));
+    assert!(matches!(frames[32].nodes[&0], OrderedMap::Tree(_)));
+    assert!(matches!(frames[33].nodes[&0], OrderedMap::Persistent(_)));
     let mut alternate = frames[33].clone();
     *alternate.link(0, 12) = 100;
     assert_eq!(alternate.edge(&0, &12), Some(&100));
@@ -345,6 +382,32 @@ fn grouped_edges_preserve_order_and_stop_at_the_first_error() {
 }
 
 #[test]
+fn completed_graph_preserves_order_and_snapshot() {
+    let mut completed = Graph::for_resolve();
+    let mut persistent = Graph::new();
+    for graph in [&mut completed, &mut persistent] {
+        for i in (1..=64).rev() {
+            graph.add(i);
+            *graph.link(0, i) = i;
+        }
+        *graph.link(0, 1) = 42;
+        let children = [Ok(2), Err("invalid"), Ok(3)];
+        assert_eq!(graph.try_add_edges(1, children), Err("invalid"));
+    }
+    assert_eq!(completed, persistent);
+    assert!(completed.iter().copied().eq(0..=64));
+    assert_eq!(completed.sort(), persistent.sort());
+    assert_eq!(completed.path_to_top(&2), persistent.path_to_top(&2));
+    assert!(completed.contains(&64));
+    assert_eq!(completed.len(), 65);
+    let snapshot = completed.clone();
+    *completed.link(0, 1) = 7;
+    assert_eq!(snapshot.edge(&0, &1), Some(&42));
+    assert_eq!(snapshot, persistent);
+    assert_ne!(completed, snapshot);
+}
+
+#[test]
 fn reverse() {
     let mut new: Graph<i32, ()> = Graph::new();
     new.link(0, 1);
@@ -367,7 +430,7 @@ impl<N: fmt::Display + Eq + Ord + Clone, E: Clone> fmt::Debug for Graph<N, E> {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(fmt, "Graph {{")?;
 
-        for (n, e) in &self.nodes {
+        for (n, e) in self.nodes.iter() {
             writeln!(fmt, "  - {}", n)?;
 
             for n in e.keys() {
@@ -394,7 +457,7 @@ impl<N: Eq + Ord + Clone, E: Clone> Graph<N, E> {
         let names = self
             .nodes
             .keys()
-            .chain(self.nodes.values().flat_map(|vs| vs.keys()))
+            .chain(self.nodes.iter().flat_map(|(_, vs)| vs.keys()))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -413,7 +476,10 @@ impl<N: Eq + Ord + Clone, E: Clone> Graph<N, E> {
 
 impl<N: Eq + Ord + Clone, E: Eq + Clone> PartialEq for Graph<N, E> {
     fn eq(&self, other: &Graph<N, E>) -> bool {
-        self.nodes.eq(&other.nodes)
+        match (&self.nodes, &other.nodes) {
+            (OrderedMap::Persistent(a), OrderedMap::Persistent(b)) => a == b,
+            _ => self.nodes == other.nodes,
+        }
     }
 }
 impl<N: Eq + Ord + Clone, E: Eq + Clone> Eq for Graph<N, E> {}
