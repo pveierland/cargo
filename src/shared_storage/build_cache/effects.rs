@@ -198,6 +198,41 @@ enum Aspect {
     Socket,
 }
 
+/// A search can inspect, open, list or connect to the same name at each
+/// level. The keys for one path are contiguous, from the first aspect
+/// through the last, with both trailing-directory flags for each.
+fn searched(used: &Uses<'_>, path: &Path) -> bool {
+    used.range((path, Aspect::Existence, false)..=(path, Aspect::Socket, true))
+        .any(|((_, aspect, _), _)| *aspect != Aspect::Execution)
+}
+
+#[test]
+fn search_checks_all_aspects_of_only_the_requested_path() {
+    let path = Path::new("dir/name");
+    let mut used = Uses::new();
+    used.insert((Path::new("dir/a"), Aspect::Socket, true), Usage::default());
+    used.insert(
+        (Path::new("dir/name/child"), Aspect::Existence, false),
+        Usage::default(),
+    );
+    used.insert((path, Aspect::Execution, false), Usage::default());
+    used.insert((path, Aspect::Execution, true), Usage::default());
+    assert!(!searched(&used, path));
+    for aspect in [
+        Aspect::Existence,
+        Aspect::Contents,
+        Aspect::Names,
+        Aspect::Socket,
+    ] {
+        for follow in [false, true] {
+            let key = (Path::new("dir/./name"), aspect, follow);
+            used.insert(key, Usage::default());
+            assert!(searched(&used, path));
+            used.remove(&key);
+        }
+    }
+}
+
 /// A trailing slash or dot requires a directory and follows the last link,
 /// even for lstat. Path comparison and strip_prefix erase that distinction.
 fn follows_directory(path: &Path) -> bool {
@@ -837,19 +872,7 @@ impl Surroundings {
             let mut below = location;
             for above in location.ancestors().skip(1) {
                 if let Ok(name) = path.strip_prefix(above) {
-                    let previous = below.join(name);
-                    let aspects = [
-                        Aspect::Existence,
-                        Aspect::Contents,
-                        Aspect::Names,
-                        Aspect::Socket,
-                    ];
-                    return (aspects.into_iter())
-                        .any(|aspect| {
-                            used.contains_key(&(previous.as_path(), aspect, false))
-                                || used.contains_key(&(previous.as_path(), aspect, true))
-                        })
-                        .then(|| name.to_owned());
+                    return searched(used, &below.join(name)).then(|| name.to_owned());
                 }
                 below = above;
             }
