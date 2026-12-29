@@ -90,6 +90,7 @@ jobs:
           virtual_ shared_storage::snapshot::
           compiler::seed:: shared_storage::tier::
           shared_storage::store:: build_cache::ipc:: scan_physical_aliases
+          build_cache::physical_seeds:: build_cache::runs:: rustc_info_cache:: lto::
       - run: cargo +nightly-2026-12-04 test --locked -p cargo-util --lib accesses::imp::tests
         if: matrix.arch == 'x86_64'
 
