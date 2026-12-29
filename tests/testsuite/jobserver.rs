@@ -436,3 +436,22 @@ fn jobserver_invalid_fd_warning() {
 "#]])
     .run();
 }
+
+#[cargo_test]
+fn helper_tracks_the_current_queue() {
+    let p = project()
+        .file("src/lib.rs", "pub fn lib() {}")
+        .file("build.rs", "fn main() {}")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check -j 2");
+        cmd.env("CARGO_LOG", "cargo::compiler::job_queue=trace");
+        cmd
+    };
+    let inline = "[..]all jobs run inline[..]";
+    check().with_stderr_does_not_contain(inline).run();
+    check().with_stderr_contains(inline).run();
+    p.change_file("src/lib.rs", "pub fn changed() {}");
+    check().with_stderr_does_not_contain(inline).run();
+    check().with_stderr_contains(inline).run();
+}

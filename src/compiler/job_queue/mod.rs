@@ -168,6 +168,7 @@ pub use self::job_state::JobState;
 /// work and then later on the entire graph is converted to `DrainState` and
 /// executed.
 pub struct JobQueue<'gctx> {
+    has_build_jobs: bool,
     queue: DependencyQueue<Unit, Artifact, Job>,
     counts: HashMap<PackageId, usize>,
     timings: Timings<'gctx>,
@@ -269,11 +270,11 @@ impl TokenRequests {
         Ok(token)
     }
 
-    fn request(&mut self, helper: &HelperThread, available: usize, demand: usize) {
+    fn request(&mut self, helper: Option<&HelperThread>, available: usize, demand: usize) {
         if let Self::Active { outstanding } = self {
             while available + *outstanding < demand {
                 trace!("requesting jobserver token");
-                helper.request_token();
+                helper.expect("only build jobs need tokens").request_token();
                 *outstanding += 1;
             }
         }
@@ -520,6 +521,7 @@ impl<'gctx> JobQueue<'gctx> {
             });
         }
         JobQueue {
+            has_build_jobs: false,
             queue: DependencyQueue::new(),
             counts: HashMap::default(),
             timings: Timings::new(bcx),
@@ -532,6 +534,7 @@ impl<'gctx> JobQueue<'gctx> {
         unit: &Unit,
         job: Job,
     ) -> CargoResult<()> {
+        self.has_build_jobs |= job.is_dirty();
         let dependencies = build_runner.scheduled_deps(unit);
         let mut queue_deps = dependencies
             .iter()
@@ -688,15 +691,23 @@ impl<'gctx> JobQueue<'gctx> {
             object_storage_outputs: std::mem::take(&mut build_runner.object_storage_outputs),
         };
 
-        // Create a helper thread for acquiring jobserver tokens
-        let messages = state.messages.clone();
-        let helper = build_runner
-            .jobserver
-            .clone()
-            .into_helper_thread(move |token| {
-                messages.push(Message::Token(token));
-            })
-            .context("failed to create helper thread for jobserver management")?;
+        // Noop and reuse jobs always run inline. A retry that needs to
+        // build will get its own queue. Keep the usual helper lifetime
+        // whenever a command could run, including provisional work.
+        let helper = if self.has_build_jobs {
+            let messages = state.messages.clone();
+            let helper = build_runner
+                .jobserver
+                .clone()
+                .into_helper_thread(move |token| {
+                    messages.push(Message::Token(token));
+                })
+                .context("failed to create helper thread for jobserver management")?;
+            Some(helper)
+        } else {
+            trace!("all jobs run inline");
+            None
+        };
 
         // Create a helper thread to manage the diagnostics for rustfix if
         // necessary.
@@ -717,7 +728,7 @@ impl<'gctx> JobQueue<'gctx> {
             let _close = DropGuard::new(state.messages.clone(), |messages| {
                 messages.close_bounded();
             });
-            match state.drain_the_queue(build_runner, scope, &helper) {
+            match state.drain_the_queue(build_runner, scope, helper.as_ref()) {
                 DrainOutcome::Complete => Ok(None),
                 DrainOutcome::Retry { reason } => Ok(Some(reason)),
                 DrainOutcome::Failed { error } => Err(error),
@@ -764,7 +775,7 @@ impl<'gctx> DrainState<'gctx> {
     fn dispatch<'s>(
         &mut self,
         runner: &mut BuildRunner<'_, '_>,
-        helper: &HelperThread,
+        helper: Option<&HelperThread>,
         scope: &'s Scope<'s, '_>,
     ) -> Result<Option<RetryReason>, ErrorToHandle> {
         if std::mem::take(&mut self.queue_changed) {
@@ -1305,7 +1316,7 @@ impl<'gctx> DrainState<'gctx> {
         mut self,
         build_runner: &mut BuildRunner<'_, '_>,
         scope: &'s Scope<'s, '_>,
-        helper: &HelperThread,
+        helper: Option<&HelperThread>,
     ) -> DrainOutcome {
         trace!("queue: {:#?}", self.queue);
         let mut errors = ErrorsDuringDrain { count: 0 };
@@ -2028,7 +2039,7 @@ feature resolver. Try updating to diesel 1.4.8 to fix this error.
         }
     }
 
-    fn reserve_tokens(&mut self, helper: &HelperThread, demand: usize) {
+    fn reserve_tokens(&mut self, helper: Option<&HelperThread>, demand: usize) {
         // Already running jobs still own their slots if the limit falls.
         self.tokens
             .truncate(demand.max(self.workers.len()).saturating_sub(1));

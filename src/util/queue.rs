@@ -24,6 +24,11 @@ pub struct Queue<T> {
 struct State<T> {
     items: VecDeque<T>,
     bounded_closed: bool,
+    // Register under the same lock as the condition being waited on.
+    // Inline jobs can otherwise issue several wakeups per message even
+    // when the scheduler is the only thread using the queue.
+    readers: usize,
+    writers: usize,
 }
 
 impl<T> Queue<T> {
@@ -33,6 +38,8 @@ impl<T> Queue<T> {
             state: Mutex::new(State {
                 items: VecDeque::new(),
                 bounded_closed: false,
+                readers: 0,
+                writers: 0,
             }),
             popper_cv: Condvar::new(),
             bounded_cv: Condvar::new(),
@@ -42,8 +49,7 @@ impl<T> Queue<T> {
 
     /// Pushes an item onto the queue, regardless of the capacity of the queue.
     pub fn push(&self, item: T) {
-        self.state.lock().unwrap().items.push_back(item);
-        self.popper_cv.notify_one();
+        self.push_locked(item, self.state.lock().unwrap());
     }
 
     /// Stops bounded delivery when the consumer exits. Pending and future
@@ -65,40 +71,58 @@ impl<T> Queue<T> {
     }
 
     fn push_bounded_locked(&self, item: T, state: MutexGuard<'_, State<T>>) {
-        let mut state = self
-            .bounded_cv
-            .wait_while(state, |s| !s.bounded_closed && s.items.len() >= self.bound)
-            .unwrap();
+        let mut state = state;
+        while !state.bounded_closed && state.items.len() >= self.bound {
+            state.writers += 1;
+            state = self.bounded_cv.wait(state).unwrap();
+            state.writers -= 1;
+        }
         if state.bounded_closed {
             return;
         }
+        self.push_locked(item, state);
+    }
+
+    fn push_locked(&self, item: T, mut state: MutexGuard<'_, State<T>>) {
         state.items.push_back(item);
-        self.popper_cv.notify_one();
+        if state.readers > 0 {
+            drop(state);
+            self.popper_cv.notify_one();
+        }
     }
 
     /// Pops an item from the queue, blocking if the queue is empty.
     pub fn pop(&self, timeout: Duration) -> Option<T> {
-        let (mut state, result) = self
-            .popper_cv
-            .wait_timeout_while(self.state.lock().unwrap(), timeout, |s| s.items.is_empty())
-            .unwrap();
-        if result.timed_out() {
-            None
-        } else {
-            let value = state.items.pop_front()?;
-            if state.items.len() < self.bound {
-                // Assumes threads cannot be canceled.
-                self.bounded_cv.notify_one();
+        let mut state = self.state.lock().unwrap();
+        if state.items.is_empty() {
+            state.readers += 1;
+            let (locked, result) = self
+                .popper_cv
+                .wait_timeout_while(state, timeout, |s| s.items.is_empty())
+                .unwrap();
+            state = locked;
+            state.readers -= 1;
+            if result.timed_out() {
+                return None;
             }
-            Some(value)
         }
+        let value = state.items.pop_front()?;
+        if state.writers > 0 && state.items.len() < self.bound {
+            drop(state);
+            // Assumes threads cannot be canceled.
+            self.bounded_cv.notify_one();
+        }
+        Some(value)
     }
 
     /// Pops all items from the queue without blocking.
     pub fn try_pop_all(&self) -> Vec<T> {
         let mut state = self.state.lock().unwrap();
         let result = state.items.drain(..).collect();
-        self.bounded_cv.notify_all();
+        if state.writers > 0 {
+            drop(state);
+            self.bounded_cv.notify_all();
+        }
         result
     }
 }
@@ -111,6 +135,32 @@ mod tests {
     use std::time::Duration;
 
     use super::Queue;
+
+    #[test]
+    fn competing_readers_and_writers_wake_after_inline_use() {
+        let queue = Queue::new(1);
+        let timeout = Duration::from_secs(10);
+        queue.push(1);
+        assert_eq!(queue.try_pop_all(), [1]);
+        assert_eq!(queue.pop(Duration::ZERO), None);
+        thread::scope(|scope| {
+            let _cleanup = DropGuard::new((), |()| queue.close_bounded());
+            let readers = (0..2)
+                .map(|_| scope.spawn(|| (0..100).map(|_| queue.pop(timeout).unwrap()).sum::<u32>()))
+                .collect::<Vec<_>>();
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        queue.push_bounded(1);
+                    }
+                });
+            }
+            assert_eq!(
+                readers.into_iter().map(|r| r.join().unwrap()).sum::<u32>(),
+                200
+            );
+        });
+    }
 
     #[test]
     fn close_bounded_releases_all_waiters() {
