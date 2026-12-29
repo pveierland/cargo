@@ -29,10 +29,7 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
 
     let original_cwd = gctx.cwd().to_owned();
     let start = std::time::Instant::now();
-    let args = match virtual_command_matches(gctx) {
-        Some(matches) => matches,
-        None => cli(gctx).try_get_matches()?,
-    };
+    let args = parse_command(gctx, std::env::args_os().skip(1), Command::try_get_matches)?;
     let parse_us = start.elapsed().as_micros();
 
     // Update the process-level notion of cwd
@@ -416,7 +413,9 @@ To pass the arguments to the subcommand, remove `--`",
                 // Note that an alias to an external command will not receive
                 // these arguments. That may be confusing, but such is life.
                 let global_args = GlobalArgs::new(&args);
-                let new_args = cli(gctx).no_binary_name(true).try_get_matches_from(alias)?;
+                let new_args = parse_command(gctx, alias.iter(), |cli| {
+                    cli.no_binary_name(true).try_get_matches_from(&alias)
+                })?;
 
                 // A workspace can define aliases. Never let their expansion
                 // grant permission to reuse a build script's effects.
@@ -670,51 +669,53 @@ fn virtual_command(name: &str) -> Option<fn() -> Command> {
     })
 }
 
-/// Both launch and adoption parse the full argv. For explicit virtual
-/// invocations, construct only the matching built-in parser. A name in an
-/// option value is merely a hint: clap must independently select that
-/// command. Errors, help, aliases and completions keep the full command tree.
-fn virtual_command_matches(gctx: &GlobalContext) -> Option<ArgMatches> {
-    let mut command = None;
-    let mut enabled = gctx.get_env_os("__CARGO_VIRTUAL_ROOT").is_some();
-    for arg in std::env::args_os().skip(1).take_while(|a| a != "--") {
-        enabled |= arg == "-Zvirtual-paths";
-        if command.is_none() {
-            command = arg.to_str().and_then(virtual_command);
-        }
-        if enabled && command.is_some() {
-            break;
+/// Build only the selected parser for common commands, including expanded
+/// aliases. A name in an option value is merely a hint: clap must independently
+/// select that command. Errors and help keep the full command tree.
+fn parse_command(
+    gctx: &GlobalContext,
+    args: impl Iterator<Item = impl AsRef<OsStr>>,
+    parse: impl Fn(Command) -> Result<ArgMatches, clap::Error>,
+) -> Result<ArgMatches, clap::Error> {
+    // Reading term configuration can emit warnings. Do it once per parse
+    // even if the selected parser falls back to the full command tree.
+    let color = cli_color(gctx);
+    if let Some(command) = args
+        .take_while(|a| a.as_ref() != "--")
+        .find_map(|arg| virtual_command(arg.as_ref().to_str()?))
+    {
+        let parser = command();
+        let name = parser.get_name().to_owned();
+        if let Ok(matches) = parse(cli_with_commands(color, vec![parser]))
+            && matches.subcommand_name() == Some(&name)
+        {
+            return Ok(matches);
         }
     }
-    if !enabled {
-        return None;
-    }
-    let parser = command?();
-    let name = parser.get_name().to_owned();
-    let args = cli_with_commands(gctx, vec![parser])
-        .try_get_matches()
-        .ok()?;
-    (args.subcommand_name() == Some(&name)).then_some(args)
+    parse(cli_with_commands(color, commands::builtin()))
+}
+
+pub fn cli(gctx: &GlobalContext) -> Command {
+    cli_with_commands(cli_color(gctx), commands::builtin())
 }
 
 #[tracing::instrument(skip_all)]
-pub fn cli(gctx: &GlobalContext) -> Command {
-    cli_with_commands(gctx, commands::builtin())
-}
-
-fn cli_with_commands(gctx: &GlobalContext, commands: Vec<Command>) -> Command {
+fn cli_color(gctx: &GlobalContext) -> clap::ColorChoice {
     // Don't let config errors get in the way of parsing arguments
     let term = gctx.get::<TermConfig>(["term"]).unwrap_or_default();
     let color = term
         .color
         .and_then(|c| c.parse().ok())
         .unwrap_or(ColorChoice::CargoAuto);
-    let color = match color {
+    match color {
         ColorChoice::Always => clap::ColorChoice::Always,
         ColorChoice::Never => clap::ColorChoice::Never,
         ColorChoice::CargoAuto => clap::ColorChoice::Auto,
-    };
+    }
+}
 
+#[tracing::instrument(name = "cli", skip_all)]
+fn cli_with_commands(color: clap::ColorChoice, commands: Vec<Command>) -> Command {
     let usage = if is_rustup() {
         color_print::cstr!(
             "<bright-cyan,bold>cargo</> <cyan>[+toolchain] [OPTIONS] [COMMAND]</>\n       <bright-cyan,bold>cargo</> <cyan>[+toolchain] [OPTIONS]</> <bright-cyan,bold>-Zscript</> <cyan><<MANIFEST_RS>> [ARGS]...</>"

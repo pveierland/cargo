@@ -24,6 +24,43 @@ fn path() -> Vec<PathBuf> {
 }
 
 #[cargo_test]
+fn parser_fallback_warns_once() {
+    let p = project()
+        .file(".cargo/config.toml", "[term]\nunknown = true")
+        .build();
+    p.cargo("build --bad-flag")
+        .with_status(1)
+        .with_stderr_data(str![[r#"
+[WARNING] unused config key `term.unknown` in `[ROOT]/foo/.cargo/config.toml`
+[ERROR] unexpected argument '--bad-flag' found
+
+Usage: cargo[EXE] build [OPTIONS]
+
+For more information, try '--help'.
+
+"#]])
+        .run();
+
+    // The argument looks like a command but is a path.
+    p.cargo("new test --help")
+        .with_stderr_data(str![[r#"
+[WARNING] unused config key `term.unknown` in `[ROOT]/foo/.cargo/config.toml`
+
+"#]])
+        .run();
+
+    // One warning for the original argv and one for the expanded alias.
+    // Falling back to render build's help must not add a third.
+    p.cargo("b --help")
+        .with_stderr_data(str![[r#"
+[WARNING] unused config key `term.unknown` in `[ROOT]/foo/.cargo/config.toml`
+[WARNING] unused config key `term.unknown` in `[ROOT]/foo/.cargo/config.toml`
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
 fn list_commands_with_descriptions() {
     let p = project().build();
     p.cargo("--list")
