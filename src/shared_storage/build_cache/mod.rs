@@ -1548,11 +1548,11 @@ fn file_digest(path: &Path) -> Option<ContentHash> {
     digest_with_buffer(fs::File::open(path).ok()?, &mut [0; 64 * 1024])
 }
 
-fn digest_with_buffer(file: fs::File, buffer: &mut [u8]) -> Option<ContentHash> {
+fn digest_with_buffer(file: impl io::Read, buffer: &mut [u8]) -> Option<ContentHash> {
     Some(hash_input(file, buffer)?.finalize().into())
 }
 
-fn hash_input(file: fs::File, buffer: &mut [u8]) -> Option<blake3::Hasher> {
+fn hash_input(file: impl io::Read, buffer: &mut [u8]) -> Option<blake3::Hasher> {
     let started = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
     let hasher = super::store::copy_and_hash(file, io::sink(), buffer).ok()?;
     if let Some(started) = started {
@@ -2346,8 +2346,7 @@ impl Request {
             // OUT_DIR can be nested in the package. Prefer the verified
             // build tree when validating generated files.
             let (path, digest) = if let Ok(relative) = path.strip_prefix(&recipe.build)
-                && let Some(digest) =
-                    verified_input(&recipe.build, relative, &self.dependencies.generated)
+                && let Some(digest) = self.dependencies.generated_input(&recipe.build, relative)
             {
                 (
                     RootedPath::Build(paths::path2bytes(relative)?.to_vec()),

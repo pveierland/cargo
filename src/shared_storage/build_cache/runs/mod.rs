@@ -377,7 +377,7 @@ pub(crate) struct ScriptOutput {
 
 /// The entries of a folder besides its regular files.
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Tree {
+pub(super) struct Tree {
     directories: BTreeSet<PathBuf>,
     /// The target of each symbolic link.
     links: BTreeMap<PathBuf, PathBuf>,

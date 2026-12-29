@@ -1440,6 +1440,12 @@ fn virtual_native_output_preserves_modes_and_internal_links() {
                 cargo.with_stderr_contains(
                     "[..]was not shared because it produced an unsupported native output tree [..]",
                 );
+                // The script must rerun, but rustc can still reuse its inputs.
+                if i == 1 {
+                    cargo.with_stderr_does_not_contain(
+                        "[RUNNING] [..]rustc --crate-name generated [..]",
+                    );
+                }
             }
             if i == 0 || matches!(kind, "cycle" | "special") {
                 cargo.with_stderr_contains(VIRTUAL_RUN);
@@ -1496,7 +1502,7 @@ fn virtual_native_output_restores_large_tree_and_sibling_links() {
         return;
     }
     native_package(
-        r#"
+        r##"
         use std::os::unix::fs::{PermissionsExt, symlink};
         let lib = out.join("lib64");
         std::fs::create_dir(&lib).unwrap();
@@ -1506,17 +1512,20 @@ fn virtual_native_output_restores_large_tree_and_sibling_links() {
         symlink("libdemo.so.1.2", lib.join("libdemo.so.1")).unwrap();
         symlink("libdemo.so.1", lib.join("libdemo.so")).unwrap();
         symlink("lib64", out.join("lib")).unwrap();
+        println!("cargo::rustc-link-search=native={}", out.join("lib").display());
         std::fs::hard_link(&file, lib.join("other")).unwrap();
-        // These directories are already present when Cargo verifies the
-        // staged tree, before it adds the hard links and symlinks.
+        // Exceed the regular source inventory limit with actual headers.
         for i in 0..4100 {
-            std::fs::create_dir(lib.join(format!("part-{i}"))).unwrap();
+            let part = lib.join(format!("part-{i}"));
+            std::fs::create_dir(&part).unwrap();
+            std::fs::write(part.join("header.h"), b"#pragma once\n").unwrap();
         }
-    "#,
+    "##,
     );
     let first = native_worktree("first");
     let output = virtual_native(&first, "one")
         .with_stderr_contains(VIRTUAL_RUN)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name generated [..]")
         .with_stdout_contains("/cargo/build/debug/[..]/out")
         .run()
         .stdout;
@@ -1525,6 +1534,7 @@ fn virtual_native_output_restores_large_tree_and_sibling_links() {
     assert_eq!(
         virtual_native(&second, "one")
             .with_stderr_does_not_contain(VIRTUAL_RUN)
+            .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name generated [..]")
             .run()
             .stdout,
         output
@@ -1552,7 +1562,195 @@ fn virtual_native_output_restores_large_tree_and_sibling_links() {
     assert_eq!(file.nlink(), 2);
     let alias = out.join("lib64/other").symlink_metadata().unwrap();
     assert_eq!(file.ino(), alias.ino());
-    assert!(out.join("lib64/part-4099").is_dir());
+    assert_eq!(
+        std::fs::read(out.join("lib/part-4099/header.h")).unwrap(),
+        b"#pragma once\n"
+    );
+}
+
+#[cargo_test]
+fn virtual_native_output_reuses_compilation_through_sibling_link() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        std::fs::rename(out.join("location"), out.join("original")).unwrap();
+        for target in ["one", "two"] {
+            std::fs::write(out.join(target), format!("{}/{target}", out.display())).unwrap();
+        }
+        let target = std::env::var("NATIVE_INPUT").unwrap();
+        std::os::unix::fs::symlink(target, out.join("location")).unwrap();
+    "#,
+    );
+    for (name, target, hit) in [
+        ("first", "one", false),
+        ("second", "one", true),
+        ("third", "two", false),
+        ("fourth", "two", true),
+    ] {
+        let p = native_worktree(name);
+        let mut cmd = virtual_native(&p, target);
+        let compile = "[RUNNING] [..]rustc --crate-name generated [..]";
+        if hit {
+            cmd.with_stderr_does_not_contain(VIRTUAL_RUN)
+                .with_stderr_does_not_contain(compile);
+        } else {
+            cmd.with_stderr_contains(VIRTUAL_RUN)
+                .with_stderr_contains(compile);
+        }
+        cmd.with_stdout_contains(format!("/cargo/build/debug/[..]/out/{target}"))
+            .run();
+    }
+    assert!(folders().is_empty());
+}
+
+#[cargo_test]
+fn virtual_native_search_directory_of_a_transitive_dependency() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        let input = std::env::var("NATIVE_INPUT").unwrap();
+        for dir in ["build", "include", "one", "install", "install/lib"] {
+            std::fs::create_dir(out.join(dir)).unwrap();
+        }
+        let header = if input == "base" { "old" } else { "new" };
+        std::fs::write(out.join("include/demo.h"), header).unwrap();
+        std::fs::write(out.join("one/libdemo.so"), "original").unwrap();
+        let lib = if input == "bytes" { "changed" } else { "original" };
+        std::fs::write(out.join("install/lib/libdemo.so"), lib).unwrap();
+        let target = match input.as_str() {
+            "base" | "header" => "one".into(),
+            "absolute" => out.join("install/lib"),
+            _ => "install/lib".into(),
+        };
+        std::os::unix::fs::symlink(target, out.join("lib")).unwrap();
+        println!("cargo::rustc-link-search=native={}/build/../lib", out.display());
+    "#,
+    );
+    Package::new("downstream", "1.0.0")
+        .edition("2021")
+        .dep("generated", "1.0.0")
+        .file("src/lib.rs", "pub use generated::DIR;")
+        .publish();
+    // The dependency metadata stays the same. Only the search path's
+    // alias and contents should affect the downstream rlib.
+    for (name, input, hit) in [
+        ("first", "base", false),
+        ("same", "base", true),
+        ("header", "header", true),
+        ("retarget", "alias", false),
+        ("nested", "alias", true),
+        ("absolute", "absolute", false),
+        ("absolute-repeat", "absolute", true),
+        ("library", "bytes", false),
+        ("repeat", "bytes", true),
+    ] {
+        let p = project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                &format!("{MANIFEST}\n[dependencies]\ndownstream='1'"),
+            )
+            .file(
+                "src/main.rs",
+                r#"fn main() { println!("{}", downstream::DIR); }"#,
+            )
+            .build();
+        let mut cmd = virtual_native(&p, input);
+        if input == "header" {
+            cmd.with_stderr_contains(VIRTUAL_RUN);
+        }
+        if hit {
+            cmd.with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name downstream [..]");
+        } else {
+            cmd.with_stderr_contains(
+                "[RUNNING] [..]rustc --crate-name downstream [..]-L native=/cargo/build/[..]/out/build/../lib[..]",
+            );
+        }
+        cmd.with_stdout_contains("/cargo/build/debug/[..]/out")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn virtual_native_macro_reads_through_sibling_link() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    Package::new("probe", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            r#"
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::read_to_string(out.join("current")).unwrap().parse().unwrap()
+            }
+        "#,
+        )
+        .publish();
+    Package::new("generated", "1.0.0")
+        .links("native")
+        .dep("probe", "1.0.0")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "generated"
+            version = "1.0.0"
+            links = "native"
+            edition = "2021"
+            [dependencies]
+            probe = "1.0.0"
+        "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+                // Keep the macro's environment identical across all compilations.
+                println!("cargo::rustc-env=NATIVE_INPUT=constant");
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("one"), "17").unwrap();
+                std::fs::write(out.join("two"), "23").unwrap();
+                let target = match std::env::var("NATIVE_INPUT").unwrap().as_str() {
+                    "absolute" => out.join("one"),
+                    name => name.into(),
+                };
+                std::os::unix::fs::symlink(target, out.join("current")).unwrap();
+            }
+        "#,
+        )
+        .file("src/lib.rs", "pub const DIR: u32 = probe::value!();")
+        .publish();
+    for (name, target, expected, hit) in [
+        ("first", "one", "17", false),
+        ("same", "one", "17", true),
+        ("changed", "two", "23", false),
+        ("repeat", "two", "23", true),
+        // An absolute link is readable locally but cannot prove confinement.
+        ("absolute", "absolute", "17", false),
+        ("absolute-again", "absolute", "17", false),
+    ] {
+        let p = native_worktree(name);
+        let mut cmd = virtual_native(&p, target);
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        let compile = "[RUNNING] [..]rustc --crate-name generated [..]";
+        if hit {
+            cmd.with_stderr_does_not_contain(compile);
+        } else {
+            cmd.with_stderr_contains(compile);
+        }
+        cmd.with_stdout_contains(expected).run();
+    }
 }
 
 #[cargo_test]

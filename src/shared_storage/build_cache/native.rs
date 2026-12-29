@@ -122,7 +122,18 @@ impl Directories {
             .is_some_and(|path| self.directories.contains_key(Path::new(path)))
     }
 
-    pub(super) fn hash_contents(&self, hash: &mut KeyHasher) -> Option<()> {
+    pub(super) fn needs_contents(&self, root: &Path) -> bool {
+        self.directories
+            .iter()
+            .any(|(path, dir)| matches!(dir.coverage, Coverage::Contents) && path.starts_with(root))
+    }
+
+    pub(super) fn hash_contents(
+        &self,
+        hash: &mut KeyHasher,
+        trees: &BTreeMap<PathBuf, super::runs::Tree>,
+        foreign: &BTreeSet<&Path>,
+    ) -> Option<()> {
         // The arguments retain the search order. File evidence uses
         // stable identities because private locations have random names.
         let mut directories: Vec<_> = self.directories.iter().collect();
@@ -137,6 +148,9 @@ impl Directories {
                 return None;
             }
         }
+        // Several -L spellings may designate one native search directory.
+        // Revalidate all aliases, but read the subtree only once per snapshot.
+        let mut searched = BTreeMap::new();
         for (path, directory) in directories {
             match directory.coverage {
                 Coverage::Location => {}
@@ -151,6 +165,32 @@ impl Directories {
                 Coverage::Contents => {
                     let identity = directory.identity.as_os_str().as_encoded_bytes();
                     hash.field("native-directory", identity);
+                    // The complete producer tree is already in this digest.
+                    // Validate the search path against that same inventory,
+                    // including directory aliases, without walking it again.
+                    if let Some((tree, relative)) = trees
+                        .iter()
+                        .find_map(|(root, tree)| Some((tree, path.strip_prefix(root).ok()?)))
+                    {
+                        if !tree.contains_directory(relative) || !path.is_dir() {
+                            return None;
+                        }
+                        hash.field(
+                            "native-subdirectory",
+                            relative.as_os_str().as_encoded_bytes(),
+                        );
+                        continue;
+                    }
+                    if let Some(root) = foreign.iter().copied().find(|root| path.starts_with(root))
+                    {
+                        super::runs::Tree::hash_search_directory(
+                            root,
+                            path.strip_prefix(root).ok()?,
+                            hash,
+                            &mut searched,
+                        )?;
+                        continue;
+                    }
                     for (file, digest) in snapshot(path)? {
                         hash.hash_field("native", file.as_os_str().as_encoded_bytes(), digest);
                     }
@@ -195,7 +235,11 @@ mod tests {
             },
         );
         let hash = |dirs: &Directories| {
-            dirs.hash_contents(&mut KeyHasher::new("test-directory-collisions"))
+            dirs.hash_contents(
+                &mut KeyHasher::new("test-directory-collisions"),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+            )
         };
         assert!(hash(&dirs).is_some());
         dirs.directories.get_mut(&private).unwrap().identity = identity;
@@ -232,7 +276,8 @@ mod tests {
                 );
             }
             let mut hash = KeyHasher::new("test-private-directories");
-            dirs.hash_contents(&mut hash).unwrap();
+            dirs.hash_contents(&mut hash, &BTreeMap::new(), &BTreeSet::new())
+                .unwrap();
             hash.finish_hash()
         };
         assert_eq!(digest(["a", "b", "c"]), digest(["f", "e", "d"]));

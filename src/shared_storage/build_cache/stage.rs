@@ -218,7 +218,8 @@ impl Request {
                 RootedPath::Build(bytes) => {
                     let relative = Path::new(std::str::from_utf8(bytes)?);
                     anyhow::ensure!(
-                        verified_input(&self.recipe.build, relative, &self.dependencies.generated)
+                        self.dependencies
+                            .generated_input(&self.recipe.build, relative)
                             == Some(digest),
                         "unknown generated source"
                     );

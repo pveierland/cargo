@@ -12,11 +12,11 @@ use cargo_util::ProcessBuilder;
 use cargo_util_schemas::core::CrateType;
 
 use super::macros::Macros;
-use super::native;
 use super::{
     BuildRunner, CompileMode, ContentHash, KeyHasher, Product, Unit, UnitCache, UnitIndex,
     file_digest, snapshot,
 };
+use super::{native, runs};
 
 const ADMISSION_DEPENDENCIES_DOMAIN: &str = "admission-dependencies-v1";
 const LIBRARY_DEPENDENCIES_DOMAIN: &str = "library-dependencies-v1";
@@ -129,12 +129,34 @@ pub(super) struct Snapshot {
     /// Only files observed in completed script output trees. Paths are
     /// relative to the build directory, just like the artifact keys.
     pub(super) generated: BTreeMap<PathBuf, ContentHash>,
+    native_trees: BTreeMap<PathBuf, runs::Tree>,
+}
+
+impl Snapshot {
+    pub(super) fn generated_input(&self, build: &Path, relative: &Path) -> Option<&ContentHash> {
+        if relative.to_str()?.contains(['\r', '\n', '\0']) {
+            return None;
+        }
+        if let Some(digest) = super::verified_input(build, relative, &self.generated) {
+            return Some(digest);
+        }
+        // Keep the original spelling in dep-info. Only the in-memory
+        // lookup uses a sibling's name, and only in its producer's tree.
+        for (root, tree) in &self.native_trees {
+            let base = root.strip_prefix(build).ok()?;
+            if let Ok(name) = relative.strip_prefix(base) {
+                return self.generated.get(&base.join(tree.resolve(name)?));
+            }
+        }
+        None
+    }
 }
 
 struct Generated {
     outputs: Arc<Mutex<BuildScriptOutputs>>,
     unit: UnitHash,
     out_dir: PathBuf,
+    native: bool,
 }
 
 impl Generated {
@@ -227,6 +249,7 @@ impl Inputs {
                         outputs: runner.build_script_outputs.clone(),
                         unit: runner.get_run_build_script_metadata(dep),
                         out_dir,
+                        native: runs::native_output_candidate(dep),
                     },
                 );
                 continue;
@@ -270,6 +293,7 @@ impl Inputs {
                     outputs: runner.build_script_outputs.clone(),
                     unit: runner.get_run_build_script_metadata(dep),
                     out_dir,
+                    native: runs::native_output_candidate(dep),
                 };
                 if inputs.generated.insert(relative, generated).is_some() {
                     return None;
@@ -518,6 +542,7 @@ impl Inputs {
             prefix
         });
         let mut files = BTreeMap::new();
+        let mut native_trees = BTreeMap::new();
         for (relative, generated) in &self.generated {
             // Frame each output tree, including empty ones, by producer.
             hash.field("out-dir", relative.as_os_str().as_encoded_bytes());
@@ -541,6 +566,14 @@ impl Inputs {
                 if *folder != generated.out_dir {
                     return None;
                 }
+            } else if generated.native && cache.virtual_paths.is_some() && !cache.native_folders {
+                compiled = None;
+                let tree =
+                    runs::Tree::fingerprint(&generated.out_dir, &mut hash, |path, digest| {
+                        files.insert(relative.join(path), digest);
+                    })?;
+                native_trees.insert(generated.out_dir.clone(), tree);
+                continue;
             }
             let root = folder.as_deref().unwrap_or(&generated.out_dir);
             for (path, digest) in snapshot(root)? {
@@ -548,11 +581,32 @@ impl Inputs {
                 files.insert(relative.join(path), digest);
             }
         }
-        self.native.hash_contents(&mut hash)?;
+        // An rlib can see a foreign script's native search directory even
+        // when it otherwise consumes only the dependency's metadata. Do
+        // not expose that tree as generated Rust sources or macro evidence.
+        let mut foreign = BTreeSet::new();
+        if let Some(layout) = &cache.virtual_paths
+            && !cache.native_folders
+        {
+            for script in self.script_outputs.values() {
+                if script.native
+                    && self.native.needs_contents(&script.out_dir)
+                    && script.shared_folder().is_none()
+                {
+                    compiled = None;
+                    let base = script.out_dir.strip_prefix(layout.build()).ok()?;
+                    hash.field("native-out-dir", base.as_os_str().as_encoded_bytes());
+                    foreign.insert(script.out_dir.as_path());
+                }
+            }
+        }
+        self.native
+            .hash_contents(&mut hash, &native_trees, &foreign)?;
         Some(Snapshot {
             digest: hash.finish_hash(),
             compiled: compiled.map(KeyHasher::finish_hash),
             generated: files,
+            native_trees,
         })
     }
 }
