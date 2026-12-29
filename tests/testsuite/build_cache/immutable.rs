@@ -109,6 +109,62 @@ fn macro_inspects_and_lists_an_immutable_entry() {
     assert_value(&moved, 3);
 }
 
+/// A mutable ancestor of an immutable include can also be a macro input.
+/// Changing just the target directory's name changes the computed lookup,
+/// even when the two target directories have the same depth and parent.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn macro_computes_an_include_ancestor_from_the_output_directory() {
+    use super::macros::{CONSUMER, cargo, lock_absolute_fixtures, worktree};
+
+    let _lock = lock_absolute_fixtures();
+    let fixture = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let store = Store::at(root.join("first/store"));
+    let entry = store.add("entry", "unchanged");
+    std::fs::create_dir(root.join("second")).unwrap();
+    set_mode(&root.join("first"), 0o755);
+    set_mode(&root.join("second"), 0o775);
+
+    let p = worktree(
+        "workspace",
+        r#"
+        use std::os::unix::fs::PermissionsExt;
+        let mut args = std::env::args_os();
+        assert!(args.any(|arg| arg == "--out-dir"));
+        let out = std::path::PathBuf::from(args.next().unwrap());
+        let profile = out.ancestors().find(|dir| dir.ends_with("debug")).unwrap();
+        let target = profile.parent().unwrap();
+        let sibling = target.parent().unwrap().parent().unwrap().join(target.file_stem().unwrap());
+        let mode = std::fs::metadata(sibling).unwrap().permissions().mode();
+        if mode & 0o020 == 0 { 17 } else { 23 }
+        "#,
+    );
+    p.change_file("consumer/src/lib.rs", &format!(
+        "pub const DATA: &[u8] = include_bytes!({:?}); pub fn value() -> u32 {{ probe::value!() }}",
+        entry.join("value")
+    ));
+    for (target, run, value) in [
+        ("first.build", "producer", "17\n"),
+        ("first.build", "same", "17\n"),
+        ("second.build", "moved", "23\n"),
+    ] {
+        let dir = root.join("targets").join(target);
+        let mut cmd = cargo(&p, "build");
+        cmd.arg("--target-dir").arg(&dir);
+        if run == "same" {
+            cmd.with_stderr_does_not_contain(CONSUMER);
+        } else {
+            cmd.with_stderr_contains(CONSUMER);
+        }
+        cmd.run();
+        p.process(dir.join("debug/app"))
+            .with_stdout_data(value)
+            .run();
+        std::fs::rename(dir, root.join(run)).unwrap();
+    }
+}
+
 /// Publish a library whose dependency names a native library directory.
 fn publish_native() {
     Package::new("native-sys", "0.1.0")
