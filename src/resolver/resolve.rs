@@ -42,8 +42,6 @@ pub struct Resolve {
     /// registry every time it runs, and keeps the resolve in a locked state
     /// so it doesn't re-resolve the unused entries.
     unused_patches: Vec<PackageId>,
-    /// A map from packages to a set of their public dependencies
-    public_dependencies: HashMap<PackageId, HashSet<PackageId>>,
     /// Version of the `Cargo.lock` format, see
     /// `cargo::resolver::encode` for more.
     version: ResolveVersion,
@@ -163,22 +161,6 @@ impl Resolve {
         summaries: HashMap<PackageId, Summary>,
     ) -> Resolve {
         let reverse_replacements = replacements.iter().map(|(&p, &r)| (r, p)).collect();
-        let public_dependencies = graph
-            .iter()
-            .map(|p| {
-                let public_deps = graph
-                    .edges(p)
-                    .filter(|(_, deps)| {
-                        deps.iter()
-                            .any(|d| d.kind() == DepKind::Normal && d.is_public())
-                    })
-                    .map(|(dep_package, _)| *dep_package)
-                    .collect::<HashSet<PackageId>>();
-
-                (*p, public_deps)
-            })
-            .collect();
-
         Resolve {
             graph,
             replacements,
@@ -187,7 +169,6 @@ impl Resolve {
             checksums,
             metadata,
             unused_patches,
-            public_dependencies,
             version,
             summaries,
         }
@@ -377,10 +358,19 @@ unable to verify that `{0}` is the same as when the lockfile was generated
     }
 
     pub fn is_public_dep(&self, pkg: PackageId, dep: PackageId) -> bool {
-        self.public_dependencies
-            .get(&pkg)
-            .map(|public_deps| public_deps.contains(&dep))
-            .unwrap_or_else(|| panic!("Unknown dependency {:?} for package {:?}", dep, pkg))
+        // Visibility belongs to the direct edge. Do not follow a [replace]
+        // mapping here, even when looking up its name would follow it.
+        let Some(deps) = self.graph.edge(&pkg, &dep) else {
+            assert!(
+                self.graph.contains(&pkg),
+                "Unknown dependency {:?} for package {:?}",
+                dep,
+                pkg
+            );
+            return false;
+        };
+        deps.iter()
+            .any(|d| d.kind() == DepKind::Normal && d.is_public())
     }
 
     pub fn query(&self, spec: &str) -> CargoResult<PackageId> {
@@ -485,7 +475,7 @@ impl PartialEq for Resolve {
         compare! {
             // fields to compare
             graph replacements reverse_replacements features
-            checksums metadata unused_patches public_dependencies summaries
+            checksums metadata unused_patches summaries
             |
             // fields to ignore
             version
