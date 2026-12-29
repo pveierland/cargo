@@ -267,52 +267,64 @@ impl Ord for DepsFrame {
     }
 }
 
-/// Note that an `OrdSet` is used for the remaining dependencies that need
-/// activation. This set is sorted by how many candidates each dependency has.
-///
-/// This helps us get through super constrained portions of the dependency
-/// graph quickly and hopefully lock down what later larger dependencies can
-/// use (those with more candidates).
+/// Activate the most constrained dependencies first, breaking ties by
+/// insertion order. Keep the minimum frame outside the persistent set so
+/// siblings with the same candidate count can advance without tree updates.
 #[derive(Clone)]
 pub struct RemainingDeps {
-    /// a monotonic counter, increased for each new insertion.
-    time: u32,
-    /// the data is augmented by the insertion time.
-    /// This insures that no two items will cmp eq.
-    /// Forcing the `OrdSet` into a multi set.
-    data: im_rc::OrdSet<(DepsFrame, u32)>,
+    time: u64,
+    /// Present whenever there is work. All queued frames have a sibling.
+    front: Option<(DepsFrame, u64)>,
+    rest: im_rc::OrdSet<(DepsFrame, u64)>,
 }
 
 impl RemainingDeps {
     pub fn new() -> RemainingDeps {
         RemainingDeps {
             time: 0,
-            data: im_rc::OrdSet::new(),
+            front: None,
+            rest: im_rc::OrdSet::new(),
         }
     }
-    pub fn push(&mut self, x: DepsFrame) {
-        let insertion_time = self.time;
-        self.data.insert((x, insertion_time));
+    pub fn push(&mut self, frame: DepsFrame) {
+        // A dependency with zero candidates is still work.
+        if frame.remaining_siblings.peek().is_none() {
+            return;
+        }
+        let mut entry = (frame, self.time);
         self.time += 1;
+        let Some(front) = &mut self.front else {
+            self.front = Some(entry);
+            return;
+        };
+        if entry < *front {
+            std::mem::swap(front, &mut entry);
+        }
+        self.rest.insert(entry);
     }
     pub fn pop_most_constrained(&mut self) -> Option<(bool, (Summary, DepInfo))> {
-        while let Some((mut deps_frame, insertion_time)) = self.data.remove_min() {
-            let just_here_for_the_error_messages = deps_frame.just_for_error_messages;
-
-            // Figure out what our next dependency to activate is, and if nothing is
-            // listed then we're entirely done with this frame (yay!) and we can
-            // move on to the next frame.
-            let sibling = deps_frame.remaining_siblings.iter().next().cloned();
-            if let Some(sibling) = sibling {
-                let parent = Summary::clone(&deps_frame.parent);
-                self.data.insert((deps_frame, insertion_time));
-                return Some((just_here_for_the_error_messages, (parent, sibling)));
-            }
+        let (mut frame, time) = self.front.take()?;
+        let sibling = frame.remaining_siblings.iter().next()?.clone();
+        let errors_only = frame.just_for_error_messages;
+        let Some((_, candidates, _)) = frame.remaining_siblings.peek() else {
+            self.front = self.rest.remove_min();
+            return Some((errors_only, (frame.parent, sibling)));
+        };
+        let parent = frame.parent.clone();
+        if candidates.len() == sibling.1.len() {
+            self.front = Some((frame, time));
+        } else {
+            self.rest.insert((frame, time));
+            self.front = self.rest.remove_min();
         }
-        None
+        Some((errors_only, (parent, sibling)))
     }
     pub fn iter(&mut self) -> impl Iterator<Item = (PackageId, &Dependency)> + '_ {
-        self.data.iter().flat_map(|(other, _)| other.flatten())
+        // Conflict selection depends on the first matching dependency.
+        self.front
+            .iter()
+            .chain(self.rest.iter())
+            .flat_map(|(frame, _)| frame.flatten())
     }
 }
 
@@ -408,4 +420,63 @@ impl<T> Clone for RcVecIter<T> {
             offset: self.offset,
         }
     }
+}
+
+#[test]
+fn remaining_deps_preserve_order_across_backtracking() -> CargoResult<()> {
+    // Model the queue as a vector in insertion order, stably sorted afresh
+    // after each step. Check the conflict iterator as well as activation.
+    fn step(queue: &mut RemainingDeps, frames: &mut [DepsFrame]) -> bool {
+        let mut pending: Vec<_> = frames
+            .iter_mut()
+            .filter(|f| f.remaining_siblings.peek().is_some())
+            .collect();
+        pending.sort();
+        assert!(queue.iter().eq(pending.iter().flat_map(|f| f.flatten())));
+        let expected = pending.first_mut().map(|f| {
+            let info = f.remaining_siblings.iter().next().unwrap().clone();
+            (f.just_for_error_messages, (f.parent.clone(), info))
+        });
+        assert_eq!(queue.pop_most_constrained(), expected);
+        expected.is_some()
+    }
+
+    let source = SourceId::from_url("registry+https://example.com/index")?;
+    let mut queue = RemainingDeps::new();
+    let mut frames = Vec::new();
+    let mut snapshots = Vec::new();
+    let pushes: &[(bool, &[usize])] = &[
+        (false, &[]),
+        (false, &[1, 1, 1, 3]),
+        (false, &[1, 2, 3]),
+        (true, &[2, 3]),
+        (true, &[0, 3]),
+        (false, &[0, 1]),
+    ];
+    for (i, &(errors, widths)) in pushes.iter().enumerate() {
+        let id = PackageId::try_new(format!("p{i}"), "1.0.0", source)?;
+        let parent = Summary::new(id, Vec::new(), &BTreeMap::new(), None::<&String>, None)?;
+        let mut siblings = Vec::new();
+        for (j, &width) in widths.iter().enumerate() {
+            let dep = Dependency::parse(format!("d{j}"), Some("1"), source)?;
+            siblings.push((
+                dep,
+                Rc::new(vec![parent.clone(); width]),
+                FeaturesSet::default(),
+            ));
+        }
+        let frame = DepsFrame {
+            parent,
+            just_for_error_messages: errors,
+            remaining_siblings: RcVecIter::new(Rc::new(siblings)),
+        };
+        queue.push(frame.clone());
+        frames.push(frame);
+        snapshots.push((queue.clone(), frames.clone()));
+        step(&mut queue, &mut frames);
+    }
+    for (mut queue, mut frames) in snapshots {
+        while step(&mut queue, &mut frames) {}
+    }
+    Ok(())
 }
