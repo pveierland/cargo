@@ -9,6 +9,7 @@ pub(super) fn attach(
     _: Scope,
     _: &Delegates,
     _: Option<OriginTracking>,
+    _: bool,
 ) -> Option<Receiver<Recording>> {
     Some(channel().1)
 }

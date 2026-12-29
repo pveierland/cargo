@@ -315,7 +315,12 @@ impl Surroundings {
         } else {
             tempfile::Builder::new().prefix("cargo-script").tempdir()?
         };
-        let recorder = AccessRecorder::new().scope(Scope::Changes);
+        // inputs already merges identical link inspections and missing
+        // program diagnostics use a set. A stat of the same path still
+        // needs its own evidence.
+        let recorder = AccessRecorder::new()
+            .scope(Scope::Changes)
+            .compact_link_targets();
         let recorder = if self.fixed_locations() {
             recorder.track_link_targets()
         } else {

@@ -171,6 +171,7 @@ pub struct AccessRecorder {
     scope: Scope,
     delegates: Delegates,
     read_origins: Option<OriginTracking>,
+    compact_links: bool,
     observation: Arc<Mutex<Option<Receiver<Recording>>>>,
 }
 
@@ -211,6 +212,16 @@ impl AccessRecorder {
         self
     }
 
+    /// Allow omission of repeated [`ReadOrigin::LinkTarget`] inspections
+    /// with the exact same path bytes. The first one is always retained.
+    /// Only applies when tracking origins in [`Scope::Changes`] without
+    /// delegates. Leave disabled if the number of requests or the order
+    /// of a repeated inspection relative to other events matters.
+    pub fn compact_link_targets(mut self) -> Self {
+        self.compact_links = true;
+        self
+    }
+
     /// Omit `program` and everything it does or starts. Use this for a tool
     /// whose inputs the caller accounts for in another way.
     pub fn delegate(mut self, program: PathBuf) -> Self {
@@ -243,8 +254,13 @@ impl AccessRecorder {
         let track = self
             .read_origins
             .filter(|_| self.scope == Scope::Changes && self.delegates.programs.is_empty());
-        *self.observation.lock().unwrap() =
-            imp::attach(command, self.scope, &self.delegates, track);
+        *self.observation.lock().unwrap() = imp::attach(
+            command,
+            self.scope,
+            &self.delegates,
+            track,
+            self.compact_links,
+        );
     }
 
     /// Return the observation once the command has exited.

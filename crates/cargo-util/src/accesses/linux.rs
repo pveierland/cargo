@@ -145,6 +145,7 @@ pub(super) fn attach(
     scope: Scope,
     delegates: &Delegates,
     read_origins: Option<OriginTracking>,
+    compact_links: bool,
 ) -> Option<Receiver<Recording>> {
     let (sender, observation) = channel();
     let filter = filter(
@@ -152,7 +153,7 @@ pub(super) fn attach(
         delegates.track,
         read_origins == Some(OriginTracking::Full),
     );
-    let origins = read_origins.map(|mode| ReadOrigins::new(command, mode));
+    let origins = read_origins.map(|mode| ReadOrigins::new(command, mode, compact_links));
     let delegates = delegates.clone();
     let Ok((ours, theirs)) = UnixStream::pair() else {
         return Some(observation);
@@ -494,9 +495,47 @@ fn no_directory_descriptors(task: u32) -> bool {
     })
 }
 
+/// Native tools repeatedly inspect the same path components for symlinks.
+/// Keep indices into the append-only recording. A collision simply forgets
+/// the previous entry, so memory stays bounded even for unique names.
+#[derive(Default)]
+struct RecentLinks {
+    slots: Option<Box<[usize; Self::SLOTS]>>,
+    misses: usize,
+}
+
+impl RecentLinks {
+    const SLOTS: usize = 1024;
+
+    fn repeated(&mut self, accesses: &[Access], path: &Path) -> bool {
+        use std::hash::BuildHasher;
+
+        // Avoid allocating for small scripts and stop hashing after a
+        // sustained run of misses covering half the table.
+        if accesses.len() < 128 || self.misses >= Self::SLOTS / 2 {
+            return false;
+        }
+        let slots = self
+            .slots
+            .get_or_insert_with(|| Box::new([usize::MAX; Self::SLOTS]));
+        let hash = rustc_hash::FxBuildHasher.hash_one(path.as_os_str());
+        let index = hash as usize % slots.len();
+        if let Some(Access::Inspect(previous)) = accesses.get(slots[index])
+            && previous.as_os_str() == path.as_os_str()
+        {
+            self.misses = 0;
+            return true;
+        }
+        slots[index] = accesses.len();
+        self.misses += 1;
+        false
+    }
+}
+
 #[derive(Default)]
 struct ReadOrigins {
     mode: OriginTracking,
+    recent_links: Option<RecentLinks>,
     libraries: Vec<PathBuf>,
     /// Only extend through the last known origin.
     values: Vec<ReadOrigin>,
@@ -507,10 +546,12 @@ struct ReadOrigins {
 }
 
 impl ReadOrigins {
-    fn new(command: &Command, mode: OriginTracking) -> Self {
+    fn new(command: &Command, mode: OriginTracking, compact_links: bool) -> Self {
+        let recent_links = compact_links.then(RecentLinks::default);
         if mode == OriginTracking::LinkTargets {
             return Self {
                 mode,
+                recent_links,
                 ..Self::default()
             };
         }
@@ -523,6 +564,7 @@ impl ReadOrigins {
             .filter(|dir| dir.is_absolute())
             .collect();
         Self {
+            recent_links,
             libraries,
             ..Self::default()
         }
@@ -830,6 +872,17 @@ impl Supervisor {
                     let index = accesses.len();
                     match (decoded.origin, decoded.accesses.as_slice()) {
                         (ReadOrigin::Unknown, _) => {}
+                        // Only after SEND succeeds. LinkTarget is final,
+                        // unlike a pending relative read, and never opens
+                        // a directory for a subsequent listing.
+                        (ReadOrigin::LinkTarget, [Access::Inspect(path)])
+                            if origins
+                                .recent_links
+                                .as_mut()
+                                .is_some_and(|links| links.repeated(accesses, path)) =>
+                        {
+                            return;
+                        }
                         (
                             ReadOrigin::InitialDirectory,
                             [Access::Open(path) | Access::Inspect(path)],
@@ -1624,6 +1677,92 @@ mod tests {
             evidence(Access::Inspect("/dev/null/missing".into())),
             [InitialDirectory]
         );
+    }
+
+    #[test]
+    fn compact_link_targets_requires_an_exact_match_and_gives_up_on_misses() {
+        let mut links = RecentLinks::default();
+        let mut accesses = vec![Access::Inspect("/a/b".into()); 128];
+        assert!(!links.repeated(&accesses[..127], Path::new("/a/b")));
+        assert!(links.slots.is_none());
+        // Force a collision with a path that compares equal as a Path.
+        links.slots = Some(Box::new([0; RecentLinks::SLOTS]));
+        assert!(!links.repeated(&accesses, Path::new("/a//b")));
+        accesses.push(Access::Inspect("/a//b".into()));
+        assert!(links.repeated(&accesses, Path::new("/a//b")));
+        for i in 0..RecentLinks::SLOTS / 2 {
+            let path = PathBuf::from(format!("/unique/{i}"));
+            assert!(!links.repeated(&accesses, &path));
+            accesses.push(Access::Inspect(path));
+        }
+        let Some(Access::Inspect(last)) = accesses.last() else {
+            unreachable!()
+        };
+        assert!(!links.repeated(&accesses, last));
+    }
+
+    #[test]
+    fn compact_link_targets_keeps_raw_spellings_and_other_origins() {
+        use ReadOrigin::LinkTarget;
+
+        for compact in [false, true] {
+            let listener = UnixStream::pair().unwrap().0.into();
+            let mut supervisor = Supervisor::new(listener, Delegates::default(), Scope::Changes);
+            supervisor.read_origins = Some(ReadOrigins::new(
+                &Command::new("script"),
+                OriginTracking::Full,
+                compact,
+            ));
+            // SAFETY: all members are integers.
+            let mut request: libc::seccomp_notif = unsafe { zeroed() };
+            // Start past the small script threshold.
+            supervisor.accesses = Ok(vec![Access::Inspect("/other".into()); 128]);
+            for (task, name, origin) in [
+                (1, "/a/b", LinkTarget),
+                (1, "/a/b", LinkTarget),
+                (1, "/a/b", Unknown),
+                (2, "/a/b", InitialDirectory),
+                (1, "/a/b", LinkTarget),
+                (1, "/a//b", LinkTarget),
+                (1, "/a/b/", LinkTarget),
+            ] {
+                request.pid = task;
+                supervisor
+                    .read_origins
+                    .as_mut()
+                    .unwrap()
+                    .request(task, false);
+                supervisor.record(
+                    &request,
+                    Some(Decoded {
+                        accesses: vec![Access::Inspect(name.into())],
+                        origin,
+                        opening: false,
+                    }),
+                );
+            }
+            // Only the relative read on task 2 is still pending.
+            let mut origins = supervisor.read_origins.unwrap();
+            origins.request(1, true);
+            let accesses = supervisor.accesses.unwrap();
+            let actual: Vec<_> = accesses[128..]
+                .iter()
+                .zip(&origins.values[128..])
+                .map(|(access, origin)| {
+                    let Access::Inspect(path) = access else {
+                        unreachable!()
+                    };
+                    (path.as_os_str().to_str().unwrap(), *origin)
+                })
+                .collect();
+            let mut expected = vec![("/a/b", LinkTarget), ("/a/b", Unknown), ("/a/b", Unknown)];
+            if !compact {
+                expected.insert(1, ("/a/b", LinkTarget));
+                expected.push(("/a/b", LinkTarget));
+            }
+            expected.extend([("/a//b", LinkTarget), ("/a/b/", LinkTarget)]);
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
