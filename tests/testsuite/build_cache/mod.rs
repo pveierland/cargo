@@ -613,6 +613,269 @@ fn cache_history_times_documentation_commands() {
     assert_eq!(unit["decision"]["outcome"], "bypass");
 }
 
+#[cfg(unix)]
+#[cargo_test]
+fn cache_rechecks_sources_with_preserved_mtime() {
+    let p = project()
+        .file("src/lib.rs", "mod value;")
+        .file("src/value.rs", "const N: u8 = 1;")
+        .file("src/other.rs", "const N: u8 = 3;")
+        .file("src/last.rs", "const N: u8 = 5;")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    check().run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+    let path = p.root().join("src/value.rs");
+    let old = filetime::FileTime::from_last_modification_time(&path.metadata().unwrap());
+    p.change_file("src/value.rs", "const N: u8 = 2;");
+    filetime::set_file_mtime(&path, old).unwrap();
+    check()
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name foo [..]")
+        .run();
+
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("other.rs", &path).unwrap();
+    check()
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name foo [..]")
+        .run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+    p.change_file("src/other.rs", "const N: u8 = 4;");
+    filetime::set_file_mtime(p.root().join("src/other.rs"), old).unwrap();
+    check()
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name foo [..]")
+        .run();
+
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("last.rs", &path).unwrap();
+    check()
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name foo [..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn cache_rechecks_indirect_source_symlinks() {
+    let p = project()
+        .file("src/lib.rs", "mod link;")
+        .file("src/a/mod.rs", "pub const N: u8 = 1;")
+        .file("src/b/mod.rs", "pub const N: u8 = 2;")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    let middle = p.root().join("src/middle");
+    std::os::unix::fs::symlink("middle", p.root().join("src/link")).unwrap();
+    std::os::unix::fs::symlink("a", &middle).unwrap();
+    p.cargo("check").run();
+    check()
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name foo [..]")
+        .run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+    p.cargo("check -v")
+        .with_stderr_contains("[FRESH] foo [..]")
+        .run();
+    std::fs::remove_file(&middle).unwrap();
+    std::os::unix::fs::symlink("b", middle).unwrap();
+    check()
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name foo [..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn cache_tracks_parent_traversals_in_a_sibling_package() {
+    let p = project()
+        .no_manifest()
+        .file(
+            "app/Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            sibling = { path = "../sibling" }
+        "#,
+        )
+        .file("app/src/main.rs", "fn main() {}")
+        .file(
+            "sibling/Cargo.toml",
+            r#"
+            [package]
+            name = "sibling"
+            version = "0.1.0"
+            edition = "2021"
+        "#,
+        )
+        .file(
+            "sibling/src/lib.rs",
+            r#"pub const VALUE: &str = include_str!("../data");"#,
+        )
+        .file("first", "one")
+        .file("second", "two")
+        .build();
+    let check = || {
+        let mut cmd = p.cargo("check -v -Zbuild-cache --manifest-path app/Cargo.toml");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    let link = p.root().join("sibling/data");
+    std::os::unix::fs::symlink("../first", &link).unwrap();
+    check().run();
+    check().with_stderr_contains("[FRESH] sibling [..]").run();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../second", link).unwrap();
+    check()
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name sibling [..]")
+        .run();
+    let path = p.root().join("second");
+    let old = filetime::FileTime::from_last_modification_time(&path.metadata().unwrap());
+    p.change_file("second", "six");
+    filetime::set_file_mtime(path, old).unwrap();
+    check()
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name sibling [..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test(nightly, reason = "requires -Zchecksum-hash-algorithm")]
+fn cache_checks_identity_only_with_mtime() {
+    let p = project().file("src/lib.rs", "pub fn lib() {}").build();
+    let check = || {
+        let mut cmd = p.cargo("check -v -Zbuild-cache -Zchecksum-freshness");
+        cmd.env("CARGO_BUILD_FINGERPRINT", "content")
+            .masquerade_as_nightly_cargo(&["build-cache", "checksum-freshness"]);
+        cmd
+    };
+    check().run();
+    std::fs::rename(p.root().join("src"), p.root().join("original")).unwrap();
+    std::fs::create_dir(p.root().join("src")).unwrap();
+    p.change_file("src/lib.rs", "pub fn lib() {}");
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn cache_checks_identity_skips_immutable_registry_inputs() {
+    let home = cargo_test_support::paths::cargo_home();
+    std::fs::create_dir_all(&home).unwrap();
+    let alias = home.with_file_name("linked-home");
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    let input = home.join("registry/input");
+    std::fs::create_dir_all(&input).unwrap();
+    let source = input.join("value.rs");
+    std::fs::write(&source, "pub fn lib() {}").unwrap();
+    let p = project()
+        .file(
+            "src/lib.rs",
+            &format!(r#"include!({source:?}); mod linked {{ include!("alias.rs"); }}"#),
+        )
+        .build();
+    std::os::unix::fs::symlink(&source, p.root().join("src/alias.rs")).unwrap();
+    let check = || {
+        let mut cmd = p.cargo("check -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    check().env("CARGO_HOME", &alias).run();
+    std::fs::rename(&input, input.with_file_name("old")).unwrap();
+    std::fs::create_dir(&input).unwrap();
+    std::fs::write(&source, "pub fn lib() {}").unwrap();
+    filetime::set_file_mtime(&source, filetime::FileTime::from_unix_time(1234, 0)).unwrap();
+    check()
+        .env("CARGO_HOME", &alias)
+        .with_stderr_contains("[FRESH] foo [..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn cache_checks_identity_of_external_alias_chain() {
+    let p = project()
+        .file("src/lib.rs", r#"include!("../../shared/alias.rs");"#)
+        .build();
+    let shared = p.root().parent().unwrap().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("a"), "pub const N: u8 = 1;").unwrap();
+    std::fs::write(shared.join("b"), "pub const N: u8 = 2;").unwrap();
+    std::os::unix::fs::symlink("middle", shared.join("alias.rs")).unwrap();
+    std::os::unix::fs::symlink("a", shared.join("middle")).unwrap();
+    let check = || {
+        let mut cmd = p.cargo("check -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    check().run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+    std::fs::remove_file(shared.join("middle")).unwrap();
+    std::os::unix::fs::symlink("b", shared.join("middle")).unwrap();
+    check()
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name foo [..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn cache_checks_identity_of_external_alias_targets() {
+    let p = project().file("src/lib.rs", "mod link;").build();
+    let external = p.root().parent().unwrap().join("external");
+    for (name, code) in [("a", "pub const N: u8 = 1;"), ("b", "pub const N: u8 = 2;")] {
+        let path = external.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("mod.rs"), code).unwrap();
+    }
+    std::os::unix::fs::symlink(external.join("a"), p.root().join("src/link")).unwrap();
+    let check = || {
+        let mut cmd = p.cargo("check -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    check().run();
+    check().with_stderr_contains("[FRESH] foo [..]").run();
+    std::fs::rename(external.join("a"), external.join("old")).unwrap();
+    std::fs::rename(external.join("b"), external.join("a")).unwrap();
+    check()
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name foo [..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn cache_checks_identity_of_real_source_directories() {
+    for name in ["replace", "redirect"] {
+        let p = project()
+            .at(name)
+            .file("src/lib.rs", "mod a;")
+            .file("src/a/mod.rs", "pub const N: u8 = 1;")
+            .file("src/b/mod.rs", "pub const N: u8 = 2;")
+            .build();
+        let check = || {
+            let mut cmd = p.cargo("check -v -Zbuild-cache");
+            cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+            cmd
+        };
+        check().run();
+        p.change_file("src/a/notes", "unrelated");
+        check().with_stderr_contains("[FRESH] foo [..]").run();
+        let src = p.root().join("src");
+        std::fs::rename(src.join("a"), src.join("old")).unwrap();
+        if name == "replace" {
+            std::fs::rename(src.join("b"), src.join("a")).unwrap();
+        } else {
+            std::os::unix::fs::symlink("b", src.join("a")).unwrap();
+        }
+        check()
+            .with_stderr_contains("[RUNNING] [..]rustc --crate-name foo [..]")
+            .run();
+    }
+}
+
 #[cargo_test(nightly, reason = "requires -Zchecksum-hash-algorithm")]
 fn restored_checksums_track_content() {
     let library = |dir: &str| {

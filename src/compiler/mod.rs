@@ -623,6 +623,7 @@ fn rustc(
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
     let script_variables = script_variables(build_runner, unit);
     let is_local = unit.is_local();
+    let track_links = fingerprint::track_source_changes(build_runner.bcx.gctx, &unit.pkg)?;
     let sbom_files = build_runner.sbom_output_files(unit)?;
     let sbom = if !sbom_files.is_empty() {
         Some(build_sbom(build_runner, unit)?)
@@ -735,6 +736,7 @@ fn rustc(
                 &rustc,
                 // Registry source files do not enter the local fingerprint.
                 is_local,
+                track_links.as_ref(),
                 &env_config,
             )?;
             environment.request(
@@ -1579,6 +1581,7 @@ fn rustdoc(
         .to_path_buf();
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let is_local = unit.is_local();
+    let track_links = fingerprint::track_source_changes(build_runner.bcx.gctx, &unit.pkg)?;
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
     let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
     let package_name = unit.pkg.name();
@@ -1713,6 +1716,7 @@ fn rustdoc(
                 &rustdoc,
                 // Should we track source file for doc gen?
                 is_local,
+                track_links.as_ref(),
                 &env_config,
             )
             .with_context(|| {

@@ -31,7 +31,9 @@
 //!      The dep-info file is used as an anchor to know when the last build of
 //!      the unit was done. See the "dep-info files" section below for more
 //!      details. If any input files are missing, or are newer than the
-//!      dep-info, then the unit is dirty.
+//!      dep-info, then the unit is dirty. On Unix, `-Zbuild-cache` also
+//!      checks ctime for live path sources and treats ties as dirty.
+//!      Build-script rerun directives continue to use only mtime.
 //!
 //!  - Alternatively if you're using the unstable feature `checksum-freshness`
 //!    mtimes are ignored entirely in favor of comparing first the file size, and
@@ -924,6 +926,9 @@ enum LocalFingerprint {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "stale_item", rename_all = "kebab-case")]
 pub enum StaleItem {
+    SourceIdentityChanged {
+        path: PathBuf,
+    },
     MissingFile {
         path: PathBuf,
     },
@@ -1006,7 +1011,7 @@ impl LocalFingerprint {
     ///   is where we'll find whether files have actually changed
     fn find_stale_item(
         &self,
-        mtime_cache: &mut HashMap<PathBuf, FileTime>,
+        mtime_cache: &mut HashMap<(PathBuf, bool), FileTime>,
         checksum_cache: &mut HashMap<PathBuf, Checksum>,
         pkg: &Package,
         build_root: &Path,
@@ -1027,9 +1032,25 @@ impl LocalFingerprint {
                 fingerprint,
             } => {
                 let dep_info = build_root.join(dep_info);
-                let Some(info) = parse_dep_info(pkg_root, build_root, ws_root, &dep_info)? else {
+                let track_links = match fingerprint {
+                    FingerprintMethod::Mtime => track_source_changes(gctx, pkg)?,
+                    FingerprintMethod::Content => None,
+                };
+                let Some(info) = parse_dep_info(
+                    pkg_root,
+                    build_root,
+                    ws_root,
+                    &dep_info,
+                    track_links.as_ref(),
+                )?
+                else {
                     return Ok(Some(StaleItem::MissingFile { path: dep_info }));
                 };
+                if track_links.is_some() && !info.tracks_aliases {
+                    return Ok(Some(StaleItem::SourceIdentityChanged {
+                        path: info.incomplete_directory.unwrap_or(dep_info),
+                    }));
+                }
                 for (key, previous) in info.env.iter() {
                     if let Some(value) = pkg.manifest().metadata().env_var(key.as_str()) {
                         if Some(value.as_ref()) == previous.as_deref() {
@@ -1072,6 +1093,7 @@ impl LocalFingerprint {
                         &dep_info,
                         info.files.iter().map(|(file, checksum)| (file, *checksum)),
                         *fingerprint,
+                        None,
                     )),
                     FingerprintMethod::Mtime => Ok(find_stale_file(
                         mtime_cache,
@@ -1079,6 +1101,14 @@ impl LocalFingerprint {
                         &dep_info,
                         info.files.into_keys().map(|p| (p, None)),
                         *fingerprint,
+                        track_links.map(|policy| LiveSources {
+                            package: pkg_root,
+                            workspace: ws_root,
+                            build: build_root,
+                            canonical_package: pkg_root.canonicalize().ok(),
+                            canonical_workspace: ws_root.canonicalize().ok(),
+                            policy,
+                        }),
                     )),
                 }
             }
@@ -1091,6 +1121,7 @@ impl LocalFingerprint {
                 &build_root.join(output),
                 paths.iter().map(|p| (pkg_root.join(p), None)),
                 FingerprintMethod::Mtime,
+                None,
             )),
 
             // These have no dependencies on the filesystem, and their values
@@ -1336,7 +1367,7 @@ impl Fingerprint {
         &'a self,
         local: &[LocalFingerprint],
         dependency_status: impl Fn(&'a Fingerprint) -> &'a FsStatus,
-        mtime_cache: &mut HashMap<PathBuf, FileTime>,
+        mtime_cache: &mut HashMap<(PathBuf, bool), FileTime>,
         checksum_cache: &mut HashMap<PathBuf, Checksum>,
         pkg: &Package,
         build_root: &Path,
@@ -1540,6 +1571,9 @@ impl StaleItem {
     /// that.
     fn log(&self) {
         match self {
+            StaleItem::SourceIdentityChanged { path } => {
+                info!("stale: source paths no longer match {:?}", path);
+            }
             StaleItem::MissingFile { path } => {
                 info!("stale: missing {:?}", path);
             }
@@ -1772,6 +1806,7 @@ fn calculate_normal(
         },
     ));
     let mut config = StableHasher::new();
+
     // An explicit shared target directory can outlive its checkout. Only a
     // validated cache restore can move a result across physical worktrees.
     if let Some(paths) = &build_runner.bcx.gctx.virtual_paths {
@@ -2266,13 +2301,163 @@ fn pkg_fingerprint(bcx: &BuildContext<'_, '_>, pkg: &Package) -> CargoResult<Str
     source.fingerprint(pkg)
 }
 
+struct LiveSources<'a> {
+    package: &'a Path,
+    workspace: &'a Path,
+    canonical_package: Option<PathBuf>,
+    canonical_workspace: Option<PathBuf>,
+    build: &'a Path,
+    policy: SourcePolicy,
+}
+
+impl LiveSources<'_> {
+    fn contains(&self, path: &Path) -> bool {
+        !path.starts_with(self.build)
+            && self.policy.live(path)
+            && (path.starts_with(self.package)
+            || path.starts_with(self.workspace)
+            || self.canonical_package.as_ref().is_some_and(|root| path.starts_with(root))
+            || self.canonical_workspace.as_ref().is_some_and(|root| path.starts_with(root))
+            // External tracked trees must use the same fallible walk as
+            // the one that recorded their nested aliases.
+            || path.is_dir())
+    }
+}
+
+/// Exclude immutable caches, snapshots and shared generated folders from
+/// both change-time and source directory identity checks.
+pub struct SourcePolicy {
+    excluded: Vec<PathBuf>,
+    virtual_paths: Option<Arc<crate::context::VirtualPaths>>,
+}
+
+impl SourcePolicy {
+    /// WalkDir preserves the spelling of the tracked root and every link
+    /// above an entry. Resolve directories too, or a cache below a linked
+    /// directory would be visited under a different spelling.
+    fn nested(&self, entry: &walkdir::DirEntry) -> CargoResult<(bool, Option<PathBuf>)> {
+        let path = entry.path();
+        if entry.path_is_symlink() || entry.file_type().is_dir() {
+            let resolved = path.canonicalize()?;
+            return Ok((
+                self.live(path) && self.live(&resolved),
+                entry.path_is_symlink().then_some(resolved),
+            ));
+        }
+        Ok((self.live(path), None))
+    }
+
+    fn live(&self, path: &Path) -> bool {
+        !self.excluded.iter().any(|root| path.starts_with(root))
+            && !self
+                .virtual_paths
+                .as_ref()
+                .is_some_and(|paths| paths.immutable_source(path))
+    }
+}
+
+pub(super) fn track_source_changes(
+    gctx: &GlobalContext,
+    pkg: &Package,
+) -> CargoResult<Option<SourcePolicy>> {
+    Ok((cfg!(unix)
+        && gctx.cli_unstable().build_cache
+        && !(gctx.cli_unstable().checksum_freshness
+            && matches!(
+                gctx.build_config()?.fingerprint,
+                Some(FingerprintMethod::Content)
+            ))
+        && !gctx.cli_unstable().binary_dep_depinfo
+        && pkg.package_id().source_id().is_path()
+        && !gctx
+            .virtual_paths
+            .as_ref()
+            .is_some_and(|paths| paths.immutable_source(pkg.root())))
+    .then(|| {
+        let mut excluded = vec![
+            crate::shared_storage::folders::Folders::of_user(gctx)
+                .root()
+                .to_owned(),
+        ];
+        if let Ok(home) = home::cargo_home() {
+            excluded.extend([home.join("registry"), home.join("git")]);
+        }
+        for index in 0..excluded.len() {
+            if let Ok(resolved) = excluded[index].canonicalize()
+                && resolved != excluded[index]
+            {
+                excluded.push(resolved);
+            }
+        }
+        SourcePolicy {
+            excluded,
+            virtual_paths: gctx.virtual_paths.clone(),
+        }
+    }))
+}
+
+/// Editors and checkouts may restore an old mtime after replacing a source.
+/// Check the link itself and the file rustc reads. Keep these timestamps
+/// separate from the mtime-only cache used for build-script rerun directives.
+#[cfg(unix)]
+pub(crate) fn source_timestamp(path: &Path) -> CargoResult<FileTime> {
+    source_timestamp_with_policy(path, None)
+}
+
+#[cfg(unix)]
+fn source_timestamp_with_policy(
+    path: &Path,
+    policy: Option<&SourcePolicy>,
+) -> CargoResult<FileTime> {
+    use std::os::unix::fs::MetadataExt;
+    fn timestamp(meta: &fs::Metadata) -> CargoResult<FileTime> {
+        let change = FileTime::from_unix_time(meta.ctime(), meta.ctime_nsec().try_into()?);
+        Ok(change.max(FileTime::from_last_modification_time(meta)))
+    }
+    let meta = fs::symlink_metadata(path)?;
+    let mut time = timestamp(&meta)?;
+    let target = if meta.is_symlink() {
+        let target = fs::metadata(path)?;
+        time = time.max(timestamp(&target)?);
+        target
+    } else {
+        meta
+    };
+    if target.is_dir() {
+        // Check contents only for explicitly tracked directories. An
+        // incomplete walk or a dangling link is insufficient evidence.
+        let mut walk = walkdir::WalkDir::new(path)
+            .follow_links(true)
+            .min_depth(1)
+            .into_iter();
+        while let Some(entry) = walk.next() {
+            let entry = entry?;
+            if entry.path_is_symlink() {
+                time = time.max(timestamp(&fs::symlink_metadata(entry.path())?)?);
+            }
+            if let Some(policy) = policy
+                && !policy.nested(&entry)?.0
+            {
+                if entry.file_type().is_dir() {
+                    walk.skip_current_dir();
+                }
+                time = time.max(paths::mtime_recursive(entry.path())?);
+                continue;
+            }
+            time = time.max(timestamp(&entry.metadata()?)?);
+        }
+    }
+    Ok(time)
+}
+
 /// The `reference` file is considered as "stale" if any file from `paths` has a newer mtime.
 fn find_stale_file<I, P>(
-    mtime_cache: &mut HashMap<PathBuf, FileTime>,
+    mtime_cache: &mut HashMap<(PathBuf, bool), FileTime>,
     checksum_cache: &mut HashMap<PathBuf, Checksum>,
     reference: &Path,
     paths: I,
     fingerprint: FingerprintMethod,
+    sources: Option<LiveSources<'_>>,
 ) -> Option<StaleItem>
 where
     I: IntoIterator<Item = (P, Option<(u64, Checksum)>)>,
@@ -2287,6 +2472,18 @@ where
         }
     };
 
+    // A future reference after a clock rollback could mask subsequent edits.
+    if sources.is_some() {
+        let now = FileTime::now();
+        if reference_mtime > now {
+            return Some(StaleItem::ChangedFile {
+                reference: reference.to_owned(),
+                reference_mtime: now,
+                stale: reference.to_owned(),
+                stale_mtime: reference_mtime,
+            });
+        }
+    }
     let skippable_dirs = if let Ok(cargo_home) = home::cargo_home() {
         let skippable_dirs: Vec<_> = ["git", "registry"]
             .into_iter()
@@ -2355,10 +2552,21 @@ where
                 });
             }
             FingerprintMethod::Mtime => {
-                let path_mtime = match mtime_cache.entry(path.to_path_buf()) {
+                let check_change_time = sources.as_ref().is_some_and(|roots| roots.contains(path));
+                let path_mtime = match mtime_cache.entry((path.to_path_buf(), check_change_time)) {
                     Entry::Occupied(o) => *o.get(),
                     Entry::Vacant(v) => {
-                        let Ok(mtime) = paths::mtime_recursive(path) else {
+                        let timestamp = || {
+                            #[cfg(unix)]
+                            if check_change_time {
+                                return source_timestamp_with_policy(
+                                    path,
+                                    sources.as_ref().map(|sources| &sources.policy),
+                                );
+                            }
+                            paths::mtime_recursive(path)
+                        };
+                        let Ok(mtime) = timestamp() else {
                             return Some(StaleItem::MissingFile {
                                 path: path.to_path_buf(),
                             });
@@ -2385,7 +2593,10 @@ where
                 // if equal, files were changed just after a previous build finished.
                 // Unfortunately this became problematic when (in #6484) cargo switch to more accurately
                 // measuring the start time of builds.
-                if path_mtime <= reference_mtime {
+                // For live cached sources a tie cannot establish freshness.
+                if path_mtime < reference_mtime
+                    || (!check_change_time && path_mtime == reference_mtime)
+                {
                     continue;
                 }
 

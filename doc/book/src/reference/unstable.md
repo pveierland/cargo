@@ -3099,6 +3099,24 @@ build directories. This option works independently of
 $ cargo +nightly build -Zbuild-cache
 ```
 
+On Unix, `-Zbuild-cache` also checks the inode change time (ctime) of live
+workspace and path-package sources when using mtime freshness without
+`-Zbinary-dep-depinfo`. This catches
+edits that restore the old mtime. Metadata changes such as `chmod` and a
+timestamp equal to the build start can also trigger a rebuild. Cargo records
+source directory device and inode numbers, so a remount or a moved checkout
+can also invalidate these fingerprints. The check applies to compiler
+dep-info. When a compiler input explicitly tracks a directory, Cargo
+checks nested links too. Dangling links, loops and unreadable entries
+force a rebuild every time until the directory can be checked.
+Whole-package scans (including default documentation builds and
+build scripts without rerun directives) and `rerun-if-changed` still use
+mtime. Keep the source tree stable during a build. Swapping directories
+or retargeting intermediate links while rustc runs can evade these checks.
+When filesystem clocks are unreliable, use `-Zchecksum-freshness` with
+`build.fingerprint = "content"`. Sharing in content mode requires complete
+compiler checksums for the inputs.
+
 The experiment covers `build` and `check` for library
 dependencies. It also covers metadata-only checks of binaries, examples,
 unit and integration tests, and benchmarks. For example, with a workspace

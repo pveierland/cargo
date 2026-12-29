@@ -837,6 +837,7 @@ fn no_trailing_separator_after_package_root_build_script() {
 #[cargo_test(nightly, reason = "proc_macro::tracked::path is unstable")]
 fn no_trailing_separator_after_package_root_proc_macro() {
     let p = project()
+        .file("assets/nested/note", "before")
         .file(
             "Cargo.toml",
             r#"
@@ -887,6 +888,54 @@ fn no_trailing_separator_after_package_root_proc_macro() {
         )
         .build();
 
+    // A tracked root becomes an empty relative path. Keep build outputs
+    // outside that directory so rustc sees no unrelated package writes.
+    let build = || {
+        let mut cmd = p.cargo("build -v -Zbuild-cache --target-dir ../external");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    #[cfg(unix)]
+    let middle = {
+        let shared = p.root().parent().unwrap().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("one"), "one").unwrap();
+        std::fs::write(shared.join("two"), "two").unwrap();
+        let immutable = paths::cargo_home().join("registry/input");
+        std::fs::create_dir_all(immutable.parent().unwrap()).unwrap();
+        std::fs::write(&immutable, "unchanged").unwrap();
+        std::os::unix::fs::symlink(&immutable, p.root().join("assets/immutable")).unwrap();
+        let middle = shared.join("middle");
+        std::os::unix::fs::symlink("one", &middle).unwrap();
+        std::os::unix::fs::symlink(&middle, p.root().join("assets/alias")).unwrap();
+        middle
+    };
+    build().run();
+    build().with_stderr_contains("[FRESH] foo [..]").run();
+    #[cfg(unix)]
+    {
+        let immutable = paths::cargo_home().join("registry/input");
+        std::fs::write(&immutable, "unchanged").unwrap();
+        filetime::set_file_mtime(&immutable, FileTime::from_unix_time(1234, 0)).unwrap();
+        build().with_stderr_contains("[FRESH] foo [..]").run();
+        std::fs::remove_file(&middle).unwrap();
+        std::os::unix::fs::symlink("two", &middle).unwrap();
+        build().with_stderr_contains("[DIRTY] foo [..]").run();
+        build().with_stderr_contains("[FRESH] foo [..]").run();
+        let note = p.root().join("assets/nested/note");
+        let old = FileTime::from_last_modification_time(&note.metadata().unwrap());
+        std::fs::write(&note, "after!").unwrap();
+        filetime::set_file_mtime(note, old).unwrap();
+        build().with_stderr_contains("[DIRTY] foo [..]").run();
+        std::fs::remove_file(&middle).unwrap();
+        std::os::unix::fs::symlink("missing", &middle).unwrap();
+        build().with_stderr_contains("[DIRTY] foo [..]").run();
+        std::fs::remove_file(&middle).unwrap();
+        std::os::unix::fs::symlink("one", &middle).unwrap();
+        build().with_stderr_contains("[DIRTY] foo [..]").run();
+        build().with_stderr_contains("[FRESH] foo [..]").run();
+    }
+
     p.cargo("build").run();
     p.assert_file(
         p.bin("foo").with_extension("d"),
@@ -895,4 +944,70 @@ fn no_trailing_separator_after_package_root_proc_macro() {
 
 "#]],
     );
+    #[cfg(unix)]
+    {
+        // Track a directory alias itself, rather than the package around it.
+        let external = p.root().parent().unwrap().join("external-assets");
+        std::fs::create_dir(&external).unwrap();
+        std::os::unix::fs::symlink(&middle, external.join("alias")).unwrap();
+        std::os::unix::fs::symlink(&external, p.root().join("tree")).unwrap();
+        let body = p.read_file("pm/src/lib.rs").replace(
+            "current_dir().unwrap().to_str()",
+            "current_dir().unwrap().join(\"tree\").to_str()",
+        );
+        p.change_file("pm/src/lib.rs", &body);
+        build().run();
+        build().with_stderr_contains("[FRESH] foo [..]").run();
+        std::fs::remove_file(&middle).unwrap();
+        std::os::unix::fs::symlink("two", &middle).unwrap();
+        build().with_stderr_contains("[DIRTY] foo [..]").run();
+
+        // Track the external directory directly, without the tree alias.
+        let body = body.replace(
+            "std::env::current_dir().unwrap().join(\"tree\")",
+            &format!("std::path::Path::new({external:?})"),
+        );
+        let replacement = external.with_file_name("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        std::os::unix::fs::symlink(&middle, replacement.join("alias")).unwrap();
+        p.change_file("pm/src/lib.rs", &body);
+        build().run();
+        build().with_stderr_contains("[FRESH] foo [..]").run();
+        std::fs::remove_file(&middle).unwrap();
+        std::os::unix::fs::symlink("one", &middle).unwrap();
+        build().with_stderr_contains("[DIRTY] foo [..]").run();
+        build().with_stderr_contains("[FRESH] foo [..]").run();
+        std::fs::rename(&external, external.with_file_name("old")).unwrap();
+        std::fs::rename(&replacement, &external).unwrap();
+        build().with_stderr_contains("[DIRTY] foo [..]").run();
+        build().with_stderr_contains("[FRESH] foo [..]").run();
+
+        // A dangling link below the excluded registry tree is immaterial.
+        let home = external.join("home");
+        std::fs::create_dir_all(home.join("registry")).unwrap();
+        std::os::unix::fs::symlink("missing", home.join("registry/alias")).unwrap();
+        build().env("CARGO_HOME", &home).run();
+        build()
+            .env("CARGO_HOME", &home)
+            .with_stderr_contains("[FRESH] foo [..]")
+            .run();
+
+        // The same exclusion applies to a linked root and a link below
+        // another tracked directory.
+        let container = p.root().join("container");
+        std::fs::create_dir(&container).unwrap();
+        std::os::unix::fs::symlink(&external, container.join("link")).unwrap();
+        for name in ["tree", "container"] {
+            let source = body.replace(
+                &format!("std::path::Path::new({external:?})"),
+                &format!("std::env::current_dir().unwrap().join({name:?})"),
+            );
+            p.change_file("pm/src/lib.rs", &source);
+            build().env("CARGO_HOME", &home).run();
+            build()
+                .env("CARGO_HOME", &home)
+                .with_stderr_contains("[FRESH] foo [..]")
+                .run();
+        }
+    }
 }

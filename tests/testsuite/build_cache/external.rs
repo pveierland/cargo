@@ -70,6 +70,40 @@ fn assert_value(p: &Project, value: &str) {
         .run();
 }
 
+#[cfg(unix)]
+#[cargo_test]
+fn cache_rechecks_external_input_after_compiler_exit() {
+    let p = workspace(
+        "producer",
+        r#"pub const DATA: &str = include_str!("../../data");"#,
+    );
+    p.change_file("data", "original");
+    let driver = project()
+        .at("driver")
+        .executable(
+            "rustc",
+            r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" --crate-name member "*)
+        rustc "$@"
+        cp -p data stamp
+        printf '%s' modified > data
+        touch -r stamp data
+        ;;
+    *) exec rustc "$@" ;;
+esac
+"#,
+        )
+        .build();
+    cargo(&p, "check -p member")
+        .env("RUSTC", driver.root().join("rustc"))
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stderr_contains(r#"[..]"publication":"changed-inputs"[..]"#)
+        .run();
+    assert_eq!(p.read_file("data"), "modified");
+}
+
 /// Each worktree has its own version of the file.
 #[cargo_test]
 fn file_of_the_workspace() {

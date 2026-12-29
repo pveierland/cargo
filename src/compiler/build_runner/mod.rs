@@ -93,8 +93,8 @@ pub struct BuildRunner<'a, 'gctx> {
     pub fingerprints: HashMap<Unit, Arc<Fingerprint>>,
     /// Pending build analysis records shared by both attempts.
     pub(super) fingerprint_log: Option<Box<FingerprintLog<'a>>>,
-    /// Cache of file mtimes to reduce filesystem hits.
-    pub mtime_cache: HashMap<PathBuf, FileTime>,
+    /// Key by path and whether the source change time participates.
+    pub mtime_cache: HashMap<(PathBuf, bool), FileTime>,
     /// Cache of file checksums to reduce filesystem reads.
     pub checksum_cache: HashMap<PathBuf, Checksum>,
     /// Cache of canonical path aliases used by path remapping.

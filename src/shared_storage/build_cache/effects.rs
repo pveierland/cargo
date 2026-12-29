@@ -432,7 +432,7 @@ impl Surroundings {
         // An edit during the run can have happened before or after the read.
         if matches!(states[0], InputDigest::Blake3(_))
             && !is_kernel_state(path)
-            && paths::mtime(path).ok()? >= started
+            && observed_timestamp(path).ok()? >= started
         {
             return None;
         }
@@ -477,6 +477,32 @@ impl Surroundings {
             InputDigest::Blake3(self.cache.artifacts.digest(path, storage)?)
         })
     }
+}
+
+/// Timestamp the observed file after hashing. A writer can restore mtime
+/// during the script, leaving the old output paired with the new digest.
+/// This is a publication guard, separate from rerun-if-changed freshness.
+fn observed_timestamp(path: &Path) -> CargoResult<FileTime> {
+    #[cfg(unix)]
+    {
+        crate::compiler::fingerprint::source_timestamp(path)
+    }
+    #[cfg(not(unix))]
+    {
+        paths::mtime(path)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn publication_detects_preserved_mtime_input_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input");
+    std::fs::write(&path, "after").unwrap();
+    let before = FileTime::from_unix_time(1234, 0);
+    let started = FileTime::from_unix_time(1235, 0);
+    filetime::set_file_mtime(&path, before).unwrap();
+    assert!(observed_timestamp(&path).unwrap() >= started);
 }
 
 /// An input can have one state of each sort.

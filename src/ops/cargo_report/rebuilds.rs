@@ -416,6 +416,10 @@ fn format_dirty_reason(
         DirtyReason::FsStatusOutdated(status) => match status {
             FsStatus::Stale => "filesystem status stale".to_string(),
             FsStatus::StaleItem(item) => match item {
+                StaleItem::SourceIdentityChanged { path } => {
+                    let path = path.trim_prefix(ws_root).display();
+                    format!("source paths have changed or are unverified in {path}")
+                }
                 StaleItem::MissingFile { path } => {
                     let path = path.trim_prefix(ws_root).display();
                     format!("file missing: {path}")

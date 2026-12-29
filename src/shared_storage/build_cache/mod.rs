@@ -1874,7 +1874,22 @@ impl Request {
             // Check the time last, so that an edit during the read counts.
             let Some(digest) = (recipe.cache.artifacts)
                 .digest(&location, recipe.storage())
-                .filter(|_| paths::mtime(&location).is_ok_and(|mtime| mtime < started))
+                .filter(|_| {
+                    // These inputs were discovered after rustc started, with
+                    // no pre-build digest to compare. An editor may have
+                    // restored an older mtime while we were compiling.
+                    #[cfg(unix)]
+                    if !recipe
+                        .cache
+                        .virtual_paths
+                        .as_ref()
+                        .is_some_and(|layout| layout.immutable_source(&location))
+                    {
+                        return fingerprint::source_timestamp(&location)
+                            .is_ok_and(|time| time < started);
+                    }
+                    paths::mtime(&location).is_ok_and(|mtime| mtime < started)
+                })
             else {
                 return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
             };

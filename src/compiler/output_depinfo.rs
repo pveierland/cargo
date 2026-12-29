@@ -76,6 +76,7 @@ fn add_deps_for_unit(
             build_runner.files().host_build_root(),
             build_runner.bcx.ws.root(),
             &dep_info_loc,
+            None,
         )? {
             for path in paths.files.into_keys() {
                 deps.insert(path);

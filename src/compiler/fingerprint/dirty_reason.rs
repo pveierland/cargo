@@ -232,6 +232,10 @@ impl DirtyReason {
             DirtyReason::FsStatusOutdated(status) => match status {
                 FsStatus::Stale => s.dirty_because(unit, "stale, unknown reason"),
                 FsStatus::StaleItem(item) => match item {
+                    StaleItem::SourceIdentityChanged { path } => {
+                        let file = path.trim_prefix(root);
+                        s.dirty_because(unit, format_args!("source paths have changed or are unverified in `{}`", file.display()))
+                    }
                     StaleItem::MissingFile { path } => {
                         let file = path.trim_prefix(root);
                         s.dirty_because(
