@@ -546,11 +546,10 @@ fn get_public_dependency(
     gctx: &GlobalContext,
     dependency: &Dependency,
 ) -> CargoResult<Option<(Option<String>, Source)>> {
-    if spec
+    if !spec
         .manifest()
         .unstable_features()
-        .require(Feature::public_dependency())
-        .is_err()
+        .is_enabled(Feature::public_dependency())
     {
         return Ok(None);
     }

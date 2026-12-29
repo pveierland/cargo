@@ -79,8 +79,7 @@ pub fn run_verify(
     let rustc_args = if pkg
         .manifest()
         .unstable_features()
-        .require(Feature::public_dependency())
-        .is_ok()
+        .is_enabled(Feature::public_dependency())
         || ws.gctx().cli_unstable().public_dependency
     {
         // FIXME: Turn this on at some point in the future

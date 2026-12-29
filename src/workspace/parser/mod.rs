@@ -939,7 +939,7 @@ fn normalize_dependencies<'a>(
                 warnings,
             )?;
             if d.public.is_some() {
-                let with_public_feature = features.require(Feature::public_dependency()).is_ok();
+                let with_public_feature = features.is_enabled(Feature::public_dependency());
                 let with_z_public = gctx.cli_unstable().public_dependency;
                 match kind {
                     DepKind::Normal => {
