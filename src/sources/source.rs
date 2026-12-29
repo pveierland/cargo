@@ -7,7 +7,6 @@ use cargo_util::collections::HashMap;
 
 use crate::sources::IndexSummary;
 use crate::util::CargoResult;
-use crate::util::interning::InternedString;
 use crate::workspace::SourceId;
 use crate::workspace::{Dependency, Package, PackageId};
 
@@ -72,9 +71,11 @@ pub trait Source {
     /// unwind. This joins any outstanding reads and discards unused data.
     fn preload_locked(&self, _names: &[&str], _jobs: usize) {}
 
-    /// Release index entries after resolution for a private build. Keep every
-    /// name that may still be downloaded. This must not trigger an update.
-    fn retain_index_entries(&mut self, _keep: &dyn Fn(InternedString) -> bool) {}
+    /// Finish querying the index for a private build. After this call only
+    /// downloads of the listed packages, verification and fingerprinting are
+    /// needed. Preserve their checksums without triggering an index update.
+    /// Replacements and overlays can change the source of a download.
+    fn retain_index_entries(&mut self, _pending: &[PackageId]) {}
 
     /// Ensure that the source is fully up-to-date for the current session on the next query.
     fn invalidate_cache(&self);
@@ -213,8 +214,8 @@ impl<'a, T: Source + ?Sized + 'a> Source for &'a mut T {
         (**self).preload_locked(names, jobs)
     }
 
-    fn retain_index_entries(&mut self, keep: &dyn Fn(InternedString) -> bool) {
-        (**self).retain_index_entries(keep)
+    fn retain_index_entries(&mut self, pending: &[PackageId]) {
+        (**self).retain_index_entries(pending)
     }
 
     fn invalidate_cache(&self) {
@@ -297,10 +298,10 @@ impl<'src> SourceMap<'src> {
         self.map.iter().map(|(a, b)| (a, &**b))
     }
 
-    pub(crate) fn retain_index_entries(&mut self, keep: &dyn Fn(InternedString) -> bool) {
+    pub(crate) fn retain_index_entries(&mut self, pending: &[PackageId]) {
         for source in self.map.values_mut() {
             if let Some(source) = Rc::get_mut(source) {
-                source.retain_index_entries(keep);
+                source.retain_index_entries(pending);
             }
         }
     }

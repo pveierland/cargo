@@ -498,8 +498,26 @@ impl<'gctx> RegistryIndex<'gctx> {
         self.cache_manager.preload(names, jobs);
     }
 
-    pub(super) fn retain_entries(&mut self, keep: &dyn Fn(InternedString) -> bool) {
-        self.summaries_cache.get_mut().retain(|name, _| keep(*name));
+    pub(super) fn retain_entries(&mut self, pending: &[PackageId]) {
+        if self.summaries_cache.get_mut().is_empty() {
+            return;
+        }
+        // A replacement or overlay can download the same name and version
+        // from a different source. Keep all of those possibilities.
+        let mut needed = HashMap::<_, Vec<_>>::default();
+        for id in pending {
+            needed.entry(id.name()).or_default().push(id.version());
+        }
+        self.summaries_cache.get_mut().retain(|name, rows| {
+            let Some(versions) = needed.get(name) else {
+                return false;
+            };
+            if let Some(rows) = Rc::get_mut(rows) {
+                rows.retain_checksums(versions);
+            }
+            // Even a negative lookup must stay cached.
+            true
+        });
     }
 
     /// Clears the in-memory summaries cache.
@@ -581,6 +599,25 @@ impl<'gctx> RegistryIndex<'gctx> {
 }
 
 impl Summaries {
+    /// Only `RegistryIndex::hash` can still use these rows. It matches the
+    /// full version and takes the first parseable row in the original order.
+    fn retain_checksums(&mut self, versions: &[&Version]) {
+        let needed = |v: &Version| versions.contains(&v);
+        if self
+            .versions
+            .iter_mut()
+            .any(|(v, row)| matches!(row.get_mut(), MaybeIndexSummary::Unparsed(_)) && needed(v))
+        {
+            // A later download can still need the original bytes, including
+            // malformed or duplicate rows. The disk cache may have changed.
+            return;
+        }
+        self.unique_lock.set(None);
+        self.versions.retain(|(v, _)| needed(v));
+        self.versions.shrink_to_fit();
+        self.raw_data = Vec::new();
+    }
+
     /// Locked requirements compare the entire version, including build
     /// metadata. Duplicate rows must retain their original order and the
     /// usual offline filtering, even if only one of them would parse.
@@ -1095,6 +1132,80 @@ fn parsed_local_index_needs_no_raw_data_for_later_queries() -> CargoResult<()> {
     fs::remove_file(path)?;
     assert_eq!(hash("2.0.0")?, "b".repeat(64));
     assert_eq!(hash("1.0.0")?, "a".repeat(64));
+    Ok(())
+}
+
+#[test]
+fn release_preserves_same_name_download_fallback() -> CargoResult<()> {
+    use crate::sources::RegistrySource;
+    use crate::util::block_on;
+    use cargo_util_terminal::Shell;
+
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let mut gctx = GlobalContext::new(Shell::new(), root.into(), root.join(".cargo"));
+    gctx.set_env(Default::default());
+    let id = SourceId::for_local_registry(root)?;
+    let mut source = RegistrySource::local(id, root, &gctx);
+    let a = PackageId::try_new("pending", "1.0.0+a", id)?;
+    let b = PackageId::try_new("pending", "1.0.0+b", id)?;
+    let absent = PackageId::try_new("pending", "2.0.0", id)?;
+    let row = |pkg: PackageId, digit: &str| {
+        serde_json::json!({
+            "name": "pending", "vers": pkg.version(), "cksum": digit.repeat(64),
+            "deps": [], "features": {}, "yanked": false,
+        })
+        .to_string()
+    };
+    let first = row(a, "a");
+    let second = row(a, "c");
+    let last = row(b, "b");
+    let cache = SummariesCache {
+        versions: vec![
+            (a.version().clone(), b"{"),
+            (a.version().clone(), first.as_bytes()),
+            (a.version().clone(), second.as_bytes()),
+            (b.version().clone(), last.as_bytes()),
+        ],
+        ..SummariesCache::default()
+    };
+    let (rows, _) = Summaries::parse_cache(cache.serialize("fixture"))?;
+    source
+        .index
+        .summaries_cache
+        .get_mut()
+        .insert(a.name(), Rc::new(rows));
+    assert_eq!(
+        block_on(source.index.hash(b, &*source.ops))?,
+        "b".repeat(64)
+    );
+    source.index.retain_entries(&[a, b, absent]);
+    assert_eq!(
+        block_on(source.index.hash(a, &*source.ops))?,
+        "a".repeat(64)
+    );
+
+    // A waiter still owns the original rows. Once it goes away, compact
+    // the remaining parsed version and invalidate its old cached ordinal.
+    let held = source.index.summaries_cache.get_mut()[&a.name()].clone();
+    source.index.retain_entries(&[b, absent]);
+    assert_eq!(held.versions.len(), 4);
+    drop(held);
+    source.index.retain_entries(&[b, absent]);
+    let kept = &source.index.summaries_cache.get_mut()[&b.name()];
+    assert_eq!(kept.versions.len(), 1);
+    assert_eq!(kept.raw_data.capacity(), 0);
+    assert_eq!(
+        block_on(source.index.hash(b, &*source.ops))?,
+        "b".repeat(64)
+    );
+
+    source.index.retain_entries(&[absent]);
+    assert!(
+        source.index.summaries_cache.get_mut()[&absent.name()]
+            .versions
+            .is_empty()
+    );
     Ok(())
 }
 

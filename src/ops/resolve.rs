@@ -217,6 +217,7 @@ pub fn resolve_ws_with_opts<'gctx>(
         force_all_targets,
         dry_run,
         1,
+        false,
     )
 }
 
@@ -230,6 +231,7 @@ pub(super) fn resolve_ws_with_jobs<'gctx>(
     force_all_targets: ForceAllTargets,
     dry_run: bool,
     jobs: u32,
+    private_build: bool,
 ) -> CargoResult<WorkspaceResolve<'gctx>> {
     let feature_unification = ws.resolve_feature_unification();
     let specs_to_resolve = match feature_unification {
@@ -319,7 +321,10 @@ pub(super) fn resolve_ws_with_jobs<'gctx>(
         (resolve, resolved_with_overrides)
     };
 
-    let pkg_set = get_resolved_packages(&resolved_with_overrides, registry)?;
+    let mut pkg_set = get_resolved_packages(&resolved_with_overrides, registry)?;
+    if private_build {
+        pkg_set.release_unused_index_entries();
+    }
 
     let members_with_features = ws.members_with_features(&specs_to_resolve, cli_features)?;
     let member_ids = members_with_features

@@ -235,16 +235,24 @@ fn compile_ws<'a>(
         None
     };
 
-    let mut bcx = create_bcx_with_rustc(ws, options, &interner, logger.as_ref(), rustc)?;
+    // Custom executors can query the index through the build context.
+    let private_build =
+        exec.is_none() && !options.build_config.dry_run && !options.build_config.unit_graph;
+    let mut bcx = create_bcx_with_rustc(
+        ws,
+        options,
+        &interner,
+        logger.as_ref(),
+        rustc,
+        private_build,
+    )?;
 
     if options.build_config.unit_graph {
         unit_graph::emit_serialized_unit_graph(&bcx.roots, &bcx.unit_graph, ws.gctx())?;
         return Compilation::new(&bcx);
     }
-    // The default compiler only needs the resolved packages and their
-    // sources for verification and fingerprints. Custom executors can
-    // still query the index through the build context.
-    if exec.is_none() && !options.build_config.dry_run {
+    // Packages downloaded while creating the graph no longer need index rows.
+    if private_build {
         bcx.packages.release_unused_index_entries();
     }
     crate::workspace::gc::auto_gc(bcx.gctx);
@@ -301,7 +309,7 @@ pub fn create_bcx<'a, 'gctx>(
     interner: &'a UnitInterner,
     logger: Option<&'a BuildLogger>,
 ) -> CargoResult<BuildContext<'a, 'gctx>> {
-    create_bcx_with_rustc(ws, options, interner, logger, None)
+    create_bcx_with_rustc(ws, options, interner, logger, None, false)
 }
 
 #[tracing::instrument(name = "create_bcx", skip_all)]
@@ -311,6 +319,7 @@ fn create_bcx_with_rustc<'a, 'gctx>(
     interner: &'a UnitInterner,
     logger: Option<&'a BuildLogger>,
     rustc: Option<Rustc>,
+    private_build: bool,
 ) -> CargoResult<BuildContext<'a, 'gctx>> {
     let CompileOptions {
         ref build_config,
@@ -395,6 +404,8 @@ fn create_bcx_with_rustc<'a, 'gctx>(
         ForceAllTargets::No,
         dry_run,
         build_config.jobs,
+        // build-std can add packages to an existing source after resolution.
+        private_build && gctx.cli_unstable().build_std.is_none(),
     )?;
     let WorkspaceResolve {
         mut pkg_set,

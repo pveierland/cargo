@@ -3,7 +3,7 @@ use tracing::debug;
 
 use super::source::{MaybePackage, Source};
 use crate::sources::IndexSummary;
-use crate::util::interning::InternedString;
+use crate::workspace::PackageId;
 
 /// A `Source` that overlays one source over another, pretending that the packages
 /// available in the overlay are actually available in the other one.
@@ -77,9 +77,9 @@ impl<'gctx> Source for DependencyConfusionThreatOverlaySource<'gctx> {
         Ok(())
     }
 
-    fn retain_index_entries(&mut self, keep: &dyn Fn(InternedString) -> bool) {
-        self.local.retain_index_entries(keep);
-        self.remote.retain_index_entries(keep);
+    fn retain_index_entries(&mut self, pending: &[PackageId]) {
+        self.local.retain_index_entries(pending);
+        self.remote.retain_index_entries(pending);
     }
 
     fn invalidate_cache(&self) {
