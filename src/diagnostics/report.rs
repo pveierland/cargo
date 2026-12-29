@@ -12,6 +12,9 @@ use crate::workspace::Workspace;
 ///
 /// Mirrors [`crate::util::path_args`]
 pub fn workspace_rel_path(ws: &Workspace<'_>, path: &Path) -> String {
+    if let Some(label) = ws.member_manifest_label(path) {
+        return label;
+    }
     // Determine which path we make this relative to: usually it's the workspace root,
     // but this can be overwritten with a `-Z` flag.
     let root = match &ws.gctx().cli_unstable().root_dir {

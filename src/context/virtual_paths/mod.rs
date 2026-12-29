@@ -406,6 +406,20 @@ impl VirtualPaths {
         }
     }
 
+    /// Only declared sources and their sibling aliases identify checkout
+    /// paths for parent-relative member diagnostics. A writable output
+    /// mount at the same relative spelling is not a source.
+    pub(crate) fn maps_member(&self, path: &Path) -> bool {
+        self.entries.iter().any(|mount| {
+            mount.is_source()
+                && (path.starts_with(&mount.logical)
+                    || mount.role == Role::Input
+                        && self
+                            .sibling(mount)
+                            .is_some_and(|alias| path.starts_with(alias)))
+        })
+    }
+
     /// Recover a path that can be used outside the namespace.
     pub(crate) fn host<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
         if !path.starts_with(&self.root) {

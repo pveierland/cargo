@@ -33,9 +33,8 @@ use crate::util::{self, GlobalContext, IntoUrl, OnceExt, OptVersionReq};
 use crate::workspace::dependency::{Artifact, ArtifactTarget, DepKind};
 use crate::workspace::manifest::{ManifestMetadata, TargetSourcePath};
 use crate::workspace::summary::MissingDependencyError;
-use crate::workspace::{
-    CliUnstable, FeatureValue, Patch, PatchLocation, find_workspace_root, resolve_relative_path,
-};
+use crate::workspace::workspace::{ManifestReference, manifest_location};
+use crate::workspace::{CliUnstable, FeatureValue, Patch, PatchLocation, resolve_relative_path};
 use crate::workspace::{Dependency, Manifest, Package, PackageId, Summary, Target};
 use crate::workspace::{Edition, EitherManifest, Feature, Features, VirtualManifest, Workspace};
 use crate::workspace::{
@@ -61,21 +60,32 @@ pub fn is_embedded(path: &Path) -> bool {
 /// within the manifest. For virtual manifests, these paths can only
 /// come from patched or replaced dependencies. These paths are not
 /// canonicalized.
-#[tracing::instrument(skip(gctx))]
 pub fn read_manifest(
     path: &Path,
     source_id: SourceId,
     gctx: &GlobalContext,
 ) -> CargoResult<EitherManifest> {
+    read_manifest_at(path, source_id, gctx, None)
+}
+
+/// Read `path`, using an optional virtual lookup reference for errors
+/// when resolving parent components can cross a virtual mount.
+#[tracing::instrument(name = "read_manifest", skip(gctx, reference))]
+pub(super) fn read_manifest_at(
+    path: &Path,
+    source_id: SourceId,
+    gctx: &GlobalContext,
+    reference: Option<&ManifestReference>,
+) -> CargoResult<EitherManifest> {
     let mut warnings = Default::default();
     let mut errors = Default::default();
 
     let is_embedded = is_embedded(path);
-    let contents = read_toml_string(path, is_embedded, gctx)?;
+    let contents = read_toml_string(path, is_embedded, gctx, reference)?;
     let document = parse_document(&contents)
-        .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx))?;
+        .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx, reference))?;
     let original_toml = deserialize_toml(&document)
-        .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx))?;
+        .map_err(|e| emit_toml_diagnostic(e.into(), &contents, path, gctx, reference))?;
 
     let document = if source_id.is_path() {
         Some(make_document_owned(document))
@@ -99,6 +109,7 @@ pub fn read_manifest(
             &features,
             &workspace_config,
             path,
+            reference,
             is_embedded,
             gctx,
             &mut warnings,
@@ -106,7 +117,7 @@ pub fn read_manifest(
         )?;
 
         if normalized_toml.package().is_some() {
-            to_real_manifest(
+            to_real_manifest_at(
                 Some(contents),
                 document,
                 original_toml,
@@ -115,10 +126,10 @@ pub fn read_manifest(
                 workspace_config,
                 source_id,
                 path,
+                reference,
                 is_embedded,
                 gctx,
                 &mut warnings,
-                &mut errors,
             )
             .map(EitherManifest::Real)
         } else if normalized_toml.workspace.is_some() {
@@ -144,8 +155,8 @@ pub fn read_manifest(
     .map_err(|err| {
         ManifestError::new(
             err.context(format!(
-                "failed to parse manifest at `{}`",
-                gctx.host_path(path).display()
+                "failed to parse manifest at {}",
+                manifest_location(gctx, path, reference, "`")
             )),
             path.into(),
         )
@@ -178,8 +189,21 @@ fn make_document_owned(
 }
 
 #[tracing::instrument(skip_all)]
-fn read_toml_string(path: &Path, is_embedded: bool, gctx: &GlobalContext) -> CargoResult<String> {
-    let mut contents = paths::read(path).map_err(|err| ManifestError::new(err, path.into()))?;
+fn read_toml_string(
+    path: &Path,
+    is_embedded: bool,
+    gctx: &GlobalContext,
+    reference: Option<&ManifestReference>,
+) -> CargoResult<String> {
+    // Open the selected (possibly frozen) manifest, showing its checkout
+    // location only in the diagnostic. Keep the logical manifest identity.
+    let location = || manifest_location(gctx, path, reference, "`");
+    let read = || -> CargoResult<String> {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("failed to read {}", location()))?;
+        String::from_utf8(bytes).map_err(|_| anyhow!("path at {} was not valid utf-8", location()))
+    };
+    let mut contents = read().map_err(|err| ManifestError::new(err, path.into()))?;
     if is_embedded {
         if !gctx.cli_unstable().script {
             anyhow::bail!("parsing `{}` requires `-Zscript`", path.display());
@@ -318,6 +342,7 @@ fn normalize_toml(
     features: &Features,
     workspace_config: &WorkspaceConfig,
     manifest_file: &Path,
+    reference: Option<&ManifestReference>,
     is_embedded: bool,
     gctx: &GlobalContext,
     warnings: &mut Vec<String>,
@@ -327,8 +352,9 @@ fn normalize_toml(
 
     let inherit_cell: OnceCell<InheritableFields> = OnceCell::new();
     let inherit = || {
-        inherit_cell
-            .try_borrow_with(|| load_inheritable_fields(gctx, manifest_file, &workspace_config))
+        inherit_cell.try_borrow_with(|| {
+            load_inheritable_fields(gctx, manifest_file, workspace_config, reference)
+        })
     };
     let workspace_root = || inherit().map(|fields| fields.ws_root().as_path());
 
@@ -1003,6 +1029,7 @@ fn load_inheritable_fields(
     gctx: &GlobalContext,
     normalized_path: &Path,
     workspace_config: &WorkspaceConfig,
+    reference: Option<&ManifestReference>,
 ) -> CargoResult<InheritableFields> {
     match workspace_config {
         WorkspaceConfig::Root(root) => Ok(root.inheritable().clone()),
@@ -1015,11 +1042,17 @@ fn load_inheritable_fields(
                 .join(path_to_root)
                 .join("Cargo.toml");
             let root_path = paths::normalize_path(&path);
-            inheritable_from_path(gctx, root_path)
+            let reference =
+                workspace_config.root_reference(gctx, normalized_path, reference, &root_path);
+            inheritable_from_path(gctx, root_path, reference.as_ref())
         }
         WorkspaceConfig::Member { root: None } => {
-            match find_workspace_root(&normalized_path, gctx)? {
-                Some(path_to_root) => inheritable_from_path(gctx, path_to_root),
+            match crate::workspace::workspace::locate_workspace_root(
+                normalized_path,
+                gctx,
+                reference,
+            )? {
+                Some(root) => inheritable_from_path(gctx, root.path, root.reference.as_ref()),
                 None => Err(anyhow!("failed to find a workspace root")),
             }
         }
@@ -1029,6 +1062,7 @@ fn load_inheritable_fields(
 fn inheritable_from_path(
     gctx: &GlobalContext,
     workspace_path: PathBuf,
+    reference: Option<&ManifestReference>,
 ) -> CargoResult<InheritableFields> {
     // Workspace path should have Cargo.toml at the end
     let workspace_path_root = workspace_path.parent().unwrap();
@@ -1040,7 +1074,7 @@ fn inheritable_from_path(
     };
 
     let source_id = SourceId::for_manifest_path(&workspace_path)?;
-    let man = read_manifest(&workspace_path, source_id, gctx)?;
+    let man = read_manifest_at(&workspace_path, source_id, gctx, reference)?;
     match man.workspace_config() {
         WorkspaceConfig::Root(root) => {
             gctx.ws_roots().insert(workspace_path, root.clone());
@@ -1048,7 +1082,7 @@ fn inheritable_from_path(
         }
         _ => bail!(
             "root of a workspace inferred but wasn't a root: {}",
-            workspace_path.display()
+            manifest_location(gctx, &workspace_path, reference, "")
         ),
     }
 }
@@ -1303,7 +1337,6 @@ fn deprecated_ws_default_features(
     ));
 }
 
-#[tracing::instrument(skip_all)]
 pub fn to_real_manifest(
     contents: Option<String>,
     document: Option<toml::Spanned<toml::de::DeTable<'static>>>,
@@ -1317,6 +1350,37 @@ pub fn to_real_manifest(
     gctx: &GlobalContext,
     warnings: &mut Vec<String>,
     _errors: &mut Vec<String>,
+) -> CargoResult<Manifest> {
+    to_real_manifest_at(
+        contents,
+        document,
+        original_toml,
+        normalized_toml,
+        features,
+        workspace_config,
+        source_id,
+        manifest_file,
+        None,
+        is_embedded,
+        gctx,
+        warnings,
+    )
+}
+
+#[tracing::instrument(name = "to_real_manifest", skip_all)]
+fn to_real_manifest_at(
+    contents: Option<String>,
+    document: Option<toml::Spanned<toml::de::DeTable<'static>>>,
+    original_toml: manifest::TomlManifest,
+    normalized_toml: manifest::TomlManifest,
+    features: Features,
+    workspace_config: WorkspaceConfig,
+    source_id: SourceId,
+    manifest_file: &Path,
+    reference: Option<&ManifestReference>,
+    is_embedded: bool,
+    gctx: &GlobalContext,
+    warnings: &mut Vec<String>,
 ) -> CargoResult<Manifest> {
     let package_root = manifest_file.parent().unwrap();
     if !package_root.is_dir() {
@@ -1564,10 +1628,14 @@ pub fn to_real_manifest(
         conflict_targets
             .iter()
             .for_each(|(target_path, conflicts)| {
+                let target_reference = reference.and_then(|reference| {
+                    let relative = target_path.strip_prefix(package_root).ok()?;
+                    Some(reference.resolve(relative))
+                });
                 warnings.push(format!(
-                    "file `{}` found to be present in multiple \
+                    "file {} found to be present in multiple \
                  build targets:\n{}",
-                    gctx.host_path(target_path).display(),
+                    manifest_location(gctx, target_path, target_reference.as_ref(), "`"),
                     conflicts
                         .iter()
                         .map(|t| format!("  * `{}` target `{}`", t.kind().description(), t.name(),))
@@ -1602,7 +1670,11 @@ pub fn to_real_manifest(
     for (name, platform) in original_toml.target.iter().flatten() {
         let platform_kind: Platform = name.parse()?;
         platform_kind.check_cfg_attributes(warnings);
-        platform_kind.check_cfg_keywords(warnings, &gctx.host_path(manifest_file));
+        let label = reference.map_or_else(
+            || gctx.host_path(manifest_file),
+            |reference| Cow::Owned(PathBuf::from(reference.snippet())),
+        );
+        platform_kind.check_cfg_keywords(warnings, &label);
         let platform_kind = Some(platform_kind);
         validate_dependencies(
             platform.dependencies.as_ref(),
@@ -1804,7 +1876,7 @@ pub fn to_real_manifest(
                     &original_toml,
                     document.as_ref(),
                     contents.as_deref(),
-                    manifest_file,
+                    manifest_snippet_path(manifest_file, gctx, reference),
                     gctx,
                 )?;
             }
@@ -1927,16 +1999,26 @@ note: only a feature named `default` will be enabled by default"
     Ok(manifest)
 }
 
+fn manifest_snippet_path(
+    manifest_file: &Path,
+    gctx: &GlobalContext,
+    reference: Option<&ManifestReference>,
+) -> String {
+    reference.map_or_else(
+        || cwd_rel_path(manifest_file, gctx),
+        ManifestReference::snippet,
+    )
+}
+
 fn missing_dep_diagnostic(
     missing_dep: &MissingDependencyError,
     orig_toml: &TomlManifest,
     document: Option<&toml::Spanned<toml::de::DeTable<'static>>>,
     contents: Option<&str>,
-    manifest_file: &Path,
+    manifest_path: String,
     gctx: &GlobalContext,
 ) -> CargoResult<()> {
     let dep_name = missing_dep.dep_name;
-    let manifest_path = cwd_rel_path(manifest_file, gctx);
 
     let title = format!(
         "feature `{}` includes `{}`, but `{}` is not a dependency",
@@ -2961,13 +3043,13 @@ fn emit_toml_diagnostic(
     contents: &str,
     manifest_file: &Path,
     gctx: &GlobalContext,
+    reference: Option<&ManifestReference>,
 ) -> anyhow::Error {
     let Some(span) = e.span() else {
         return e.into();
     };
 
-    // Get the path to the manifest, relative to the cwd
-    let manifest_path = cwd_rel_path(manifest_file, gctx);
+    let manifest_path = manifest_snippet_path(manifest_file, gctx, reference);
     let group = Group::with_title(Level::ERROR.primary_title(e.message())).element(
         Snippet::source(contents)
             .path(manifest_path)

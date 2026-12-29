@@ -4548,6 +4548,529 @@ fn live_members_nested_syntax_error() {
         .run();
 }
 
+#[cargo_test]
+fn live_members_validation_uses_checkout_paths() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", "[workspace]\nmembers=[]\nresolver='3'")
+        .file(
+            "other/Cargo.toml",
+            "[package]\nname='other'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file("other/src/lib.rs", "")
+        .build();
+    virtual_cargo(&p, "vfs")
+        .args(&[
+            "--",
+            "sh",
+            "-c",
+            r#"cd other && exec "$1" check -Zvirtual-paths"#,
+            "nested",
+        ])
+        .arg(crate::utils::cargo_exe())
+        .with_status(101)
+        .with_stderr_contains("[..]current:   [ROOT]/foo/other/Cargo.toml")
+        .with_stderr_contains("[..]workspace: [ROOT]/foo/Cargo.toml")
+        .with_stderr_does_not_contain("[..]/cargo/source[..]")
+        .run();
+    p.change_file(
+        "Cargo.toml",
+        "[workspace]\nmembers=['missing']\nresolver='3'",
+    );
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .with_status(101)
+        .with_stderr_contains("[..]failed to read `[ROOT]/foo/missing/Cargo.toml`")
+        .with_stderr_does_not_contain("[..]/cargo/source[..]")
+        .run();
+}
+
+#[cargo_test]
+fn live_members_parent_errors_keep_the_reference() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['../missing']\nresolver='3'",
+        )
+        .build();
+    for name in ["missing", "build"] {
+        p.change_file(
+            "Cargo.toml",
+            &format!("[workspace]\nmembers=['../{name}']\nresolver='3'"),
+        );
+        virtual_cargo(&p, "check --config virtual-paths.discover=false")
+            .with_status(101)
+            .with_stderr_contains(&format!(
+                "[..]failed to load manifest for workspace member `../{name}` in the virtual workspace"
+            ))
+            .with_stderr_contains("[..]referenced by workspace at `[ROOT]/foo/Cargo.toml`")
+            .with_stderr_contains(&format!(
+                "[..]failed to read `../{name}/Cargo.toml` in the virtual workspace"
+            ))
+            .with_stderr_does_not_contain("[..]/cargo/[..]")
+            .run();
+    }
+    p.change_file(
+        "Cargo.toml",
+        "[workspace]\nmembers=[]\nresolver='3'\ndefault-members=['../missing']",
+    );
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]`../missing` in the virtual workspace is listed in default-members[..]",
+        )
+        .with_stderr_does_not_contain("[..]/cargo/source[..]")
+        .run();
+}
+
+#[cargo_test]
+fn live_members_invalid_manifests_use_checkout_paths() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['member']\nresolver='3'",
+        )
+        .file("member/Cargo.toml", "")
+        .file("member/src/lib.rs", "")
+        .file(
+            "other/Cargo.toml",
+            "[package]\nname='other'\nversion='1.0.0'\nedition='2024'\nworkspace='.'",
+        )
+        .file("other/src/lib.rs", "")
+        .build();
+    let fails = || {
+        let mut cmd = virtual_cargo(&p, "check --config virtual-paths.discover=false");
+        cmd.with_status(101)
+            .with_stderr_does_not_contain("[..]/cargo/source[..]");
+        cmd
+    };
+    std::fs::write(p.root().join("member/Cargo.toml"), [0xff]).unwrap();
+    fails()
+        .with_stderr_contains("[..]path at `[ROOT]/foo/member/Cargo.toml` was not valid utf-8")
+        .run();
+
+    let package = "[package]\nname='member'\nversion='1.0.0'\nedition='2024'";
+    p.change_file("member/Cargo.toml", &format!("{package}\n[workspace]"));
+    fails()
+        .with_stderr_contains("[..]multiple workspace roots found in the same workspace:")
+        .with_stderr_contains("[..]  [ROOT]/foo/member")
+        .run();
+
+    p.change_file(
+        "member/Cargo.toml",
+        &format!("{package}\nworkspace='../other'"),
+    );
+    fails()
+        .with_stderr_contains(
+            "[..]package `[ROOT]/foo/member/Cargo.toml` is a member of the wrong workspace",
+        )
+        .with_stderr_contains("actual:   [ROOT]/foo/other/Cargo.toml")
+        .run();
+
+    p.change_file(
+        "member/Cargo.toml",
+        &format!("{package}\nworkspace='../other'\ndescription.workspace=true"),
+    );
+    fails()
+        .with_stderr_contains(
+            "[..]root of a workspace inferred but wasn't a root: [ROOT]/foo/other/Cargo.toml",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn live_members_common_root_errors() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "app/Cargo.toml",
+            "[workspace]\nmembers=['../lib']\nresolver='3'",
+        )
+        .no_manifest()
+        .build();
+    let check = || {
+        let mut cmd = virtual_cargo(
+            &p,
+            "check -Zroot-dir=.. --config virtual-paths.discover=false",
+        );
+        cmd.cwd(p.root().join("app"))
+            .with_status(101)
+            .with_stderr_does_not_contain("[..]/cargo/source[..]");
+        cmd
+    };
+    check()
+        .with_stderr_contains("[..]failed to load manifest for workspace member `[ROOT]/foo/lib`")
+        .with_stderr_contains("[..]failed to read `[ROOT]/foo/lib/Cargo.toml`")
+        .run();
+    // A separately declared input may occupy the same sibling alias.
+    p.change_file("lib/data", "content");
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .cwd(p.root().join("app"))
+        .args(&["--config", "virtual-paths.inputs.lib='../lib'"])
+        .with_status(101)
+        .with_stderr_contains("[..]failed to load manifest for workspace member `[ROOT]/foo/lib`")
+        .with_stderr_contains("[..]failed to read `[ROOT]/foo/lib/Cargo.toml`")
+        .run();
+    p.change_file("lib/Cargo.toml", "");
+    std::fs::write(p.root().join("lib/Cargo.toml"), [0xff]).unwrap();
+    check()
+        .with_stderr_contains("[..]path at `[ROOT]/foo/lib/Cargo.toml` was not valid utf-8")
+        .run();
+    p.change_file(
+        "app/Cargo.toml",
+        "[workspace]\nmembers=[]\nresolver='3'\ndefault-members=['../lib']",
+    );
+    check()
+        .with_stderr_contains("[..]`[ROOT]/foo/lib` is listed in default-members[..]")
+        .run();
+    p.change_file("app/src/lib.rs", "");
+    p.change_file("app/Cargo.toml","[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nlib={path='../lib'}");
+    p.change_file(
+        "lib/Cargo.toml",
+        "[package]\nname='lib'\nversion='1.0.0'\nedition='2024'",
+    );
+    p.change_file("lib/src/lib.rs", "");
+    p.change_file("Cargo.toml", "[invalid");
+    check()
+        .with_stderr_contains("[..]package manifest: `[ROOT]/foo/lib/Cargo.toml`")
+        .with_stderr_contains("[..]invalid potential workspace manifest: `[ROOT]/foo/Cargo.toml`")
+        .run();
+}
+
+#[cargo_test]
+fn live_members_workspace_pointer_keeps_unmapped_reference() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['member']\nresolver='3'",
+        )
+        .file("member/Cargo.toml", "")
+        .file("member/src/lib.rs", "")
+        .build();
+    let check = || {
+        let mut cmd = virtual_cargo(&p, "check --config virtual-paths.discover=false");
+        cmd.with_status(101)
+            .with_stderr_does_not_contain("[..]/cargo/[..]")
+            .with_stderr_does_not_contain("[..][ROOT]/foo/target/Cargo.toml[..]");
+        cmd
+    };
+    for name in ["outside", "build"] {
+        let member = format!(
+            "[package]\nname='member'\nversion='1.0.0'\nedition='2024'\nworkspace='../../{name}'"
+        );
+        p.change_file("member/Cargo.toml", &member);
+        check()
+            .with_stderr_contains("expected: [ROOT]/foo/Cargo.toml")
+            .with_stderr_contains(format!("actual:   ../../{name}/Cargo.toml in the virtual workspace (from `[ROOT]/foo/member/Cargo.toml`)"))
+            .run();
+        p.change_file(
+            "member/Cargo.toml",
+            &format!("{member}\ndescription.workspace=true"),
+        );
+        check()
+            .with_stderr_contains(format!(
+                "[..]failed to read `../../{name}/Cargo.toml` in the virtual workspace (from `[ROOT]/foo/member/Cargo.toml`)"
+            ))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn live_members_ancestor_workspace_pointer() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .no_manifest()
+        .file(
+            "app/sub/Cargo.toml",
+            "[workspace]\nmembers=['../../member/nested']\nresolver='3'",
+        )
+        .file(
+            "member/Cargo.toml",
+            "[package]\nname='parent'\nversion='1.0.0'\nedition='2024'\nworkspace='../../outside'",
+        )
+        .file("member/src/lib.rs", "")
+        .file("member/nested/Cargo.toml", "")
+        .file("member/nested/src/lib.rs", "")
+        .build();
+    let check = || {
+        let mut cmd = virtual_cargo(
+            &p,
+            "check -Zroot-dir=../.. --config virtual-paths.discover=false",
+        );
+        cmd.cwd(p.root().join("app/sub")).with_status(101);
+        cmd
+    };
+    let nested = "[package]\nname='nested'\nversion='1.0.0'\nedition='2024'";
+    p.change_file("member/nested/Cargo.toml", nested);
+    check()
+        .with_stderr_contains("actual:   ../../outside/Cargo.toml in the virtual workspace (from `[ROOT]/foo/member/Cargo.toml`)")
+        .run();
+    p.change_file(
+        "member/nested/Cargo.toml",
+        &format!("{nested}\ndescription.workspace=true"),
+    );
+    check()
+        .with_stderr_contains(
+            "[..]failed to read `../../outside/Cargo.toml` in the virtual workspace (from `[ROOT]/foo/member/Cargo.toml`)",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn live_members_unmapped_dependencies_are_rejected_before_loading() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['member']\nresolver='3'",
+        )
+        .file("member/Cargo.toml", "")
+        .file("member/src/lib.rs", "")
+        .build();
+    for name in ["outside", "build"] {
+        p.change_file("member/Cargo.toml",&format!("[package]\nname='member'\nversion='1.0.0'\nedition='2024'\n[dependencies]\ndep={{path='../../{name}'}}"));
+        virtual_cargo(&p, "check --config virtual-paths.discover=false")
+            .with_status(101)
+            .with_stderr_contains(format!(
+                "[..]path dependency ../../{name} leaves the virtual sources[..]"
+            ))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn live_members_git_pointer_uses_the_checkout() {
+    if !supported() {
+        return;
+    }
+    let p = project().file("src/lib.rs", "").build();
+    let dep = cargo_test_support::git::repo(&p.root().join("upstream"))
+        .file(
+            "Cargo.toml",
+            "[package]\nname='upstream'\nversion='1.0.0'\nedition='2024'\nworkspace='missing'\ndescription.workspace=true",
+        )
+        .file("src/lib.rs", "")
+        .build();
+    p.change_file(
+        "Cargo.toml",
+        &format!(
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nupstream={{git='{}'}}",
+            dep.url()
+        ),
+    );
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]failed to read `[ROOT]/home/.cargo/git/checkouts/[..]/missing/Cargo.toml`",
+        )
+        .with_stderr_does_not_contain("[..]in the virtual workspace[..]")
+        .run();
+}
+
+#[cargo_test]
+fn live_members_output_manifest_keeps_the_reference() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['../build']\nresolver='3'",
+        )
+        .file("target/Cargo.toml", "[invalid")
+        .file("target/src/lib.rs", "")
+        .build();
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .with_status(101)
+        .with_stderr_contains("[..]virtual workspace: ../build/Cargo.toml:1:[..]")
+        .run();
+    p.change_file("target/Cargo.toml", "");
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]failed to parse manifest at `../build/Cargo.toml` in the virtual workspace",
+        )
+        .run();
+    p.change_file(
+        "target/Cargo.toml",
+        "[package]\nname='outside'\nversion='1.0.0'\nedition='2024'",
+    );
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]workspace member `../build/Cargo.toml` in the virtual workspace is not hierarchically below[..]",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn live_members_output_feature_error() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['../build']\nresolver='3'",
+        )
+        .file(
+            "target/Cargo.toml",
+            "[package]\nname='outside'\nversion='1.0.0'\nedition='2024'\n[features]\nx=['missing/feat']",
+        )
+        .file("target/src/lib.rs", "")
+        .build();
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .with_status(101)
+        .with_stderr_contains("[..]--> virtual workspace: ../build/Cargo.toml:6:[..]")
+        .with_stderr_does_not_contain("[..]target/Cargo.toml[..]")
+        .run();
+}
+
+#[cargo_test]
+fn live_members_output_warnings() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['../build']\nresolver='3'",
+        )
+        .file(
+            "target/Cargo.toml",
+            r#"[package]
+name='outside'
+version='1.0.0'
+edition='2024'
+workspace='../source'
+unused=1
+[profile.dev]
+debug=false
+[target.'cfg(true = "yes")'.dependencies]
+[[bin]]
+name='a'
+path='src/main.rs'
+[[bin]]
+name='b'
+path='src/main.rs'
+"#,
+        )
+        .file("target/src/main.rs", "fn main() {}")
+        .build();
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .with_stderr_contains("[..]package:   ../build/Cargo.toml in the virtual workspace")
+        .with_stderr_contains("[..]workspace: [ROOT]/foo/Cargo.toml")
+        .with_stderr_contains("[WARNING] virtual workspace: ../build/Cargo.toml: unused manifest key: package.unused")
+        .with_stderr_contains("[..][virtual workspace: ../build/Cargo.toml] future-incompatibility: [..]")
+        .with_stderr_contains("[..]file `../build/src/main.rs` in the virtual workspace found to be present in multiple build targets:")
+        .with_stderr_does_not_contain("[..]target/Cargo.toml[..]")
+        .run();
+}
+
+#[cargo_test]
+fn live_members_output_ancestor_keeps_the_reference() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['../build/nested']\nresolver='3'",
+        )
+        .file("target/Cargo.toml", "[invalid")
+        .file(
+            "target/nested/Cargo.toml",
+            "[package]\nname='nested'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file("target/nested/src/lib.rs", "")
+        .build();
+    let check = || {
+        let mut cmd = virtual_cargo(&p, "check --config virtual-paths.discover=false");
+        cmd.with_status(101)
+            .with_stderr_does_not_contain("[..]target/[..]");
+        cmd
+    };
+    check()
+        .with_stderr_contains("[..]virtual workspace: ../build/Cargo.toml:1:[..]")
+        .with_stderr_contains("[..]package manifest: `../build/nested/Cargo.toml` in the virtual workspace")
+        .with_stderr_contains("[..]invalid potential workspace manifest: `../build/Cargo.toml` in the virtual workspace")
+        .run();
+    p.change_file(
+        "target/Cargo.toml",
+        "[workspace]\nmembers=['nested']\nresolver='3'",
+    );
+    check()
+        .with_stderr_contains("actual:   ../build/Cargo.toml in the virtual workspace")
+        .run();
+    p.change_file(
+        "target/nested/Cargo.toml",
+        "[package]\nname='nested'\nversion='1.0.0'\nedition='2024'\ndescription.workspace=true",
+    );
+    p.change_file("target/Cargo.toml", "[invalid");
+    check()
+        .with_stderr_contains("[..]virtual workspace: ../build/Cargo.toml:1:[..]")
+        .run();
+    p.change_file("target/nested/Cargo.toml", "[package]\nname='nested'\nversion='1.0.0'\nedition='2024'\nworkspace='..'\ndescription.workspace=true");
+    check()
+        .with_stderr_contains("[..]virtual workspace: ../build/Cargo.toml:1:[..]")
+        .run();
+}
+
+#[cargo_test]
+fn live_members_selected_root_is_checked_before_mounting() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\nworkspace='../build'",
+        )
+        .file("src/lib.rs", "")
+        .file("target/Cargo.toml", "[workspace]\nmembers=[]\nresolver='3'")
+        .build();
+    // The selected package and root are located before the deferred
+    // membership walk. An output mount cannot stand in for a host sibling.
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .with_status(101)
+        .with_stderr_contains("[..]failed to read `[ROOT]/build/Cargo.toml`")
+        .run();
+    p.change_file(
+        "../build/Cargo.toml",
+        "[workspace]\nmembers=[]\nresolver='3'",
+    );
+    virtual_cargo(&p, "check --config virtual-paths.discover=false")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]requires a source directory containing the workspace and selected package",
+        )
+        .run();
+    virtual_cargo(
+        &p,
+        "check -Zroot-dir=.. --config virtual-paths.discover=false",
+    )
+    .with_status(101)
+    .with_stderr_contains("workspace: [ROOT]/build/Cargo.toml")
+    .with_stderr_does_not_contain("[..]target/Cargo.toml[..]")
+    .run();
+}
+
 #[cfg(target_arch = "x86_64")]
 #[cargo_test]
 fn virtual_layout_adopts_matching_output_policy() {

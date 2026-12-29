@@ -82,6 +82,9 @@ pub struct Workspace<'gctx> {
     /// faster with a set, partly because running `PartialEq` on a bunch of paths
     /// isn't very fast.
     members: IndexSet<PathBuf>,
+    /// Original relative references for diagnostics if an explicit member
+    /// was read outside the virtual source mounts.
+    member_references: HashMap<PathBuf, ManifestReference>,
     /// Set of ids of workspace members
     member_ids: HashSet<PackageId>,
 
@@ -159,12 +162,110 @@ pub enum WorkspaceConfig {
     Member { root: Option<String> },
 }
 
+/// A virtual lookup outside the source mounts. Member paths are relative to
+/// the workspace. A package.workspace pointer may instead be relative to an
+/// ancestor of the package being validated, so keep its declaring manifest.
+#[derive(Clone, Debug)]
+pub(super) struct ManifestReference {
+    path: PathBuf,
+    declaring: Option<PathBuf>,
+}
+
+impl ManifestReference {
+    pub(super) fn resolve(&self, relative: &Path) -> Self {
+        Self {
+            path: normalize_path(&self.path.parent().unwrap().join(relative)),
+            declaring: self.declaring.clone(),
+        }
+    }
+
+    fn origin(&self) -> String {
+        match &self.declaring {
+            Some(path) => format!(" (from `{}`)", path.display()),
+            None => String::new(),
+        }
+    }
+
+    pub(super) fn snippet(&self) -> String {
+        format!(
+            "virtual workspace{}: {}",
+            self.origin(),
+            self.path.display()
+        )
+    }
+}
+
+/// Format a diagnostic without presenting a mount-crossing reference as a
+/// path on the host. Keep any quotes around just the path.
+pub(super) fn manifest_location(
+    gctx: &GlobalContext,
+    path: &Path,
+    reference: Option<&ManifestReference>,
+    quote: &str,
+) -> String {
+    match reference {
+        Some(r) => format!(
+            "{quote}{}{quote} in the virtual workspace{}",
+            r.path.display(),
+            r.origin()
+        ),
+        None => format!("{quote}{}{quote}", gctx.host_path(path).display()),
+    }
+}
+
+/// A pointer can come from an ancestor manifest. Keep its spelling with
+/// the resolved path until validation or inheritance has used it.
+pub(super) struct LocatedRoot {
+    pub(super) path: PathBuf,
+    pub(super) reference: Option<ManifestReference>,
+}
+
+impl From<PathBuf> for LocatedRoot {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            reference: None,
+        }
+    }
+}
+
 impl WorkspaceConfig {
     pub fn inheritable(&self) -> Option<&InheritableFields> {
         match self {
             WorkspaceConfig::Root(root) => Some(&root.inheritable_fields),
             WorkspaceConfig::Member { .. } => None,
         }
+    }
+
+    /// Preserve a member's explicit pointer when it escapes the source
+    /// mounts. An output mount at that location is not a host checkout.
+    pub(super) fn root_reference(
+        &self,
+        gctx: &GlobalContext,
+        declaring: &Path,
+        reference: Option<&ManifestReference>,
+        normalized: &Path,
+    ) -> Option<ManifestReference> {
+        let layout = gctx.virtual_paths.as_ref()?;
+        let Self::Member {
+            root: Some(pointer),
+        } = self
+        else {
+            return None;
+        };
+        let value = Path::new(pointer);
+        if value.is_absolute() || layout.maps_member(normalized) {
+            return None;
+        }
+        if layout.maps_member(declaring) {
+            return Some(ManifestReference {
+                path: value.join("Cargo.toml"),
+                declaring: Some(gctx.host_path(declaring).into_owned()),
+            });
+        }
+        // A referenced member may itself live on an output mount. Do not
+        // infer a relative base for an unrelated checkout, such as Git.
+        Some(reference?.resolve(&value.join("Cargo.toml")))
     }
 
     /// Returns the path of the workspace root based on this `[workspace]` configuration.
@@ -174,13 +275,22 @@ impl WorkspaceConfig {
     /// * `self_path` is the path of the manifest this `WorkspaceConfig` is located.
     /// * `look_from` is the path where discovery started (usually the current
     ///   working directory), used for `workspace.exclude` checking.
-    fn get_ws_root(&self, self_path: &Path, look_from: &Path) -> Option<PathBuf> {
+    fn get_ws_root(
+        &self,
+        self_path: &Path,
+        look_from: &Path,
+        gctx: &GlobalContext,
+        reference: Option<&ManifestReference>,
+    ) -> Option<LocatedRoot> {
         match self {
             WorkspaceConfig::Root(ances_root_config) => {
                 debug!("find_root - found a root checking exclusion");
                 if !ances_root_config.is_excluded(look_from) {
                     debug!("find_root - found!");
-                    Some(self_path.to_owned())
+                    Some(LocatedRoot {
+                        path: self_path.to_owned(),
+                        reference: reference.cloned(),
+                    })
                 } else {
                     None
                 }
@@ -189,7 +299,11 @@ impl WorkspaceConfig {
                 root: Some(path_to_root),
             } => {
                 debug!("find_root - found pointer");
-                Some(read_root_pointer(self_path, path_to_root))
+                let path = read_root_pointer(self_path, path_to_root);
+                Some(LocatedRoot {
+                    reference: self.root_reference(gctx, self_path, reference, &path),
+                    path,
+                })
             }
             WorkspaceConfig::Member { .. } => None,
         }
@@ -253,9 +367,13 @@ impl<'gctx> Workspace<'gctx> {
                 "manifest_path:{:?} is not an absolute path. Please provide an absolute path.",
                 manifest_path
             )
-        } else {
-            ws.root_manifest = ws.find_root(manifest_path)?;
         }
+        let reference = if let Some(root) = ws.find_root(manifest_path)? {
+            ws.root_manifest = Some(root.path);
+            root.reference
+        } else {
+            None
+        };
 
         if let Some(paths) = &gctx.virtual_paths
             && manifest_path.starts_with(paths.source())
@@ -268,7 +386,7 @@ impl<'gctx> Workspace<'gctx> {
         }
 
         ws.custom_metadata = ws
-            .load_workspace_config()?
+            .load_workspace_config_at(reference.as_ref())?
             .and_then(|cfg| cfg.custom_metadata);
         Ok(ws)
     }
@@ -285,6 +403,7 @@ impl<'gctx> Workspace<'gctx> {
             target_dir: None,
             build_dir: None,
             members: IndexSet::default(),
+            member_references: HashMap::default(),
             member_ids: HashSet::default(),
             default_members: Vec::new(),
             is_ephemeral: false,
@@ -833,10 +952,17 @@ impl<'gctx> Workspace<'gctx> {
     }
 
     pub fn load_workspace_config(&mut self) -> CargoResult<Option<WorkspaceRootConfig>> {
+        self.load_workspace_config_at(None)
+    }
+
+    fn load_workspace_config_at(
+        &mut self,
+        reference: Option<&ManifestReference>,
+    ) -> CargoResult<Option<WorkspaceRootConfig>> {
         // If we didn't find a root, it must mean there is no [workspace] section, and thus no
         // metadata.
         if let Some(root_path) = &self.root_manifest {
-            let root_package = self.packages.load(root_path)?;
+            let root_package = self.packages.load_at(root_path, reference)?;
             match root_package.workspace_config() {
                 WorkspaceConfig::Root(root_config) => {
                     return Ok(Some(root_config.clone()));
@@ -844,7 +970,7 @@ impl<'gctx> Workspace<'gctx> {
 
                 _ => bail!(
                     "root of a workspace inferred but wasn't a root: {}",
-                    root_path.display()
+                    manifest_location(self.gctx, root_path, reference, "")
                 ),
             }
         }
@@ -861,23 +987,31 @@ impl<'gctx> Workspace<'gctx> {
     ///
     /// Returns an error if `manifest_path` isn't actually a valid manifest or
     /// if some other transient error happens.
-    fn find_root(&mut self, manifest_path: &Path) -> CargoResult<Option<PathBuf>> {
-        let current = self.packages.load(manifest_path)?;
-        match current
-            .workspace_config()
-            .get_ws_root(manifest_path, manifest_path)
-        {
+    fn find_root(&mut self, manifest_path: &Path) -> CargoResult<Option<LocatedRoot>> {
+        let reference = self.member_references.get(manifest_path);
+        let current = self.packages.load_at(manifest_path, reference)?;
+        match current.workspace_config().get_ws_root(
+            manifest_path,
+            manifest_path,
+            self.gctx,
+            reference,
+        ) {
             Some(root_path) => {
                 debug!("find_root - is root {}", manifest_path.display());
                 Ok(Some(root_path))
             }
-            None => find_workspace_root_with_loader(manifest_path, self.gctx, |self_path| {
-                Ok(self
-                    .packages
-                    .load(self_path)?
-                    .workspace_config()
-                    .get_ws_root(self_path, manifest_path))
-            }),
+            None => find_workspace_root_with_loader(
+                manifest_path,
+                self.gctx,
+                reference,
+                |self_path, ancestor| {
+                    Ok(self
+                        .packages
+                        .load_at(self_path, ancestor)?
+                        .workspace_config()
+                        .get_ws_root(self_path, manifest_path, self.gctx, ancestor))
+                },
+            ),
         }
     }
 
@@ -920,9 +1054,9 @@ impl<'gctx> Workspace<'gctx> {
             self.find_path_deps(&path.join("Cargo.toml"), &root_manifest_path, false)
                 .with_context(|| {
                     format!(
-                        "failed to load manifest for workspace member `{}`\n\
+                        "failed to load manifest for workspace member {}\n\
                         referenced{} by workspace at `{}`",
-                        self.gctx.host_path(path).display(),
+                        self.member_display(path, &root_manifest_path),
                         glob.map(|g| format!(" via `{g}`")).unwrap_or_default(),
                         self.gctx.host_path(&root_manifest_path).display(),
                     )
@@ -948,9 +1082,9 @@ impl<'gctx> Workspace<'gctx> {
                         continue;
                     }
                     bail!(
-                        "package `{}` is listed in default-members{} but is not a member\n\
+                        "package {} is listed in default-members{} but is not a member\n\
                         for workspace at `{}`.",
-                        self.gctx.host_path(&path).display(),
+                        self.member_display(&path, &root_manifest_path),
                         default_member_glob
                             .map(|g| format!(" via `{g}`"))
                             .unwrap_or_default(),
@@ -968,13 +1102,50 @@ impl<'gctx> Workspace<'gctx> {
         Ok(())
     }
 
+    // Match the lexical normalization used by find_path_deps, even for a
+    // missing member whose parent cannot be canonicalized. If the lookup
+    // left all source mounts, keep the workspace-relative reference.
+    fn member_display(&self, path: &Path, root: &Path) -> String {
+        if self.gctx.virtual_paths.is_none() {
+            return format!("`{}`", path.display());
+        }
+        let normalized = paths::normalize_path(path);
+        let reference = self.member_reference(path, root, &normalized);
+        manifest_location(self.gctx, &normalized, reference.as_ref(), "`")
+    }
+
+    fn member_reference(
+        &self,
+        path: &Path,
+        root: &Path,
+        normalized: &Path,
+    ) -> Option<ManifestReference> {
+        let layout = self.gctx.virtual_paths.as_ref()?;
+        let relative = path.strip_prefix(root.parent()?).ok()?;
+        (relative
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+            && layout.maps_member(root)
+            && !layout.maps_member(normalized))
+        .then(|| ManifestReference {
+            path: relative.to_owned(),
+            declaring: None,
+        })
+    }
+
     fn find_path_deps(
         &mut self,
         manifest_path: &Path,
         root_manifest: &Path,
         is_path_dep: bool,
     ) -> CargoResult<()> {
-        let manifest_path = paths::normalize_path(manifest_path);
+        let original = manifest_path;
+        let manifest_path = paths::normalize_path(original);
+        let reference = if is_path_dep {
+            None
+        } else {
+            self.member_reference(original, root_manifest, &manifest_path)
+        };
         if self.members.contains(&manifest_path) {
             return Ok(());
         }
@@ -984,7 +1155,7 @@ impl<'gctx> Workspace<'gctx> {
         }
         if is_path_dep
             && !manifest_path.parent().unwrap().starts_with(self.root())
-            && self.find_root(&manifest_path)? != self.root_manifest
+            && self.find_root(&manifest_path)?.map(|root| root.path) != self.root_manifest
         {
             // If `manifest_path` is a path dependency outside of the workspace,
             // don't add it, or any of its dependencies, as a members.
@@ -1001,9 +1172,15 @@ impl<'gctx> Workspace<'gctx> {
 
         debug!("find_path_deps - {}", manifest_path.display());
         self.members.insert(manifest_path.clone());
+        let reference = reference.map(|r| {
+            &*self
+                .member_references
+                .entry(manifest_path.clone())
+                .or_insert(r)
+        });
 
         let candidates = {
-            let pkg = match *self.packages.load(&manifest_path)? {
+            let pkg = match *self.packages.load_at(&manifest_path, reference)? {
                 MaybePackage::Package(ref p) => p,
                 MaybePackage::Virtual(_) => return Ok(()),
             };
@@ -1066,6 +1243,18 @@ impl<'gctx> Workspace<'gctx> {
         self.error_if_manifest_not_in_members()
     }
 
+    /// Preserve the lookup spelling for deferred diagnostics as well as
+    /// those emitted while parsing a workspace member.
+    pub(crate) fn member_manifest_label(&self, path: &Path) -> Option<String> {
+        self.member_references
+            .get(path)
+            .map(ManifestReference::snippet)
+    }
+
+    fn member_manifest_display(&self, path: &Path, quote: &str) -> String {
+        manifest_location(self.gctx, path, self.member_references.get(path), quote)
+    }
+
     fn validate_unique_names(&self) -> CargoResult<()> {
         let mut names = BTreeMap::new();
         for member in self.members.iter() {
@@ -1080,8 +1269,8 @@ impl<'gctx> Workspace<'gctx> {
                          - {}\n\
                          - {}",
                     name,
-                    self.gctx.host_path(prev).display(),
-                    self.gctx.host_path(member).display()
+                    self.member_manifest_display(prev, ""),
+                    self.member_manifest_display(member, "")
                 );
             }
         }
@@ -1089,14 +1278,13 @@ impl<'gctx> Workspace<'gctx> {
     }
 
     fn validate_workspace_roots(&self) -> CargoResult<()> {
-        let roots: Vec<PathBuf> = self
+        let roots: Vec<_> = self
             .members
             .iter()
             .filter(|&member| {
                 let config = self.packages.get(member).workspace_config();
                 matches!(config, WorkspaceConfig::Root(_))
             })
-            .map(|member| member.parent().unwrap().to_path_buf())
             .collect();
         match roots.len() {
             1 => Ok(()),
@@ -1105,15 +1293,24 @@ impl<'gctx> Workspace<'gctx> {
                  which is not configured with [workspace]: \n\
                  configuration at: {}\n\
                  points to: {}",
-                self.current_manifest.display(),
-                self.root_manifest.as_ref().unwrap().display()
+                self.gctx.host_path(&self.current_manifest).display(),
+                self.gctx
+                    .host_path(self.root_manifest.as_ref().unwrap())
+                    .display()
             ),
             _ => {
                 bail!(
                     "multiple workspace roots found in the same workspace:\n{}",
                     roots
-                        .iter()
-                        .map(|r| format!("  {}", r.display()))
+                        .into_iter()
+                        .map(|r| match self.member_references.get(r) {
+                            Some(reference) => format!(
+                                "  {} in the virtual workspace",
+                                reference.path.parent().unwrap().display()
+                            ),
+                            None =>
+                                format!("  {}", self.gctx.host_path(r).parent().unwrap().display()),
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 );
@@ -1125,27 +1322,31 @@ impl<'gctx> Workspace<'gctx> {
     fn validate_members(&mut self) -> CargoResult<()> {
         for member in self.members.clone() {
             let root = self.find_root(&member)?;
-            if root == self.root_manifest {
+            if root.as_ref().map(|root| &root.path) == self.root_manifest.as_ref() {
                 continue;
             }
 
             match root {
                 Some(root) => {
                     bail!(
-                        "package `{}` is a member of the wrong workspace\n\
+                        "package {} is a member of the wrong workspace\n\
                          expected: {}\n\
                          actual:   {}",
-                        member.display(),
-                        self.root_manifest.as_ref().unwrap().display(),
-                        root.display()
+                        self.member_manifest_display(&member, "`"),
+                        self.gctx
+                            .host_path(self.root_manifest.as_ref().unwrap())
+                            .display(),
+                        manifest_location(self.gctx, &root.path, root.reference.as_ref(), "")
                     );
                 }
                 None => {
                     bail!(
-                        "workspace member `{}` is not hierarchically below \
+                        "workspace member {} is not hierarchically below \
                          the workspace root `{}`",
-                        member.display(),
-                        self.root_manifest.as_ref().unwrap().display()
+                        self.member_manifest_display(&member, "`"),
+                        self.gctx
+                            .host_path(self.root_manifest.as_ref().unwrap())
+                            .display()
                     );
                 }
             }
@@ -1170,6 +1371,7 @@ impl<'gctx> Workspace<'gctx> {
         // which helps `diff_paths` find the most direct relative path.
         let current_dir = paths::normalize_path(current_dir);
         let root_dir = paths::normalize_path(root_dir);
+        let root = self.gctx.host_path(root);
         let members_msg = match pathdiff::diff_paths(&current_dir, &root_dir) {
             Some(rel) => format!(
                 "this may be fixable by adding `{}` to the \
@@ -1211,7 +1413,7 @@ impl<'gctx> Workspace<'gctx> {
                  Alternatively, to keep it out of the workspace, add the package \
                  to the `workspace.exclude` array, or add an empty `[workspace]` \
                  table to the package's manifest.",
-            self.current_manifest.display(),
+            self.gctx.host_path(&self.current_manifest).display(),
             root.display(),
             extra
         );
@@ -1232,7 +1434,7 @@ impl<'gctx> Workspace<'gctx> {
                          workspace: {}",
                         what,
                         what,
-                        self.gctx.host_path(pkg.manifest_path()).display(),
+                        self.member_manifest_display(pkg.manifest_path(), ""),
                         self.gctx.host_path(root_manifest).display(),
                     );
                     self.gctx.shell().warn(&msg)
@@ -1902,11 +2104,24 @@ impl<'gctx> Packages<'gctx> {
     }
 
     fn load(&mut self, manifest_path: &Path) -> CargoResult<&MaybePackage> {
+        self.load_at(manifest_path, None)
+    }
+
+    fn load_at(
+        &mut self,
+        manifest_path: &Path,
+        reference: Option<&ManifestReference>,
+    ) -> CargoResult<&MaybePackage> {
         match self.packages.entry(manifest_path.to_path_buf()) {
             Entry::Occupied(e) => Ok(e.into_mut()),
             Entry::Vacant(v) => {
                 let source_id = SourceId::for_manifest_path(manifest_path)?;
-                let manifest = read_manifest(manifest_path, source_id, self.gctx)?;
+                let manifest = crate::workspace::parser::read_manifest_at(
+                    manifest_path,
+                    source_id,
+                    self.gctx,
+                    reference,
+                )?;
                 Ok(v.insert(match manifest {
                     EitherManifest::Real(manifest) => {
                         MaybePackage::Package(Package::new(manifest, manifest_path))
@@ -2180,12 +2395,21 @@ pub fn find_workspace_root(
     manifest_path: &Path,
     gctx: &GlobalContext,
 ) -> CargoResult<Option<PathBuf>> {
-    find_workspace_root_with_loader(manifest_path, gctx, |self_path| {
+    Ok(locate_workspace_root(manifest_path, gctx, None)?.map(|root| root.path))
+}
+
+pub(super) fn locate_workspace_root(
+    manifest_path: &Path,
+    gctx: &GlobalContext,
+    reference: Option<&ManifestReference>,
+) -> CargoResult<Option<LocatedRoot>> {
+    find_workspace_root_with_loader(manifest_path, gctx, reference, |self_path, ancestor| {
         let source_id = SourceId::for_manifest_path(self_path)?;
-        let manifest = read_manifest(self_path, source_id, gctx)?;
+        let manifest =
+            crate::workspace::parser::read_manifest_at(self_path, source_id, gctx, ancestor)?;
         Ok(manifest
             .workspace_config()
-            .get_ws_root(self_path, manifest_path))
+            .get_ws_root(self_path, manifest_path, gctx, ancestor))
     })
 }
 
@@ -2218,7 +2442,18 @@ pub fn find_workspace_root_with_membership_check(
             // Has explicit `package.workspace` pointer - verify the workspace agrees
             let ws_manifest_path = read_root_pointer(manifest_path, path_to_root);
             let ws_source_id = SourceId::for_manifest_path(&ws_manifest_path)?;
-            let ws_manifest = read_manifest(&ws_manifest_path, ws_source_id, gctx)?;
+            let reference = current_manifest.workspace_config().root_reference(
+                gctx,
+                manifest_path,
+                None,
+                &ws_manifest_path,
+            );
+            let ws_manifest = crate::workspace::parser::read_manifest_at(
+                &ws_manifest_path,
+                ws_source_id,
+                gctx,
+                reference.as_ref(),
+            )?;
 
             // Verify the workspace includes this package in its members
             if let WorkspaceConfig::Root(ref root_config) = *ws_manifest.workspace_config() {
@@ -2233,18 +2468,24 @@ pub fn find_workspace_root_with_membership_check(
         }
         WorkspaceConfig::Member { root: None } => {
             // No explicit pointer, walk up with membership validation
-            find_workspace_root_with_loader(manifest_path, gctx, |candidate_manifest_path| {
-                let source_id = SourceId::for_manifest_path(candidate_manifest_path)?;
-                let manifest = read_manifest(candidate_manifest_path, source_id, gctx)?;
-                if let WorkspaceConfig::Root(ref root_config) = *manifest.workspace_config() {
-                    if root_config.is_explicitly_listed_member(manifest_path)
-                        && !root_config.is_excluded(manifest_path)
-                    {
-                        return Ok(Some(candidate_manifest_path.to_path_buf()));
+            find_workspace_root_with_loader(
+                manifest_path,
+                gctx,
+                None,
+                |candidate_manifest_path, _| {
+                    let source_id = SourceId::for_manifest_path(candidate_manifest_path)?;
+                    let manifest = read_manifest(candidate_manifest_path, source_id, gctx)?;
+                    if let WorkspaceConfig::Root(ref root_config) = *manifest.workspace_config() {
+                        if root_config.is_explicitly_listed_member(manifest_path)
+                            && !root_config.is_excluded(manifest_path)
+                        {
+                            return Ok(Some(candidate_manifest_path.to_path_buf().into()));
+                        }
                     }
-                }
-                Ok(None)
-            })
+                    Ok(None)
+                },
+            )
+            .map(|root| root.map(|root| root.path))
         }
     }
 }
@@ -2256,8 +2497,19 @@ pub fn find_workspace_root_with_membership_check(
 fn find_workspace_root_with_loader(
     manifest_path: &Path,
     gctx: &GlobalContext,
-    mut loader: impl FnMut(&Path) -> CargoResult<Option<PathBuf>>,
-) -> CargoResult<Option<PathBuf>> {
+    reference: Option<&ManifestReference>,
+    mut loader: impl FnMut(&Path, Option<&ManifestReference>) -> CargoResult<Option<LocatedRoot>>,
+) -> CargoResult<Option<LocatedRoot>> {
+    // An explicit member can cross a mount. Carry its relative spelling
+    // through ancestor discovery, including hits in the workspace cache.
+    let relative = |candidate: &Path| -> Option<ManifestReference> {
+        let reference = reference?;
+        if gctx.virtual_paths.as_ref()?.maps_member(candidate) {
+            return None;
+        }
+        let suffix = diff_paths(candidate, manifest_path.parent()?)?;
+        Some(reference.resolve(&suffix))
+    };
     // Check if there are any workspace roots that have already been found that would work
     {
         let roots = gctx.ws_roots();
@@ -2267,7 +2519,11 @@ fn find_workspace_root_with_loader(
             if let Some(ws_config) = roots.get(current) {
                 if !ws_config.is_excluded(manifest_path) {
                     // Add `Cargo.toml` since ws_root is the root and not the file
-                    return Ok(Some(current.join("Cargo.toml")));
+                    let path = current.join("Cargo.toml");
+                    return Ok(Some(LocatedRoot {
+                        reference: relative(&path),
+                        path,
+                    }));
                 }
             }
         }
@@ -2275,16 +2531,17 @@ fn find_workspace_root_with_loader(
 
     for ances_manifest_path in find_root_iter(manifest_path, gctx) {
         debug!("find_root - trying {}", ances_manifest_path.display());
-        let ws_root_path = loader(&ances_manifest_path).with_context(|| {
+        let ancestor = relative(&ances_manifest_path);
+        let ws_root_path = loader(&ances_manifest_path, ancestor.as_ref()).with_context(|| {
             format!(
                 "failed searching for potential workspace\n\
-                 package manifest: `{}`\n\
-                 invalid potential workspace manifest: `{}`\n\
+                 package manifest: {}\n\
+                 invalid potential workspace manifest: {}\n\
                  \n\
                  help: to avoid searching for a non-existent workspace, add \
                  `[workspace]` to the package manifest",
-                manifest_path.display(),
-                ances_manifest_path.display(),
+                manifest_location(gctx, manifest_path, reference, "`"),
+                manifest_location(gctx, &ances_manifest_path, ancestor.as_ref(), "`"),
             )
         })?;
         if let Some(ws_root_path) = ws_root_path {
