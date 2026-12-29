@@ -139,6 +139,14 @@ jobs:
         run: |
           for archive in "$RUNNER_TEMP"/bin-archives/*.tar; do tar xf "$archive"; done
           bash ci/benchmarks/hosted.sh "$TIER" "$PROJECT" "$CASE"
+      - name: Validate measurement evidence
+        if: success() || (failure() && hashFiles('samples/*.json') != '')
+        env:
+          PROJECT: ${{ matrix.project }}
+          CASE: ${{ matrix.case }}
+        run: |
+          "$RUNNER_TEMP/env/bin/bench" python3 ci/benchmarks/report.py "$TIER" \
+            --validate-job "samples/$PROJECT-$CASE.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && hashFiles('samples/*.json') != ''
         with:

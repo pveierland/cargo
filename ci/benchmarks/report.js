@@ -234,18 +234,21 @@ function notes(all) {
   }
   if (all.some(g => g.tool === "shared")) add("Shared target reuses one output directory. Forge and Whizzler can change code generation. Tools with excluded rounds have no median or ratio.");
   if (fork.rows.some(r => r.diagnostics && !r.diagnostics.installed)) {
-    add("The diagnostic checkout restored no units. This project enables checksum freshness, which bypasses cache lookup.", "warning");
+    add("The diagnostic checkout restored no units. See the cache decision counts in the raw results.", "warning");
   }
   if (all.some(g => g.rows.some(r => r.preserved_mtime === false))) {
     add("Some tools missed an edit that kept the file’s timestamp. The table of rounds counts passes per tool.", "warning");
   }
+}
+function attemptedProbe(row) {
+  return "preserved_mtime" in row || "preserved_mtime_error" in row;
 }
 function samples(all) {
   get("units").textContent = "(" + unit() + ")";
   const table = get("samples");
   table.replaceChildren();
   const head = table.createTHead().insertRow();
-  const probe = all.some(g => g.rows.some(r => "preserved_mtime" in r));
+  const probe = all.some(g => g.rows.some(attemptedProbe));
   const labels = ["Tool", ...all[0].rows.map(r => "Round " + r.round), "Interquartile range"];
   if (probe) labels.push("Timestamp check");
   for (const text of labels) head.append(element("th", text));
@@ -259,8 +262,8 @@ function samples(all) {
     }
     row.append(element("td", g.complete ? format(g.low) + " to " + format(g.high) : "–"));
     if (probe) {
-      const checked = g.rows.filter(r => "preserved_mtime" in r);
-      const passed = checked.filter(r => r.preserved_mtime).length;
+      const checked = g.rows.filter(attemptedProbe);
+      const passed = checked.filter(r => r.preserved_mtime === true && !("preserved_mtime_error" in r)).length;
       row.append(element("td", checked.length ? passed + " of " + checked.length : "–", passed === checked.length ? "passed" : ""));
     }
   }

@@ -2,6 +2,8 @@
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -59,7 +61,8 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
                     "samples": samples,
                     "output": "same",
                     "status": "ok",
-                    "preserved_mtime": False,
+                    "preserved_mtime": tool in suite.CASITA,
+                    "compiler_installs": 1,
                     "diagnostics": {"installed": 1},
                 }
             )
@@ -147,6 +150,117 @@ class ServiceTests(unittest.TestCase):
 
 class FixtureTests(unittest.TestCase):
     @patch("worker.checked")
+    def test_checksum_diagnostics_require_a_compiler_hit(self, checked):
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.name, trial.tool, trial.case = "omp-diff", "casita", "worktree"
+        trial.command, trial.result = ["cargo"], {}
+        script = {
+            "decision": {"outcome": "installed"},
+            "identity": {"mode": "run-custom-build"},
+        }
+        unit = {"decision": {"outcome": "miss"}, "identity": {"mode": "build"}}
+        with patch.object(trial, "tree", return_value=Path("/work/diagnostic")):
+            for outcome in ("miss", "bypass", "installed"):
+                unit["decision"]["outcome"] = outcome
+                checked.return_value = "\n".join([
+                    "build-cache-unit-v1 " + json.dumps(script),
+                    "build-cache-unit-v1 " + json.dumps(unit),
+                    'storage-summary-v1 {"writable":true}',
+                ])
+                if outcome == "installed":
+                    trial.diagnose()
+                    self.assertEqual(trial.result["compiler_installs"], 1)
+                    self.assertEqual(trial.result["diagnostics"]["installed"], 2)
+                else:
+                    with self.assertRaisesRegex(worker.InvalidResult, "no compiler installations"):
+                        trial.diagnose()
+                    self.assertEqual(trial.result["compiler_installs"], 0)
+                    self.assertEqual(trial.result["diagnostics"], {"installed": 1, outcome: 1})
+
+    @patch("sys.stderr")
+    @patch("worker.checked")
+    def test_failed_diagnostic_keeps_decisions(self, checked, _stderr):
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.name, trial.case, trial.command = "ripgrep", "worktree", ["cargo"]
+        checked.return_value = (
+            'build-cache-unit-v1 {"decision":{"outcome":"installed"},'
+            '"identity":{"mode":"build"}}\n'
+            'build-cache-unit-v1 {"decision":{"outcome":"miss","reason":"no-match"}}\n'
+            'storage-summary-v1 {"writable":false}'
+        )
+        with patch.object(trial, "tree", return_value=Path("/work/diagnostic")):
+            for tool, error in [("casita", "read-only"), ("virtual", "wrong filesystem")]:
+                trial.tool, trial.result = tool, {}
+                with self.assertRaisesRegex(worker.InvalidResult, error):
+                    trial.diagnose()
+                self.assertEqual(trial.result["compiler_installs"], 1)
+                self.assertEqual(trial.result["diagnostics"], {"installed": 1, "miss": 1})
+                self.assertEqual(trial.result["reasons"], {"no-match": 1})
+            checked.return_value += "\nstorage-summary-v1 {"
+            trial.tool, trial.result = "casita", {}
+            with self.assertRaisesRegex(worker.InvalidResult, "malformed cache diagnostics"):
+                trial.diagnose()
+            self.assertEqual(trial.result["compiler_installs"], 1)
+
+    @patch("sys.stderr")
+    def test_probe_errors_keep_completed_peer_samples_but_exclude_trial(self, _stderr):
+        job = job_for(tier="weekly")
+        peer = next(row for row in job["rows"] if row["tool"] == "shared")
+        # Missing a timestamp-preserving edit alone does not exclude the peer.
+        self.assertIs(peer["preserved_mtime"], False)
+        report.validate(job, "weekly", "local", "1")
+        del peer["preserved_mtime"]
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.name, trial.case, trial.tool = "ripgrep", "worktree", "shared"
+        trial.project, trial.command = suite.PROJECTS[trial.name], peer["command"]
+        with (
+            patch.object(worker, "Trial", return_value=trial),
+            patch.object(trial, "tree", return_value=Path("/work/fresh")),
+            patch.object(trial, "measure"),
+            patch.object(trial, "disk"),
+            patch.object(trial, "verify"),
+            patch.object(trial, "edit"),
+            patch.object(trial, "freshness") as probe,
+        ):
+            for error, status in (
+                (worker.InvalidResult("expected one test executable"), "invalid"),
+                (subprocess.CalledProcessError(1, ["cargo"]), "error"),
+                (OSError("missing source"), "error"),
+            ):
+                trial.result = {"samples": peer["samples"], "output": "same"}
+                probe.side_effect = error
+                row = worker.trial_result([trial.name, trial.case, trial.tool])
+                self.assertEqual(row["status"], status)
+                self.assertEqual(row["samples"], peer["samples"])
+                self.assertEqual(row["preserved_mtime_error"], str(error))
+                self.assertNotIn("preserved_mtime", row)
+                peer.update(row)
+                report.validate(job, "weekly", "local", "1")
+
+    @patch("sys.stderr")
+    @patch("worker.Trial")
+    def test_failed_trial_evidence(self, trial, _stderr):
+        result = {
+            "samples": {"cold": {"wall": 1}},
+            "compiler_installs": 0,
+            "diagnostics": {"miss": 1},
+            "reasons": {"no-match": 1},
+        }
+        action = trial.return_value
+        action.result = result
+        action.run.side_effect = worker.InvalidResult("no compiler installations")
+        for tool in suite.CASITA:
+            action.tool = tool
+            row = worker.trial_result(["omp-diff", "worktree", tool])
+            self.assertEqual(row, dict(result, status="invalid", reason="no compiler installations"))
+        action.tool = "shared"
+        row = worker.trial_result(["omp-diff", "worktree", "shared"])
+        self.assertEqual(row, {"status": "invalid", "reason": "no compiler installations", "samples": {}})
+        trial.side_effect = OSError("missing tools")
+        row = worker.trial_result(["omp-diff", "worktree", "virtual"])
+        self.assertEqual(row, {"status": "error", "reason": "missing tools", "samples": {}})
+
+    @patch("worker.checked")
     def test_generator_requires_the_expected_path_and_current_schema(self, checked):
         trial = worker.Trial.__new__(worker.Trial)
         trial.name = "path-generator"
@@ -219,7 +333,68 @@ class MatrixTests(unittest.TestCase):
         self.assertFalse(row["samples"])
         report.validate(job, "weekly", "local", "1")
 
+    def test_probe_errors_count_as_failures_and_keep_output_checks(self):
+        rows = [
+            {"tool": "cargo", "status": "ok", "output": "same", "preserved_mtime": False},
+            {"tool": "casita", "status": "ok", "output": "same", "preserved_mtime": True},
+            {"tool": "shared", "status": "invalid", "samples": {}},
+        ]
+        for status, output in (("error", "wrong"), ("invalid", "same")):
+            rows.append({
+                "tool": "kache" if status == "error" else "sccache",
+                "status": status,
+                "output": output,
+                "samples": {"cold": {"wall": 1}},
+                "preserved_mtime_error": "probe failed",
+            })
+        mismatch, matching = rows[-2:]
+        run.compare(rows)
+        self.assertEqual(mismatch["status"], "invalid")
+        self.assertEqual(mismatch["reason"], "output differs from Cargo")
+        self.assertEqual(mismatch["preserved_mtime_error"], "probe failed")
+        self.assertFalse(mismatch["samples"])
+        self.assertEqual(matching["samples"], {"cold": {"wall": 1}})
+        self.assertEqual(matching["status"], "invalid")
+        self.assertEqual(
+            report.probe_summary(rows),
+            "Preserved-timestamp probe failures total 3 (missed edits 1, errors 2).",
+        )
+
+    def test_compare_completed_outputs_after_diagnostic_failures(self):
+        baseline = {
+            "tool": "cargo",
+            "status": "error",
+            "output": "same",
+            "preserved_mtime_error": "test executable missing",
+        }
+        failed = {
+            "tool": "virtual",
+            "status": "invalid",
+            "output": "wrong",
+            "reason": "no compiler installations",
+            "samples": {"cold": {"wall": 1}},
+        }
+        missing = {"tool": "shared", "status": "ok", "samples": {"cold": {"wall": 1}}}
+        early = {"tool": "kache", "status": "error", "reason": "no executable"}
+        run.compare([failed, missing, early, baseline])
+        for row in (failed, missing):
+            self.assertEqual(row["status"], "invalid")
+            self.assertEqual(row["reason"], "output differs from Cargo")
+            self.assertFalse(row["samples"])
+        self.assertEqual(failed["prior_failure"], "no compiler installations")
+        self.assertEqual(early["reason"], "no executable")
+        self.assertEqual(baseline["status"], "error")
+
+    def test_core_failure_includes_reason(self):
+        job = job_for()
+        row = next(r for r in job["rows"] if r["tool"] == "virtual")
+        row.update(status="invalid", reason="output differs from Cargo")
+        with self.assertRaisesRegex(ValueError, "output differs from Cargo.*virtual"):
+            report.validate(job, "quick", "local", "1")
+
     def test_reject_corrupt_or_partial_job(self):
+        with self.assertRaisesRegex(ValueError, "unexpected job"):
+            report.validate(job_for("ripgrep", "release"), "quick", "local", "1")
         for corrupt in (
             lambda j: j["rows"].pop(),
             lambda j: j["rows"].append(j["rows"][0]),
@@ -239,6 +414,82 @@ class MatrixTests(unittest.TestCase):
             corrupt(job)
             with self.assertRaises(ValueError):
                 report.validate(job, "quick", "local", "1")
+
+    def test_checksum_installations_required_only_for_new_runs(self):
+        job = job_for("omp-diff", "worktree")
+        row = next(r for r in job["rows"] if r["tool"] == "casita")
+        for invalid in (0, -1, 2, True, 0.5, "1"):
+            row["compiler_installs"] = invalid
+            with self.assertRaisesRegex(ValueError, "no cache installations"):
+                report.validate(job, "quick", "local", "1")
+        del row["compiler_installs"]
+        with self.assertRaisesRegex(ValueError, "no cache installations"):
+            report.validate(job, "quick", "local", "1")
+        row["diagnostics"] = {"bypass": 2}
+        with self.assertRaisesRegex(ValueError, "no cache installations"):
+            report.validate(job, "quick", "local", "1")
+        row["preserved_mtime"] = False
+        old = {"tier": "quick", "run": "1", "sha": "local", "jobs": [job]}
+        current = dict(old, run="2", jobs=[job_for("omp-diff", "worktree")])
+        self.assertEqual(report.merge([old], current), [current, old])
+
+    def test_preserved_mtime_requires_both_fork_layouts(self):
+        for name in ("omp-diff", "ripgrep"):
+            job = job_for(name, "worktree")
+            # A peer can miss this separate probe and still have reportable timings.
+            report.validate(job, "quick", "local", "1")
+            for tool in suite.CASITA:
+                row = next(row for row in job["rows"] if row["tool"] == tool)
+                row["preserved_mtime"] = False
+                message = f"preserved-mtime probe failed.*{name} worktree.*{tool}.*round 1"
+                with self.assertRaisesRegex(ValueError, message):
+                    report.validate(job, "quick", "local", "1")
+                row["preserved_mtime"] = True
+
+    def test_failed_or_missing_baseline_identifies_cargo(self):
+        job = job_for("ripgrep", "worktree")
+        row = next(r for r in job["rows"] if r["tool"] == "cargo" and r["round"] == 2)
+        # Validate the baseline even if a competing tool ran first.
+        job["rows"].remove(row)
+        job["rows"].append(row)
+        message = "ripgrep worktree / cargo / round 2"
+        row["status"] = "error"
+        with self.assertRaisesRegex(ValueError, message):
+            report.validate(job, "quick", "local", "1")
+        row["status"] = "ok"
+        del row["output"]
+        with self.assertRaisesRegex(ValueError, message):
+            report.validate(job, "quick", "local", "1")
+        job["rows"].remove(row)
+        with self.assertRaisesRegex(ValueError, message):
+            report.validate(job, "quick", "local", "1")
+
+    def test_missing_evidence_identifies_the_trial(self):
+        for name in ("diagnostics", "preserved_mtime", "output", "samples", "command"):
+            job = job_for("omp-diff", "worktree")
+            row = next(r for r in job["rows"] if r["tool"] == "casita" and r["round"] == 2)
+            del row[name]
+            with self.assertRaisesRegex(ValueError, "omp-diff worktree / casita / round 2"):
+                report.validate(job, "quick", "local", "1")
+
+    def test_validate_single_measurement_job(self):
+        job = job_for("ripgrep", "worktree")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ripgrep-worktree.json"
+            args = [sys.executable, report.__file__, "quick", "--validate-job", path]
+            env = dict(os.environ, GITHUB_RUN_ID="1", GITHUB_SHA="local")
+            path.write_text(json.dumps(job))
+            subprocess.run(args, env=env, cwd=directory, check=True)
+            self.assertFalse((Path(directory) / "site").exists())
+            row = next(r for r in job["rows"] if r["tool"] == "virtual" and r["round"] == 2)
+            row["preserved_mtime"] = False
+            path.write_text(json.dumps(job))
+            result = subprocess.run(
+                args, check=False, env=env, cwd=directory, capture_output=True, text=True
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("ripgrep worktree / virtual / round 2", result.stderr)
+            self.assertEqual(json.loads(path.read_text()), job)
 
     def test_incomplete_matrix(self):
         with (

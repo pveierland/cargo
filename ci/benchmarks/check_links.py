@@ -1,4 +1,4 @@
-"""Test native-link admission with a fresh Cargo home and the pinned Nix tools."""
+"""Check native links and binary receipts in isolated homes with pinned Nix tools."""
 
 import argparse
 import subprocess
@@ -14,7 +14,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.tools = args.tools.resolve()
     args.jobs = 2
-    for test in ("test-observed-links.sh", "test-link-admission.sh"):
+    for test in (
+        "test-observed-links.sh",
+        "test-link-admission.sh",
+        "test-binary-receipt.sh",
+    ):
         with tempfile.TemporaryDirectory() as root:
             command = run.service_command(
                 args,

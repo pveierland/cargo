@@ -179,10 +179,16 @@ def metadata(args, inputs):
 def compare(rows):
     """Compare observable outputs within each round even when Cargo ran last."""
     baseline = next(row for row in rows if row["tool"] == "cargo")
-    if baseline["status"] != "ok":
+    # Check and repeat have no executable output. A later diagnostic or
+    # probe failure can leave a usable digest on either side of a comparison.
+    if "output" not in baseline:
         return
     for row in rows:
-        if row["status"] == "ok" and row.get("output") != baseline.get("output"):
+        if row["status"] != "ok" and "output" not in row:
+            continue
+        if row.get("output") != baseline["output"]:
+            if "reason" in row:
+                row["prior_failure"] = row["reason"]
             row.update(status="invalid", reason="output differs from Cargo", samples={})
 
 
@@ -202,8 +208,14 @@ def run(args, inputs):
             print(f"{args.project} {args.case} / round {i + 1} / {tool}", flush=True)
             row = measure(args, inputs, tool)
             rows.append(dict(row, tool=tool, round=i + 1))
-            print(row["status"], row.get("reason", ""), flush=True)
         compare(rows)
+        for row in rows:
+            print(
+                f"{args.project} {args.case} / round {i + 1} / {row['tool']}",
+                row["status"],
+                row.get("reason", ""),
+                flush=True,
+            )
         job["rows"].extend(rows)
         path.write_text(json.dumps(job, allow_nan=False, indent=2) + "\n")
     if any(

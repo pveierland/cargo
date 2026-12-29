@@ -407,7 +407,11 @@ class Trial:
         self.measure("noop", [fresh])
         self.verify(fresh)
         if self.project.test_filter and self.case == "worktree":
-            self.freshness(fresh)
+            try:
+                self.freshness(fresh)
+            except (InvalidResult, subprocess.CalledProcessError, OSError) as error:
+                self.result["preserved_mtime_error"] = str(error)[:240]
+                raise
         if self.tool in CASITA:
             self.diagnose()
 
@@ -421,8 +425,12 @@ class Trial:
             "cargo::context::virtual_paths::launch=debug",
         )
         output = checked(self.command, tree, env=env)
-        if ("adopted virtual layout" in output) != (self.tool == "virtual"):
-            raise InvalidResult("diagnostic build used the wrong filesystem layout")
+        try:
+            self.check_diagnostics(output)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise InvalidResult(f"malformed cache diagnostics: {error}") from error
+
+    def check_diagnostics(self, output):
         records = [
             json.loads(line.split("build-cache-unit-v1 ", 1)[1])
             for line in output.splitlines()
@@ -435,36 +443,48 @@ class Trial:
             counts[outcome] = counts.get(outcome, 0) + 1
             if reason := record["decision"].get("reason"):
                 reasons[reason] = reasons.get(reason, 0) + 1
+        self.result["diagnostics"] = counts
+        self.result["reasons"] = reasons
+        compiler_installs = sum(
+            record["decision"]["outcome"] == "installed"
+            and record["identity"]["mode"] != "run-custom-build"
+            for record in records
+        )
+        self.result["compiler_installs"] = compiler_installs
         summaries = [
             json.loads(line.split("storage-summary-v1 ", 1)[1])
             for line in output.splitlines()
             if "storage-summary-v1 " in line
         ]
+        if ("adopted virtual layout" in output) != (self.tool == "virtual"):
+            raise InvalidResult("diagnostic build used the wrong filesystem layout")
         if not summaries or not summaries[-1]["writable"] or not counts:
             print(output[-1500:], file=sys.stderr)
             raise InvalidResult("missing cache diagnostics or read-only Casita")
-        # omp-diff enables checksum freshness, which bypasses the cache by design.
-        if self.name != "omp-diff" and not counts.get("installed"):
-            raise InvalidResult("no cache installations in diagnostic checkout")
-        self.result["diagnostics"] = counts
-        self.result["reasons"] = reasons
+        if not compiler_installs:
+            raise InvalidResult("no compiler installations in diagnostic checkout")
+
+
+def trial_result(args):
+    trial = None
+    try:
+        trial = Trial(*args)
+        trial.run()
+        return {"status": "ok", **trial.result}
+    except (InvalidResult, subprocess.CalledProcessError, OSError) as error:
+        print(error, file=sys.stderr)
+        # Keep completed timings for diagnosis. Failed rows remain excluded.
+        evidence = {"samples": {}}
+        if trial is not None and (
+            trial.tool in CASITA or "preserved_mtime_error" in trial.result
+        ):
+            evidence = trial.result
+        return {
+            **evidence,
+            "status": "invalid" if isinstance(error, InvalidResult) else "error",
+            "reason": str(error)[:240],
+        }
 
 
 if __name__ == "__main__":
-    try:
-        trial = Trial(*sys.argv[1:])
-        trial.run()
-        print(json.dumps({"status": "ok", **trial.result}))
-    except (InvalidResult, subprocess.CalledProcessError, OSError) as error:
-        print(error, file=sys.stderr)
-        print(
-            json.dumps(
-                {
-                    "status": "invalid"
-                    if isinstance(error, InvalidResult)
-                    else "error",
-                    "reason": str(error)[:240],
-                    "samples": {},
-                }
-            )
-        )
+    print(json.dumps(trial_result(sys.argv[1:])))

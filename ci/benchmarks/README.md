@@ -146,16 +146,27 @@ A core failure or an incomplete matrix blocks publication.
 
 The separate timestamp probe edits a test without changing the file size
 or mtime, then reverts it. The selected test must pass, fail and pass.
-The table shows passes over attempts. Ordinary edit timings use normal
-timestamp changes and remain visible even when this separate check fails.
+The table shows passes over attempts. Both Casita layouts must pass this
+probe on ripgrep and omp-diff. On Linux, the fork's build cache tracks
+inode change times for local sources like ripgrep. The omp-diff project
+enables checksum freshness in its checked-in configuration.
+
+Each measurement job validates its own artifact before publication.
+A completed probe that misses an edit leaves peer timings eligible.
+If a probe build fails or the worker cannot locate the test executable,
+the trial remains excluded. The raw artifact retains completed timings
+and records the probe error in `preserved_mtime_error`. An output mismatch
+against Cargo in the original workload clears the tool's timings for
+that round.
 
 We build both Cargos with the same pinned nightly and flags. Casita uses
 the revision from `flake.lock` and stable Rust for its own build. The
 fork uses the Nix launcher with dev path trimming and no supplied host link ID.
 The launcher enables native link observation. Cargo can then reuse linked
 outputs when it can verify the driver, linker and other native inputs.
-CI checks this before timing with a separate Cargo home. To run the same
-check with the built tools, use
+Before timing, CI checks native links and requires the fork to record and
+reuse a binary check receipt in a separate Cargo home. To run the same
+checks with the built tools, use
 `python3 ci/benchmarks/check_links.py --tools /path/to/tools`
 in the benchmark environment. Add `--system` for a system manager.
 All tools use dev debug level zero on Helix, Cargo and rust-analyzer to
@@ -168,8 +179,11 @@ so a difference can reflect more than cache reuse.
 
 After timing, both Casita configurations build in another clean checkout
 with logging, except for cold-only release builds. We check the layout,
-require a writable provider and require installed units. The exception is
-omp-diff, whose checked-in checksum freshness settings bypass reuse.
+require a writable provider and require at least one restored compilation.
+Restoring only a build-script run is insufficient. The omp-diff timestamp
+probe exercises a locally compiled test executable. The installation check
+can pass with a restored dependency. Cargo integration tests cover checksum
+freshness after restoring a workspace library.
 The raw file includes decision counts and reasons. Installations include
 local Cargo storage and do not establish how many bytes came from Casita.
 See [the matrix](suite.py), [tool pins](peers.sh) and [worker](worker.py).
@@ -207,6 +221,12 @@ env/bin/bench python3 "$suite/report.py" quick
 Open `site/index.html` directly. The report embeds the measurements and
 scripts. It loads IBM Plex Sans from Google Fonts and falls back to the
 system font offline.
+
+To check a completed job without rendering the report, run
+`env/bin/bench python3 "$suite/report.py" quick --validate-job samples/ripgrep-worktree.json`.
+The validator checks the workflow SHA and run ID as well as the measurements.
+It leaves the sample file untouched. Archived runs retain their original
+results even if they lack the evidence required for new runs.
 
 For a smoke test, use `--rounds 1` with a different `--output` directory.
 For weekly, run `env/bin/bench bash "$suite/peers.sh"` from the scratch

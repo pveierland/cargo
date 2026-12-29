@@ -26,84 +26,36 @@ def validate(job, tier, sha, run):
     require(
         (job["tier"], job["sha"], job["run"]) == (tier, sha, run), "mixed workflow runs"
     )
+    require(
+        {"project": name, "case": case} in suite.matrix(tier),
+        f"unexpected job {name} {case}",
+    )
     require(job["revision"] == suite.PROJECTS[name].revision, "wrong revision")
     count = suite.rounds(tier, name, case)
     expected = {(tool, i + 1) for tool in suite.tools(tier, name) for i in range(count)}
-    baselines = {r["round"]: r for r in job["rows"] if r["tool"] == "cargo"}
-    for row in job["rows"]:
-        tool = row["tool"]
-        key = (tool, row["round"])
-        require(key in expected, f"duplicate or unexpected trial {key}")
-        expected.remove(key)
-        if row["status"] != "ok":
+    baselines = {}
+    for i, row in enumerate(job["rows"], 1):
+        require(
+            isinstance(row, dict)
+            and isinstance(row.get("tool"), str)
+            and type(row.get("round")) is int,
+            f"malformed trial in {name} {case} at row {i}",
+        )
+        if row["tool"] == "cargo":
+            baselines[row["round"]] = row
+    # Check the Cargo baselines before comparing any later or earlier row.
+    for number in range(1, count + 1):
+        if ("cargo", number) in expected:
             require(
-                tool not in suite.CORE + suite.REPLAY
-                and row["status"] in ("invalid", "error"),
-                f"failed trial {key}",
+                number in baselines,
+                f"missing baseline for {name} {case} / cargo / round {number}",
             )
-            continue
-        if tool in suite.CORE + suite.REPLAY:
-            virtual = tool == "virtual" or tool in suite.REPLAY
-            require(("-Zvirtual-paths" in row["command"]) == virtual, "wrong layout")
-        if case not in ("check", "repeat"):
-            require(
-                row["output"] == baselines[row["round"]]["output"], "mismatched output"
-            )
-        phases = {"cold"}
-        if case != "release":
-            phases.update(("fresh", "noop"))
-            if case not in ("check", "repeat"):
-                phases.update(("first", "second", "revert"))
-            if case.isdigit() and tool != "shared":
-                phases.update(("parallel_edit", "parallel_revert"))
-            if tool in suite.CASITA:
-                require(row["diagnostics"], "missing reuse check")
-                if name != "omp-diff":
-                    require(
-                        row["diagnostics"].get("installed", 0) > 0,
-                        "no cache installations",
-                    )
-        if case == "repeat":
-            sample = row["samples"]["noop"]
-            checks = sample.get("checks", [])
-            require(
-                len(checks) == suite.REPEATS
-                and all(math.isfinite(value) and value > 0 for value in checks),
-                "missing repeated checks",
-            )
-            if tool in suite.REPLAY:
-                require(
-                    row["graph"]
-                    and row["graph"] in row["command"]
-                    and math.isfinite(row["export_seconds"])
-                    and row["export_seconds"] > 0,
-                    "missing graph export",
-                )
-                require(
-                    ("--reuse-check" in row["command"]) == (tool == "receipt"),
-                    "wrong replay mode",
-                )
-            if tool == "receipt":
-                require(
-                    sample.get("receipt_hits") == suite.REPEATS, "missing receipt hits"
-                )
-        if case == "worktree" and suite.PROJECTS[name].test_filter:
-            require(isinstance(row["preserved_mtime"], bool), "missing mtime check")
-        require(row["samples"].keys() == phases, "missing or extra phase")
-        for phase, sample in row["samples"].items():
-            width = (
-                int(case)
-                if case.isdigit()
-                and phase in ("cold", "parallel_edit", "parallel_revert")
-                else 1
-            )
-            require(len(sample["workers"]) == width, "wrong worker count")
-            values = [sample["wall"], sample["cpu"], *sample["workers"]]
-            if phase in ("cold", "fresh"):
-                values.append(sample["disk"])
-            require(
-                all(math.isfinite(v) and v > 0 for v in values), "invalid measurement"
-            )
+    for row in sorted(job["rows"], key=lambda row: row["tool"] != "cargo"):
+        trial = f"{name} {case} / {row['tool']} / round {row['round']}"
+        try:
+            validate_trial(row, name, case, expected, baselines)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"{error} for {trial}") from error
     require(not expected, f"missing trials {expected}")
     if case == "repeat":
         require(
@@ -112,9 +64,91 @@ def validate(job, tier, sha, run):
         )
 
 
+def validate_trial(row, name, case, expected, baselines):
+    tool = row["tool"]
+    key = (tool, row["round"])
+    require(key in expected, f"duplicate or unexpected trial {key}")
+    expected.remove(key)
+    if row["status"] != "ok":
+        require(
+            tool not in suite.CORE + suite.REPLAY
+            and row["status"] in ("invalid", "error"),
+            f"failed trial {key} ({row.get('reason', row['status'])})",
+        )
+        return
+    if tool in suite.CORE + suite.REPLAY:
+        virtual = tool == "virtual" or tool in suite.REPLAY
+        require(("-Zvirtual-paths" in row["command"]) == virtual, "wrong layout")
+    if case not in ("check", "repeat"):
+        require(
+            row["output"] == baselines[row["round"]]["output"], "mismatched output"
+        )
+    phases = {"cold"}
+    if case != "release":
+        phases.update(("fresh", "noop"))
+        if case not in ("check", "repeat"):
+            phases.update(("first", "second", "revert"))
+        if case.isdigit() and tool != "shared":
+            phases.update(("parallel_edit", "parallel_revert"))
+        if tool in suite.CASITA:
+            require(row["diagnostics"], "missing reuse check")
+            compiled = row.get("compiler_installs")
+            total = row["diagnostics"].get("installed")
+            require(
+                type(compiled) is int and type(total) is int and 0 < compiled <= total,
+                "no cache installations confirmed",
+            )
+    if case == "repeat":
+        sample = row["samples"]["noop"]
+        checks = sample.get("checks", [])
+        require(
+            len(checks) == suite.REPEATS
+            and all(math.isfinite(value) and value > 0 for value in checks),
+            "missing repeated checks",
+        )
+        if tool in suite.REPLAY:
+            require(
+                row["graph"]
+                and row["graph"] in row["command"]
+                and math.isfinite(row["export_seconds"])
+                and row["export_seconds"] > 0,
+                "missing graph export",
+            )
+            require(
+                ("--reuse-check" in row["command"]) == (tool == "receipt"),
+                "wrong replay mode",
+            )
+        if tool == "receipt":
+            require(
+                sample.get("receipt_hits") == suite.REPEATS, "missing receipt hits"
+            )
+    if case == "worktree" and suite.PROJECTS[name].test_filter:
+        require(isinstance(row["preserved_mtime"], bool), "missing mtime check")
+        if tool in suite.CASITA:
+            require(row["preserved_mtime"], "preserved-mtime probe failed")
+    require(row["samples"].keys() == phases, "missing or extra phase")
+    for phase, sample in row["samples"].items():
+        width = (
+            int(case)
+            if case.isdigit()
+            and phase in ("cold", "parallel_edit", "parallel_revert")
+            else 1
+        )
+        require(len(sample["workers"]) == width, "wrong worker count")
+        values = [sample["wall"], sample["cpu"], *sample["workers"]]
+        if phase in ("cold", "fresh"):
+            values.append(sample["disk"])
+        require(
+            all(math.isfinite(v) and v > 0 for v in values), "invalid measurement"
+        )
+
+
+def workflow():
+    return os.getenv("GITHUB_SHA", "local"), os.getenv("GITHUB_RUN_ID", "0")
+
+
 def collect(directory, tier):
-    sha = os.getenv("GITHUB_SHA", "local")
-    run = os.getenv("GITHUB_RUN_ID", "0")
+    sha, run = workflow()
     jobs = {}
     for path in directory.glob("*.json"):
         job = json.loads(path.read_text())
@@ -291,22 +325,40 @@ def render(site, history):
     (site / "index.html").write_text(html.replace("/*DATA*/", payload))
 
 
+def probe_summary(rows):
+    errors = sum("preserved_mtime_error" in row for row in rows)
+    missed = sum(
+        row.get("preserved_mtime") is False and "preserved_mtime_error" not in row
+        for row in rows
+    )
+    return (
+        f"Preserved-timestamp probe failures total {missed + errors} "
+        f"(missed edits {missed}, errors {errors})."
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tier", choices=TIERS)
     parser.add_argument("--samples", type=Path, default=Path("samples"))
     parser.add_argument("--site", type=Path, default=Path("site"))
     parser.add_argument("--history", type=Path)
+    parser.add_argument(
+        "--validate-job", type=Path, help="check one completed job without rendering"
+    )
     args = parser.parse_args()
+    if args.validate_job is not None:
+        job = json.loads(args.validate_job.read_text())
+        validate(job, args.tier, *workflow())
+        raise SystemExit(0)
     current = collect(args.samples, args.tier)
     previous = json.loads(args.history.read_text()) if args.history else []
     render(args.site, merge(previous, current))
     print("\n".join(comparison_table(current)))
     rows = [row for job in current["jobs"] for row in job["rows"]]
     excluded = sum(row["status"] != "ok" for row in rows)
-    failed = sum(row.get("preserved_mtime") is False for row in rows)
     print(
         f"\n{excluded} of {len(rows)} trials excluded. "
-        f"{failed} separate preserved-timestamp probes failed. "
+        f"{probe_summary(rows)} "
         "See the benchmark-report artifact for details."
     )
