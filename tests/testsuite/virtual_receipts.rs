@@ -5,11 +5,11 @@ use std::process::Stdio;
 
 use super::virtual_paths::{library_workspace, supported, virtual_cargo};
 use crate::prelude::*;
+use cargo_test_support::{Execs, Project, project};
 
-#[cargo_test]
-fn private_receipts_bind_packages_features_diagnostics_and_products() {
+fn receipts_supported() -> bool {
     if !supported() {
-        return;
+        return false;
     }
     for tool in ["rustc", option_env!("CFG_BWRAP").unwrap_or("bwrap")] {
         let path = cargo_util::paths::resolve_executable(Path::new(tool))
@@ -17,7 +17,7 @@ fn private_receipts_bind_packages_features_diagnostics_and_products() {
             .canonicalize()
             .unwrap();
         if !path.starts_with("/nix/store") || !path.metadata().unwrap().permissions().readonly() {
-            return;
+            return false;
         }
         if tool == "rustc" {
             let mut magic = [0; 4];
@@ -34,9 +34,46 @@ fn private_receipts_bind_packages_features_diagnostics_and_products() {
                     .join("lib/rustlib")
                     .is_dir()
             {
-                return;
+                return false;
             }
         }
+    }
+    true
+}
+
+fn replay(p: &Project, cwd: &Path, id: &str, budget: &str, flags: &[&str]) -> Execs {
+    let mut cmd = virtual_cargo(p, "vfs");
+    for (name, _) in std::env::vars_os() {
+        if let Some(key) = name.to_str()
+            && (key.starts_with("LD_") || key.starts_with("RUSTC") || key == "RUST_TARGET_PATH")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.cwd(cwd)
+        .env("CARGO_HOME", cwd.join("home"))
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("CARGO_INCREMENTAL", "1")
+        .env("CARGO_LOG", "cargo::context::virtual_paths::proof=debug")
+        .args(&[
+            "--config",
+            &format!("virtual-paths.private-budget={budget}"),
+            "--replay",
+            id,
+            "--reuse-check",
+            "--",
+            "check",
+            "-q",
+            "--frozen",
+        ])
+        .args(flags);
+    cmd
+}
+
+#[cargo_test]
+fn private_receipts_bind_packages_features_diagnostics_and_products() {
+    if !receipts_supported() {
+        return;
     }
     let p = library_workspace();
     p.change_file(
@@ -68,34 +105,7 @@ fn private_receipts_bind_packages_features_diagnostics_and_products() {
             .unwrap();
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
-    let check = |id: &str, budget: &str, flags: &[&str]| {
-        let mut cmd = virtual_cargo(&p, "vfs");
-        for (name, _) in std::env::vars_os() {
-            if let Some(key) = name.to_str()
-                && (key.starts_with("LD_") || key.starts_with("RUSTC") || key == "RUST_TARGET_PATH")
-            {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.cwd(temp.path())
-            .env("CARGO_HOME", &home)
-            .env_remove("RUSTUP_TOOLCHAIN")
-            .env("CARGO_INCREMENTAL", "1")
-            .env("CARGO_LOG", "cargo::context::virtual_paths::proof=debug")
-            .args(&[
-                "--config",
-                &format!("virtual-paths.private-budget={budget}"),
-                "--replay",
-                id,
-                "--reuse-check",
-                "--",
-                "check",
-                "-q",
-                "--frozen",
-            ])
-            .args(flags);
-        cmd
-    };
+    let check = |id: &str, budget: &str, flags: &[&str]| replay(&p, temp.path(), id, budget, flags);
     let graph = export();
     let args = &["-p", "app", "--features", "full"];
     let run = || {
@@ -257,4 +267,99 @@ fn private_receipts_bind_packages_features_diagnostics_and_products() {
         .unwrap();
     expect_unrecorded(&changed, args);
     expect(&changed, &["-p", "other"], "hit=true");
+}
+
+#[cargo_test]
+fn binary_receipt_requires_the_root_and_its_library() {
+    if !receipts_supported() {
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", "[workspace]\nmembers=['base']\n[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nbase={path='base'}")
+        .file("src/main.rs", "fn main(){let _:u8=base::sub::X;} fn unused(){}")
+        .file("base/Cargo.toml", "[package]\nname='base'\nversion='1.0.0'\nedition='2024'")
+        .file("base/src/lib.rs", "pub mod sub;")
+        .file("base/src/sub.rs", "pub const X:u8=1;")
+        .build();
+    p.cargo("generate-lockfile").run();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let export = || {
+        let output = virtual_cargo(&p, "vfs --export")
+            .env("CARGO_HOME", temp.path().join("home"))
+            .exec_with_output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let graph = export();
+    let check = |id: &str| replay(&p, temp.path(), id, "8388608", &["--bin", "app"]);
+    let run = || {
+        let output = check(&graph).exec_with_output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+        assert!(
+            stderr.contains("function `unused` is never used"),
+            "{stderr}"
+        );
+        stderr
+    };
+    let cold = run();
+    let hit = run();
+    assert!(cold.contains("recorded virtual command receipt"), "{cold}");
+    assert!(hit.contains("hit=true"), "{hit}");
+    let diagnostics = |stderr: &str| {
+        stderr
+            .split_inclusive('\n')
+            .filter(|line| !line.contains("cargo::context::virtual_paths::proof"))
+            .collect::<String>()
+    };
+    assert_eq!(diagnostics(&cold), diagnostics(&hit));
+
+    // Start a separate profile with a valid library generation. Only build
+    // base so the binary check would have exactly the expected two units.
+    let occupied = temp.path().join("occupied");
+    p.change_file("src/lib.rs", "");
+    let library = export();
+    fs::remove_file(p.root().join("src/lib.rs")).unwrap();
+    let existing = |id: &str, flags: &[&str]| {
+        let output = replay(&p, temp.path(), id, "8388608", flags)
+            .env("CARGO_TARGET_DIR", &occupied)
+            .env("CARGO_INCREMENTAL", "0")
+            .exec_with_output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
+    let prior = existing(&library, &["--lib", "-p", "base"]);
+    assert!(
+        prior.contains("recorded virtual command receipt"),
+        "{prior}"
+    );
+    let declined = existing(&graph, &["--bin", "app"]);
+    assert!(declined.contains("hit=false"), "{declined}");
+    assert!(
+        !declined.contains("recorded virtual command receipt"),
+        "{declined}"
+    );
+    for package in ["app", "base"] {
+        let units = occupied.join("debug/build").join(package);
+        assert_eq!(fs::read_dir(units).unwrap().count(), 1, "{package}");
+    }
+
+    let product = walkdir::WalkDir::new(temp.path().join("target/debug/build/app"))
+        .into_iter()
+        .map(Result::unwrap)
+        .find(|entry| entry.path().extension().is_some_and(|ext| ext == "rmeta"))
+        .unwrap()
+        .into_path();
+    fs::remove_file(product).unwrap();
+    let repaired = run();
+    assert!(repaired.contains("hit=false"), "{repaired}");
+    assert!(!repaired.contains("recorded virtual command receipt"));
+    p.change_file("base/src/sub.rs", "pub const X:u16=1;");
+    check(&export())
+        .with_status(101)
+        .with_stderr_contains("[..]mismatched types[..]")
+        .run();
 }

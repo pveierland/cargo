@@ -1,6 +1,6 @@
-//! Explicit source selection for a closed set of plain Rust libraries.
+//! Explicit source selection for plain libraries and sealed check receipts.
 //! No dependency resolution, configuration loading or tool execution here.
-//! The resulting snapshot represents check --workspace --lib --frozen only.
+//! Library-only export represents check --workspace --lib --frozen only.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,14 +104,19 @@ fn manifest(root: &Path, package: &Path, files: &mut Files) -> Option<toml::Tabl
 }
 
 fn workspace_files(root: &Path) -> Option<Files> {
-    workspace(root).map(|(files, _)| files)
+    workspace(root, None).map(|(files, _)| files)
 }
 
 /// All possible edges, including optional dependencies. The manifest and
 /// lockfile bytes in the sealed source bind the feature definitions.
 pub(super) type Dependencies = BTreeMap<String, BTreeSet<String>>;
 
-pub(super) fn workspace(root: &Path) -> Option<(Files, Dependencies)> {
+pub(super) fn simple_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+// A binary is eligible only when inspecting a sealed graph for replay.
+pub(super) fn workspace(root: &Path, binary: Option<&str>) -> Option<(Files, Dependencies)> {
     let mut names = BTreeMap::new();
     let mut edges = BTreeMap::new();
     let mut files = Files::new();
@@ -139,6 +144,9 @@ pub(super) fn workspace(root: &Path) -> Option<(Files, Dependencies)> {
             }
         }
     }
+    if binary.is_some() && top.is_empty() {
+        return None;
+    }
     if !top.is_empty() {
         members.insert(PathBuf::new());
     }
@@ -157,6 +165,21 @@ pub(super) fn workspace(root: &Path) -> Option<(Files, Dependencies)> {
         };
         let metadata = table.remove("package")?;
         let name = metadata.get("name")?.as_str()?.to_owned();
+        let is_binary = binary.is_some() && member.as_os_str().is_empty();
+        if let Some(bin) = binary {
+            let other = if is_binary {
+                "src/lib.rs"
+            } else {
+                "src/main.rs"
+            };
+            if !simple_name(&name)
+                || (is_binary && name != bin)
+                || !absent(&package.join(other))
+                || !absent(&package.join("src/bin"))
+            {
+                return None;
+            }
+        }
         names.insert(member.as_path(), name.clone());
         if edges.insert(name.clone(), BTreeSet::new()).is_some() {
             return None;
@@ -171,7 +194,9 @@ pub(super) fn workspace(root: &Path) -> Option<(Files, Dependencies)> {
         }
         // Feature selection can only remove edges from this closure.
         // Include optional members even when defaults disable them.
-        if let Some(features) = table.remove("features") {
+        if binary.is_none()
+            && let Some(features) = table.remove("features")
+        {
             for feature in features.as_table()?.values() {
                 if !feature.as_array()?.iter().all(toml::Value::is_str) {
                     return None;
@@ -190,6 +215,9 @@ pub(super) fn workspace(root: &Path) -> Option<(Files, Dependencies)> {
                 } else {
                     Path::new("..").join(target)
                 };
+                if binary.is_some() && (dep.len() != 1 || path.as_os_str() != direct.as_os_str()) {
+                    return None;
+                }
                 if dep.keys().any(|key| {
                     !matches!(
                         key.as_str(),
@@ -211,7 +239,12 @@ pub(super) fn workspace(root: &Path) -> Option<(Files, Dependencies)> {
         if !table.is_empty() {
             return None;
         }
-        for (path, digest) in LibraryInputs::frozen(&package)?.files {
+        let inputs = if is_binary {
+            LibraryInputs::check(&package, Path::new("src/main.rs"))?
+        } else {
+            LibraryInputs::frozen(&package)?
+        };
+        for (path, digest) in inputs.files {
             if files
                 .insert(member.join(path), digest)
                 .is_some_and(|d| d != digest)

@@ -1,4 +1,4 @@
-//! Local receipts for quiet checks of a closed library graph.
+//! Local receipts for quiet checks of a closed local graph.
 //! A receipt is never imported, published, or inferred from existing products.
 //! Ineligible commands take the usual Cargo path, including run/test/bench.
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +27,7 @@ pub(super) struct Scope<'a> {
     private: Option<u64>,
     profile: &'static str,
     library_only: bool,
+    binary: Option<&'a str>,
 }
 
 impl<'a> Scope<'a> {
@@ -39,10 +40,19 @@ impl<'a> Scope<'a> {
         // accept the exact argument vector before we can remember it.
         let (mut quiet, mut json, mut library_only) = (false, false, false);
         let mut profile = "debug";
+        let mut binary = None;
         let mut rest = args.iter();
         while let Some(arg) = rest.next() {
             match arg.to_str()? {
                 "--lib" => library_only = true,
+                // Only the quiet flag, --frozen, --bin and its literal name.
+                "--bin" if args.len() == 4 && args.iter().any(|arg| arg == "--frozen") => {
+                    let name = rest.next()?.to_str()?;
+                    if !selection::simple_name(name) {
+                        return None;
+                    }
+                    binary = Some(name);
+                }
                 "--quiet" | "-q" => quiet = true,
                 "--offline" | "--frozen" => {}
                 "--message-format=json" => json = true,
@@ -70,6 +80,7 @@ impl<'a> Scope<'a> {
             private,
             profile,
             library_only,
+            binary,
         })
     }
 }
@@ -147,6 +158,7 @@ impl<'a> Check<'a> {
                 .ancestors()
                 .all(|dir| unconfigured(&dir.join(".cargo")))
             || !target.is_absolute()
+            || (scope.binary.is_some() && scope.workspace != source)
             || target.starts_with(source)
             || source.starts_with(target)
         {
@@ -242,9 +254,10 @@ impl<'a> Check<'a> {
     // stays leased through replay. Check language and dependency closure
     // before issuing evidence, never infer eligibility from the graph ID.
     fn resolution(&self) -> Option<Dependencies> {
-        let (files, mut dependencies) = selection::workspace(self.scope.workspace)?;
+        let (files, mut dependencies) =
+            selection::workspace(self.scope.workspace, self.scope.binary)?;
         // Without --lib, check also selects any auto-discovered binaries.
-        if !self.scope.library_only {
+        if !self.scope.library_only && self.scope.binary.is_none() {
             for manifest in files.keys().filter(|p| p.ends_with("Cargo.toml")) {
                 let dir = self.scope.workspace.join(manifest.parent()?);
                 if !absent(&dir.join("src/main.rs")) || !absent(&dir.join("src/bin")) {
@@ -252,7 +265,7 @@ impl<'a> Check<'a> {
                 }
             }
         }
-        // A literal -p selects the transitive closure, not all members.
+        // A literal -p or the root binary selects its transitive closure.
         // Keep the overestimate for implicit/default members and --exclude.
         let args = self.scope.args;
         if !args.iter().any(|a| a == "--workspace") {
@@ -261,12 +274,18 @@ impl<'a> Check<'a> {
                 .filter(|w| w[0] == "-p" || w[0] == "--package")
                 .map(|w| w[1].to_str())
                 .collect::<Option<_>>()?;
+            pending.extend(self.scope.binary);
             if !pending.is_empty() {
                 let mut reachable = BTreeSet::new();
                 while let Some(name) = pending.pop() {
                     if reachable.insert(name.to_owned()) {
                         pending.extend(dependencies.get(name)?.iter().map(String::as_str));
                     }
+                }
+                if self.scope.binary.is_some()
+                    && (reachable.len() < 2 || reachable.len() != dependencies.len())
+                {
+                    return None;
                 }
                 dependencies.retain(|name, _| reachable.contains(name));
             }
@@ -287,7 +306,7 @@ impl<'a> Check<'a> {
             }
             locks.push(locking::try_lock_exclusive(&path).ok()??);
         }
-        Products::observe(&profile, selected)
+        Products::observe(&profile, selected, self.scope.binary)
     }
 
     fn index(&self) -> Option<Index> {
@@ -414,6 +433,18 @@ impl<'a> Check<'a> {
         diagnostics: String,
         stdout: &mut fs::File,
     ) -> Option<Receipt> {
+        if self.scope.binary.is_some() {
+            // Exactly one unit per package. An unrelated library or a
+            // second unit for the root cannot stand in for a dependency.
+            if !products
+                .units
+                .keys()
+                .map(|unit| unit.parent().and_then(Path::to_str))
+                .eq(dependencies.keys().map(|name| Some(name.as_str())))
+            {
+                return None;
+            }
+        }
         products.units.retain(|unit, _| {
             unit.parent()
                 .and_then(Path::to_str)
@@ -480,7 +511,11 @@ impl<'a> Check<'a> {
                     generation: blake3::hash(&[]).to_hex().to_string(),
                     commands: Vec::new(),
                 }
-            } else if let Some(prior) = self.index() {
+            } else if self.scope.binary.is_none()
+                && let Some(prior) = self.index()
+            {
+                // Only library checks may extend a generation. Binary
+                // evidence starts with the locked empty-profile digest.
                 prior
             } else {
                 return launch::supervise(cmd);
@@ -615,9 +650,9 @@ impl GlobalContext {
             .open(dir.join("generation"))
             .ok()?;
         let profile = build.parent()?.to_owned();
-        let before = Products::observe(&profile, None)?.generation;
+        let before = Products::observe(&profile, None, None)?.generation;
         Some(move || {
-            if let Some(after) = Products::observe(&profile, None) {
+            if let Some(after) = Products::observe(&profile, None, None) {
                 let _ = serde_json::to_writer(
                     &mut evidence,
                     &Transition {
@@ -633,7 +668,7 @@ impl GlobalContext {
 impl Products {
     // Hash paths relative to the profile so the child in the namespace and
     // parent on the host can compare the same locked files.
-    fn observe(profile: &Path, selected: Option<&Receipt>) -> Option<Self> {
+    fn observe(profile: &Path, selected: Option<&Receipt>, binary: Option<&str>) -> Option<Self> {
         let build = profile.join("build");
         let root = if selected.is_some() {
             build.as_path()
@@ -648,6 +683,8 @@ impl Products {
         let mut product = false;
         let mut stamp = blake3::Hasher::new();
         let mut units = BTreeMap::<PathBuf, blake3::Hasher>::new();
+        let mut fingerprints = BTreeSet::new();
+        let mut metadata = BTreeSet::new();
         for (n, entry) in walkdir::WalkDir::new(root)
             .sort_by_file_name()
             .into_iter()
@@ -708,12 +745,37 @@ impl Products {
                 && relative.components().count() >= 2
             {
                 let unit = relative.components().take(2).collect::<PathBuf>();
+                if let Some(bin) = binary
+                    && meta.is_file()
+                {
+                    let package = unit.parent()?.to_str()?;
+                    let file = relative.strip_prefix(&unit).ok()?;
+                    let kind = if package == bin { "bin" } else { "lib" };
+                    if file.parent()? == Path::new("fingerprint")
+                        && file.file_name()?.to_str()? == format!("{kind}-{package}")
+                        && meta.len() > 0
+                    {
+                        fingerprints.insert(unit.clone());
+                    }
+                    // rustc may emit an empty metadata file for a binary.
+                    // Every library must still have its own positive product.
+                    if file.parent()? == Path::new("out")
+                        && file.extension() == Some(OsStr::new("rmeta"))
+                        && ((package != bin && meta.len() == 0) || !metadata.insert(unit.clone()))
+                    {
+                        return None;
+                    }
+                }
                 units.entry(unit).or_default().update(digest.as_bytes());
                 product |= meta.is_file()
                     && meta.len() > 0
                     && path.extension() == Some(OsStr::new("rmeta"))
                     && path.parent()?.ends_with("out");
             }
+        }
+        if binary.is_some() && (fingerprints.len() != units.len() || metadata.len() != units.len())
+        {
+            return None;
         }
         // Incremental rustc hard-links out/*.rmeta to metadata.rmeta.
         // On a hit account for those aliases by inode, without reading
@@ -787,7 +849,7 @@ mod tests {
         let product = out.join("libbase.rmeta");
         fs::write(&product, "one").unwrap();
         fs::hard_link(&product, session.join("metadata.rmeta")).unwrap();
-        let child = Products::observe(&profile, None).unwrap();
+        let child = Products::observe(&profile, None, None).unwrap();
         let receipt = Receipt {
             binding: String::new(),
             dependencies: Dependencies::from([("base".into(), BTreeSet::new())]),
@@ -796,13 +858,15 @@ mod tests {
             messages: String::new(),
         };
         assert_eq!(
-            Products::observe(&profile, Some(&receipt)).unwrap().units,
+            Products::observe(&profile, Some(&receipt), None)
+                .unwrap()
+                .units,
             receipt.units
         );
         let external = tmp.path().join("alias");
         fs::hard_link(&product, &external).unwrap();
-        assert!(Products::observe(&profile, None).is_none());
-        assert!(Products::observe(&profile, Some(&receipt)).is_none());
+        assert!(Products::observe(&profile, None, None).is_none());
+        assert!(Products::observe(&profile, Some(&receipt), None).is_none());
         fs::remove_file(external).unwrap();
 
         // A different writer can finish between the compile attempt and
@@ -813,7 +877,7 @@ mod tests {
             .unwrap()
             .set_modified(stamp)
             .unwrap();
-        let parent = Products::observe(&profile, None).unwrap();
+        let parent = Products::observe(&profile, None, None).unwrap();
         assert_ne!(parent.generation, child.generation);
         assert_ne!(parent.units, receipt.units);
     }
@@ -863,8 +927,150 @@ mod tests {
     }
 
     #[test]
+    fn binary_sources_require_a_single_root_target_and_direct_library_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("base/src")).unwrap();
+        let manifest = "[workspace]\nmembers=['base']\n[package]\nname='app'\n[dependencies]\nbase={path='base'}";
+        fs::write(root.join("Cargo.lock"), "").unwrap();
+        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join("src/main.rs"), "mod sub; fn main(){}").unwrap();
+        fs::write(root.join("src/sub.rs"), "").unwrap();
+        fs::write(root.join("base/Cargo.toml"), "[package]\nname='base'").unwrap();
+        fs::write(root.join("base/src/lib.rs"), "").unwrap();
+        let inspect = || selection::workspace(&root, Some("app"));
+        let (files, _) = inspect().unwrap();
+        assert!(files.contains_key(Path::new("src/sub.rs")));
+        assert!(selection::workspace(&root, None).is_none());
+        assert!(selection::workspace(&root, Some("other")).is_none());
+        for path in ["src/lib.rs", "base/src/main.rs", "src/bin", "build.rs"] {
+            let path = root.join(path);
+            fs::write(&path, "").unwrap();
+            assert!(inspect().is_none(), "{}", path.display());
+            fs::remove_file(path).unwrap();
+        }
+        fs::write(
+            root.join("Cargo.toml"),
+            manifest.replace("path='base'", "path='./base'"),
+        )
+        .unwrap();
+        assert!(inspect().is_none());
+        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        fs::remove_file(root.join("src/sub.rs")).unwrap();
+        assert!(inspect().is_none());
+    }
+
+    #[test]
+    fn binary_receipt_needs_one_unit_for_each_reachable_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let args = ["-q", "--frozen", "--bin", "app"].map(OsString::from);
+        let check = Check {
+            scope: Scope::from_args(&args, None, &root).unwrap(),
+            gctx: &GlobalContext::new(
+                cargo_util_terminal::Shell::new(),
+                root.clone(),
+                root.join("home"),
+            ),
+            graph: "graph",
+            source: &root,
+            target: &root.join("target"),
+            root: Path::new("/cargo/source"),
+            key: blake3::hash(b"check app"),
+            record: root.join("receipt"),
+        };
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(root.join("Cargo.lock"), "").unwrap();
+        let manifest = root.join("Cargo.toml");
+        let app = "[package]\nname='app'\n[workspace]";
+        fs::write(&manifest, app).unwrap();
+        assert!(check.resolution().is_none());
+
+        for package in ["base", "other"] {
+            let dir = root.join(package);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname='{package}'"),
+            )
+            .unwrap();
+        }
+        let deps = "[dependencies]\nbase={path='base'}";
+        fs::write(
+            &manifest,
+            format!("{app}\nmembers=['base','other']\n{deps}"),
+        )
+        .unwrap();
+        assert!(check.resolution().is_none());
+        fs::write(&manifest, format!("{app}\nmembers=['base']\n{deps}")).unwrap();
+        let dependencies = check.resolution().unwrap();
+        let accepts = |units: &[&str]| {
+            let products = Products {
+                product: true,
+                generation: String::new(),
+                units: units
+                    .iter()
+                    .map(|&unit| (PathBuf::from(unit), "digest".into()))
+                    .collect(),
+            };
+            check
+                .receipt(
+                    products,
+                    dependencies.clone(),
+                    String::new(),
+                    &mut tempfile::tempfile().unwrap(),
+                )
+                .is_some()
+        };
+        assert!(accepts(&["app/1", "base/2"]));
+        assert!(!accepts(&["base/2"]));
+        assert!(!accepts(&["app/1"]));
+        assert!(!accepts(&["app/1", "base/2", "other/3"]));
+        assert!(!accepts(&["app/1", "base/2", "base/3"]));
+        assert!(!accepts(&["app/1", "app/2"]));
+    }
+
+    #[test]
+    fn binary_metadata_may_be_empty_only_with_verified_library_products() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path();
+        for (name, marker, data) in [("app", "bin-app", ""), ("base", "lib-base", "data")] {
+            let unit = profile.join("build").join(name).join("123");
+            fs::create_dir_all(unit.join("out")).unwrap();
+            fs::create_dir_all(unit.join("fingerprint")).unwrap();
+            fs::write(unit.join("out/lib.rmeta"), data).unwrap();
+            fs::write(unit.join("fingerprint").join(marker), "hash").unwrap();
+        }
+        let observe = || Products::observe(profile, None, Some("app"));
+        assert!(observe().unwrap().product);
+        let lib = profile.join("build/base/123/out/lib.rmeta");
+        fs::write(&lib, "").unwrap();
+        assert!(observe().is_none());
+        fs::write(lib, "data").unwrap();
+        let marker = profile.join("build/app/123/fingerprint/bin-app");
+        fs::rename(&marker, marker.with_file_name("lib-app")).unwrap();
+        assert!(observe().is_none());
+    }
+
+    #[test]
     fn quiet_check_does_not_accept_arbitrary_cargo_options() {
+        let args = ["-q", "--frozen", "--bin", "app"].map(OsString::from);
+        assert_eq!(
+            Scope::from_args(&args, None, Path::new("/src"))
+                .unwrap()
+                .binary,
+            Some("app")
+        );
         for flags in [
+            "-q --bin app",
+            "-q --frozen --bin *",
+            "-q --frozen --bin ../app",
+            "-q --frozen --bin app --lib",
+            "-q --frozen --bin app --release",
+            "-q --frozen --bin app --bin other",
             "-p app --lib",
             "-q --bins",
             "-q --all-targets",

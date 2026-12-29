@@ -50,7 +50,7 @@ pub fn cli() -> Command {
         .arg(
             flag(
                 "reuse-check",
-                "Reuse a verified quiet check of a closed library graph when possible",
+                "Reuse a verified quiet check of a closed local graph when possible",
             )
             .requires("replay"),
         )

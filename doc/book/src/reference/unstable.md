@@ -2900,7 +2900,7 @@ the graph. Workspace manifests and source files retain their original text.
 
 #### Reusing a quiet check
 
-On Linux, a repeated host library check can use a local receipt to skip
+On Linux, a repeated host check can use a local receipt to skip
 the compiler namespace, dependency resolution and scheduling.
 
 ```sh
@@ -2911,9 +2911,26 @@ cargo vfs -Zvirtual-paths --replay "$graph" --reuse-check -- check -q --workspac
 
 Use a locked workspace of plain libraries with local path dependencies
 as described under `--library-inputs`. Full source snapshots can also
-qualify. Omit `--lib` only when there are no binary targets. Replay always
-uses `--locked`. The exact arguments, including package and feature flags,
-the graph, physical paths, private mount budget, full environment digest
+qualify. Omit `--lib` for a library check only when there are no binary targets.
+
+For a full source snapshot, Cargo can also reuse a check of one default
+binary in the workspace root package. For a package named `app`, use the
+following command.
+
+```sh
+cargo vfs -Zvirtual-paths --replay "$graph" --reuse-check -- check -q --frozen --bin app
+```
+
+The root must have `src/main.rs`, no library and no other binaries. It must
+depend on at least one plain library. List every library as an explicit
+workspace member reachable from the root through path-only dependencies.
+Use direct paths, package names containing only ASCII letters, digits and
+underscores, and no features. Cargo records this command only from an empty
+or absent target profile. A hit requires the binary fingerprint and metadata
+file, even when empty, and nonempty metadata for every library.
+
+Replay always uses `--locked`. The exact arguments, including package and
+feature flags, the graph, physical paths, private mount budget, full environment digest
 and tool identities must match. Receipts require nonterminal output,
 immutable Nix host tools and no scripts, wrappers or Cargo configuration.
 Additional input mounts and portable bundles use normal Cargo.
