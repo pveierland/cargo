@@ -28,7 +28,39 @@ pub struct ResolverContext {
 
     /// a way to look up for a package in activations what packages required it
     /// and all of the exact deps that it fulfilled.
-    pub parents: Graph<PackageId, im_rc::HashSet<Dependency, rustc_hash::FxBuildHasher>>,
+    pub(super) parents: Graph<PackageId, ParentDeps>,
+}
+
+/// Most package pairs have one dependency declaration. Keep it inline until
+/// a distinct declaration needs the persistent set and its iteration order.
+#[derive(Clone, Default)]
+pub(super) enum ParentDeps {
+    #[default]
+    Empty,
+    One(Dependency),
+    Many(im_rc::HashSet<Dependency, rustc_hash::FxBuildHasher>),
+}
+
+impl ParentDeps {
+    pub(super) fn insert(&mut self, dep: Dependency) -> Option<Dependency> {
+        match self {
+            Self::Empty => *self = Self::One(dep),
+            // Like im_rc, keep the incoming value. Equal dependencies can
+            // carry different precise source information.
+            Self::One(first) if *first == dep => return Some(std::mem::replace(first, dep)),
+            Self::One(first) => *self = Self::Many([first.clone(), dep].into_iter().collect()),
+            Self::Many(deps) => return deps.insert(dep),
+        }
+        None
+    }
+
+    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = &Dependency> {
+        match self {
+            Self::Empty => itertools::Either::Left([].iter()),
+            Self::One(dep) => itertools::Either::Left(std::slice::from_ref(dep).iter()),
+            Self::Many(deps) => itertools::Either::Right(deps.iter()),
+        }
+    }
 }
 
 /// When backtracking it can be useful to know how far back to go.
@@ -205,4 +237,44 @@ impl ResolverContext {
         }
         graph
     }
+}
+
+#[test]
+fn parent_deps_preserve_order_and_backtracking() -> crate::CargoResult<()> {
+    use crate::workspace::SourceId;
+    use crate::workspace::dependency::DepKind;
+
+    let source = SourceId::from_url("registry+https://example.com/index")?;
+    let parent = PackageId::try_new("parent", "1.0.0", source)?;
+    let child = PackageId::try_new("child", "1.0.0", source)?;
+    let normal = Dependency::parse("child", Some("1"), source)?;
+    let mut duplicate = normal.clone();
+    duplicate.set_source_id(source.without_precise());
+    assert_eq!(normal, duplicate);
+    assert!(!normal.source_id().full_eq(duplicate.source_id()));
+    let mut build = normal.clone();
+    build.set_kind(DepKind::Build);
+    let mut target = normal.clone();
+    target.set_platform(Some("cfg(unix)".parse()?));
+
+    let mut cx = ResolverContext::new();
+    let mut reference = im_rc::HashSet::<Dependency, rustc_hash::FxBuildHasher>::default();
+    let mut snapshots = Vec::new();
+    assert_eq!(ParentDeps::default().iter().len(), 0);
+    for dep in [normal.clone(), duplicate, build, target, normal] {
+        let edge = cx.parents.link(child, parent);
+        assert_eq!(edge.insert(dep.clone()), reference.insert(dep));
+        snapshots.push((cx.clone(), reference.clone()));
+    }
+
+    // Revisit earlier frames after both promotion and duplicate replacement.
+    for (cx, expected) in snapshots {
+        let edge = cx.parents.edge(&child, &parent).unwrap();
+        assert_eq!(edge.iter().len(), expected.len());
+        for (actual, original) in edge.iter().zip(expected.iter()) {
+            assert_eq!(actual, original);
+            assert!(actual.source_id().full_eq(original.source_id()));
+        }
+    }
+    Ok(())
 }
