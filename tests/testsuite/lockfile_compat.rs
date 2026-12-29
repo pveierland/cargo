@@ -889,6 +889,51 @@ required by package `test v0.0.0 ([ROOT]/foo)`
 }
 
 #[cargo_test]
+fn invalid_source_in_dependency_id() {
+    let lockfile = r#"version = 4
+
+[[package]]
+name = "bar"
+version = "0.1.0"
+
+[[package]]
+name = "foo"
+version = "0.1.0"
+dependencies = ["bar 0.1.0 (registry+example:opaque)"]
+"#;
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                bar = { path = "bar" }
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .file("bar/Cargo.toml", &basic_manifest("bar", "0.1.0"))
+        .file("bar/src/lib.rs", "")
+        .file("Cargo.lock", lockfile)
+        .build();
+
+    p.cargo("fetch --frozen")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] failed to parse lock file at: [ROOT]/foo/Cargo.lock
+
+Caused by:
+  invalid url `example:opaque`: cannot-be-a-base-URLs are not supported
+
+"#]])
+        .run();
+    p.assert_file("Cargo.lock", lockfile);
+}
+
+#[cargo_test]
 fn next_version_is_always_unstable() {
     let p = project()
         .file(

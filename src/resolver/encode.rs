@@ -228,10 +228,12 @@ pub fn into_resolve(
             .insert(id.source_id(), *id);
     }
 
-    let mut lookup_id = |enc_id: &TomlLockfilePackageId| -> Option<PackageId> {
+    let mut lookup_id = |enc_id: &TomlLockfilePackageId| -> CargoResult<Option<PackageId>> {
         // The name of this package should always be in the larger list of
         // all packages.
-        let by_version = map.get(enc_id.name.as_str())?;
+        let Some(by_version) = map.get(enc_id.name.as_str()) else {
+            return Ok(None);
+        };
 
         // If the version is provided, look that up. Otherwise if the
         // version isn't provided this is a V2 manifest and we should only
@@ -240,25 +242,28 @@ pub fn into_resolve(
         // shouldn't ever actually happen but in theory bad git merges could
         // produce invalid lock files, so silently ignore these cases.
         let by_source = match &enc_id.version {
-            Some(version) => by_version.get(version)?,
+            Some(version) => by_version.get(version),
             None => {
                 version = version.max(ResolveVersion::V2);
                 if by_version.len() == 1 {
-                    by_version.values().next().unwrap()
+                    by_version.values().next()
                 } else {
-                    return None;
+                    None
                 }
             }
+        };
+        let Some(by_source) = by_source else {
+            return Ok(None);
         };
 
         // This is basically the same as above. Note though that `source` is
         // always missing for path dependencies regardless of serialization
         // format. That means we have to handle the `None` case a bit more
         // carefully.
-        match &enc_id.source {
+        Ok(match &enc_id.source {
             Some(source) => by_source
-                .get(&SourceId::from_url(&source.source_str()).unwrap())
-                .cloned(),
+                .get(&SourceId::from_url(source.source_str())?)
+                .copied(),
             None => {
                 // Look through all possible packages ids for this
                 // name/version. If there's only one `path` dependency then
@@ -267,7 +272,7 @@ pub fn into_resolve(
                 let mut path_packages = by_source.values().filter(|p| p.source_id().is_path());
                 if let Some(path) = path_packages.next() {
                     if path_packages.next().is_some() {
-                        return None;
+                        return Ok(None);
                     }
                     Some(*path)
 
@@ -285,7 +290,7 @@ pub fn into_resolve(
                     None
                 }
             }
-        }
+        })
     };
 
     let mut g = Graph::new();
@@ -300,7 +305,7 @@ pub fn into_resolve(
         };
 
         for edge in deps.iter() {
-            if let Some(to_depend_on) = lookup_id(edge) {
+            if let Some(to_depend_on) = lookup_id(edge)? {
                 g.link(*id, to_depend_on);
             }
         }
@@ -311,7 +316,7 @@ pub fn into_resolve(
         for &(ref id, pkg) in live_pkgs.values() {
             if let Some(ref replace) = pkg.replace {
                 assert!(pkg.dependencies.is_none());
-                if let Some(replace_id) = lookup_id(replace) {
+                if let Some(replace_id) = lookup_id(replace)? {
                     replacements.insert(*id, replace_id);
                 }
             }
@@ -332,7 +337,7 @@ pub fn into_resolve(
         let enc_id: TomlLockfilePackageId = k
             .parse()
             .with_context(|| internal("invalid encoding of checksum in lockfile"))?;
-        let Some(id) = lookup_id(&enc_id) else {
+        let Some(id) = lookup_id(&enc_id)? else {
             continue;
         };
 
