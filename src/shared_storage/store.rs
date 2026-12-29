@@ -1289,11 +1289,15 @@ fn stream_file(
         let pair = mount_id(&source).zip(mount_id(destination));
         (pair, std::time::Instant::now())
     });
-    let result = copy_and_hash(
-        source.take(len.saturating_add(1)),
-        destination,
-        &mut [0; 64 * 1024],
-    );
+    // Write full 128 KiB blocks for large objects without increasing the
+    // worker's stack or allocating for the common small files.
+    const SMALL_BLOCK: usize = 64 * 1024;
+    let source = source.take(len.saturating_add(1));
+    let result = if len > SMALL_BLOCK as u64 {
+        copy_and_hash(source, destination, &mut vec![0; 2 * SMALL_BLOCK])
+    } else {
+        copy_and_hash(source, destination, &mut [0; SMALL_BLOCK])
+    };
     #[cfg(target_os = "linux")]
     if let Some((pair, start)) = trace {
         tracing::trace!(
@@ -1422,6 +1426,28 @@ pub(super) fn file_hash(path: &Path) -> io::Result<ContentHash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_file_hashes_only_the_bounded_copy() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        let bytes: Vec<_> = (0..300_000).map(|n| n as u8).collect();
+        fs::write(&source, &bytes)?;
+        for len in [0, 65_536, 65_537, 131_072, 300_000, 300_001, u64::MAX] {
+            let copied = stream_file(
+                File::open(&source)?,
+                len,
+                &mut File::create(&destination)?,
+                "capture",
+            )?;
+            let expected = &bytes[..len.saturating_add(1).min(bytes.len() as u64) as usize];
+            assert_eq!(copied.count(), expected.len() as u64);
+            assert_eq!(copied.finalize(), blake3::hash(expected));
+            assert_eq!(fs::read(&destination)?, expected);
+        }
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
