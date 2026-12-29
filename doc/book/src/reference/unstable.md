@@ -3169,12 +3169,25 @@ are shared between configurations with different linkers, including when
 compiling for another target.
 
 Cargo accepts `--cfg` rustflags such as `--cfg foo`, `--cfg=foo`, and
-`--cfg key="value"`. For library compilations that emit only an rlib or
+`--cfg key="value"`. Cargo also accepts the following codegen settings
+with either `-C name=value` or `-Cname=value` spelling.
+
+- `target-feature` takes a comma-separated list of signed feature names,
+  such as `-crt-static` or `+sse4.1,-avx`. Each name starts with an ASCII
+  letter or digit and can also contain `-`, `_`, or `.`. Cargo excludes `native`.
+- `opt-level` takes `0`, `1`, `2`, `3`, `s`, or `z`.
+- `codegen-units` takes a positive decimal integer that fits in a `u32`.
+- `panic` takes `abort` or `unwind`.
+- `debug-assertions`, `overflow-checks`, and `force-frame-pointers` take
+  `yes`, `no`, `on`, `off`, `true`, `false`, `y`, or `n`.
+
+For library compilations that emit only an rlib or
 metadata, Cargo also accepts one linker selection such as
 `-C link-arg=-fuse-ld=mold` or `-Clink-arg=-fuse-ld=lld`. The supported
 names are `mold`, `lld`, and `bfd`. These compilations do not invoke the
 native linker. Cargo compares the exact spelling and order of the flags,
-including flags supplied by a profile. Other rustflags prevent reuse.
+including flags supplied by a profile. Other rustflags prevent reuse,
+including `-Ctarget-cpu=native` and any other `target-cpu` setting.
 
 Cargo checks the files visible to each compilation. On Unix, eligible
 libraries and metadata checks use exact direct and transitive Rust metadata

@@ -37,6 +37,9 @@ impl LinkerSelection {
             } else {
                 flag.strip_prefix("-C")?
             };
+            if codegen_option(option) {
+                continue;
+            }
             let selection = match option {
                 "link-arg=-fuse-ld=mold" => Self::Mold,
                 "link-arg=-fuse-ld=lld" => Self::Lld,
@@ -51,6 +54,40 @@ impl LinkerSelection {
             self = selection;
         }
         Some(self)
+    }
+}
+
+// The request hashes the original argument sequence, including spelling,
+// order and repeated options. Only accept self-contained codegen settings.
+// CPU discovery, external profiles, extra outputs and linker/plugin options
+// require additional evidence beyond the compiler and argument digests.
+fn codegen_option(option: &str) -> bool {
+    let Some((key, value)) = option.split_once('=') else {
+        return false;
+    };
+    match key {
+        "target-feature" => value.split(',').all(|feature| {
+            let Some(name) = feature.strip_prefix(['+', '-']) else {
+                return false;
+            };
+            name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name != "native"
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        }),
+        "opt-level" => matches!(value, "0" | "1" | "2" | "3" | "s" | "z"),
+        "codegen-units" => {
+            value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|n| n > 0)
+        }
+        "panic" => matches!(value, "abort" | "unwind"),
+        "debug-assertions" | "overflow-checks" | "force-frame-pointers" => {
+            matches!(
+                value,
+                "yes" | "no" | "on" | "off" | "true" | "false" | "y" | "n"
+            )
+        }
+        _ => false,
     }
 }
 
@@ -109,6 +146,47 @@ mod tests {
                 None,
                 "{flags:?}"
             );
+        }
+    }
+
+    #[test]
+    fn self_contained_codegen_options() {
+        let default = LinkerSelection::Default;
+        for option in [
+            "target-feature=-crt-static",
+            "target-feature=+sse4.1,-avx2,+sse4.1",
+            "opt-level=z",
+            "codegen-units=16",
+            "panic=abort",
+            "debug-assertions=on",
+            "overflow-checks=yes",
+            "force-frame-pointers=true",
+        ] {
+            assert_eq!(default.parse(["-C", option].into_iter()), Some(default));
+            let joined = format!("-C{option}");
+            assert_eq!(default.parse([joined.as_str()].into_iter()), Some(default));
+        }
+        for option in [
+            "target-cpu=native",
+            "target-feature=+native",
+            "target-feature=+avx,",
+            "target-feature=crt-static",
+            "target-feature=+",
+            "target-feature=+@foo",
+            "target-feature=+avx /tmp/file",
+            "target-feature=-a=b",
+            "lto=thin",
+            "linker-plugin-lto=plugin",
+            "profile-use=profile",
+            "codegen-units=0",
+            "opt-level=native",
+            "panic=bad",
+            "incremental=state",
+            "save-temps=yes",
+            "split-debuginfo=packed",
+            "link-arg=@response",
+        ] {
+            assert_eq!(default.parse(["-C", option].into_iter()), None, "{option}");
         }
     }
 
