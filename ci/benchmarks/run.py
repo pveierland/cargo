@@ -237,7 +237,9 @@ def compare(rows):
     for row in rows:
         if row["status"] != "ok" and "output" not in row:
             continue
-        if row.get("output") != baseline["output"]:
+        if row.get("output") != baseline["output"] or (
+            row["status"] == "ok" and row.get("test_inventory") != baseline.get("test_inventory")
+        ):
             if "reason" in row:
                 row["prior_failure"] = row["reason"]
             row.update(status="invalid", reason="output differs from Cargo", samples={})

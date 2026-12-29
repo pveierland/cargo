@@ -83,6 +83,8 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
                 )
                 for sample in samples.values():
                     sample.update(artifacts=6, fresh_artifacts=2, root_fresh=False)
+                if case == "build-test":
+                    rows[-1].update(test_inventory="a" * 64, checked_cfg_build=True)
     return {
         "project": project,
         "case": case,
@@ -178,6 +180,51 @@ class ServiceTests(unittest.TestCase):
 
 
 class FixtureTests(unittest.TestCase):
+    def test_worktree_harness_layouts(self):
+        trial = worker.Trial.__new__(worker.Trial)
+        for name, filename in (
+            ("ripgrep", "ripgrep-rg_bin_test"),
+            ("omp-diff", "omp-diff-omp_diff_unit_test"),
+        ):
+            with self.subTest(project=name), tempfile.TemporaryDirectory() as directory:
+                tree = Path(directory) / "via-link"
+                tree.symlink_to(Path(directory), target_is_directory=True)
+                trial.project = suite.PROJECTS[name]
+                trial.target = lambda tree: tree / "target"
+                debug = trial.target(tree) / "debug"
+                deps = debug / "deps"
+                deps.mkdir(parents=True)
+                app = debug / trial.project.binary
+                outside = tree / filename
+                for other in (app, outside, debug / filename, deps / (filename + "_other")):
+                    other.touch(mode=0o755)
+                harness = deps / filename
+                harness.touch(mode=0o644)
+                with self.assertRaisesRegex(worker.InvalidResult, "found 0"):
+                    trial.test_binary(tree)
+                harness.chmod(0o755)
+                self.assertEqual(trial.test_binary(tree), harness)
+                hashed = deps / (trial.project.binary + "-0123456789abcdef")
+                hashed.touch(mode=0o755)
+                with self.assertRaisesRegex(worker.InvalidResult, "found 2"):
+                    trial.test_binary(tree)
+                harness.unlink()
+                self.assertEqual(trial.test_binary(tree), hashed)
+                hashed.unlink()
+                hashed.hardlink_to(app)
+                with self.assertRaisesRegex(worker.InvalidResult, "found 0"):
+                    trial.test_binary(tree)
+                harness.touch(mode=0o755)
+                self.assertEqual(trial.test_binary(tree), harness)
+                harness.unlink()
+                hashed.unlink()
+                for candidate in (harness, hashed):
+                    for invalid in (app, outside):
+                        candidate.symlink_to(invalid)
+                        with self.assertRaisesRegex(worker.InvalidResult, "found 0"):
+                            trial.test_binary(tree)
+                        candidate.unlink()
+
     @patch("worker.checked")
     def test_checksum_diagnostics_require_a_compiler_hit(self, checked):
         trial = worker.Trial.__new__(worker.Trial)
@@ -386,7 +433,7 @@ class MatrixTests(unittest.TestCase):
             with self.subTest(case=case):
                 prepare.fetch_dependencies(case)
                 expected = ["cargo", "fetch", "-q", "--locked"]
-                if case not in ("build-check", "check-build"):
+                if case not in ("build-check", "check-build", "build-test"):
                     expected += ["--target", "x86_64-unknown-linux-gnu"]
                 run.assert_called_once_with(*expected)
                 run.reset_mock()
@@ -394,10 +441,11 @@ class MatrixTests(unittest.TestCase):
     def test_reuse_sequences_switch_commands_without_switching_projects(self):
         weekly = suite.matrix("weekly")
         extra = [job for job in weekly if job["case"] in suite.REUSE]
-        self.assertEqual(len(extra), 4)
+        self.assertEqual(len(extra), 5)
         self.assertEqual(
             {(job["project"], job["case"]) for job in extra},
-            {(name, case) for name in ("regex-client", "ripgrep") for case in suite.REUSE},
+            {(name, case) for name in ("regex-client", "ripgrep") for case in suite.CHECK_PAIRS}
+            | {("ripgrep", "build-test")},
         )
         for job in extra:
             case = job["case"]
@@ -406,6 +454,21 @@ class MatrixTests(unittest.TestCase):
             self.assertNotIn(job, suite.matrix("quick"))
             self.assertNotIn("shared", suite.tools("weekly", job["project"], case))
             sequence = suite.reuse_sequence(case)
+            if case == "build-test":
+                self.assertEqual(list(sequence.items()), [
+                    ("cold", "build"), ("switch", "test"), ("build_again", "build"),
+                    ("edit_test", "test"), ("edit_build", "build"), ("repeat_build", "build"),
+                ])
+                self.assertEqual(
+                    project.reuse_command("test"),
+                    ["test", "--no-run", "--bin", "rg", "--message-format=json"],
+                )
+                self.assertEqual(suite.rounds("weekly", **job), 3)
+                self.assertEqual(
+                    suite.tools("weekly", **job),
+                    suite.tools("weekly", "ripgrep", "build-check"),
+                )
+                continue
             self.assertEqual(
                 list(sequence.values()),
                 [*case.split("-"), "check", "check", "build", "build"],
@@ -441,6 +504,40 @@ class MatrixTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report.validate(job, "weekly", "local", "1")
 
+    def test_build_test_requires_distinct_products_and_probes(self):
+        job = job_for("ripgrep", "build-test", "weekly")
+        comparison = "\n".join(report.comparison_table({"jobs": [job]}))
+        self.assertIn("| ripgrep | Build → test --no-run | 2.000 s |", comparison)
+        for alter in (
+            lambda r: r["commands"]["switch"].remove("--no-run"),
+            lambda r: r["samples"]["edit_test"].update(root_fresh=True),
+            lambda r: r["samples"]["edit_test"].update(program_fresh=True),
+            lambda r: r["samples"]["edit_test"].update(program_fresh=0),
+            lambda r: r["samples"]["switch"].update(program_fresh=False, fresh_artifacts=5),
+            lambda r: r["samples"]["switch"].update(program_fresh=True, fresh_artifacts=0),
+            lambda r: r["samples"]["edit_build"].update(program_fresh=False),
+            lambda r: r["samples"]["edit_build"].update(root_fresh=True),
+            lambda r: r.update(test_inventory="b" * 64),
+            lambda r: r.pop("test_inventory"),
+            lambda r: r.update(checked_cfg_build=False),
+            lambda r: r.pop("checked_error"),
+        ):
+            job = job_for("ripgrep", "build-test", "weekly")
+            alter(job["rows"][1])
+            with self.assertRaises(ValueError):
+                report.validate(job, "weekly", "local", "1")
+        rows = job_for("ripgrep", "build-test", "weekly")["rows"][:2]
+        rows[1]["test_inventory"] = "b" * 64
+        run.compare(rows[::-1])
+        self.assertEqual(rows[1]["status"], "invalid")
+
+        job = job_for("ripgrep", "build-test", "weekly")
+        samples = job["rows"][1]["samples"]
+        samples["switch"]["program_fresh"] = True
+        samples["edit_test"]["program_fresh"] = False
+        samples["edit_build"]["root_fresh"] = True
+        report.validate(job, "weekly", "local", "1")
+
     def test_reuse_pair_sums_each_round_before_computing_medians(self):
         job = job_for("ripgrep", "check-build", "weekly")
         for row in job["rows"]:
@@ -472,6 +569,7 @@ class MatrixTests(unittest.TestCase):
         trial = worker.Trial.__new__(worker.Trial)
         trial.target = lambda tree: tree / "target"
         trial.project = suite.PROJECTS["ripgrep"]
+        trial.case = "check-build"
         trial.samples = {"cold": {}}
         root = {
             "reason": "compiler-artifact",
@@ -517,6 +615,113 @@ class MatrixTests(unittest.TestCase):
         self.assertIs(trial.samples["cold"]["root_fresh"], True)
         with self.assertRaises(worker.InvalidResult):
             trial.reuse_artifacts(tree, "edit_check", "check", json.dumps(dict(root, fresh=True)))
+
+        trial.case = "build-test"
+        harness = dict(
+            root, profile={"test": True}, manifest_path="Cargo.toml",
+            target=dict(root["target"], src_path=trial.project.source),
+            executable=str(other), filenames=[str(other)],
+        )
+        for invalid in (
+            dict(harness, profile={"test": False}),
+            dict(harness, executable=str(app), filenames=[str(app)]),
+            dict(harness, filenames=[str(app)]),
+            dict(harness, manifest_path="other/Cargo.toml"),
+            dict(harness, target=dict(harness["target"], src_path="other.rs")),
+        ):
+            with self.assertRaises(worker.InvalidResult):
+                trial.reuse_artifacts(tree, "switch", "test", json.dumps(invalid))
+        trial.samples["switch"] = {}
+        self.assertEqual(trial.reuse_artifacts(tree, "switch", "test", json.dumps(harness)), other)
+
+        program = dict(
+            harness, profile={"test": False}, executable=str(app), filenames=[str(app)],
+            fresh=True,
+        )
+        for events in ((program, harness), (harness, program)):
+            output = "\n".join(map(json.dumps, events))
+            self.assertEqual(trial.reuse_artifacts(tree, "switch", "test", output), other)
+            self.assertEqual(
+                trial.samples["switch"],
+                {"artifacts": 2, "fresh_artifacts": 1, "root_fresh": False, "program_fresh": True},
+            )
+        for events in (
+            (harness, program, program),
+            (harness, program, harness),
+            (harness, dict(program, profile={"test": 0})),
+            (harness, dict(program, manifest_path="other/Cargo.toml")),
+            (harness, dict(program, executable=str(other), filenames=[str(other)])),
+        ):
+            with self.assertRaises(worker.InvalidResult):
+                trial.reuse_artifacts(tree, "switch", "test", "\n".join(map(json.dumps, events)))
+        trial.samples.update(edit_test={}, edit_build={})
+        with self.assertRaisesRegex(worker.InvalidResult, "edited program"):
+            trial.reuse_artifacts(tree, "edit_test", "test", output)
+        with self.assertRaisesRegex(worker.InvalidResult, "edited binary"):
+            trial.reuse_artifacts(tree, "edit_build", "build", json.dumps(program))
+        edited = json.dumps(harness) + "\n" + json.dumps(dict(program, fresh=False))
+        trial.reuse_artifacts(tree, "edit_test", "test", edited)
+        self.assertEqual(trial.reuse_artifacts(tree, "edit_build", "build", json.dumps(program)), app)
+
+    @patch("worker.checked")
+    def test_build_test_verifies_the_pinned_test_and_only_one_addition(self, checked):
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.project, trial.result = suite.PROJECTS["ripgrep"], {}
+        listing = trial.project.test_filter + ": test\n"
+        passed = "test result: ok. 1 passed; 0 failed; 0 ignored\n"
+        edited = listing + "bench_edit: test\n"
+        checked.side_effect = [listing, passed, edited, passed, "edit-1\n" + passed]
+        trial.verify_harness(".", "harness", "")
+        trial.verify_harness(".", "harness", "edit-1")
+        self.assertEqual(checked.call_args.args[0], ["harness", "bench_edit", "--exact", "--show-output"])
+        for output in (
+            [listing],
+            [edited, passed, passed],
+            [edited, "0 passed"],
+            [edited + "unexpected: test\n", passed, "edit-1\n" + passed],
+        ):
+            checked.side_effect = output
+            with self.assertRaises(worker.InvalidResult):
+                trial.verify_harness(".", "harness", "edit-1")
+
+    def test_build_test_error_is_confined_to_the_harness(self):
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.name, trial.case, trial.tool = "ripgrep", "build-test", "cargo"
+        trial.project, trial.cargo = suite.PROJECTS[trial.name], ["cargo"]
+        trial.cgroup, trial.result = None, {}
+        trial.samples = {"switch": {"program_fresh": True}, "edit_test": {"program_fresh": False}}
+        trial.original = b"fn main() {}\n"
+        source = tree / trial.project.source
+        source.parent.mkdir(parents=True)
+        source.write_bytes(trial.original)
+        trial.measure = lambda phase, trees, *, capture: capture.append("events")
+        trial.disk = lambda phase: None
+        trial.reuse_artifacts = lambda *args: tree / "product"
+        trial.verify_harness = lambda *args: None
+        companions = []
+        trial.verify = lambda tree, tag, **kwargs: None if kwargs else companions.append(tag)
+        probes = []
+
+        def invoke(command, **kwargs):
+            probes.append((command, source.read_text()))
+            if len(probes) == 1:
+                return SimpleNamespace(returncode=0, stdout="events", stderr="")
+            return SimpleNamespace(returncode=101, stdout=json.dumps({
+                "reason": "compiler-message",
+                "message": {"level": "error", "message": "command-reuse-probe"},
+            }))
+
+        with patch("worker.cpu_seconds", return_value=1), patch("worker.subprocess.run", invoke):
+            trial.reuse(tree)
+        commands = trial.result["commands"]
+        text = source.read_text()
+        self.assertIn("BENCH_PROBE", text)
+        self.assertIn("fn bench_edit()", text)
+        self.assertTrue(text.endswith('#[cfg(test)]\ncompile_error!("command-reuse-probe");\n'))
+        self.assertEqual(probes, [(commands["edit_build"], text), (commands["edit_test"], text)])
+        self.assertTrue(trial.result["checked_cfg_build"] and trial.result["checked_error"])
+        self.assertEqual(companions, ["", "edit-1"])
 
     def test_reuse_accounts_only_for_the_interval_between_commands(self):
         tree = Path(self.enterContext(tempfile.TemporaryDirectory()))

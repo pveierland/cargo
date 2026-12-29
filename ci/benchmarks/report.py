@@ -95,15 +95,31 @@ def validate_reuse(row, name, case):
             type(root) is bool and 0 <= fresh - int(root) < total,
             f"inconsistent root freshness for {phase}",
         )
-        if phase == "edit_check":
-            require(not root, "edited check reported the binary as fresh")
+        if "program_fresh" in sample:
+            # Some tools also report and build the ordinary executable
+            # when compiling its tests. Both products count in the totals.
+            program = sample["program_fresh"]
+            require(
+                verb == "test"
+                and type(program) is bool
+                and 0 <= fresh - int(root) - int(program) <= total - 2,
+                f"inconsistent program freshness for {phase}",
+            )
+            if phase == "edit_test":
+                require(not program, "test reported the edited program as fresh")
+        if phase in ("edit_check", "edit_test") or (
+            case == "build-test"
+            and phase == "edit_build"
+            and row["samples"]["edit_test"].get("program_fresh") is not False
+        ):
+            require(not root, f"{phase} reported the edited binary as fresh")
     for metric in ("wall", "cpu"):
         value = row["between_commands"][metric]
         require(
             type(value) in (float, int) and math.isfinite(value) and value >= 0,
             f"invalid {metric} time between commands",
         )
-    require(row["checked_error"] is True, "check missed the error probe")
+    require(row["checked_error"] is True, "missing error probe")
     return set(sequence)
 
 
@@ -130,6 +146,13 @@ def validate_trial(row, name, case, expected, baselines):
     if case != "release":
         if case in suite.REUSE:
             phases = validate_reuse(row, name, case)
+            if case == "build-test":
+                require(row["checked_cfg_build"] is True, "missing ordinary cfg probe")
+                require(
+                    re.fullmatch("[0-9a-f]{64}", row["test_inventory"])
+                    and row["test_inventory"] == baselines[row["round"]]["test_inventory"],
+                    "wrong test inventory",
+                )
         else:
             phases.update(("fresh", "noop"))
             if case not in ("check", "repeat"):
@@ -269,6 +292,8 @@ def comparison_table(item):
         case = job["case"]
         if case in suite.REUSE:
             phases, label = ("cold", "switch"), case.capitalize().replace("-", " → ")
+            if case == "build-test":
+                label += " --no-run"
         elif case == "repeat":
             phases, label = ("noop",), "Repeated check"
         elif case in ("check", "release"):

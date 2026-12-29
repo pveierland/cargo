@@ -14,7 +14,7 @@ on that edit. We measure both steps separately and together.
 | --- | --- | --- | --- |
 | Quick | Pull requests to `master`, pushes to `master`, manual | ripgrep and omp-diff tests, Forge stress with 2 and 4 workers, path-sensitive generator, repeated checks | Upstream Cargo, Casita, Casita with virtual paths |
 | Weekly | Sunday 03:17 UTC, manual | Quick plus 8 workers, just and Helix dev builds, cold ripgrep, just and Helix release builds, ripgrep workspace check | Core configurations, shared target, sccache, Kache, Trucker, Mr Boxington, Mitts, Forge and Whizzler |
-| Weekly command reuse | Same weekly run | Build then check, check then build on a regex client and on ripgrep | Weekly tools except the duplicate shared target |
+| Weekly command reuse | Same weekly run | Build then check and check then build on a regex client and ripgrep, plus build then compile tests on ripgrep | Weekly tools except the duplicate shared target |
 | Weekly large builds | Same weekly run | Cargo and rust-analyzer dev builds | The three core configurations |
 
 Quick runs three rounds. Weekly runs five, reduced to three on release,
@@ -34,7 +34,9 @@ published results. The comparisons in this report all use local pairs.
 The [regex client](regex-client) has five locked registry dependencies
 and no build scripts. Ripgrep adds workspace libraries and generated inputs.
 Each order starts with its own empty target and tool home. All six commands
-in one order use the same checkout, target, profile and binary selection.
+in one order use the same checkout, target directory and binary selection.
+Each command uses its normal profile. Compiling tests can introduce extra
+dependencies or different features.
 Preparation fetches locked dependencies for every target in these scenarios.
 This lets tools that resolve the entire lockfile run offline on Linux.
 The runner checks the project revision and each archive against the lockfile
@@ -44,14 +46,14 @@ The other scenarios retain their original Linux-only fetch. A tool that
 requests packages for other platforms can fail offline in those jobs.
 Upstream Cargo already shares its target across the commands here.
 
-| Phase | Build first | Check first |
-| --- | --- | --- |
-| Cold | `build` | `check` |
-| Switch | `check` | `build` |
-| Check again | `check` | `check` |
-| Edit the binary source once, then check | `check` | `check` |
-| Build the same edit | `build` | `build` |
-| Repeat without editing | `build` | `build` |
+| Phase | Build then check | Check then build | Build then compile tests (ripgrep only) |
+| --- | --- | --- | --- |
+| Cold | `build` | `check` | `build` |
+| Switch | `check` | `build` | `test --no-run` |
+| Revisit unchanged source | `check` | `check` | `build` |
+| Edit the binary source once | `check` | `check` | `test --no-run` |
+| Build the same edit | `build` | `build` | `build` |
+| Repeat without editing | `build` | `build` | `build` |
 
 The headline adds the first two wall times **within each round**.
 A slower cold command can make the switch look faster. Inspect each
@@ -60,7 +62,7 @@ show the total after each of the first two commands. The raw samples
 record the wall and CPU time between these commands separately under
 `between_commands`. Validation and disk accounting can warm files or
 give background services time to finish. The pair excludes this gap.
-Starting positions rotate across the field. The two orders use opposite
+Starting positions rotate across the field. The two build/check orders use opposite
 tool positions in corresponding rounds.
 
 All six commands use `--locked --bin NAME --message-format=json`.
@@ -69,10 +71,20 @@ It also records the binary's own freshness. Different tools can report
 different artifact sets. An installation from a cache can appear as a non-fresh artifact without
 running rustc. JSON parsing and verification happen outside the timer.
 The worker checks the exact file reported for the binary, runs the program
-after every build and rejects a fresh root on the edited check. After
-timing, a deliberate compiler error must fail a check with the expected
-diagnostic. These jobs have their own results alongside the worktree,
-workspace check and repeated library check jobs.
+after every build and rejects a fresh root on the edited check. For the
+build/check pairs, a deliberate compiler error must fail a final untimed
+check with the expected diagnostic.
+
+The ripgrep build/test sequence selects the test harness from Cargo's
+binary event with the test profile. Outside timing, the worker lists tests
+and runs a pinned unit test. After the edit it requires exactly one new
+test, runs it and verifies the same tag in the ordinary program. Some tools
+also build the program when compiling tests. The worker checks both reported
+products in that case, records the program's freshness separately and
+rejects duplicates within either profile. Each edited product must be
+non-fresh the first time it appears. The remaining test list must agree with
+upstream Cargo. Finally a `#[cfg(test)]` compiler error must permit an
+ordinary build and produce the expected diagnostic when compiling tests.
 
 ### Measuring virtual paths
 
@@ -277,7 +289,9 @@ results even if they lack the evidence required for new runs.
 For a smoke test, use `--rounds 1` with a different `--output` directory.
 For weekly, run `env/bin/bench bash "$suite/peers.sh"` from the scratch
 directory first. `env/bin/bench python3 "$suite/suite.py" weekly` lists
-the matrix. Keep each tier's samples in its own directory.
+the matrix. Run the ripgrep transition separately with
+`env/bin/bench python3 "$suite/run.py" weekly ripgrep build-test`.
+Keep each tier's samples in its own directory.
 `env/bin/bench python3 -m unittest discover -s "$suite"` runs the fast checks.
 
 ## Publishing

@@ -283,14 +283,29 @@ class Trial:
                 )
             if data == self.original:
                 raise InvalidResult("edit anchor missing")
+            if self.case == "build-test":
+                data += (
+                    f'\n#[cfg(test)]\n#[test]\nfn bench_edit() {{ println!("{tag}"); }}\n'.encode()
+                )
         path.write_bytes(data)
 
     def test_binary(self, tree):
+        target = self.target(tree)
+        debug = target / "debug"
+        app = debug / self.project.binary
         # Cargo versions differ in the layout under debug/build and debug/deps.
+        # Mitts 0.6.13 emits a package-qualified test name under deps.
+        candidates = list(debug.rglob(self.project.binary + "-*"))
+        if self.project.worktree_harness:
+            candidates.append(debug / "deps" / self.project.worktree_harness)
         files = [
             p
-            for p in (self.target(tree) / "debug").rglob(self.project.binary + "-*")
-            if p.is_file() and os.access(p, os.X_OK) and not p.suffix
+            for p in candidates
+            if not p.suffix
+            and p.is_file()
+            and os.access(p, os.X_OK)
+            and p.resolve(strict=True).is_relative_to(target.resolve(strict=True))
+            and not (app.exists() and p.samefile(app))
         ]
         if len(files) != 1:
             raise InvalidResult(f"expected one test executable, found {len(files)}")
@@ -406,45 +421,109 @@ class Trial:
             passed &= test.returncode == expected[0] and expected[1] in test.stdout
         self.result["preserved_mtime"] = passed
 
+    def verify_harness(self, tree, exe, tag):
+        listing = checked([exe, "--list"], tree)
+        names = [
+            line.removesuffix(": test")
+            for line in listing.splitlines()
+            if line.endswith(": test")
+        ]
+        if names.count("bench_edit") != int(bool(tag)):
+            raise InvalidResult("wrong edit in test listing")
+        tests = [name for name in names if self.project.test_filter in name]
+        if len(tests) != 1:
+            raise InvalidResult("expected one matching ripgrep test")
+        if tag:
+            tests.append("bench_edit")
+            names.remove("bench_edit")
+        for name in tests:
+            out = checked([exe, name, "--exact", "--show-output"], tree)
+            if "test result: ok. 1 passed; 0 failed;" not in out or (
+                name == "bench_edit" and tag not in out.splitlines()
+            ):
+                raise InvalidResult(f"unexpected test result for {name}")
+        # The edit adds exactly one test. Compare the rest within and across trials.
+        digest = hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest()
+        if self.result.setdefault("test_inventory", digest) != digest:
+            raise InvalidResult("inconsistent test inventory after edit")
+
+    def reuse_path(self, tree, verb, root):
+        if verb == "check":
+            # Metadata for a binary can be empty. Verify the exact
+            # reported file even if a previous check left other files.
+            if root["executable"] is not None:
+                raise InvalidResult("check reported an executable")
+            (product,) = [p for p in root["filenames"] if p.endswith(".rmeta")]
+        else:
+            product = root["executable"]
+        if self.case == "build-test" and (
+            tree / root["manifest_path"] != tree / "Cargo.toml"
+            or tree / root["target"]["src_path"] != tree / self.project.source
+            or not isinstance(root["filenames"], list)
+            or product not in root["filenames"]
+        ):
+            raise InvalidResult("wrong ripgrep root or executable")
+        debug = self.target(tree) / "debug"
+        path = tree / product
+        if not path.is_file() or not path.resolve(strict=True).is_relative_to(
+            debug.resolve(strict=True)
+        ):
+            raise InvalidResult(f"missing {verb} output in the trial target")
+        if verb == "build" and not path.samefile(debug / self.project.binary):
+            raise InvalidResult("reported executable differs from the built program")
+        if verb == "test":
+            app = debug / self.project.binary
+            if app.exists() and path.samefile(app):
+                raise InvalidResult("test harness aliases the ordinary program")
+        return path
+
     def reuse_artifacts(self, tree, phase, verb, output):
         # JSON freshness is Cargo's view of the artifact. A cache restore
         # can produce a non-fresh artifact without invoking the compiler.
         artifacts = list(cargo_messages(output, "compiler-artifact"))
         try:
-            (root,) = [
-                a for a in artifacts
-                if a["target"]["kind"] == ["bin"]
-                and a["target"]["name"] == self.project.binary
-            ]
-            if not all(isinstance(a["fresh"], bool) for a in artifacts):
-                raise InvalidResult("missing freshness in Cargo JSON")
-            if phase == "edit_check" and root["fresh"]:
-                raise InvalidResult("check reported the edited binary as fresh")
-            if root["profile"]["test"] is not False:
-                raise InvalidResult("unexpected test harness")
-            if verb == "check":
-                # Metadata for a binary can be empty. Verify the exact
-                # reported file even if a previous check left other files.
-                if root["executable"] is not None:
-                    raise InvalidResult("check reported an executable")
-                (product,) = [p for p in root["filenames"] if p.endswith(".rmeta")]
-            else:
-                product = root["executable"]
-            debug = self.target(tree) / "debug"
-            path = tree / product
-            if not path.is_file() or not path.resolve(strict=True).is_relative_to(
-                debug.resolve(strict=True)
+            # A test invocation can report the ordinary binary as well as
+            # the harness. Each profile must identify at most one product.
+            roots = {}
+            for artifact in artifacts:
+                if not isinstance(artifact["fresh"], bool):
+                    raise InvalidResult("missing freshness in Cargo JSON")
+                target = artifact["target"]
+                if target["kind"] != ["bin"] or target["name"] != self.project.binary:
+                    continue
+                test = artifact["profile"]["test"]
+                if not isinstance(test, bool) or (test and verb != "test"):
+                    raise InvalidResult(f"wrong test profile for {verb}")
+                if test in roots:
+                    raise InvalidResult(f"duplicate binary for {verb} with profile.test={test}")
+                roots[test] = artifact
+            root = roots.get(verb == "test")
+            if root is None:
+                raise InvalidResult(f"missing binary for {verb} with profile.test={verb == 'test'}")
+            path = self.reuse_path(tree, verb, root)
+            if verb == "test" and False in roots:
+                program = roots[False]
+                self.reuse_path(tree, "build", program)
+                if phase == "edit_test" and program["fresh"]:
+                    raise InvalidResult("test reported the edited program as fresh")
+                self.samples[phase]["program_fresh"] = program["fresh"]
+            if root["fresh"] and (
+                phase in ("edit_check", "edit_test")
+                or (
+                    self.case == "build-test"
+                    and phase == "edit_build"
+                    and self.samples["edit_test"].get("program_fresh") is not False
+                )
             ):
-                raise InvalidResult(f"missing {verb} output in the trial target")
-            if verb == "build" and not path.samefile(debug / self.project.binary):
-                raise InvalidResult("reported executable differs from the built program")
+                raise InvalidResult(f"{verb} reported the edited binary as fresh")
         except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
-            raise InvalidResult("missing or malformed artifact in Cargo JSON") from error
-        self.samples[phase].update(
-            artifacts=len(artifacts),
-            fresh_artifacts=sum(a["fresh"] for a in artifacts),
-            root_fresh=root["fresh"],
-        )
+            raise InvalidResult(f"malformed {verb} artifact in Cargo JSON") from error
+        if phase is not None:
+            self.samples[phase].update(
+                artifacts=len(artifacts),
+                fresh_artifacts=sum(a["fresh"] for a in artifacts),
+                root_fresh=root["fresh"],
+            )
         return path
 
     def reuse(self, tree):
@@ -453,7 +532,7 @@ class Trial:
         cold_end = None
         tag = ""
         for phase, verb in reuse_sequence(self.case).items():
-            if phase == "edit_check":
+            if phase in ("edit_check", "edit_test"):
                 tag = "edit-1"
                 self.edit(tree, tag)
             self.command = [*self.cargo, *self.project.reuse_command(verb), "--locked"]
@@ -475,22 +554,35 @@ class Trial:
                 self.disk(phase)
             if verb == "build":
                 self.verify(tree, tag, executable=product)
+            elif verb == "test":
+                self.verify_harness(tree, product, tag)
+                if "program_fresh" in self.samples[phase]:
+                    self.verify(tree, tag)
 
-        # A successful check alone cannot demonstrate edit invalidation.
-        # After all timings, require a specific diagnostic from a new edit.
+        # A test-only error must leave the ordinary executable usable.
+        test = self.case == "build-test"
         with (tree / self.project.source).open("a") as source:
+            if test:
+                source.write("\n#[cfg(test)]")
             source.write('\ncompile_error!("command-reuse-probe");\n')
+        env = dict(os.environ, CARGO_TARGET_DIR=str(self.target(tree)))
+        if test:
+            output = checked(commands["edit_build"], tree, env=env)
+            product = self.reuse_artifacts(tree, None, "build", output)
+            self.verify(tree, tag, executable=product)
+            self.result["checked_cfg_build"] = True
+            self.command = commands["edit_test"]
         probe = subprocess.run(
-            commands["edit_check"],
+            commands["edit_test" if test else "edit_check"],
             check=False,
             cwd=tree,
-            env=dict(os.environ, CARGO_TARGET_DIR=str(self.target(tree))),
+            env=env,
             capture_output=True,
             text=True,
             errors="replace",
         )
         if not saw_error_probe(probe):
-            raise InvalidResult("check missed the intentional compilation error")
+            raise InvalidResult("missing intentional compilation error")
         self.result["checked_error"] = True
         if self.tool in CASITA:
             self.diagnose()

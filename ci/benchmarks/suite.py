@@ -8,7 +8,8 @@ import fixtures
 
 REGEX_CLIENT = Path(__file__).with_name("regex-client")
 CLIENT_FILES = ("Cargo.toml", "Cargo.lock", "src/main.rs")
-REUSE = ("build-check", "check-build")
+CHECK_PAIRS = ("build-check", "check-build")
+REUSE = (*CHECK_PAIRS, "build-test")
 
 
 def client_revision(root):
@@ -18,7 +19,16 @@ def client_revision(root):
 
 
 def reuse_sequence(case):
-    """A cold pair in either order followed by the same four commands."""
+    """Switch commands, revisit unchanged source, then exercise one edit."""
+    if case == "build-test":
+        return {
+            "cold": "build",
+            "switch": "test",
+            "build_again": "build",
+            "edit_test": "test",
+            "edit_build": "build",
+            "repeat_build": "build",
+        }
     first, second = case.split("-")
     return {
         "cold": first,
@@ -37,6 +47,7 @@ class Project:
     binary: str
     source: str
     test_filter: str = ""
+    worktree_harness: str = ""
 
     def command(self, case):
         if case in REUSE:
@@ -59,7 +70,8 @@ class Project:
         return ["build", "--bin", self.binary]
 
     def reuse_command(self, verb):
-        return [verb, "--bin", self.binary, "--message-format=json"]
+        command = ["test", "--no-run"] if verb == "test" else [verb]
+        return [*command, "--bin", self.binary, "--message-format=json"]
 
 
 PROJECTS = {
@@ -69,6 +81,7 @@ PROJECTS = {
         "rg",
         "crates/core/main.rs",
         "flags::config::tests::basic",
+        worktree_harness="ripgrep-rg_bin_test",
     ),
     "omp-diff": Project(
         "can1357/oh-my-pi",
@@ -76,6 +89,7 @@ PROJECTS = {
         "omp_diff",
         "crates/diff/src/lib.rs",
         "myers_diff_coalesces_interleaved_insertions_and_deletions_across_diagonals",
+        worktree_harness="omp-diff-omp_diff_unit_test",
     ),
     "worktree-stress": Project(
         "0xtlt/forge",
@@ -151,7 +165,7 @@ def cases(tier, project):
     """Independent sequences. Scale on the bounded fixture, not on eight copies of Cargo."""
     weekly = tier == "weekly"
     if project == "regex-client":
-        return list(REUSE) if weekly else []
+        return list(CHECK_PAIRS) if weekly else []
     if project == "repeat-check":
         return ["repeat"]
     if project == "worktree-stress":

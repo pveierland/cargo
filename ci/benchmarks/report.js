@@ -7,9 +7,14 @@ const phases = {
   first: "First edit", second: "Second edit", revert: "Revert", noop: "No change",
   parallel_edit: "Concurrent edits", parallel_revert: "Concurrent reverts",
 };
-function reuse(j) { return j.case === "build-check" || j.case === "check-build"; }
+function reuse(j) { return ["build-check", "check-build", "build-test"].includes(j.case); }
 function phaseNames(j) {
   if (!reuse(j)) return phases;
+  if (j.case === "build-test") return {
+    pair: "Build + test --no-run", cold: "Cold build", switch: "Compile tests after build",
+    build_again: "Build again", edit_test: "Compile tests after edit",
+    edit_build: "Build same edit", repeat_build: "Repeat build",
+  };
   const buildFirst = j.case === "build-check";
   return {
     pair: buildFirst ? "Build + check" : "Check + build",
@@ -39,6 +44,7 @@ function project(j) {
   return j.project === "worktree-stress" ? "Stress, " + j.case + " workers" : j.project;
 }
 function label(j) {
+  if (j.case === "build-test") return project(j) + " · build → test --no-run";
   if (reuse(j)) return project(j) + " · " + j.case.replace("-", " → ");
   if (j.case === "repeat") return "Repeated library checks";
   if (j.project === "path-generator") return "Path-sensitive generator";
@@ -241,7 +247,11 @@ function notes(all) {
   if (reuse(job)) {
     if (phase === "pair") add("Each round adds the cold command and the next command before the medians are calculated.");
     if (metric === "disk") add("Each measurement shows disk use after that command. The switch includes files retained from the cold command.");
-    add("The third command checks the unchanged source. After the edit, Cargo checks and builds the same change, then repeats the build.");
+    if (job.case === "build-test") {
+      add("The third command builds the unchanged program again. After one edit, Cargo compiles the tests, builds the program and repeats the build. Running the tests and program is untimed.");
+    } else {
+      add("The third command checks the unchanged source. After the edit, Cargo checks and builds the same change, then repeats the build.");
+    }
   }
   if (job.case === "repeat") {
     const hits = all.find(g => g.tool === "receipt").rows.map(r => r.samples.noop.receipt_hits);
@@ -276,7 +286,8 @@ function artifactCounts(row) {
   const total = measure(row, phase, "artifacts");
   if (!Number.isInteger(fresh) || !Number.isInteger(total)) return null;
   const root = measure(row, phase, "root_fresh");
-  const status = typeof root === "boolean" ? (root ? " · binary fresh" : " · binary not fresh") : "";
+  const product = job.case === "build-test" && ["switch", "edit_test"].includes(phase) ? "harness" : "binary";
+  const status = typeof root === "boolean" ? " · " + product + (root ? " fresh" : " not fresh") : "";
   return fresh + " of " + total + " fresh" + status;
 }
 function samples(all) {
