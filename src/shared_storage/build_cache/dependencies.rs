@@ -331,6 +331,16 @@ impl Inputs {
         (self.generated.values()).map(|generated| generated.out_dir.as_path())
     }
 
+    pub(super) fn empty_script_output(&self, unit: UnitHash, path: &Path) -> bool {
+        self.generated.values().any(|output| {
+            output.unit == unit
+                && output.shared_folder().as_deref().unwrap_or(&output.out_dir) == path
+        }) && path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            && path
+                .read_dir()
+                .is_ok_and(|mut files| files.next().is_none())
+    }
+
     pub(super) fn contains(&self, path: &Path) -> bool {
         self.artifacts.contains_key(path)
     }

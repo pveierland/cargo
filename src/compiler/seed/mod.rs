@@ -6,10 +6,12 @@
 //! Providers never see these files. Only rustc decides whether to use them.
 
 mod history;
+mod physical;
 mod store;
 
 pub(super) use history::Downstream;
 use history::History;
+pub(super) use physical::Physical;
 
 #[cfg(test)]
 mod tests;
@@ -36,12 +38,13 @@ const MIN_COMPILE: Duration = Duration::from_millis(100);
 const SESSION: &str = "incremental";
 
 fn directory(runner: &BuildRunner<'_, '_>) -> PathBuf {
-    runner
-        .bcx
-        .gctx
-        .cargo_home()
-        .as_path_unlocked()
-        .join(".virtual-check-seeds-v1")
+    runner.bcx.gctx.cargo_home().as_path_unlocked().join(
+        if runner.bcx.gctx.virtual_paths.is_some() {
+            ".virtual-check-seeds-v1"
+        } else {
+            ".physical-seeds-v1"
+        },
+    )
 }
 
 fn eligible(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
@@ -53,8 +56,20 @@ fn eligible(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
         && !unit.target.proc_macro()
 }
 
-pub(super) fn leaves(runner: &BuildRunner<'_, '_>) -> HashSet<Unit> {
+pub(super) fn codegen(unit: &Unit) -> bool {
+    matches!(unit.mode, CompileMode::Build | CompileMode::Test)
+}
+
+pub(super) fn leaves(runner: &BuildRunner<'_, '_>, physical: Option<&Physical>) -> HashSet<Unit> {
     let bcx = runner.bcx;
+    if physical.is_some() {
+        return bcx
+            .unit_graph
+            .keys()
+            .filter(|unit| physical::eligible(runner, unit))
+            .cloned()
+            .collect();
+    }
     let Some(budget) = bcx
         .gctx
         .virtual_paths
@@ -63,7 +78,10 @@ pub(super) fn leaves(runner: &BuildRunner<'_, '_>) -> HashSet<Unit> {
     else {
         return HashSet::default();
     };
-    if runner.unit_cache.is_none() || bcx.build_config.export_dir.is_some() {
+    let Some(cache) = &runner.unit_cache else {
+        return HashSet::default();
+    };
+    if bcx.build_config.export_dir.is_some() {
         return HashSet::default();
     }
     let mut leaves: HashSet<_> = bcx
@@ -83,10 +101,32 @@ pub(super) fn leaves(runner: &BuildRunner<'_, '_>) -> HashSet<Unit> {
         let checkout = history::checkout(runner);
         leaves.retain(|unit| history.admit(history::family(runner, unit), checkout));
     }
+    // Virtual paths already provide stable rustc input and output paths.
+    // Codegen sessions can cover downstream units in the same graph because
+    // their private identity participates in each dependent's metadata.
+    if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    )) && !cache.verifying()
+        && !bcx.build_config.force_rebuild
+        && bcx.build_config.primary_unit_rustc.is_none()
+        && bcx.rustc().wrapper.is_none()
+        && bcx.rustc().workspace_wrapper.is_none()
+    {
+        leaves.extend(
+            bcx.unit_graph
+                .keys()
+                .filter(|unit| physical::eligible(runner, unit))
+                .cloned(),
+        );
+    }
     leaves
 }
 
 pub(super) struct Plan {
+    codegen: bool,
+    physical: Option<std::sync::Arc<Physical>>,
     observer: Option<analysis::Sink>,
     live: PathBuf,
     marker: PathBuf,
@@ -100,8 +140,14 @@ pub(super) struct Plan {
 pub(super) struct Seed {
     plan: Plan,
     context: ContentHash,
-    previous: Option<ContentHash>,
+    previous: Option<Previous>,
     cloned: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy)]
+enum Previous {
+    Seed(ContentHash),
+    LookupOnly,
 }
 
 impl Plan {
@@ -110,13 +156,19 @@ impl Plan {
         let live = files.leaf_incremental_dir(unit)?.to_owned();
         let gctx = runner.bcx.gctx;
         Some(Self {
+            codegen: codegen(unit),
+            physical: files.physical_seeds.clone(),
             live,
             observer: gctx.cache_observer().cloned(),
             marker: files.fingerprint_file_path(unit, "seed-"),
             store: directory(runner),
             family: history::family(runner, unit),
             checkout: history::checkout(runner),
-            budget: gctx.virtual_paths.as_ref()?.seed_budget()?,
+            budget: files
+                .physical_seeds
+                .as_ref()
+                .map(|p| p.budget)
+                .or_else(|| gctx.virtual_paths.as_ref()?.seed_budget())?,
             locked: !matches!(
                 files.layout(unit.kind).build_dir().access(),
                 BuildDirAccess::Skipped { .. }
@@ -127,13 +179,18 @@ impl Plan {
     // Consume the marker under the unit write guard on every dirty job,
     // including a bypass (for example when a wrapper is present). Only a
     // successful restore in this invocation may leave a new one.
-    fn take_marker(&self) -> Option<ContentHash> {
+    fn take_marker(&self) -> Option<Previous> {
         if !self.locked || self.marker.symlink_metadata().is_err() {
             return None;
         }
         let bytes = regular(&self.marker).and_then(|(file, _)| read_small(&file, 64));
         fs::remove_file(&self.marker).ok()?;
-        std::str::from_utf8(&bytes.ok()?).ok()?.parse().ok()
+        match bytes.ok()?.as_slice() {
+            b"lookup-only" => Some(Previous::LookupOnly),
+            bytes => Some(Previous::Seed(
+                std::str::from_utf8(bytes).ok()?.parse().ok()?,
+            )),
+        }
     }
 
     pub(super) fn bind(self, context: Option<ContentHash>) -> Option<Seed> {
@@ -148,21 +205,56 @@ impl Plan {
 }
 
 impl Seed {
+    pub(super) fn codegen(&self) -> bool {
+        self.plan.codegen
+    }
+
+    /// Even if the original session no longer matches, a restored product
+    /// can still serve the next checkout. Keep subsequent edits private.
+    pub(super) fn after_codegen_restore(&self) -> bool {
+        self.plan.codegen && self.previous.is_some()
+    }
+
+    pub(super) fn has_private_state(&self) -> bool {
+        !self.plan.locked
+            || !matches!(self.plan.live.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    }
+
     fn key(&self, entry: ContentHash) -> ContentHash {
         // Both digests have a fixed-width, canonical encoding.
-        ContentHash::of_bytes(format!("virtual-check-v1/{}/{entry}", self.context).as_bytes())
+        let domain = if self.plan.physical.is_some() {
+            "physical-incremental-v1"
+        } else if self.plan.codegen {
+            "virtual-codegen-v1"
+        } else {
+            "virtual-check-v1"
+        };
+        ContentHash::of_bytes(format!("{domain}/{}/{entry}", self.context).as_bytes())
     }
 
     /// An installed cache manifest identifies the exact product of the
     /// producer. Remember it without copying or even opening its seed.
     pub(super) fn restored(&self, entry: ContentHash) {
+        self.remember(Previous::Seed(entry));
+    }
+
+    /// Generated inputs can invalidate the original cache entry on an edit.
+    /// Remember that we restored the unit, without authorizing a seed copy.
+    pub(super) fn restored_without_seed(&self) {
+        self.remember(Previous::LookupOnly);
+    }
+
+    fn remember(&self, previous: Previous) {
         let plan = &self.plan;
         if !plan.locked || !matches!(plan.live.try_exists(), Ok(false)) {
             return;
         }
         let remember = || -> CargoResult<()> {
             let mut file = tempfile::NamedTempFile::new_in(plan.marker.parent().unwrap())?;
-            write!(file, "{entry}")?;
+            match previous {
+                Previous::Seed(entry) => write!(file, "{entry}")?,
+                Previous::LookupOnly => write!(file, "lookup-only")?,
+            }
             file.persist(&plan.marker)?;
             Ok(())
         };
@@ -175,13 +267,11 @@ impl Seed {
     /// remains true after cancellation, cache eviction or marker removal.
     pub(super) fn private_session(&mut self) -> bool {
         let plan = &self.plan;
-        if !plan.locked
-            || !matches!(plan.live.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
-        {
+        if self.has_private_state() {
             debug!("keeping existing leaf session private");
             return true;
         }
-        let Some(entry) = self.previous else {
+        let Some(Previous::Seed(entry)) = self.previous else {
             return false;
         };
         let started = Instant::now();
@@ -189,7 +279,7 @@ impl Seed {
             let key = self.key(entry);
             let pin = plan.pin(key)?;
             let source = pin.path.join(SESSION);
-            let session = match pin.session() {
+            let session = match pin.session(plan.codegen) {
                 Ok(session) => session,
                 Err(error) => {
                     pin.finish(plan, None);
@@ -253,11 +343,19 @@ impl Seed {
 
     /// Leave the next retry cold if a compiler failed while using a newly
     /// installed copy. Always preserve the diagnostic and exit status.
-    pub(super) fn failed(&self) {
+    pub(super) fn failed(&self, diagnostic: bool) {
         if self.cloned.is_some()
             && let Err(error) = fs::remove_dir_all(&self.plan.live)
         {
             debug!(%error, "could not discard failed incremental seed");
+        } else if diagnostic
+            && self.plan.codegen
+            && let Some(previous) = self.previous
+        {
+            // A failed edit consumes no restore opportunity, even when
+            // the original session was unavailable. restored() leaves
+            // existing private directories alone.
+            self.remember(previous);
         }
     }
 
@@ -270,7 +368,7 @@ impl Seed {
         let plan = &self.plan;
         let started = Instant::now();
         let capture = || -> CargoResult<()> {
-            let session = Session::read(&plan.live, Origin::Compiler)?;
+            let session = Session::read(&plan.live, Origin::Compiler, plan.codegen)?;
             let _session_lock = exclusive(&plan.live.join(&session.lock))?;
             let key = self.key(entry);
             let record = Record::new(key, session.bytes, elapsed)?;
@@ -347,7 +445,7 @@ struct Session {
 }
 
 impl Session {
-    fn read(root: &Path, origin: Origin) -> CargoResult<Self> {
+    fn read(root: &Path, origin: Origin, codegen: bool) -> CargoResult<Self> {
         let mut files = Vec::new();
         let mut bytes = 0u64;
         let mut lock = None;
@@ -379,15 +477,18 @@ impl Session {
                         ensure!(path.extension().is_some_and(|ext| ext == "lock") && size == 0);
                         ensure!(lock.replace(path.to_owned()).is_none());
                     } else {
-                        ensure!(matches!(
-                            item.file_name().to_str(),
-                            Some(
-                                "dep-graph.bin"
-                                    | "query-cache.bin"
-                                    | "work-products.bin"
-                                    | "metadata.rmeta"
-                            )
-                        ));
+                        ensure!(
+                            (codegen && physical::codegen_file(item.file_name()))
+                                || matches!(
+                                    item.file_name().to_str(),
+                                    Some(
+                                        "dep-graph.bin"
+                                            | "query-cache.bin"
+                                            | "work-products.bin"
+                                            | "metadata.rmeta"
+                                    )
+                                )
+                        );
                     }
                     files.push((path.to_owned(), size));
                     bytes = bytes
@@ -425,6 +526,19 @@ impl Session {
     /// Both directions copy into a fresh, unpublished directory. Never
     /// install a hard link or pass a path in the store to the compiler.
     fn copy(&self, source: &Path, target: &Path) -> CargoResult<SessionCopy> {
+        #[cfg(target_os = "linux")]
+        let recent = crate::shared_storage::store::recent_zfs_write;
+        #[cfg(not(target_os = "linux"))]
+        let recent = |_: &File| false;
+        self.copy_with(source, target, recent)
+    }
+
+    fn copy_with(
+        &self,
+        source: &Path,
+        target: &Path,
+        recent: impl Fn(&File) -> bool,
+    ) -> CargoResult<SessionCopy> {
         let started = Instant::now();
         let mut digest = blake3::Hasher::new_derive_key("cargo.virtual-check.session.v1");
         let mut buffer = vec![0; 256 * 1024];
@@ -456,6 +570,9 @@ impl Session {
                     // Avoid an ioctl for tiny files. Range cloning bounds
                     // the copy even if a file grows after the inventory.
                     let length = NonZeroU64::new(*size).filter(|n| n.get() >= 4096);
+                    // Shortly after capture, cloning the seed can block
+                    // until ZFS commits its newly written blocks.
+                    let length = length.filter(|_| !recent(&input));
                     if let Some(length) = length
                         && reflink_copy::ReflinkBlockBuilder::new(&input, &output, length)
                             .reflink_block()

@@ -3073,15 +3073,35 @@ $ cargo check --lib -Zvirtual-paths -Zbuild-cache --config virtual-paths.seed-bu
 ```
 
 A positive byte budget opts into local incremental seeds for leaf workspace
-library checks with incremental compilation. Cargo can save an expensive
+library checks with incremental compilation. On x86-64 Linux GNU it also
+covers ordinary unoptimized workspace library and binary builds and unit
+tests with incremental compilation and `trim-paths = "all"`. These builds
+use a separate identity from both checks and builds without seeds. A
+library can have downstream consumers in the same build. Binaries and unit
+tests require a trusted native link identity, such as
+`storage.build-cache-host-link-id`. Compiler wrappers, verification,
+extra rustflags or rustc arguments and unverified or nonempty build script
+output directories prevent codegen seeding.
+
+When a build script has generated files, Cargo can still remember a
+successful product restore. This marker keeps the following edit local
+without importing incremental files. The original product remains eligible
+for a later cache hit.
+
+Cargo can save an expensive
 cold session, then copy or reflink its verified files into a private
 incremental directory on the first edit following a cache hit. Rustc decides
 whether it can reuse them. The store in `$CARGO_HOME/.virtual-check-seeds-v1`
 is bounded and never uploaded. Busy or invalid entries are skipped.
-Incremental metadata can differ from a clean build. Seeded results stay
-private and downstream builds use an independent identity, which can cost
+Incremental metadata can differ from a clean build. All results made with
+existing incremental state stay local, including later edits in the original
+producer checkout. A codegen rebuild after a restore also stays local if
+the seed is missing, busy, invalid or incompatible. Downstream checks use an
+independent identity, which can cost
 another compilation. With a budget of at least 32 KiB the store reserves
-16 KiB for recent usage. Cargo can skip future seeds after four unused
+16 KiB for recent usage. Check leaves can return to their ordinary identity
+while codegen units retain their private identity even when their sessions
+are no longer worth saving. Cargo can skip future seeds after four unused
 captures or two unprofitable first edits. It compares capture, restore,
 first-edit and subsequent library rebuild time with a cold compilation.
 The report includes these measurements when available. Use the cold time as a
@@ -3373,6 +3393,44 @@ wherever a search for each of these names leads to the same location or still
 finds nothing. If a program lists a directory of `PATH`, or if Cargo cannot
 observe the link, the whole `PATH` has to be the same. Cargo cannot notice a
 linker wrapper that uses the text of `PATH` in another way.
+
+On nightly Rust 1.102 or later for `x86_64-unknown-linux-gnu`, the experimental
+`storage.build-cache-seed-bytes` setting opts into private incremental sessions
+for fully trimmed workspace libraries, programs and unit tests. Set a positive
+byte limit in Cargo home, on the command line or with
+`CARGO_STORAGE_BUILD_CACHE_SEED_BYTES`. Omit the setting or set it to zero to
+disable this experiment. A project cannot enable it for its users.
+
+Enabling it gives eligible units a separate cache identity and incremental
+directory. A package with a build script can use a session when Cargo
+verifies the script directives and every script output directory is empty. Generated
+sources retain the ordinary compiler remaps. It excludes units with extra rustc
+arguments or rustflags, commands with compiler wrappers, and builds with
+cache verification enabled. It recognizes the unoptimized rustc session
+layout. Unrecognized files, such as additional LTO products, prevent capture.
+
+Cargo stores these sessions under `$CARGO_HOME/.physical-seeds-v1` without
+sending them to storage providers. A hit records the identity of the restored
+entry. The first subsequent edit can copy a matching session into the
+worktree's private incremental directory. Cargo checks its contents before
+installation, and rustc decides what to reuse. The first rebuild after a
+restore stays local even when no session is available. Outputs made with
+existing incremental state stay local. Cargo retains at most 128 sessions within
+the byte limit. Collection respects active readers.
+
+This experiment requires bubblewrap, user namespaces, and stable remaps of
+the workspace and compiler output paths. Symlinks in the workspace root,
+build directory or Cargo home paths disable it. Keep Cargo home outside
+the workspace. The build directory and Cargo home paths must be UTF-8
+and free of spaces, control characters, colons, equals signs, double
+quotes and backslashes. Cargo keeps the real workspace and
+current directory. Bubblewrap sets `PWD` to the compiler working directory,
+including when Cargo starts in a subdirectory. Each compiler sees its own build tree at a private
+mount point. **Leave this disabled for projects that compile source files
+from the build directory.** Such files can appear under a different spelling
+in diagnostics, debug information and `file!()` results. For example, a file
+included by absolute path from the workspace's `target` directory can appear
+as `./target/generated.rs` instead of `/cargo/build-dir/generated.rs`.
 
 A procedural macro runs inside the compiler and can use inputs that dep-info
 does not list. On `x86_64-unknown-linux-gnu` Cargo observes each compilation

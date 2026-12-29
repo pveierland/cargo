@@ -140,7 +140,8 @@ pub struct CompilationFiles<'a, 'gctx> {
     ws: &'a Workspace<'gctx>,
     /// Metadata hash to use for each unit.
     metas: HashMap<Unit, Metadata>,
-    /// Isolated incremental directories for opt-in leaf checks.
+    pub(in crate::compiler) physical_seeds: Option<Arc<crate::compiler::seed::Physical>>,
+    /// Isolated incremental directories for units with private sessions.
     leaf_incremental: HashMap<Unit, PathBuf>,
     /// For each Unit, a list all files produced.
     outputs: HashMap<Unit, OnceCell<Arc<Vec<OutputFile>>>>,
@@ -178,7 +179,8 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         host: Layout,
         target: HashMap<CompileTarget, Layout>,
     ) -> CargoResult<CompilationFiles<'a, 'gctx>> {
-        let leaves = crate::compiler::seed::leaves(build_runner);
+        let physical_seeds = crate::compiler::seed::Physical::new(build_runner)?;
+        let leaves = crate::compiler::seed::leaves(build_runner, physical_seeds.as_deref());
         let mut metas = HashMap::default();
         for unit in &build_runner.bcx.roots {
             metadata_of(unit, build_runner, &leaves, &mut metas);
@@ -222,6 +224,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             ws: build_runner.bcx.ws,
             metas,
             leaf_incremental,
+            physical_seeds,
             outputs,
             shared_storage,
         })
@@ -796,7 +799,15 @@ fn compute_metadata(
     // Incremental edit history can affect emitted crate hashes. A later
     // consumer must never see a fresh fingerprint from a leaf-only check.
     if leaves.contains(unit) {
-        "virtual-check-leaf-v1".hash(&mut shared_hasher);
+        if bcx.gctx.virtual_paths.is_some() {
+            if crate::compiler::seed::codegen(unit) {
+                "virtual-codegen-v1".hash(&mut shared_hasher);
+            } else {
+                "virtual-check-leaf-v1".hash(&mut shared_hasher);
+            }
+        } else {
+            "physical-incremental-v1".hash(&mut shared_hasher);
+        }
     }
     // A path can be part of a program's behaviour. Separate artifacts, local
     // fingerprints, incremental sessions and shared requests in both directions.

@@ -16,7 +16,7 @@ fn producer_stream_and_verified_restore_match_the_v1_digest() {
     let frozen = tempfile::tempdir().unwrap();
     let restored = tempfile::tempdir().unwrap();
     populate(live.path());
-    let session = Session::read(live.path(), Origin::Compiler).unwrap();
+    let session = Session::read(live.path(), Origin::Compiler, false).unwrap();
     let mut expected = blake3::Hasher::new_derive_key("cargo.virtual-check.session.v1");
     for (file, size) in &session.files {
         let name = file.as_os_str().as_encoded_bytes();
@@ -32,8 +32,16 @@ fn producer_stream_and_verified_restore_match_the_v1_digest() {
     assert_eq!(capture.digest, ContentHash::from(expected.finalize()));
     fs::write(live.path().join(GRAPH), b"changed").unwrap();
 
-    let stored = Session::read(frozen.path(), Origin::Frozen).unwrap();
-    let copy = stored.copy(frozen.path(), restored.path()).unwrap();
+    let stored = Session::read(frozen.path(), Origin::Frozen, false).unwrap();
+    let recent = tempfile::tempdir().unwrap();
+    let streamed = stored
+        .copy_with(frozen.path(), recent.path(), |_| true)
+        .unwrap();
+    assert_eq!(streamed.digest, capture.digest);
+    assert_eq!((streamed.reflinked, streamed.fallbacks), (0, 0));
+    let copy = stored
+        .copy_with(frozen.path(), restored.path(), |_| false)
+        .unwrap();
     assert_eq!(copy.digest, capture.digest);
     // Only the large file should have attempted a clone.
     assert_eq!(usize::from(copy.reflinked > 0) + copy.fallbacks, 1);
@@ -45,10 +53,27 @@ fn producer_stream_and_verified_restore_match_the_v1_digest() {
 }
 
 #[test]
+fn only_codegen_sessions_admit_rustc_object_names() {
+    let live = tempfile::tempdir().unwrap();
+    populate(live.path());
+    for file in ["abc123.o", "abc123.dwo"] {
+        fs::write(live.path().join(DIR).join(file), b"code").unwrap();
+    }
+    assert!(Session::read(live.path(), Origin::Compiler, false).is_err());
+    assert!(Session::read(live.path(), Origin::Compiler, true).is_ok());
+    for bad in [".o", "abc.def.dwo", "abc.so", "abc-123.o"] {
+        let path = live.path().join(DIR).join(bad);
+        fs::write(&path, b"unknown").unwrap();
+        assert!(Session::read(live.path(), Origin::Compiler, true).is_err());
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn copying_is_bounded_by_the_inventory() {
     let live = tempfile::tempdir().unwrap();
     populate(live.path());
-    let session = Session::read(live.path(), Origin::Compiler).unwrap();
+    let session = Session::read(live.path(), Origin::Compiler, false).unwrap();
     for size in [1, 512 * 1024] {
         fs::write(live.path().join(GRAPH), vec![0; size]).unwrap();
         let target = tempfile::tempdir().unwrap();
@@ -68,11 +93,14 @@ fn copying_is_bounded_by_the_inventory() {
 
 #[cfg(target_os = "linux")]
 mod store {
+    use super::super::store::lock_store;
     use super::*;
     use crate::util::flock::test_support::locking_supported;
 
     fn plan(root: &Path, budget: u64) -> Plan {
         Plan {
+            codegen: false,
+            physical: None,
             observer: None,
             store: root.join("store"),
             live: root.join("live"),
@@ -82,6 +110,24 @@ mod store {
             checkout: Some(1),
             budget,
         }
+    }
+
+    #[test]
+    fn virtual_check_retries_a_busy_store_once_the_writer_releases_it() {
+        let root = tempfile::tempdir().unwrap();
+        if !locking_supported(root.path()) {
+            return;
+        }
+        let plan = plan(root.path(), 4096);
+        let mut writer = Some(lock_store(&plan.store).unwrap());
+        let _guard = plan
+            .lock_membership_with(|pause| {
+                assert_eq!(pause, Duration::from_micros(100));
+                drop(writer.take().unwrap());
+                true
+            })
+            .unwrap();
+        assert!(writer.is_none());
     }
 
     #[test]
@@ -118,7 +164,7 @@ mod store {
         let mut plan = plan(root.path(), 512 * 1024);
         let key = ContentHash::of_bytes(b"key");
         populate(&plan.live);
-        let session = Session::read(&plan.live, Origin::Compiler).unwrap();
+        let session = Session::read(&plan.live, Origin::Compiler, false).unwrap();
         let record = Record::new(key, session.bytes, Duration::from_millis(200)).unwrap();
         let pending = plan.reserve(record).unwrap();
         let path = pending.path().join(SESSION);
@@ -130,7 +176,7 @@ mod store {
         let first = plan.pin(key).unwrap();
         let second = plan.pin(key).unwrap();
         first.finish(&plan, None);
-        assert_eq!(second.session().unwrap().bytes, session.bytes);
+        assert_eq!(second.session(false).unwrap().bytes, session.bytes);
         second.finish(&plan, Some(Duration::from_millis(1)));
         // The known reuse amortizes the 40 ms capture, so the retained
         // session outranks a new 170 ms candidate of the same size.

@@ -1185,7 +1185,7 @@ impl Copies {
 /// roughly one transaction group after a write. Age is only a performance
 /// hint. Both paths verify the bytes before publishing the private file.
 #[cfg(target_os = "linux")]
-fn recent_zfs_write(source: &File) -> bool {
+pub(crate) fn recent_zfs_write(source: &File) -> bool {
     use std::os::fd::AsRawFd;
     let Ok(modified) = source.metadata().and_then(|meta| meta.modified()) else {
         return false;

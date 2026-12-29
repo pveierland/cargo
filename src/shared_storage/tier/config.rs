@@ -53,6 +53,19 @@ pub(crate) fn host_link_id(gctx: &GlobalContext) -> CargoResult<Option<String>> 
     identity(gctx, "build-cache-host-link-id")
 }
 
+/// The budget also opts into executing eligible compilers in a private
+/// mount namespace. A project cannot enable this for its users.
+pub(crate) fn seed_budget(gctx: &GlobalContext) -> CargoResult<Option<u64>> {
+    let Some(value) = gctx.get::<Option<Value<u64>>>(["storage", "build-cache-seed-bytes"])? else {
+        return Ok(None);
+    };
+    ensure!(
+        trusted(gctx, &value.definition),
+        "storage.build-cache-seed-bytes must be configured by the user"
+    );
+    Ok((value.val > 0).then_some(value.val))
+}
+
 /// The variables that compilers and build scripts can see.
 pub(crate) struct EnvironmentSelection {
     pub(crate) path: OsString,

@@ -248,6 +248,10 @@ impl UnitCache {
         self.verification.is_none() && self.metadata_only.contains(&unit)
     }
 
+    pub(crate) fn verifying(&self) -> bool {
+        self.verification.is_some()
+    }
+
     /// Report the comparisons of a build, including one that failed.
     pub(crate) fn report_verification(&self, gctx: &GlobalContext) -> CargoResult<()> {
         match &self.verification {
@@ -973,7 +977,11 @@ impl Recipe {
         mut self,
         cmd: &ProcessBuilder,
         width: Option<DiagnosticWidth>,
+        has_seed_plan: bool,
     ) -> Option<Request> {
+        if !has_seed_plan && self.occupied_debug_output() {
+            return None;
+        }
         self.diagnostic_width = width;
         let key = self.key;
         let request = self.prepare_request(cmd);
@@ -1009,11 +1017,6 @@ impl Recipe {
     }
 
     fn prepare_request(self, cmd: &ProcessBuilder) -> Option<Request> {
-        // Incremental compilations can refer to companions of earlier
-        // sessions. Leave existing files and their consumers to rustc.
-        if self.occupied_debug_output() {
-            return None;
-        }
         if cmd.get_cwd()? != self.cwd
             || self.output.to_str()?.contains(['\n', '\r'])
             || self.package.to_str()?.contains(['\n', '\r', '='])
@@ -1140,6 +1143,7 @@ impl Recipe {
         };
         Some(Request {
             local_turn,
+            build_alias: None,
             components: components::Components {
                 compiler,
                 dependencies: dependency_key,
@@ -1158,18 +1162,23 @@ impl Recipe {
 
 // Normalize only complete arguments in positions controlled by Cargo. Literal
 // user strings cannot collide with a path by spelling a replacement token.
-fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> Option<()> {
+fn identity_arguments<'a>(
+    cmd: &'a ProcessBuilder,
+    recipe: &'a Recipe,
+) -> impl Iterator<Item = &'a std::ffi::OsString> {
     // The width only affects how the compiler wraps its messages. A replay
     // within a worktree does not depend on it either.
-    let mut args = (cmd.get_args().enumerate())
-        .filter_map(|(position, arg)| {
-            (!recipe
-                .diagnostic_width
-                .as_ref()
-                .is_some_and(|width| width.matches(position, arg)))
-            .then_some(arg)
-        })
-        .peekable();
+    cmd.get_args().enumerate().filter_map(|(position, arg)| {
+        (!recipe
+            .diagnostic_width
+            .as_ref()
+            .is_some_and(|width| width.matches(position, arg)))
+        .then_some(arg)
+    })
+}
+
+fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> Option<()> {
+    let mut args = identity_arguments(cmd, recipe).peekable();
     // The names that replace the locations of the package in the outputs.
     let mut mapped = BTreeSet::new();
     let mut aliases = BTreeSet::new();
@@ -1807,6 +1816,7 @@ pub(crate) enum Capture {
 
 pub(crate) struct Request {
     local_turn: Option<super::locking::StorageLock>,
+    pub(crate) build_alias: Option<PathBuf>,
     components: components::Components,
     recipe: Recipe,
     dependencies: dependencies::Snapshot,
@@ -1857,15 +1867,45 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
 }
 
 impl Request {
+    /// A local edit must preserve the previous loose companions.
+    pub(crate) fn has_debug_companions(&self) -> bool {
+        self.recipe.occupied_debug_output()
+    }
+
+    /// The verified dependency digest already includes script directives.
+    /// Generated source files require the ordinary build path remap.
+    pub(crate) fn empty_script_outputs(
+        &self,
+        cmd: &ProcessBuilder,
+        scripts: &[(String, crate::compiler::UnitHash)],
+    ) -> bool {
+        !scripts.is_empty()
+            && scripts.iter().all(|(name, unit)| {
+                cmd.get_env(name).is_some_and(|dir| {
+                    self.recipe
+                        .dependencies
+                        .empty_script_output(*unit, Path::new(&dir))
+                })
+            })
+    }
+
     /// Use the live compiler/dependency/argument/environment prefix before
     /// hashing sources. Require the exact unprojected command as well, even
     /// for arguments that are relocatable in finished cache entries.
     pub(crate) fn incremental_context(&self, cmd: &ProcessBuilder) -> ContentHash {
+        if self.recipe.cache.virtual_paths.is_none() {
+            // hash_arguments has already checked the exact paths chosen
+            // by Cargo. The private compiler view stabilizes their remaps.
+            let mut key = KeyHasher::new("physical-incremental-context-v1");
+            key.hash_field("inputs", b"", self.components.environment);
+            key.field("program", cmd.get_program().as_encoded_bytes());
+            return key.finish_hash();
+        }
         let mut key = KeyHasher::new("virtual-check-context-v1");
         key.hash_field("inputs", b"", self.components.environment);
         key.field("cwd", self.recipe.cwd.as_os_str().as_encoded_bytes());
         key.field("program", cmd.get_program().as_encoded_bytes());
-        for arg in cmd.get_args() {
+        for arg in identity_arguments(cmd, &self.recipe) {
             key.field("arg", arg.as_encoded_bytes());
         }
         key.finish_hash()
@@ -2174,7 +2214,7 @@ impl Request {
         }
         let mut files = BTreeMap::new();
         let mut local_rlib_v1 = BTreeMap::new();
-        let scanner = artifact_scanner(recipe);
+        let scanner = artifact_scanner(recipe, self.build_alias.as_ref());
         let companions = if recipe.unpacked {
             dwo::collect(recipe)?
         } else {
@@ -2316,8 +2356,9 @@ impl UnitCache {
     }
 }
 
-fn artifact_scanner(recipe: &Recipe) -> Arc<ArtifactScanner> {
+fn artifact_scanner(recipe: &Recipe, build_alias: Option<&PathBuf>) -> Arc<ArtifactScanner> {
     let mut roots = vec![&recipe.build, &recipe.output];
+    roots.extend(build_alias);
     if recipe.cache.virtual_paths.is_some() || matches!(recipe.trim, TomlTrimPaths::All) {
         roots.push(&recipe.cwd);
         roots.push(&recipe.package);
@@ -2327,6 +2368,12 @@ fn artifact_scanner(recipe: &Recipe) -> Arc<ArtifactScanner> {
     // request. Still withhold a product that leaked their physical names.
     #[cfg(not(target_os = "linux"))]
     let physical;
+    #[cfg(target_os = "linux")]
+    if build_alias.is_some() {
+        return Arc::new(ArtifactScanner::physical(
+            &roots.into_iter().cloned().collect::<Vec<_>>(),
+        ));
+    }
     if let Some(paths) = &recipe.cache.virtual_paths {
         let aliases = paths.host_locations();
         let mut extra = roots

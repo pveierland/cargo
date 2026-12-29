@@ -22,7 +22,7 @@ const FOLLOW_UP: u64 = 10 * 60;
 /// The same library may later be a dependency, with different metadata,
 /// arguments and fingerprints. Correlate only costs across those identities.
 pub(super) fn family(runner: &BuildRunner<'_, '_>, unit: &Unit) -> u64 {
-    hash_u64((
+    let key = hash_u64((
         unit.pkg
             .package_id()
             .stable_hash(runner.bcx.ws.root(), false),
@@ -32,7 +32,12 @@ pub(super) fn family(runner: &BuildRunner<'_, '_>, unit: &Unit) -> u64 {
         &unit.features,
         &unit.rustflags,
         &runner.bcx.rustc().verbose_version,
-    ))
+    ));
+    if !super::codegen(unit) {
+        key
+    } else {
+        hash_u64((key, unit.mode, unit.target.kind()))
+    }
 }
 
 pub(super) fn checkout(runner: &BuildRunner<'_, '_>) -> Option<u64> {
@@ -80,6 +85,8 @@ enum Cost {
 
 #[derive(Serialize, Deserialize)]
 struct Sample {
+    #[serde(default, rename = "g")]
+    codegen: bool,
     family: u64,
     time: u64,
     cost: Cost,
@@ -123,21 +130,31 @@ impl History {
         Ok(())
     }
 
-    fn append(&mut self, family: u64, cost: Cost) {
+    fn append(&mut self, codegen: bool, family: u64, cost: Cost) {
         if self.0.len() == MAX_SAMPLES {
-            self.0.remove(0);
+            // Checks and codegen may borrow each other's unused capacity.
+            // When both are active, retain half for each.
+            let same = self.0.iter().filter(|s| s.codegen == codegen).count();
+            let evict = if same >= MAX_SAMPLES / 2 {
+                codegen
+            } else {
+                !codegen
+            };
+            let oldest = self.0.iter().position(|s| s.codegen == evict).unwrap();
+            self.0.remove(oldest);
         }
         self.0.push(Sample {
+            codegen,
             family,
             time: now(),
             cost,
         });
     }
 
-    pub(super) fn captured(store: &Path, family: u64, capture_us: u64) {
-        let mut history = Self::read(store);
-        history.append(family, Cost::Capture { capture_us });
-        if let Err(error) = history.save(store) {
+    pub(super) fn captured(plan: &super::Plan, capture_us: u64) {
+        let mut history = Self::read(&plan.store);
+        history.append(plan.codegen, plan.family, Cost::Capture { capture_us });
+        if let Err(error) = history.save(&plan.store) {
             debug!(%error, "skipping incremental seed capture feedback");
         }
     }
@@ -152,6 +169,7 @@ impl History {
         let mut history = Self::read(&plan.store);
         let edit_us = elapsed.as_micros().try_into()?;
         history.append(
+            plan.codegen,
             plan.family,
             Cost::Edit {
                 checkout: plan.checkout,
@@ -341,31 +359,32 @@ mod tests {
         let mut history = History::default();
         for _ in 0..4 {
             assert!(history.admit(1, None));
-            history.append(1, Cost::Capture { capture_us: 25_000 });
+            history.append(false, 1, Cost::Capture { capture_us: 25_000 });
         }
         assert!(!history.admit(1, None));
         assert!(history.admit(2, None));
-        history.append(1, edit(10));
+        history.append(false, 1, edit(10));
         assert!(history.admit(1, None));
-        history.append(1, edit(11));
+        history.append(false, 1, edit(11));
         // Two edits save 80 ms but the four captures cost 100 ms.
         assert!(!history.admit(1, None));
         assert!(history.admit(1, Some(10)));
-        history.append(1, edit(12));
+        history.append(false, 1, edit(12));
         assert!(history.admit(1, None));
     }
 
     #[test]
     fn rank_by_recent_net_savings_and_protect_old_warm_checkouts() {
         let mut history = History::default();
-        history.append(1, edit(1));
+        history.append(false, 1, edit(1));
         assert_eq!(history.savings(1, 100_000), 100_000);
-        history.append(1, Cost::Capture { capture_us: 10_000 });
-        history.append(1, edit(2));
+        history.append(false, 1, Cost::Capture { capture_us: 10_000 });
+        history.append(false, 1, edit(2));
         assert_eq!(history.savings(1, 100_000), 35_000);
         assert_eq!(history.savings(1, 10_000), 10_000);
         for _ in 0..8 {
             history.append(
+                false,
                 1,
                 Cost::Edit {
                     checkout: Some(3),
@@ -392,15 +411,15 @@ mod tests {
             family: 1,
             checkout: 10,
         };
-        history.append(1, edit(10));
+        history.append(false, 1, edit(10));
         history.0[0].time -= FOLLOW_UP;
-        history.append(2, edit(10));
-        history.append(1, edit(11));
+        history.append(false, 2, edit(10));
+        history.append(false, 1, edit(11));
         tracker
             .charge(&mut history, Duration::from_secs(1))
             .unwrap();
         assert!(history.admit(1, None));
-        history.append(1, edit(10));
+        history.append(false, 1, edit(10));
         tracker
             .charge(&mut history, Duration::from_millis(50))
             .unwrap();
@@ -408,12 +427,32 @@ mod tests {
             .charge(&mut history, Duration::from_secs(1))
             .unwrap();
         assert!(history.admit(1, None));
-        history.append(1, edit(10));
+        history.append(false, 1, edit(10));
         tracker
             .charge(&mut history, Duration::from_secs(1))
             .unwrap();
         assert!(!history.admit(1, None));
         assert!(history.admit(1, Some(10)));
+    }
+
+    #[test]
+    fn codegen_bursts_preserve_check_feedback() {
+        let mut history = History::default();
+        for _ in 0..4 {
+            history.append(false, 1, Cost::Capture { capture_us: 25_000 });
+        }
+        for _ in 0..MAX_SAMPLES * 2 {
+            history.append(true, 2, edit(20));
+        }
+        assert_eq!(history.0.len(), MAX_SAMPLES);
+        assert!(!history.admit(1, None));
+        for _ in 0..MAX_SAMPLES * 2 {
+            history.append(false, 3, edit(30));
+        }
+        assert_eq!(
+            history.0.iter().filter(|s| s.codegen).count(),
+            MAX_SAMPLES / 2
+        );
     }
 
     #[test]
@@ -424,6 +463,7 @@ mod tests {
         let mut history = History::default();
         for _ in 0..=MAX_SAMPLES {
             history.append(
+                false,
                 u64::MAX,
                 Cost::Edit {
                     checkout: Some(u64::MAX),

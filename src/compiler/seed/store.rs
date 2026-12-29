@@ -1,5 +1,6 @@
 //! The store lock protects directory membership, reservations and eviction.
-//! A record lock pins just one generation. Never wait for either lock.
+//! A record lock pins just one generation. Retry brief contention on
+//! membership only. Never wait for a pinned generation.
 
 use std::fs::{self, File};
 use std::io::{Seek, Write};
@@ -113,7 +114,7 @@ impl Reservation {
         digest: ContentHash,
         elapsed: Duration,
     ) -> CargoResult<()> {
-        let _guard = lock_store(&plan.store)?;
+        let _guard = plan.lock_membership()?;
         let file = self.writer.file();
         ensure!(locking::is_current(file, &self.staged.path().join(RECORD))?);
         self.record.digest = digest;
@@ -122,7 +123,7 @@ impl Reservation {
         let destination = plan.store.join(self.record.key.to_string());
         fs::rename(self.staged.path(), destination)?;
         if plan.budget >= history::BYTES * 2 {
-            history::History::captured(&plan.store, plan.family, self.record.capture_us);
+            history::History::captured(plan, self.record.capture_us);
         }
         Ok(())
     }
@@ -135,9 +136,9 @@ pub(super) struct Pin {
 }
 
 impl Pin {
-    pub(super) fn session(&self) -> CargoResult<Session> {
+    pub(super) fn session(&self, codegen: bool) -> CargoResult<Session> {
         ensure!(fs::read_dir(&self.path)?.take(3).count() == 2);
-        let session = Session::read(&self.path.join(SESSION), Origin::Frozen)?;
+        let session = Session::read(&self.path.join(SESSION), Origin::Frozen, codegen)?;
         ensure!(session.bytes.checked_add(RECORD_BYTES) == Some(self.record.bytes));
         Ok(session)
     }
@@ -175,6 +176,11 @@ impl Pin {
 }
 
 pub(super) fn lock_store(store: &Path) -> CargoResult<StorageLock> {
+    create_private(store)?;
+    exclusive(&store.join(".lock"))
+}
+
+pub(super) fn create_private(store: &Path) -> CargoResult<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -182,8 +188,7 @@ pub(super) fn lock_store(store: &Path) -> CargoResult<StorageLock> {
         builder.mode(0o700);
     }
     builder.recursive(true).create(store)?;
-    check_private(store)?;
-    exclusive(&store.join(".lock"))
+    check_private(store)
 }
 
 pub(super) fn check_private(store: &Path) -> CargoResult<()> {
@@ -191,9 +196,9 @@ pub(super) fn check_private(store: &Path) -> CargoResult<()> {
     ensure!(meta.is_dir());
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         ensure!(
-            meta.permissions().mode() & 0o077 == 0,
+            meta.uid() == unsafe { libc::geteuid() } && meta.permissions().mode() & 0o077 == 0,
             "non-private incremental seed store"
         );
     }
@@ -201,6 +206,36 @@ pub(super) fn check_private(store: &Path) -> CargoResult<()> {
 }
 
 impl Plan {
+    /// Builds can have many eligible libraries finishing together. Virtual
+    /// checks and builds contend for the same lock across checkouts.
+    /// Retry only admission and publication, never advisory history updates.
+    fn lock_membership(&self) -> CargoResult<StorageLock> {
+        let started = Instant::now();
+        self.lock_membership_with(|pause| {
+            if started.elapsed() >= Duration::from_millis(25) {
+                return false;
+            }
+            std::thread::sleep(pause);
+            true
+        })
+    }
+
+    pub(super) fn lock_membership_with(
+        &self,
+        mut wait: impl FnMut(Duration) -> bool,
+    ) -> CargoResult<StorageLock> {
+        create_private(&self.store)?;
+        let path = self.store.join(".lock");
+        let mut pause = Duration::from_micros(100);
+        loop {
+            if let Some(lock) = locking::try_lock_exclusive(&path)? {
+                return Ok(lock);
+            }
+            ensure!(wait(pause), "incremental seed busy");
+            pause = (pause * 2).min(Duration::from_millis(2));
+        }
+    }
+
     pub(super) fn reserve(&self, mut record: Record) -> CargoResult<Reservation> {
         record.family = Some(self.family);
         let _guard = self.admit(Some(record))?;
@@ -256,7 +291,7 @@ impl Plan {
         } else {
             None
         };
-        let guard = lock_store(&self.store)?;
+        let guard = self.lock_membership()?;
         #[cfg(target_os = "linux")]
         if snapshot.is_some_and(|s| s.current(&self.store).unwrap_or(false)) {
             return Ok(guard);
@@ -399,7 +434,7 @@ impl Snapshot {
         for child in fs::read_dir(&plan.store)? {
             let child = child?;
             let name = child.file_name();
-            if name == ".lock" || name == history::FILE {
+            if name == ".lock" || name == history::FILE || name == "mount" {
                 continue;
             }
             ensure!(entries.len() + usize::from(pending.is_some()) < MAX_ENTRIES);
@@ -420,7 +455,7 @@ impl Snapshot {
         for child in fs::read_dir(store)? {
             let child = child?;
             let name = child.file_name();
-            if name == ".lock" || name == history::FILE {
+            if name == ".lock" || name == history::FILE || name == "mount" {
                 continue;
             }
             let Some((_, prior)) = self.0.get(&name) else {

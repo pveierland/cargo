@@ -672,6 +672,12 @@ fn rustc(
         Err(Bypass::AuxiliaryOutput)
     };
     let seed = seed::Plan::new(build_runner, unit);
+    let scripted = unit.pkg.has_custom_build();
+    if seed.is_some() && build_runner.files().physical_seeds.is_some() {
+        // Bubblewrap always sets PWD after changing directory, even with
+        // --unsetenv. Match the actual process for lookup and dep-info.
+        rustc.env("PWD", &cwd);
+    }
     let downstream = seed::Downstream::new(build_runner, unit);
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
     let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
@@ -753,7 +759,7 @@ fn rustc(
         let mut request = cache_recipe
             .and_then(|recipe| {
                 recipe
-                    .request(&rustc, diagnostic_width)
+                    .request(&rustc, diagnostic_width, seed.is_some())
                     .ok_or(Bypass::RequestRejected)
             })
             .inspect_err(|&reason| {
@@ -770,6 +776,27 @@ fn rustc(
                     .map(|request| request.incremental_context(&rustc)),
             )
         });
+        let mut lookup_only = false;
+        let mut generated = None;
+        if let Some(plan) = &seed
+            && plan.codegen()
+            && scripted
+            && !request
+                .as_ref()
+                .is_some_and(|request| request.empty_script_outputs(&rustc, &script_variables))
+        {
+            // Preserve lookup of finished products even for live sessions.
+            // Never publish a rebuild from existing incremental state.
+            tracing::debug!(%package_name, "private incremental session disabled by unverified or nonempty script output");
+            lookup_only = plan.has_private_state() || plan.after_codegen_restore();
+            generated = seed.take();
+        }
+        if request.as_ref().is_some_and(|r| r.has_debug_companions()) {
+            if let Some(report) = &state.measurement {
+                report.decide(Decision::Bypass(Bypass::HostOutputLayout));
+            }
+            request = None;
+        }
         // An edit during the last input check must be newer than the
         // dep-info timestamp, just like an edit while rustc is running.
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
@@ -809,6 +836,8 @@ fn rustc(
                     }
                     if let Some(seed) = &seed {
                         seed.restored(entry);
+                    } else if let Some(plan) = &generated {
+                        plan.restored_without_seed();
                     }
                     restorable.outcomes().hit(state.measurement.as_deref());
                     tracing::trace!(%package_id, "restored cached compilation");
@@ -823,7 +852,10 @@ fn rustc(
             restorable
                 .outcomes()
                 .miss(state.measurement.as_deref(), miss);
-            if matches!(miss, Miss::RebuildDiffers) {
+            if lookup_only || matches!(miss, Miss::RebuildDiffers) {
+                if lookup_only {
+                    tracing::debug!(%package_name,"keeping generated source edit private");
+                }
                 // Another worktree must not receive this result either.
                 request = None;
             }
@@ -838,16 +870,33 @@ fn rustc(
                 None
             }
         };
+        let mut command_line =
+            Cow::Borrowed(projection.as_ref().map_or(&rustc, |view| &view.command));
+        if let Some(plan) = &seed
+            && plan.physical()
+        {
+            if let Some((command, alias)) = plan.command(&command_line) {
+                if let Some(request) = &mut request {
+                    request.build_alias = Some(alias);
+                }
+                command_line = Cow::Owned(command);
+            } else {
+                // A private compiler view is part of this unit's identity.
+                // An ordinary fallback can consume existing incremental data,
+                // so it must never publish or capture under that identity.
+                tracing::debug!(%package_name, "private incremental session rejected compiler working directory, PWD or arguments");
+                request = None;
+                seed = None;
+            }
+        }
         if let Some(seed) = &mut seed
-            && request.is_some()
-            && seed.private_session()
+            && (request.is_some() || seed.codegen())
+            && (seed.private_session() || seed.after_codegen_restore())
         {
             // Keep the validated dependency projection. No recording, local
             // publication or upload for this session or any of its edits.
             request = None;
         }
-        let mut command_line =
-            Cow::Borrowed(projection.as_ref().map_or(&rustc, |view| &view.command));
         let observer = (request.as_ref()).and_then(|request| request.observer(&command_line));
         if let Some(observer) = &observer {
             command_line.to_mut().record_accesses(observer);
@@ -875,6 +924,8 @@ fn rustc(
             mode,
             &mut |line| on_stdout_line(state, line, package_id, &target),
             &mut |line| {
+                let translated = seed.as_ref().and_then(|seed| seed.unmap_message(line));
+                let line = translated.as_deref().unwrap_or(line);
                 environment.request_undefined(&package_name, line);
                 on_stderr_line(
                     state,
@@ -922,7 +973,9 @@ fn rustc(
 
         if let Err(e) = result {
             if let Some((seed, _)) = &seed {
-                seed.failed();
+                seed.failed(output_options.errors_seen > 0);
+            } else if let Some(plan) = &generated {
+                plan.failed(output_options.errors_seen > 0);
             }
             if let Some(diagnostic) = failed_scrape_diagnostic {
                 state.warning(diagnostic);
@@ -941,6 +994,9 @@ fn rustc(
         debug_assert_eq!(output_options.errors_seen, 0);
 
         if rustc_dep_info_loc.exists() {
+            if let Some((seed, _)) = &seed {
+                seed.unmap_dep_info(&rustc_dep_info_loc)?;
+            }
             translate(&rustc_dep_info_loc, &dep_info_loc).with_context(|| {
                 internal(format!(
                     "could not parse/generate dep info at: {}",

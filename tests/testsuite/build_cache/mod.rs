@@ -19,6 +19,8 @@ mod macros;
 #[cfg(unix)]
 mod native;
 mod outside;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+pub(crate) mod physical_seeds;
 #[cfg(unix)]
 mod provider;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

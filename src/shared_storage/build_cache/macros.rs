@@ -440,12 +440,19 @@ impl<'a> Known<'a> {
                 paths::normalize_path(&recipe.package.join(link).parent().unwrap().join(payload))
             }));
         }
-        let unresolved = (locations.into_iter())
+        let mut unresolved: Vec<_> = (locations.into_iter())
             .chain(recipe.dependencies.artifacts().filter_map(Path::parent))
             .chain([recipe.package.as_path()])
             .chain(external.iter().map(PathBuf::as_path))
             .map(Path::to_owned)
             .collect();
+        if let Some(alias) = &request.build_alias {
+            for path in std::iter::once(&recipe.output).chain(&recipe.incremental) {
+                if let Ok(relative) = path.strip_prefix(&recipe.build) {
+                    unresolved.push(alias.join(relative));
+                }
+            }
+        }
         Self {
             request,
             toolchain,
@@ -478,6 +485,33 @@ impl<'a> Known<'a> {
     }
 
     fn covers(&self, path: &Path) -> bool {
+        // Resolve an observed name from the compiler's mount namespace
+        // using this invocation's output and incremental trees, including
+        // any links in them. No other alias is an authorized input.
+        let output;
+        let path = if let Some(alias) = self.request.build_alias.as_deref()
+            && let Ok(relative) = path.strip_prefix(alias)
+        {
+            if relative
+                .components()
+                .any(|part| part == Component::ParentDir)
+            {
+                return false;
+            }
+            let recipe = &self.request.recipe;
+            output = recipe.build.join(relative);
+            if !output.starts_with(&recipe.output)
+                && !recipe
+                    .incremental
+                    .as_ref()
+                    .is_some_and(|root| output.starts_with(root))
+            {
+                return false;
+            }
+            output.as_path()
+        } else {
+            path
+        };
         if is_virtual(path) || is_neutral_device(path) {
             return true;
         }
