@@ -1506,10 +1506,8 @@ impl Watch<'_> {
         dependencies: &[PathBuf],
         relocation: &Relocation,
     ) -> CargoResult<Result<Placement, UncoveredInput>> {
-        let temporary = [
-            self.temporary.path().to_owned(),
-            Location::of(self.temporary.path()).path,
-        ];
+        let temporary = self.temporary.path();
+        let real_temporary = Location::of(temporary).path;
         let out: Vec<_> = (relocation.spellings())
             .filter(|(role, _)| *role == Role::Out)
             .map(|(_, path)| path.as_os_str().as_encoded_bytes())
@@ -1526,17 +1524,14 @@ impl Watch<'_> {
         let physical = layout
             .into_iter()
             .flat_map(|p| p.host_locations().iter().map(PathBuf::as_path));
-        let patterns: Vec<_> = relocation
+        let logical = relocation
             .spellings()
             .filter(|(role, path)| {
                 !matches!(role, Role::Workspace | Role::Package)
                     || !layout.is_some_and(|l| l.mapped_source(path))
             })
-            .map(|(_, path)| path)
-            .chain(physical)
-            .chain(temporary.iter().map(PathBuf::as_path))
-            .map(|path| (Finder::new(path.as_os_str().as_encoded_bytes()), path))
-            .collect();
+            .map(|(_, path)| path);
+        let patterns = PlacementPatterns::new(logical, physical, temporary, &real_temporary);
         let parent = self
             .surroundings
             .cache
@@ -1544,14 +1539,14 @@ impl Watch<'_> {
             .parent_digest(&self.out)
             .map(|name| Finder::new(name.as_bytes()));
         let mut placement = Placement::Anywhere;
-        let mut check = |bytes: &[u8]| {
+        let mut check = |bytes: &[u8], host_checked: bool| {
             if parent
                 .as_ref()
                 .is_some_and(|marker| relocation.references_parent(marker, bytes))
             {
                 return Err(UncoveredInput::Location(self.out.clone()));
             }
-            for (pattern, path) in &patterns {
+            for (pattern, path) in patterns.remaining(host_checked) {
                 for position in pattern.find_iter(bytes) {
                     // A dependency can forward another script's output
                     // directory in metadata. Only the advertised logical
@@ -1594,7 +1589,7 @@ impl Watch<'_> {
                 let real = Location::of(entry.path()).path;
                 let is_inside = real.starts_with(Location::of(&self.out).path);
                 if is_inside || self.surroundings.cache.immutable.resolve(&real).is_some() {
-                    check(target.as_os_str().as_encoded_bytes())
+                    check(target.as_os_str().as_encoded_bytes(), false)
                 } else {
                     Err(UncoveredInput::Location(target))
                 }
@@ -1603,13 +1598,20 @@ impl Watch<'_> {
                 let mut file = std::fs::File::open(entry.path())?;
                 file.read_to_end(&mut bytes)?;
                 #[cfg(target_os = "linux")]
-                if let Some(scanner) = self.surroundings.cache.physical_scanner()
-                    && (scanner.contains(&bytes)
-                        || !super::compressed::clean(&file, scanner).unwrap_or(false))
+                let host_checked = if let Some(scanner) = self.surroundings.cache.physical_scanner()
                 {
-                    return Ok(Err(UncoveredInput::Location(entry.path().to_owned())));
-                }
-                check(&bytes)
+                    if scanner.contains(&bytes)
+                        || !super::compressed::clean(&file, scanner).unwrap_or(false)
+                    {
+                        return Ok(Err(UncoveredInput::Location(entry.path().to_owned())));
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "linux"))]
+                let host_checked = false;
+                check(&bytes, host_checked)
             } else {
                 Ok(())
             };
@@ -1618,6 +1620,105 @@ impl Watch<'_> {
             }
         }
         Ok(Ok(placement))
+    }
+}
+
+/// Search in diagnostic order, including the host paths for symlink targets
+/// and for files that did not go through the physical artifact scanner.
+struct PlacementPatterns<'a> {
+    patterns: Vec<(Finder<'a>, &'a Path)>,
+    host: std::ops::Range<usize>,
+}
+
+impl<'a> PlacementPatterns<'a> {
+    fn new(
+        logical: impl Iterator<Item = &'a Path>,
+        host: impl Iterator<Item = &'a Path>,
+        temporary: &'a Path,
+        real_temporary: &'a Path,
+    ) -> Self {
+        let pattern = |path: &'a Path| (Finder::new(path.as_os_str().as_encoded_bytes()), path);
+        let mut patterns: Vec<_> = logical.map(pattern).collect();
+        let start = patterns.len();
+        patterns.extend(host.map(pattern));
+        let host = start..patterns.len();
+        patterns.push(pattern(temporary));
+        if temporary.as_os_str() != real_temporary.as_os_str() {
+            patterns.push(pattern(real_temporary));
+        }
+        Self { patterns, host }
+    }
+
+    fn remaining(&self, host_checked: bool) -> impl Iterator<Item = &(Finder<'a>, &'a Path)> {
+        // ArtifactScanner::physical includes every raw host spelling. A
+        // negative result on these exact bytes rules out even a longer
+        // spelling represented by its prefix. Keep both other groups.
+        let rest = if host_checked {
+            self.host.end
+        } else {
+            self.host.start
+        };
+        self.patterns[..self.host.start]
+            .iter()
+            .chain(&self.patterns[rest..])
+    }
+}
+
+#[test]
+fn placement_keeps_host_patterns_for_symlinks_and_unscreened_files() {
+    let build = Path::new("/build");
+    let host = [Path::new("/host"), Path::new("/host/root")];
+    let temporary = Path::new("/tmp/script");
+    let patterns = PlacementPatterns::new(
+        std::iter::once(build),
+        host.into_iter(),
+        temporary,
+        temporary,
+    );
+    // A symlink target is checked as text, even if the resolved target
+    // lies inside the script output directory.
+    let target = Path::new("/tmp/script/../host/root/build");
+    #[cfg(unix)]
+    let target = {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        std::fs::read_link(link).unwrap()
+    };
+    let target = target.as_os_str().as_encoded_bytes();
+    let matches = |checked| {
+        patterns
+            .remaining(checked)
+            .filter(|(finder, _)| finder.find(target).is_some())
+            .map(|(_, path)| *path)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(matches(false), [build, host[0], host[1], temporary]);
+    assert_eq!(matches(true), [build, temporary]);
+
+    // Path equality ignores redundant separators, byte searches do not.
+    let other = Path::new("/tmp//script");
+    let aliases = PlacementPatterns::new(std::iter::empty(), std::iter::empty(), temporary, other);
+    assert!(
+        aliases
+            .remaining(true)
+            .any(|(finder, _)| finder.find(b"/tmp//script").is_some())
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn placement_physical_scanner_covers_raw_host_prefixes() {
+    let roots = [
+        PathBuf::from("/host"),
+        PathBuf::from("/host/root"),
+        PathBuf::from("/other"),
+    ];
+    let scanner = super::ArtifactScanner::physical(&roots);
+    for root in roots {
+        let mut bytes = vec![0; 8192];
+        bytes.extend_from_slice(root.as_os_str().as_encoded_bytes());
+        assert!(scanner.contains(&bytes));
     }
 }
 
