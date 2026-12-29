@@ -13,6 +13,7 @@ import tomllib
 from pathlib import Path
 
 import suite
+from suite import trial_order
 
 HERE = Path(__file__).resolve().parent
 
@@ -243,19 +244,6 @@ def compare(rows):
             if "reason" in row:
                 row["prior_failure"] = row["reason"]
             row.update(status="invalid", reason="output differs from Cargo", samples={})
-
-
-def trial_order(selected, case, i, count):
-    if case in suite.REUSE:
-        # Spread the short series across the field. Reverse the order for
-        # the reciprocal sequence so each tool gets opposite positions.
-        slots = min(count, len(selected))
-        shift = (i % slots) * len(selected) // slots
-        order = selected[shift:] + selected[:shift]
-        return order[::-1] if case == "check-build" else order
-    # Preserve the historical rotations, including the replay controls.
-    shift = (i * (2 if case == "repeat" else 1)) % len(selected)
-    return selected[shift:] + selected[:shift]
 
 
 def run(args, inputs):

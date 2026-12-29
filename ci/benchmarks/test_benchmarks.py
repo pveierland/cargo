@@ -22,8 +22,10 @@ from fixtures import FIXTURES
 
 def job_for(project="ripgrep", case="worktree", tier="quick"):
     rows = []
-    for i in range(suite.rounds(tier, project, case)):
-        for tool in suite.tools(tier, project, case):
+    tools = suite.tools(tier, project, case)
+    count = suite.rounds(tier, project, case)
+    for i in range(count):
+        for tool in run.trial_order(tools, case, i, count):
             phases = ["cold"]
             if case in suite.REUSE:
                 phases = list(suite.reuse_sequence(case))
@@ -43,7 +45,7 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
                     "workers": [1] * workers,
                     "disk": 4096,
                 }
-            command = ["cargo"]
+            command = [suite.reuse_launcher(tool) if case in suite.REUSE else "cargo"]
             if tool == "virtual" or tool in suite.REPLAY:
                 command.append("-Zvirtual-paths")
             if tool in suite.REPLAY:
@@ -85,6 +87,8 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
                     sample.update(artifacts=6, fresh_artifacts=2, root_fresh=False)
                 if case == "build-test":
                     rows[-1].update(test_inventory="a" * 64, checked_cfg_build=True)
+    peers = set(tools) - set(suite.CORE + suite.REPLAY) - {"shared"}
+    versions = dict.fromkeys({"cargo", "fork", "casita", "bwrap"} | peers, "v1")
     return {
         "project": project,
         "case": case,
@@ -93,6 +97,12 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
         "sha": "local",
         "rows": rows,
         "revision": suite.PROJECTS[project].revision,
+        "versions": versions,
+        "environment": "/nix/store/test-bench",
+        "rustc": "nightly",
+        "lock": project,
+        "cpu": project,
+        "jobs": count,
         **({"all_target_archives": 5} if case in suite.REUSE else {}),
     }
 
@@ -484,6 +494,8 @@ class MatrixTests(unittest.TestCase):
 
     def test_reuse_rejects_wrong_commands_and_incomplete_evidence(self):
         for alter in (
+            lambda r: r["commands"].update(cold=r["commands"].pop("cold")),
+            lambda r: r["samples"].update(cold=r["samples"].pop("cold")),
             lambda r: r["commands"].update(switch=r["commands"]["cold"]),
             lambda r: r["commands"]["edit_build"].remove("--locked"),
             lambda r: r["samples"].pop("check_again"),
@@ -503,6 +515,29 @@ class MatrixTests(unittest.TestCase):
             alter(job["rows"][0])
             with self.assertRaises(ValueError):
                 report.validate(job, "weekly", "local", "1")
+
+    def test_reuse_launcher_matches_worker(self):
+        for tool in suite.tools("weekly", "ripgrep", "build-test"):
+            with (
+                self.subTest(tool=tool),
+                patch("worker.os", environ={"PATH": ""}),
+                patch("worker.shutil.which", return_value="/bin/rustc"),
+                patch.object(Path, "mkdir"),
+                patch.object(Path, "exists", return_value=False),
+                patch.object(Path, "symlink_to"),
+                patch.object(Path, "rglob", return_value=[worker.TOOLS / tool / tool]),
+            ):
+                self.assertEqual(str(worker.configure(tool)), suite.reuse_launcher(tool))
+
+    def test_reuse_verifies_launchers_even_when_all_commands_agree(self):
+        for tool in ("virtual", "casita", "mitts", "mbx", "whizzler", "forge"):
+            with self.subTest(tool=tool):
+                job = job_for("ripgrep", "build-test", "weekly")
+                row = next(r for r in job["rows"] if r["tool"] == tool)
+                for command in row["commands"].values():
+                    command[0] = "/tools/upstream/cargo"
+                with self.assertRaisesRegex(ValueError, "wrong command for cold"):
+                    report.validate(job, "weekly", "local", "1")
 
     def test_build_test_requires_distinct_products_and_probes(self):
         job = job_for("ripgrep", "build-test", "weekly")
@@ -974,15 +1009,66 @@ class MatrixTests(unittest.TestCase):
             path.write_text(json.dumps(job))
             subprocess.run(args, env=env, cwd=directory, check=True)
             self.assertFalse((Path(directory) / "site").exists())
+
+            def rejected(message):
+                path.write_text(json.dumps(job))
+                result = subprocess.run(
+                    args, check=False, env=env, cwd=directory, capture_output=True, text=True
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(json.loads(path.read_text()), job)
+
             row = next(r for r in job["rows"] if r["tool"] == "virtual" and r["round"] == 2)
             row["preserved_mtime"] = False
-            path.write_text(json.dumps(job))
-            result = subprocess.run(
-                args, check=False, env=env, cwd=directory, capture_output=True, text=True
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("ripgrep worktree / virtual / round 2", result.stderr)
-            self.assertEqual(json.loads(path.read_text()), job)
+            rejected("ripgrep worktree / virtual / round 2")
+            row["preserved_mtime"] = True
+            job["rows"].reverse()
+            rejected("wrong trial order")
+            job["rows"].reverse()
+            del job["environment"]
+            rejected("missing environment")
+
+    def test_collection_checks_rotation_and_shared_pins(self):
+        first = job_for("ripgrep", "build-check", "weekly")
+        for field, change in (
+            ("trial order", lambda job: job["rows"].reverse()),
+            ("rustc", lambda job: job.update(rustc="stable")),
+            ("environment", lambda job: job.update(environment="/nix/store/other-bench")),
+            ("version fork", lambda job: job["versions"].update(fork="v2")),
+            ("version mitts", lambda job: job["versions"].update(mitts="v2")),
+            ("version mitts", lambda job: job["versions"].pop("mitts")),
+            ("version cargo", lambda job: job["versions"].pop("cargo")),
+            ("lock", lambda job: job.update(lock="other")),
+            ("archives", lambda job: job.update(all_target_archives=6)),
+        ):
+            job = job_for("ripgrep", "check-build", "weekly")
+            change(job)
+            with self.assertRaisesRegex(ValueError, field):
+                report.validate_collection([first, job])
+
+    @patch.dict(os.environ, GITHUB_RUN_ID="1", GITHUB_SHA="local")
+    def test_collect_accepts_excluded_peer_but_rejects_mixed_pins(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for entry in suite.matrix("weekly"):
+            job = job_for(**entry, tier="weekly")
+            if entry["case"] == "build-test":
+                del job["versions"]["mitts"]
+                for row in job["rows"]:
+                    if row["tool"] == "mitts":
+                        row.update(status="error", samples={}, reason="unavailable")
+            name = f'{entry["project"]}-{entry["case"]}.json'
+            (path / name).write_text(json.dumps(job))
+        report.collect(path, "weekly")
+        sample = path / "ripgrep-build-test.json"
+        job = json.loads(sample.read_text())
+        job["versions"]["fork"] = "v2"
+        sample.write_text(json.dumps(job))
+        with self.assertRaisesRegex(
+            ValueError,
+            r"mixed version fork for cargo worktree \('v1'\) and ripgrep build-test \('v2'\)",
+        ):
+            report.collect(path, "weekly")
 
     def test_incomplete_matrix(self):
         with (
@@ -1015,13 +1101,12 @@ class ReportTests(unittest.TestCase):
         job = job_for()
         # Round totals are (10, 20, 90) and (10, 40, 30). The median
         # paired ratio is 1, even though the ratio of medians is 2/3.
-        for row, (fresh, first) in zip(
-            [r for r in job["rows"] if r["tool"] != "virtual"],
-            [(1, 9), (2, 8), (19, 1), (39, 1), (9, 81), (2, 28)],
-            strict=True,
-        ):
-            row["samples"]["fresh"]["wall"] = fresh
-            row["samples"]["first"]["wall"] = first
+        times = {"cargo": [(1, 9), (19, 1), (9, 81)], "casita": [(2, 8), (39, 1), (2, 28)]}
+        for row in job["rows"]:
+            if row["tool"] in times:
+                fresh, first = times[row["tool"]][row["round"] - 1]
+                row["samples"]["fresh"]["wall"] = fresh
+                row["samples"]["first"]["wall"] = first
         job["rows"].append(job["rows"].pop(1))
         self.assertEqual(
             list(report.overview({"jobs": [job]})), [("ripgrep", 20, 30, 1)]

@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import reprlib
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
@@ -71,14 +72,11 @@ def validate(job, tier, sha, run):
 
 def validate_reuse(row, name, case):
     sequence = suite.reuse_sequence(case)
-    require(row["commands"].keys() == sequence.keys(), "wrong command sequence")
-    require(
-        isinstance(row["command"], list)
-        and bool(row["command"])
-        and row["command"] == row["commands"]["cold"],
-        "wrong first command",
-    )
-    prefix = [row["command"][0]]
+    # The raw worker writes both maps as it executes each step.
+    require(list(row["commands"]) == list(sequence), "wrong command sequence")
+    require(list(row["samples"]) == list(sequence), "wrong sample sequence")
+    require(row["command"] == row["commands"]["cold"], "wrong first command")
+    prefix = [suite.reuse_launcher(row["tool"])]
     if row["tool"] == "virtual":
         prefix.append("-Zvirtual-paths")
     for phase, verb in sequence.items():
@@ -216,10 +214,52 @@ def workflow():
     return os.getenv("GITHUB_SHA", "local"), os.getenv("GITHUB_RUN_ID", "0")
 
 
+def validate_collection(jobs):
+    """Check trial order and input pins for one job or an entire new run."""
+    pins = {}
+    for job in jobs:
+        project, case = job["project"], job["case"]
+        label = f"{project} {case}"
+        tools = suite.tools(job["tier"], project, case)
+        count = suite.rounds(job["tier"], project, case)
+        expected = [
+            (tool, i + 1)
+            for i in range(count)
+            for tool in suite.trial_order(tools, case, i, count)
+        ]
+        actual = [(r["tool"], r["round"]) for r in job["rows"]]
+        require(actual == expected, f"wrong trial order for {label}")
+
+        versions = job.get("versions")
+        require(isinstance(versions, dict), f"missing versions for {label}")
+        used = {r["tool"] for r in job["rows"] if r["status"] == "ok"}
+        peers = used.intersection(suite.CACHES + suite.COMPILERS) - {"shared"}
+        # Compare reported pins even for excluded peers. Local core-only jobs
+        # need not install the other tools.
+        required = peers | {"cargo", "fork", "casita", "bwrap"}
+        values = {f"version {t}": versions.get(t) for t in sorted(versions.keys() | required)}
+        values["rustc"] = job.get("rustc")
+        values["environment"] = job.get("environment")
+        values[f"lock {project}"] = job.get("lock")
+        for key, value in values.items():
+            require(isinstance(value, str) and value.strip(), f"missing {key} for {label}")
+        if case in suite.REUSE:
+            values[f"archives {project}"] = job["all_target_archives"]
+        for key, value in values.items():
+            first, prior = pins.setdefault(key, (label, value))
+            if prior != value:
+                display = reprlib.Repr()
+                display.maxstring = 512
+                raise ValueError(
+                    f"mixed {key} for {first} ({display.repr(prior)}) "
+                    f"and {label} ({display.repr(value)})"
+                )
+
+
 def collect(directory, tier):
     sha, run = workflow()
     jobs = {}
-    for path in directory.glob("*.json"):
+    for path in sorted(directory.glob("*.json")):
         job = json.loads(path.read_text())
         key = (job["project"], job["case"])
         require(key not in jobs, f"duplicate job {key}")
@@ -227,6 +267,7 @@ def collect(directory, tier):
         jobs[key] = job
     keys = [(entry["project"], entry["case"]) for entry in suite.matrix(tier)]
     require(set(keys) == jobs.keys(), "matrix incomplete")
+    validate_collection(jobs.values())
     return {
         "tier": tier,
         "sha": sha,
@@ -423,6 +464,7 @@ if __name__ == "__main__":
     if args.validate_job is not None:
         job = json.loads(args.validate_job.read_text())
         validate(job, args.tier, *workflow())
+        validate_collection([job])
         raise SystemExit(0)
     current = collect(args.samples, args.tier)
     previous = json.loads(args.history.read_text()) if args.history else []

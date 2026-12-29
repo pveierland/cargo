@@ -200,7 +200,12 @@ Stress checks the banner and digest, release ripgrep a search result.
 The workspace check verifies successful completion and metadata presence.
 The report compares observable outputs with upstream Cargo for that round.
 A wrong result or failed build excludes the tool's series from ratios.
-A core failure or an incomplete matrix blocks publication.
+A core failure, incomplete matrix or incorrect trial order blocks publication.
+Each job must record its Nix environment, rustc, project lockfile digest,
+core tool versions and versions for peers with successful trials. A peer
+that failed every trial may lack a version. Across jobs, the environment,
+compiler and reported tool versions must agree. Each project must have one
+lockfile digest and its command reuse jobs must agree on the archive count.
 
 The separate timestamp probe edits a test without changing the file size
 or mtime, then reverts it. The selected test must pass, fail and pass.
@@ -282,14 +287,17 @@ system font offline.
 
 To check a completed job without rendering the report, run
 `env/bin/bench python3 "$suite/report.py" quick --validate-job samples/ripgrep-worktree.json`.
-The validator checks the workflow SHA and run ID as well as the measurements.
+The validator checks the workflow SHA, run ID, trial order, required metadata
+and measurements. Collection also checks consistency across jobs.
 It leaves the sample file untouched. Archived runs retain their original
 results even if they lack the evidence required for new runs.
 
 For a smoke test, use `--rounds 1` with a different `--output` directory.
 For weekly, run `env/bin/bench bash "$suite/peers.sh"` from the scratch
 directory first. `env/bin/bench python3 "$suite/suite.py" weekly` lists
-the matrix. Run the ripgrep transition separately with
+the matrix. Keep one tool installation and benchmark environment throughout
+a local run. If you rebuild a tool partway through, you may need to repeat
+the earlier scenarios. Run the ripgrep transition separately with
 `env/bin/bench python3 "$suite/run.py" weekly ripgrep build-test`.
 Keep each tier's samples in its own directory.
 `env/bin/bench python3 -m unittest discover -s "$suite"` runs the fast checks.

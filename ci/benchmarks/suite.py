@@ -196,6 +196,29 @@ def rounds(tier, project, case):
     return 3 if tier == "quick" or project in LARGE or case == "release" else 5
 
 
+def trial_order(selected, case, i, count):
+    if case in REUSE:
+        # Spread the short series across the field. Reverse the order for
+        # the reciprocal sequence so each tool gets opposite positions.
+        slots = min(count, len(selected))
+        shift = (i % slots) * len(selected) // slots
+        order = selected[shift:] + selected[:shift]
+        return order[::-1] if case == "check-build" else order
+    # Preserve the historical rotations, including the replay controls.
+    shift = (i * (2 if case == "repeat" else 1)) % len(selected)
+    return selected[shift:] + selected[:shift]
+
+
+def reuse_launcher(tool):
+    if tool in CASITA:
+        return "/tools/cargo-casita"
+    if tool in COMPILERS:
+        return f"/work/home/{tool}/bin/{tool}"
+    if tool in ("mbx", "mitts"):
+        return f"/tools/{tool}/{tool}"
+    return "/tools/upstream/cargo"
+
+
 def matrix(tier):
     return [
         {"project": name, "case": case}

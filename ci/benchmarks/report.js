@@ -57,7 +57,6 @@ function format(value) {
     ? (value / 1048576).toLocaleString("en-US", {minimumFractionDigits: 1, maximumFractionDigits: 1})
     : value.toFixed(3));
 }
-function ratioName(tool = "tool") { return metric === "wall" ? "Speedup" : "Cargo / " + tool; }
 function times(ratio) { return ratio.toFixed(2) + "×"; }
 function quantile(values, fraction = .5) {
   const sorted = [...values].sort((a, b) => a - b);
@@ -493,7 +492,7 @@ function chart(all) {
   scaleHeader.role = "columnheader";
   scaleHeader.setAttribute("aria-label", "Rounds (" + unit() + ")");
   head.append(sortHeader("name", "Tool"), scaleHeader, sortHeader("median", "Median, " + unit()),
-    sortHeader("ratio", ratioName()));
+    sortHeader("ratio", "Cargo / tool"));
   get("plot").replaceChildren(head, ...all.map(g => {
     const row = element("div", undefined, "row" + tone(g));
     row.role = "row";
