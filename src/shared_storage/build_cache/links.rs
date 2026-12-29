@@ -59,6 +59,7 @@ impl Recipe {
         let driver = find_program(cmd, "cc")?;
         let mut programs = BTreeSet::new();
         let mut transient = BTreeSet::new();
+        let mut directories = BTreeSet::new();
         let search = super::searches::directories(cmd);
         let temporary = cmd
             .get_env("TMPDIR")
@@ -86,6 +87,12 @@ impl Recipe {
         for event in events.iter() {
             let access = match event {
                 Access::Delegated(access) => access.as_ref(),
+                Access::CreateDirectory(path) => {
+                    if below(&self.output, path) {
+                        directories.insert(path);
+                    }
+                    continue;
+                }
                 Access::Modify(path) | Access::Replace(path) => {
                     if below(&self.output, path) && absent(path) {
                         transient.insert(path);
@@ -124,7 +131,10 @@ impl Recipe {
                     return None;
                 }
                 Access::MissingSocket(path) if name_service(path) && absent(path) => path,
-                Access::Socket | Access::MissingSocket(_) | Access::Delegated(_) => {
+                Access::CreateDirectory(_)
+                | Access::Socket
+                | Access::MissingSocket(_)
+                | Access::Delegated(_) => {
                     tracing::trace!(?access, "unsupported native link access");
                     return None;
                 }
@@ -175,7 +185,7 @@ impl Recipe {
                         .generated_trees()
                         .any(|dir| path == dir || below(dir, path))
                     || process_information(path)
-                    || compiler_scratch(&self.output, path, &transient)
+                    || compiler_scratch(&self.output, path, &transient, &directories)
                 {
                     continue;
                 }
@@ -269,12 +279,13 @@ fn translate_output(event: &mut Access, alias: &Path, build: &Path) -> Option<()
             | Access::Inspect(path)
             | Access::List(path)
             | Access::Modify(path)
-            | Access::Replace(path) => path,
+            | Access::Replace(path)
+            | Access::CreateDirectory(path) => path,
             // Never admit programs or services through the output mount.
             _ => return Some(()),
         },
         // The linker can read transient objects written by rustc.
-        Access::Modify(path) | Access::Replace(path) => path,
+        Access::Modify(path) | Access::Replace(path) | Access::CreateDirectory(path) => path,
         _ => return Some(()),
     };
     if let Ok(relative) = path.strip_prefix(alias) {
@@ -355,10 +366,16 @@ pub(super) fn absent(path: &Path) -> bool {
         .is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
-/// rustc creates a private symbols object and a raw library directory for
-/// this invocation. Recognize the latter only through the observed write of
-/// the former. No existing file of the output tree is covered by this rule.
-fn compiler_scratch(output: &Path, path: &Path, transient: &BTreeSet<&PathBuf>) -> bool {
+/// rustc searches a private raw library directory when linking. Depending
+/// on the compiler it may also write a symbols object next to that directory.
+/// Require evidence from the compiler before the driver lookup. No existing
+/// file of the output tree is covered by this rule.
+fn compiler_scratch(
+    output: &Path,
+    path: &Path,
+    transient: &BTreeSet<&PathBuf>,
+    directories: &BTreeSet<&PathBuf>,
+) -> bool {
     let Ok(relative) = path.strip_prefix(output) else {
         return false;
     };
@@ -374,11 +391,14 @@ fn compiler_scratch(output: &Path, path: &Path, transient: &BTreeSet<&PathBuf>) 
         return false;
     }
     let dir = output.join(relative.components().next().unwrap());
-    if !transient.contains(&dir.join("symbols.o")) || !absent(&dir) {
+    let raw = "raw-dylibs";
+    let created = directories.contains(&dir) && directories.contains(&dir.join(raw));
+    if !created && !transient.contains(&dir.join("symbols.o")) {
         return false;
     }
-    (components.as_path().as_os_str().is_empty() || components.as_path().starts_with("raw-dylibs"))
+    (components.as_path().as_os_str().is_empty() || components.as_path().starts_with(raw))
         && components.all(|c| matches!(c, Component::Normal(_)))
+        && absent(&dir)
 }
 
 /// The supported native toolchain reads its own process state, allocator
@@ -476,11 +496,36 @@ mod tests {
     }
 
     #[test]
+    fn scratch_without_symbols_requires_both_directories() {
+        let output = tempfile::tempdir().unwrap();
+        let dir = output.path().join("rustc5rVc42");
+        let raw = dir.join("raw-dylibs");
+        let lookup = raw.join("libgcc.so");
+        let seen = BTreeSet::from([&dir, &raw]);
+        let covers =
+            |path: &Path, dirs| compiler_scratch(output.path(), path, &BTreeSet::new(), &dirs);
+        assert!(covers(&dir, seen.clone()));
+        assert!(covers(&raw, seen.clone()));
+        assert!(covers(&lookup, seen.clone()));
+        assert!(!covers(&lookup, BTreeSet::from([&dir])));
+        assert!(!covers(&lookup, BTreeSet::from([&raw])));
+        assert!(!covers(&dir.join("input.o"), seen.clone()));
+        assert!(!covers(&raw.join("../../input.o"), seen.clone()));
+        assert!(!covers(
+            &output.path().join("rustcOther/raw-dylibs"),
+            seen.clone()
+        ));
+        std::fs::create_dir_all(&raw).unwrap();
+        assert!(!covers(&lookup, seen));
+    }
+
+    #[test]
     fn scratch_is_bounded_by_the_observed_output() {
         let output = tempfile::tempdir().unwrap();
         let dir = output.path().join("rustcAb3");
         let symbols = dir.join("symbols.o");
-        let matches = |path: &Path, seen| compiler_scratch(output.path(), path, &seen);
+        let matches =
+            |path: &Path, seen| compiler_scratch(output.path(), path, &seen, &BTreeSet::new());
         assert!(!matches(&dir, BTreeSet::new()));
         let seen = BTreeSet::from([&symbols]);
         assert!(matches(&dir, seen.clone()));

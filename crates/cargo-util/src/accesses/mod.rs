@@ -40,6 +40,10 @@ pub enum Access {
     /// Create, rename or remove a path or change the attributes of a symbolic
     /// link, without following it. Requires [`Scope::Changes`].
     Replace(PathBuf),
+    /// Attempt to create a directory. Tracked drivers need the distinction
+    /// between directory creation and other writes in [`Scope::Inputs`].
+    /// A request alone does not prove that the directory was created.
+    CreateDirectory(PathBuf),
     /// Query the existence, attributes or link target of a path.
     Inspect(PathBuf),
     /// Try to start a program. A search through `PATH` makes several attempts.

@@ -267,6 +267,9 @@ fn filter(scope: Scope, track: bool, read_origins: bool) -> Vec<libc::sock_filte
         &[
             libc::SYS_link,
             libc::SYS_linkat,
+            // Also record creation of private compiler scratch directories.
+            libc::SYS_mkdir,
+            libc::SYS_mkdirat,
             libc::SYS_chdir,
             libc::SYS_fchdir,
         ]
@@ -984,6 +987,10 @@ impl Supervisor {
             libc::SYS_fchownat => attributes(at(0)?.path, call.args[4]),
             libc::SYS_fchmod | libc::SYS_fchown | libc::SYS_fremovexattr | libc::SYS_fsetxattr => {
                 Access::Modify(descriptor()?)
+            }
+            libc::SYS_mkdir if self.scope == Scope::Inputs => Access::CreateDirectory(direct(0)?),
+            libc::SYS_mkdirat if self.scope == Scope::Inputs => {
+                Access::CreateDirectory(at(0)?.path)
             }
             libc::SYS_lchown
             | libc::SYS_lremovexattr
@@ -2116,6 +2123,32 @@ mod tests {
         assert_eq!(supervisor.walk(other.id() as libc::pid_t), None);
         assert!(command.wait().unwrap().success());
         assert!(other.wait().unwrap().success());
+    }
+
+    #[test]
+    fn tracked_inputs_distinguish_compiler_and_driver_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let compiler = dir.path().join("compiler");
+        let driver = dir.path().join("driver");
+        let mkdir = program("mkdir");
+        let env = program("env");
+        let script = format!(
+            "{} {}; {} {} {}",
+            mkdir.display(),
+            compiler.display(),
+            env.display(),
+            mkdir.display(),
+            driver.display()
+        );
+        let events = accesses(&script, &AccessRecorder::new().track(env));
+        assert!(
+            events.contains(&Access::CreateDirectory(compiler)),
+            "{events:?}"
+        );
+        assert!(
+            events.contains(&delegated(Access::CreateDirectory(driver))),
+            "{events:?}"
+        );
     }
 
     #[test]

@@ -534,7 +534,7 @@ impl Surroundings {
                 Access::Socket => return Err(UncoveredInput::Socket),
                 // A script has no delegates.
                 Access::Delegated(_) => continue,
-                Access::Modify(path) | Access::Replace(path)
+                Access::Modify(path) | Access::Replace(path) | Access::CreateDirectory(path)
                     if !changes.insert((std::mem::discriminant(access), path.as_os_str())) =>
                 {
                     continue;
@@ -546,7 +546,7 @@ impl Surroundings {
                     }
                     continue;
                 }
-                Access::Replace(path) => {
+                Access::Replace(path) | Access::CreateDirectory(path) => {
                     let parent = path.parent().map(|parent| Location::of(parent).path);
                     let is_private = parent.is_some_and(|parent| private.contains(&parent));
                     // Creating a directory often starts with its parents,

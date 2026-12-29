@@ -268,7 +268,8 @@ impl Request {
                 | Access::Inspect(path)
                 | Access::Execute(path)
                 | Access::Modify(path)
-                | Access::Replace(path) => path,
+                | Access::Replace(path)
+                | Access::CreateDirectory(path) => path,
                 Access::Socket | Access::MissingSocket(_) => {
                     return Err(withheld(UncoveredInput::Socket));
                 }
@@ -290,7 +291,7 @@ impl Request {
                                 dir.starts_with(&location.path) || location.path.starts_with(dir)
                             })
                     }
-                    Access::Modify(_) | Access::Replace(_) => {
+                    Access::Modify(_) | Access::Replace(_) | Access::CreateDirectory(_) => {
                         incremental.is_some_and(|dir| location.path.starts_with(dir))
                     }
                     Access::Open(_) | Access::List(_) => {
@@ -767,7 +768,10 @@ impl<'a> Known<'a> {
             Access::Open(path)
             | Access::List(path)
             | Access::Modify(path)
-            | Access::Replace(path) => (!self.covers(&path)).then_some(UncoveredInput::File(path)),
+            | Access::Replace(path)
+            | Access::CreateDirectory(path) => {
+                (!self.covers(&path)).then_some(UncoveredInput::File(path))
+            }
             Access::Inspect(path) => (!self.covers(&path) && !self.is_ancestor(&path))
                 .then_some(UncoveredInput::File(path)),
             Access::Execute(path) => Some(UncoveredInput::Program(path)),
@@ -922,6 +926,7 @@ impl<'a> Known<'a> {
             Access::Inspect(path) | Access::List(path) => path,
             Access::Modify(_)
             | Access::Replace(_)
+            | Access::CreateDirectory(_)
             | Access::Execute(_)
             | Access::Socket
             | Access::MissingSocket(_)
