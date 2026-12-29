@@ -2,6 +2,82 @@ use super::*;
 use cargo_test_support::paths::{self, CargoPathExt};
 
 #[cargo_test]
+fn registry_package_path_is_reused_only_locally() {
+    Package::new("regdep", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> &'static str { env!("CARGO_MANIFEST_DIR") }"#,
+        )
+        .publish();
+    let shared = paths::root().join("shared");
+    let build = |p: &Project| {
+        let mut cmd = p.cargo("build -v -Zbuild-cache --config storage.build-cache-wait=15");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all")
+            .env("CARGO_STORAGE_DIR", &shared)
+            .env("CARGO_LOG", "cargo::build_cache_report=debug");
+        cmd
+    };
+    const COMPILE: &str = "[RUNNING] [..]rustc --crate-name regdep [..]";
+    build(&app("first"))
+        .with_stderr_contains(COMPILE)
+        .with_stderr_contains(r#"[..]"package":"regdep"[..]"publication":"local"[..]"#)
+        .run();
+    for folder in ["index", "manifests", "objects"] {
+        let path = shared.join("cargo/v1").join(folder);
+        if path.exists() {
+            for entry in walkdir::WalkDir::new(path) {
+                assert!(entry.unwrap().file_type().is_dir());
+            }
+        }
+    }
+    let second = app("second");
+    build(&second).with_stderr_does_not_contain(COMPILE).run();
+    second
+        .process(second.bin("app"))
+        .with_stdout_contains("[..]/registry/src/[..]/regdep-0.1.0")
+        .run();
+    #[cfg(unix)]
+    {
+        let original = paths::cargo_home();
+        let mirror = paths::home().join("mirror");
+        std::fs::create_dir(&mirror).unwrap();
+        std::fs::copy(original.join("config.toml"), mirror.join("config.toml")).unwrap();
+        std::os::unix::fs::symlink(original.join("storage"), mirror.join("storage")).unwrap();
+        let other = app("mirror-root");
+        build(&other)
+            .env("CARGO_HOME", &mirror)
+            .with_stderr_contains(COMPILE)
+            .run();
+        other
+            .process(other.bin("app"))
+            .with_stdout_contains("[..]/mirror/registry/src/[..]/regdep-0.1.0")
+            .run();
+        build(&app("mirror-again"))
+            .env("CARGO_HOME", &mirror)
+            .with_stderr_does_not_contain(COMPILE)
+            .run();
+        // The command can retain its original package spelling while the
+        // canonical registry root changes beneath it.
+        let registry = paths::cargo_home().join("registry");
+        std::fs::rename(registry.join("src"), registry.join("moved")).unwrap();
+        std::os::unix::fs::symlink("moved", registry.join("src")).unwrap();
+        build(&app("new-root")).with_stderr_contains(COMPILE).run();
+        build(&app("same-root"))
+            .with_stderr_does_not_contain(COMPILE)
+            .run();
+        std::fs::remove_file(registry.join("src")).unwrap();
+        std::fs::rename(registry.join("moved"), registry.join("src")).unwrap();
+        build(&app("original-root"))
+            .with_stderr_does_not_contain(COMPILE)
+            .run();
+    }
+    // No provider may receive the result with a private registry path.
+    paths::cargo_home().join("storage").rm_rf();
+    build(&app("evicted")).with_stderr_contains(COMPILE).run();
+}
+
+#[cargo_test]
 fn storage_directory_after_local_eviction() {
     Package::new("regdep", "0.1.0")
         .file(

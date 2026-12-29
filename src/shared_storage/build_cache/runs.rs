@@ -875,6 +875,7 @@ impl Request {
         let (entry, _pin) = cache.store.write_manifest(manifest)?;
         let publication = Publication {
             local_turn: None,
+            local_registry: false,
             validation: None,
             cache: cache.clone(),
             key: self.recipe.key,

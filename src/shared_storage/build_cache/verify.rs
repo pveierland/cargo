@@ -2,7 +2,7 @@
 //!
 //! Observation cannot reveal every input of a macro. Compile privately with
 //! the environment of this build and then with a reduced one. Ordinary builds
-//! also vary the package path. A virtual build promises stable names, so give
+//! also vary the package path unless the cache key already pins it. A virtual build promises stable names, so give
 //! its verifier separate writable mounts at those names.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -177,8 +177,15 @@ impl Request {
         } else {
             dir = builder.tempdir()?;
             let copy = Copy::new(recipe, dir.path())?;
-            self.prepare_sources(&copy, restored)?;
-            copy.relocate(&mut cmd, recipe)?;
+            if restored.local_registry {
+                // Both the lexical and resolved package paths are part of
+                // this key. A macro may embed its cwd or Span::local_file().
+                // Use the same registry inputs with private compiler outputs.
+                paths::create_dir_all(&copy.cwd)?;
+            } else {
+                self.prepare_sources(&copy, restored)?;
+            }
+            copy.relocate(&mut cmd, recipe, restored.local_registry)?;
             match environment {
                 Environment::Actual => {
                     cmd.env("TMPDIR", &copy.temporary);
@@ -383,6 +390,7 @@ impl Request {
                 cmd.env_remove(name);
             } else if let Some(copy) = copy
                 && let Some(value) = inherited.get_env_os(name)
+                && !(restored.local_registry && Path::new(value).starts_with(&self.recipe.package))
                 && let Some(value) = copy.path(&self.recipe, Path::new(value))
             {
                 cmd.env(name, value);
@@ -523,7 +531,12 @@ impl Copy {
 
     /// Point a command at the copy. This follows the positions of paths that
     /// a request accepts.
-    fn relocate(&self, cmd: &mut ProcessBuilder, recipe: &Recipe) -> CargoResult<()> {
+    fn relocate(
+        &self,
+        cmd: &mut ProcessBuilder,
+        recipe: &Recipe,
+        local_registry: bool,
+    ) -> CargoResult<()> {
         let mut args: Vec<OsString> = Vec::new();
         let mut relocated = Vec::new();
         let mut originals = cmd.get_args();
@@ -536,6 +549,8 @@ impl Copy {
                 let mut arg = OsString::from("incremental=");
                 arg.push(&self.incremental);
                 args.push(arg);
+            } else if local_registry {
+                args.push(arg.clone());
             } else if let Some(rule) = value.strip_prefix("--remap-path-prefix=")
                 && let Some((from, to)) = rule.rsplit_once('=')
             {
@@ -557,14 +572,6 @@ impl Copy {
                 args.push(arg.clone());
             }
         }
-        let environment: BTreeMap<_, _> = cmd
-            .get_envs()
-            .iter()
-            .filter_map(|(name, value)| {
-                let copy = self.path(recipe, Path::new(value.as_ref()?))?;
-                Some((name.clone(), copy))
-            })
-            .collect();
         drop(originals);
         // The last matching rule applies.
         args.append(&mut relocated);
@@ -573,7 +580,19 @@ impl Copy {
                 Path::new("/cargo/build-dir").join(recipe.output.strip_prefix(&recipe.build)?);
             args.push(remap(&self.output, &mapped));
         }
-        cmd.args_replace(&args).cwd(&self.cwd);
+        cmd.args_replace(&args);
+        if local_registry {
+            return Ok(());
+        }
+        let environment: BTreeMap<_, _> = cmd
+            .get_envs()
+            .iter()
+            .filter_map(|(name, value)| {
+                let copy = self.path(recipe, Path::new(value.as_ref()?))?;
+                Some((name.clone(), copy))
+            })
+            .collect();
+        cmd.cwd(&self.cwd);
         for (name, value) in environment {
             cmd.env(&name, value);
         }

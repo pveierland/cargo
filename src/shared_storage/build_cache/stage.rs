@@ -10,6 +10,7 @@ pub(crate) struct Staged {
     pub(crate) entry: ContentHash,
     pub(crate) bytes: u64,
     pub(crate) metadata_only: bool,
+    pub(super) local_registry: bool,
     /// Variables that the compiler reported in dep-info.
     pub(super) environment: BTreeSet<String>,
     /// Files outside the package that the compiler reported in dep-info.
@@ -56,7 +57,11 @@ impl Request {
         dep_info: &Path,
         measurement: Option<&report::Measurement>,
     ) -> CargoResult<Restore<Staged>> {
-        let Matched { entry, manifest } = match self.lookup(cmd, measurement) {
+        let Matched {
+            key,
+            entry,
+            manifest,
+        } = match self.lookup(cmd, measurement) {
             Ok(manifest) => manifest,
             Err(reason) => return Ok(Restore::Miss(reason)),
         };
@@ -118,11 +123,12 @@ impl Request {
         let locations = (recipe.message_locations())
             .ok_or_else(|| anyhow::anyhow!("invalid message location"))?;
         let messages = manifest.diagnostics.lines(&locations)?;
-        recipe.cache.store.touch_index(recipe.key);
+        recipe.cache.store.touch_index(key);
         Ok(Restore::Staged(Staged {
             entry,
             bytes,
             metadata_only,
+            local_registry: key != recipe.key,
             environment: manifest.env.iter().map(|env| env.name.clone()).collect(),
             external: (manifest.inputs.iter())
                 .map(|input| &input.path)

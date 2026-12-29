@@ -511,6 +511,7 @@ impl Request {
         tracing::trace!(%entry, "recorded script cache candidate");
         Ok(Some(Publication {
             local_turn: None,
+            local_registry: false,
             validation: None,
             cache: recipe.cache.clone(),
             key: recipe.key,

@@ -3186,6 +3186,14 @@ For a root library with debug information Cargo recreates the
 `.trim-paths.json` companion file from the current checkout's paths. Explicit
 reads of `CARGO_MANIFEST_DIR` normally remain sensitive to relocation.
 [Virtual paths](#virtual-paths) keep this value stable for mapped packages.
+With `trim-paths = "all"`, Cargo can also reuse a compiler result containing
+the physical source path of its registry package in local storage. Both
+the original and resolved package paths must match. Moving the registry
+or pointing a symlink at another directory requires recompilation.
+Cargo withholds that package's result from the configured storage provider.
+This check covers paths to the package itself. A consumer can still embed
+a dependency's path through an inlined constant and publish its own result.
+Use a trusted provider or disable sharing if those paths are sensitive.
 With `trim-paths = "object"`, Cargo can reuse workspace
 libraries across output directories at the same source location, including
 with an explicit target triple. Metadata can retain absolute paths, so
@@ -3765,7 +3773,10 @@ measurement. A measured CPU time of zero is valid for short commands.
 worker (`submitted`), or a reason Cargo could not record or publish an
 eligible result, such as `embedded-path`, `macro-inputs`, `unverified-input`
 or `diagnostics`. Submission does not confirm delivery. A null value means
-no publication decision was recorded.
+no publication decision was recorded. A registry package with its physical
+source path embedded can report `local` even with a provider configured.
+Other embedded paths, including paths to build outputs, can still prevent
+publication.
 
 The `build-cache-summary-v1 ` JSON groups job counts (`jobs`) and sums of both
 durations by outcome. Absent groups have zero jobs. Divide installed jobs
@@ -3796,6 +3807,11 @@ executable. If the results differ, Cargo names the macros and compiles the
 package normally. It does not share the new result. The last line counts the
 results that were equal, different or not comparable. An incremental build
 script and a package that does not compile at another path are not comparable.
+For local registry results containing a physical package path, both
+rebuilds read the original registry sources from the same working
+directory and preserve environment values pointing into the package,
+including variables set by build scripts. Compiler outputs, incremental
+state and temporary files remain private to each rebuild.
 With virtual paths, both rebuilds retain the original logical names and
 read-only inputs. Cargo gives each rebuild private output, incremental
 and temporary mounts. If that setup fails, the result is not comparable.

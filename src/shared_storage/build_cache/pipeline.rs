@@ -30,6 +30,7 @@ struct Pending {
     report: Option<Arc<report::Deferred>>,
     key: LookupKey,
     candidate: Candidate,
+    local_registry: bool,
     validation: Box<Validation>,
 }
 
@@ -39,6 +40,7 @@ pub(super) struct Validation {
     inputs: dependencies::Inputs,
     digest: ContentHash,
     package: PathBuf,
+    resolved_registry: Option<PathBuf>,
     excluded: Vec<PathBuf>,
     links: Option<SourceLinks>,
     sources: PackageSources,
@@ -52,6 +54,7 @@ impl Validation {
             inputs: recipe.dependencies,
             digest: request.dependencies.digest,
             package: recipe.package,
+            resolved_registry: recipe.registry.then_some(recipe.resolved_package),
             excluded: recipe.excluded,
             links: recipe.links,
             sources: request.sources,
@@ -59,6 +62,11 @@ impl Validation {
     }
 
     fn unchanged(&self, cache: &UnitCache) -> bool {
+        if let Some(path) = &self.resolved_registry
+            && self.package.canonicalize().ok().as_ref() != Some(path)
+        {
+            return false;
+        }
         self.inputs
             .snapshot(cache)
             .is_some_and(|s| s.digest == self.digest)
@@ -127,6 +135,7 @@ impl UnitCache {
         &self,
         key: LookupKey,
         candidate: Candidate,
+        local_registry: bool,
         validation: Box<Validation>,
         report: Option<&report::Measurement>,
     ) -> PublicationStatus {
@@ -156,6 +165,7 @@ impl UnitCache {
                     report: report.map(report::Measurement::defer),
                     key,
                     candidate,
+                    local_registry,
                     validation,
                 },
             );
@@ -164,7 +174,7 @@ impl UnitCache {
         }
         drop(pipeline);
         if validation.unchanged(self) {
-            self.publish(key, candidate)
+            self.publish(key, candidate, local_registry)
         } else {
             PublicationStatus::ChangedInputs
         }
@@ -192,7 +202,7 @@ impl UnitCache {
         drop(pipeline);
         for pending in ready {
             let status = if pending.validation.unchanged(self) {
-                self.publish(pending.key, pending.candidate)
+                self.publish(pending.key, pending.candidate, pending.local_registry)
             } else {
                 PublicationStatus::ChangedInputs
             };
@@ -256,6 +266,8 @@ mod tests {
     fn provisional_publication() {
         enum Finish {
             Success,
+            Private,
+            MovedRegistry,
             Failure,
             EarlyFailure,
             Edited,
@@ -264,6 +276,8 @@ mod tests {
         }
         for case in [
             Finish::Success,
+            Finish::Private,
+            Finish::MovedRegistry,
             Finish::Failure,
             Finish::EarlyFailure,
             Finish::Edited,
@@ -282,6 +296,8 @@ mod tests {
                 inputs,
                 digest,
                 sources: package_snapshot(&package, &[], None).unwrap(),
+                resolved_registry: matches!(case, Finish::MovedRegistry)
+                    .then(|| dir.path().join("moved")),
                 package,
                 excluded: vec![],
                 links: None,
@@ -289,6 +305,7 @@ mod tests {
             let publish = |validation| {
                 Publication {
                     local_turn: None,
+                    local_registry: matches!(case, Finish::Private),
                     cache: cache.clone(),
                     key,
                     candidate: candidate.clone(),
@@ -332,6 +349,10 @@ mod tests {
             ));
             cache.completed(UnitIndex(3));
             assert!(cache.waiting_for_inputs(UnitIndex(3)));
+            assert_eq!(
+                cache.pipeline.lock().unwrap().waiting[&UnitIndex(3)].local_registry,
+                matches!(case, Finish::Private)
+            );
             assert!(!available());
             let owner = dir.path().join("owner.lock");
             let supported = crate::util::flock::test_support::locking_supported(dir.path());
@@ -357,7 +378,10 @@ mod tests {
             }
             cache.completed(UnitIndex(2));
             assert!(!cache.waiting_for_inputs(UnitIndex(3)));
-            assert_eq!(available(), matches!(case, Finish::Success));
+            assert_eq!(
+                available(),
+                matches!(case, Finish::Success | Finish::Private)
+            );
             if supported {
                 assert_eq!(cache.retain_deferred_lease(UnitIndex(2), None), 0);
                 assert!(acquire().is_some());

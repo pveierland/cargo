@@ -883,6 +883,7 @@ pub(crate) struct Recipe {
     package: PathBuf,
     /// The location of the package without links, which rustc can record.
     resolved_package: PathBuf,
+    registry: bool,
     links: Option<SourceLinks>,
     /// The workspace, or the package itself if it is outside.
     cwd: PathBuf,
@@ -902,6 +903,27 @@ pub(crate) struct Recipe {
 }
 
 impl Recipe {
+    /// An immutable registry package may embed its own source path, e.g.
+    /// via C's __FILE__ or Rust's env!("CARGO_MANIFEST_DIR"). Keep such
+    /// results in a separate local index for this exact pair of spellings.
+    fn local_registry_key(&self) -> Option<LookupKey> {
+        if !self.registry
+            || self.cache.virtual_paths.is_some()
+            || self.cwd != self.package
+            || !matches!(self.trim, TomlTrimPaths::All)
+        {
+            return None;
+        }
+        let mut hash = KeyHasher::new("local-registry-index-v1");
+        hash.hash_field("index", b"", self.key.as_hash());
+        hash.field("package", self.package.as_os_str().as_encoded_bytes());
+        hash.field(
+            "resolved",
+            self.resolved_package.as_os_str().as_encoded_bytes(),
+        );
+        Some(hash.finish_key())
+    }
+
     pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Self, Bypass> {
         let cache = runner.unit_cache.clone().ok_or_else(|| {
             if runner.bcx.gctx.cli_unstable().build_cache {
@@ -1010,6 +1032,7 @@ impl Recipe {
             key,
             package: unit.pkg.root().to_owned(),
             resolved_package: unit.pkg.root().canonicalize().ok()?,
+            registry: unit.pkg.package_id().source_id().is_registry(),
             source,
             build: runner.bcx.ws.build_dir().into_path_unlocked(),
             output,
@@ -2040,6 +2063,12 @@ impl Request {
     }
 
     fn unchanged(&self) -> bool {
+        if self.recipe.registry
+            && self.recipe.package.canonicalize().ok().as_ref()
+                != Some(&self.recipe.resolved_package)
+        {
+            return false;
+        }
         self.recipe
             .dependencies
             .snapshot(&self.recipe.cache)
@@ -2094,8 +2123,22 @@ impl Request {
         } else {
             store.read_index(self.recipe.key)
         };
-        for candidate in index.candidates {
-            let digest = self.request_digest(&candidate.files);
+        // Try portable results first, including provider downloads. Do not
+        // fetch the fallback index or offer its contents to a provider.
+        let portable = index.candidates.into_iter().map(|item| (None, item));
+        let local = self
+            .recipe
+            .local_registry_key()
+            .into_iter()
+            .flat_map(|key| {
+                store
+                    .read_index(key)
+                    .candidates
+                    .into_iter()
+                    .map(move |item| (Some(key), item))
+            });
+        for (local_key, candidate) in portable.chain(local) {
+            let digest = registry_request(self.request_digest(&candidate.files), local_key);
             if candidate.request != Some(digest) {
                 if matches!(reason, Miss::EmptyIndex) {
                     reason = Miss::RequestMismatch;
@@ -2126,6 +2169,7 @@ impl Request {
                 && manifest.env == candidate.env
             {
                 return Ok(Matched {
+                    key: local_key.unwrap_or(self.recipe.key),
                     entry: candidate.entry,
                     manifest,
                 });
@@ -2315,6 +2359,7 @@ impl Request {
         let mut files = BTreeMap::new();
         let mut local_rlib_v1 = BTreeMap::new();
         let scanner = artifact_scanner(recipe, self.build_alias.as_ref());
+        let mut local_key = None;
         let companions = if recipe.unpacked {
             dwo::collect(recipe)?
         } else {
@@ -2325,8 +2370,23 @@ impl Request {
             if !path.symlink_metadata()?.is_file() {
                 return Ok(Capture::Rejected(PublicationStatus::OutputLayout));
             }
-            let Some(hash) = artifact_digest(&path, &scanner)? else {
-                return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
+            let hash = if let Some(hash) = artifact_digest(&path, &scanner)? {
+                hash
+            } else {
+                // Never relax the build/output path checks. Preserve the
+                // usual pipeline validation for unfinished dependencies.
+                let Some(key) = recipe.local_registry_key() else {
+                    return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
+                };
+                let local = ArtifactScanner::new(
+                    [&recipe.build, &recipe.output]
+                        .map(|path| path.as_os_str().as_encoded_bytes().to_vec()),
+                );
+                let Some(hash) = artifact_digest(&path, &local)? else {
+                    return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
+                };
+                local_key = Some(key);
+                hash
             };
             if recipe.cache.local_archives
                 && recipe.product == Product::Library
@@ -2344,7 +2404,7 @@ impl Request {
             diagnostics,
             local_rlib_v1,
             files,
-            request,
+            request: registry_request(request, local_key),
             inputs,
             env,
         };
@@ -2352,8 +2412,9 @@ impl Request {
         let _ = self.components.remember(store, manifest.request);
         Ok(Capture::Prepared(Publication {
             local_turn: self.local_turn.take(),
+            local_registry: local_key.is_some(),
             cache: recipe.cache.clone(),
-            key: recipe.key,
+            key: local_key.unwrap_or(recipe.key),
             validation: provisional.then(|| pipeline::Validation::capture(self)),
             candidate: Candidate {
                 request: Some(manifest.request),
@@ -2548,13 +2609,25 @@ fn scan_artifact(
 /// the writer publishes the local fingerprint and commits this index update.
 pub(crate) struct Publication {
     local_turn: Option<super::locking::StorageLock>,
+    local_registry: bool,
     validation: Option<Box<pipeline::Validation>>,
     cache: Arc<UnitCache>,
     key: LookupKey,
     candidate: Candidate,
 }
 
+fn registry_request(request: ContentHash, key: Option<LookupKey>) -> ContentHash {
+    let Some(key) = key else {
+        return request;
+    };
+    let mut hash = KeyHasher::new("local-registry-request-v1");
+    hash.hash_field("location", b"", key.as_hash());
+    hash.hash_field("request", b"", request);
+    hash.finish_hash()
+}
+
 struct Matched {
+    key: LookupKey,
     entry: ContentHash,
     manifest: Manifest,
 }
@@ -2588,17 +2661,31 @@ impl Publication {
             };
         }
         if let Some(validation) = self.validation {
-            return self
-                .cache
-                .defer(self.key, self.candidate, validation, report);
+            return self.cache.defer(
+                self.key,
+                self.candidate,
+                self.local_registry,
+                validation,
+                report,
+            );
         }
-        self.cache.publish(self.key, self.candidate)
+        self.cache
+            .publish(self.key, self.candidate, self.local_registry)
     }
 }
 
 impl UnitCache {
-    fn publish(&self, key: LookupKey, candidate: Candidate) -> PublicationStatus {
-        let upload = (self.persistence.as_ref()).map(|tier| (tier, tier.announce(key, &candidate)));
+    fn publish(
+        &self,
+        key: LookupKey,
+        candidate: Candidate,
+        local_registry: bool,
+    ) -> PublicationStatus {
+        let upload = self
+            .persistence
+            .as_ref()
+            .filter(|_| !local_registry)
+            .map(|tier| (tier, tier.announce(key, &candidate)));
         if let Err(error) = self.store.update_index(key, candidate) {
             tracing::debug!(%error, "failed to publish cached compilation");
             return PublicationStatus::IndexError;

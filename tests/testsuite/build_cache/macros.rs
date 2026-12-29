@@ -802,6 +802,18 @@ fn verification_accepts_covered_inputs() {
 /// failure elsewhere in the build does not hide the summary.
 #[cargo_test]
 fn verification_of_a_registry_package() {
+    verify_registry_package("");
+}
+
+#[cargo_test]
+fn verification_of_a_local_registry_package() {
+    verify_registry_package(
+        r#"pub const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
+    pub const DIR: &str = env!("SCRIPT_DIR");"#,
+    );
+}
+
+fn verify_registry_package(extra: &str) {
     Package::new("derive", "1.0.0")
         .edition("2021")
         .proc_macro(true)
@@ -810,7 +822,14 @@ fn verification_of_a_registry_package() {
             r#"
             #[proc_macro]
             pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
-                "42".parse().unwrap()
+                let value = std::env::var("INHERITED_REGISTRY_PATH").unwrap_or_default();
+                if !value.is_empty() {
+                    let cwd = std::env::current_dir().unwrap();
+                    assert_eq!(cwd, std::path::Path::new(&value));
+                    let path = proc_macro::Span::call_site().local_file().unwrap();
+                    assert_eq!(path, cwd.join("src/lib.rs"));
+                }
+                format!("{{ let _ = {value:?}; 42 }}").parse().unwrap()
             }
             "#,
         )
@@ -826,17 +845,30 @@ fn verification_of_a_registry_package() {
             "#,
         )
         .publish();
-    Package::new("expander", "1.0.0")
+    let mut expander = Package::new("expander", "1.0.0");
+    if !extra.is_empty() {
+        expander.file(
+            "build.rs",
+            r#"fn main() {
+            println!("cargo::rustc-env=SCRIPT_DIR={}", env!("CARGO_MANIFEST_DIR"));
+        }"#,
+        );
+    }
+    expander
         .edition("2021")
         .dep("derive", "1.0.0")
         .dep("rules", "1.0.0")
         .file(
             "src/lib.rs",
-            r#"
+            &[
+                extra,
+                r#"
             #[derive(Debug)] pub struct Value(pub u32);
             rules::function!(text);
             #[inline] pub fn value<T>(_: T) -> u32 { derive::value!() }
             "#,
+            ]
+            .concat(),
         )
         .publish();
     let build = |root: &str, source: &str| {
@@ -847,7 +879,20 @@ fn verification_of_a_registry_package() {
                 .replace(r#"probe = { path = "../probe" }"#, r#"expander = "1.0.0""#),
         );
         p.change_file("consumer/src/lib.rs", source);
-        cargo(&p, "build")
+        let mut cmd = cargo(&p, "build");
+        if !extra.is_empty() {
+            p.cargo("fetch").run();
+            let index = std::fs::read_dir(paths::cargo_home().join("registry/src"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let package = index.join("expander-1.0.0");
+            assert!(package.is_dir());
+            cmd.env("INHERITED_REGISTRY_PATH", &package);
+        }
+        cmd
     };
     build("producer", "pub fn value() -> u32 { expander::value(0) }").run();
     build("other", "pub fn value() -> u32 { missing() }")

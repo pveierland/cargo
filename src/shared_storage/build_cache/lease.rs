@@ -103,6 +103,21 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
     let index = recipe.cache.store.current_index(recipe.key).ok()?;
     let mut key = KeyHasher::new(RUSTC_LEASE_DOMAIN);
     key.hash_field("unit", b"", recipe.key.as_hash());
+    if let Some(local) = recipe.local_registry_key() {
+        // Only the final command can rule out a local candidate. Avoid
+        // delaying a potential hit, even if the portable index is empty.
+        if !recipe
+            .cache
+            .store
+            .current_index(local)
+            .ok()?
+            .candidates
+            .is_empty()
+        {
+            return None;
+        }
+        key.hash_field("local-registry", b"", local.as_hash());
+    }
     // Registry lookup already binds the package, source URL and archive
     // checksum. Coordinate misses without scanning the unpacked tree.
     // Lease ownership only schedules work. Both the owner and contenders
