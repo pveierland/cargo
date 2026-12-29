@@ -86,8 +86,10 @@ pub(super) struct Unshared {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Placement {
     Anywhere,
-    /// The files contain the path of `OUT_DIR`.
+    /// The files contain the path of `OUT_DIR` or its private temporary directory.
     Fixed,
+    /// A permanent folder for this script cannot pin another script's output.
+    Dependency,
 }
 
 /// The directories that belong to a single run, with and without links.
@@ -695,10 +697,9 @@ impl Watch<'_> {
             }
             for (pattern, path) in &patterns {
                 for position in pattern.find_iter(bytes) {
-                    // Direct dependencies can embed another build directory
-                    // via DEP_* metadata. Only its exact logical spelling is
-                    // bound to the request. Observed reads still require their
-                    // usual input digest.
+                    // A dependency can forward another script's output
+                    // directory in metadata. Only the advertised logical
+                    // spelling is bound here. Reads still need input digests.
                     let advertised = *path == self.surroundings.build
                         && dependencies.iter().any(|dep| {
                             bytes[position..]
@@ -715,7 +716,11 @@ impl Watch<'_> {
                     {
                         return Err(UncoveredInput::Location(path.to_path_buf()));
                     }
-                    placement = Placement::Fixed;
+                    if advertised {
+                        placement = Placement::Dependency;
+                    } else if placement == Placement::Anywhere {
+                        placement = Placement::Fixed;
+                    }
                 }
             }
             Ok(())

@@ -2609,6 +2609,199 @@ fn virtual_native_output_reuses_relocatable_reruns() {
 }
 
 #[cargo_test]
+fn virtual_native_output_consumer_ignores_metadata() {
+    virtual_consumer_folder(true);
+}
+
+#[cargo_test]
+fn virtual_native_output_consumer_without_metadata() {
+    virtual_consumer_folder(false);
+}
+
+fn virtual_consumer_folder(advertise: bool) {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(if advertise {
+        r#"println!("cargo::metadata=root={}", out.display());"#
+    } else {
+        ""
+    });
+    let consumer = |root: &str| {
+        let p = native_worktree(root);
+        p.change_file("trigger", "first");
+        p.change_file(
+            "build.rs",
+            &format!(
+                r#"fn main() {{
+                    println!("cargo::rerun-if-changed=trigger");
+                    assert_eq!(std::env::var_os("DEP_NATIVE_ROOT").is_some(), {advertise});
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{{out}}/location"), out).unwrap();
+                }}"#
+            ),
+        );
+        p.change_file(
+            "src/main.rs",
+            r#"fn main() {
+                assert!(generated::DIR.starts_with("/cargo/build/debug/"));
+                let location = include_str!(concat!(env!("OUT_DIR"), "/location"));
+                assert_eq!(location, env!("OUT_DIR"));
+                println!("{location}");
+            }"#,
+        );
+        p
+    };
+
+    // Only the consumer's own path is embedded. The next run should promote
+    // its output to a permanent folder, even when DEP_NATIVE_ROOT was set.
+    let first = consumer("first");
+    let ordinary = virtual_native(&first, "one")
+        .with_stdout_contains("/cargo/build/debug/[..]/out")
+        .run()
+        .stdout;
+    assert!(folders().is_empty());
+    let promoted = virtual_native(&consumer("second"), "one")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .with_stdout_contains("/cargo/generated/[..]")
+        .run()
+        .stdout;
+    assert_eq!(folders().len(), 1);
+    let reuse = |p: &Project| {
+        let output = virtual_native(p, "one")
+            .with_stderr_does_not_contain(VIRTUAL_RUN)
+            .run();
+        assert_eq!(output.stdout, promoted);
+    };
+    reuse(&consumer("third"));
+
+    // Simulate a different umask for this consumer only. Its own build
+    // directories are empty, and the promoted folder has the same inputs.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let p = consumer("other-mode");
+        let relative = std::str::from_utf8(&ordinary)
+            .unwrap()
+            .trim()
+            .strip_prefix("/cargo/build/")
+            .unwrap();
+        let before = first.build_dir().join(relative);
+        let mode = before.metadata().unwrap().permissions().mode() & 0o777;
+        let other = if mode == 0o700 { 0o750 } else { 0o700 };
+        let out = p.build_dir().join(relative);
+        for dir in [out.with_file_name("run"), out] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(other)).unwrap();
+        }
+        reuse(&p);
+    }
+    // Invalidate the local fingerprint without changing any observed input.
+    // The first worktree still has the original, nonempty OUT_DIR.
+    first.change_file("trigger", "rerun");
+    reuse(&first);
+}
+
+#[cargo_test]
+fn virtual_native_output_follows_forwarded_metadata() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        println!("cargo::metadata=root={}", out.display());
+        std::fs::write(out.join("value"), std::env::var("NATIVE_INPUT").unwrap()).unwrap();
+    "#,
+    );
+    Package::new("relay", "1.0.0")
+        .links("bridge")
+        .dep("generated", "1")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='relay'\nversion='1.0.0'\nlinks='bridge'\nedition='2021'\n\
+             [dependencies]\ngenerated='1'",
+        )
+        .file(
+            "build.rs",
+            r#"fn main() {
+                let root = std::env::var("DEP_NATIVE_ROOT").unwrap();
+                println!("cargo::metadata=root={root}");
+                std::fs::write(std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+                    .join("relay"), root).unwrap();
+            }"#,
+        )
+        .file("src/lib.rs", "pub use generated::DIR;")
+        .publish();
+    // Neither consumer needs a links key to use another package's metadata.
+    let script = r#"fn main() {
+        let dep = std::env::var("DEP_NATIVE_ROOT").unwrap();
+        let value = std::fs::read_to_string(format!("{dep}/value")).unwrap();
+        let out = std::env::var("OUT_DIR").unwrap();
+        std::fs::write(format!("{out}/input"), format!("root={dep}\nvalue={value}")).unwrap();
+    }"#;
+    let lib = r#"pub const INPUT: &str = include_str!(concat!(env!("OUT_DIR"), "/input"));"#;
+    Package::new("binding", "1.0.0")
+        .dep("generated", "1")
+        .file("build.rs", script)
+        .file("src/lib.rs", lib)
+        .publish();
+    let (repo, _) = cargo_test_support::git::new_repo("binding-git", |p| {
+        p.file(
+            "Cargo.toml",
+            "[package]\nname='gitbinding'\nversion='1.0.0'\nedition='2021'\n\
+             [dependencies]\ngenerated='1'",
+        )
+        .file("build.rs", script)
+        .file("src/lib.rs", lib)
+    });
+
+    let run = |root: &str, value: &str, expected: usize| {
+        let p = project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                &format!(
+                    "{MANIFEST}\n[dependencies]\nrelay='1'\nbinding='1'\ngitbinding={{git='{}'}}",
+                    repo.url()
+                ),
+            )
+            // Only the intermediate crate can give the workspace this path.
+            .file(
+                "build.rs",
+                &script.replace("DEP_NATIVE_ROOT", "DEP_BRIDGE_ROOT"),
+            )
+            .file(
+                "src/main.rs",
+                r#"fn main() {
+                    let data = include_str!(concat!(env!("OUT_DIR"), "/input"));
+                    assert_eq!(binding::INPUT, data);
+                    assert_eq!(gitbinding::INPUT, data);
+                    let (path, value) = data.strip_prefix("root=").unwrap()
+                        .split_once("\nvalue=").unwrap();
+                    assert_eq!(relay::DIR, path);
+                    assert_eq!(std::fs::read_to_string(format!("{path}/value")).unwrap(), value);
+                    println!("{value}");
+                }"#,
+            )
+            .build();
+        let output = virtual_native(&p, value)
+            .with_stdout_data(format!("{value}\n"))
+            .run();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            log.matches("/build_script_build`").count(),
+            expected,
+            "{log}"
+        );
+        p.build_dir().rm_rf();
+    };
+    run("producer", "one", 5);
+    run("restored", "one", 0);
+    // Same metadata path, new bytes. The relay only forwards the name.
+    run("changed", "two", 4);
+}
+
+#[cargo_test]
 fn virtual_native_output_restores_dependency_metadata_from_provider() {
     if !crate::virtual_paths::supported() {
         return;

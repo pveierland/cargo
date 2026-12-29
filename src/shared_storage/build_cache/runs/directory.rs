@@ -20,49 +20,76 @@ fn remaining_budget(bytes: usize, name: &Path) -> Option<usize> {
         .checked_sub(name.as_os_str().len())
 }
 
-/// Only direct dependencies can supply a path through Cargo's metadata.
+/// Paths a build script can receive through native dependency metadata.
 pub(super) struct Layout {
     pub(super) path: PathBuf,
-    outputs: BTreeSet<PathBuf>,
+    pub(super) native: bool,
+    pub(super) outputs: Vec<PathBuf>,
 }
 
 impl Layout {
-    pub(super) fn new(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Box<Self> {
-        let outputs = runner
-            .unit_deps(unit)
-            .iter()
-            .filter(|dep| dep.unit.mode.is_run_custom_build())
-            .map(|dep| runner.files().out_dir(&dep.unit))
-            .collect();
-        Box::new(Self {
+    pub(super) fn new(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Box<Self>> {
+        // A direct dependency can forward another library's output directory.
+        // Follow only the edges that pass build script metadata, once per unit.
+        let mut seen = cargo_util::collections::HashSet::default();
+        let mut pending = vec![unit];
+        let mut outputs = Vec::new();
+        while let Some(script) = pending.pop() {
+            for dep in runner.unit_deps(script) {
+                if dep.unit.mode.is_run_custom_build()
+                    && seen.insert(runner.bcx.unit_to_index[&dep.unit])
+                {
+                    outputs.push(runner.files().out_dir(&dep.unit));
+                    pending.push(&dep.unit);
+                }
+            }
+        }
+        let native = native_output_candidate(unit);
+        if !native && outputs.is_empty() {
+            return None;
+        }
+        outputs.sort_unstable();
+        outputs.dedup();
+        Some(Box::new(Self {
             path: runner.files().build_script_run_dir(unit),
+            native,
             outputs,
-        })
+        }))
     }
 
-    fn advertised(&self, cmd: &ProcessBuilder) -> Vec<PathBuf> {
-        self.outputs
-            .iter()
-            .filter(|root| {
-                root.canonicalize()
-                    .is_ok_and(|p| p.as_os_str() == root.as_os_str())
-                    && root.is_dir()
-                    && cmd.get_envs().iter().any(|(name, value)| {
-                        (name.starts_with("DEP_") || name.starts_with("CARGO_DEP_"))
-                            && value
-                                .as_ref()
-                                .is_some_and(|v| Path::new(v).starts_with(root))
-                    })
-            })
-            .cloned()
-            .collect()
+    /// Keep only actual, literal metadata paths supplied to this command.
+    /// An unrelated consumer keeps its usual folder and rerun policy.
+    pub(super) fn select(&mut self, cmd: &ProcessBuilder) -> bool {
+        self.outputs.retain(|root| {
+            cmd.get_envs().iter().any(|(name, value)| {
+                (name.starts_with("DEP_") || name.starts_with("CARGO_DEP_"))
+                    && value.as_deref().is_some_and(|v| advertised(root, v))
+            }) && root
+                .canonicalize()
+                .is_ok_and(|p| p.as_os_str() == root.as_os_str())
+                && root.is_dir()
+        });
+        self.native || !self.outputs.is_empty()
     }
+}
+
+fn advertised(root: &Path, value: &OsStr) -> bool {
+    let root = root.as_os_str();
+    value == root
+        || value
+            .as_encoded_bytes()
+            .strip_prefix(root.as_encoded_bytes())
+            .and_then(|rest| rest.strip_prefix(b"/"))
+            .is_some_and(|suffix| {
+                suffix
+                    .split(|&b| b == b'/')
+                    .all(|component| component != b"..")
+            })
 }
 
 /// Pin both empty directories through observation or staging. The lease
 /// protects this unit from other Cargo builds but not from the script itself.
 pub(super) struct Destination {
-    pub(super) dependencies: Vec<PathBuf>,
     parent: Handle,
     out: Handle,
     run: Handle,
@@ -130,14 +157,11 @@ impl Destination {
         let temporary = surroundings.logical_temporary(out)?;
         let permissions = directory_mode(out)?;
         let run = layout.path.as_path();
-        let dependencies = layout.advertised(cmd);
-        // Bind both relocatable and fixed results to the same request even
-        // when this checkout already has a run record.
-        hash.field("out", out.as_os_str().as_encoded_bytes());
-        hash.field("temporary", temporary.as_os_str().as_encoded_bytes());
-        hash.field("mode", &permissions.to_le_bytes());
-        for dep in &dependencies {
-            hash.field("dependency-out", dep.as_os_str().as_encoded_bytes());
+        // Keep the native producer's request stable even when this
+        // checkout already has a run record. A consumer may ignore the
+        // dependency path and use its usual permanent folder instead.
+        if layout.native {
+            Self::bind(hash, out, &temporary, permissions, &layout.outputs);
         }
         if cmd.get_env("OUT_DIR").as_deref() != Some(out.as_os_str())
             || parent.join("out") != out
@@ -153,7 +177,6 @@ impl Destination {
             return None;
         }
         Some(Box::new(Self {
-            dependencies,
             parent: Handle::from_path(parent).ok()?,
             out: Handle::from_path(out).ok()?,
             run: Handle::from_path(run).ok()?,
@@ -161,6 +184,39 @@ impl Destination {
             mode: permissions,
             executable,
         }))
+    }
+
+    fn bind(
+        hash: &mut KeyHasher,
+        out: &Path,
+        temporary: &Path,
+        mode: u32,
+        dependencies: &[PathBuf],
+    ) {
+        hash.field("out", out.as_os_str().as_encoded_bytes());
+        hash.field("temporary", temporary.as_os_str().as_encoded_bytes());
+        hash.field("mode", &mode.to_le_bytes());
+        for dep in dependencies {
+            hash.field("dependency-out", dep.as_os_str().as_encoded_bytes());
+        }
+    }
+
+    /// Only a consumer that embeds a dependency path needs the extra
+    /// directory constraints. Its other results retain their existing key.
+    pub(super) fn request_hash(&self, request: &Request) -> ContentHash {
+        if request.recipe.private_native_output() {
+            return request.digest;
+        }
+        let mut hash = KeyHasher::new(SCRIPT_DIRECTORY_DOMAIN);
+        hash.hash_field("request", b"", request.digest);
+        Self::bind(
+            &mut hash,
+            &request.out,
+            &self.temporary,
+            self.mode,
+            request.dependency_outputs(),
+        );
+        hash.finish_hash()
     }
 
     fn unchanged(&self, request: &Request) -> bool {
@@ -384,7 +440,7 @@ impl Request {
     pub(super) fn record_directory(
         &self,
         destination: &Destination,
-        conditions: Conditions,
+        mut conditions: Conditions,
         output: &std::process::Output,
         started: FileTime,
         measurement: Option<&Measurement>,
@@ -415,6 +471,7 @@ impl Request {
         if !destination.valid_tree(&tree, &files, &hard_links, &modes) {
             return Ok(Verdict::Local);
         }
+        conditions.request = destination.request_hash(self);
         let manifest = Manifest {
             evidence: conditions,
             folder: None,
@@ -566,6 +623,41 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metadata_requires_a_declared_literal_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("out");
+        fs::create_dir(&root).unwrap();
+        let accepts = |name: &str, value: &Path| {
+            let mut cmd = ProcessBuilder::new("build-script");
+            cmd.env(name, value);
+            let mut layout = Layout {
+                path: dir.path().join("run"),
+                native: false,
+                outputs: vec![root.clone()],
+            };
+            layout.select(&cmd)
+        };
+        assert!(accepts("DEP_NATIVE_ROOT", &root));
+        assert!(accepts(
+            "CARGO_DEP_PRODUCER_INCLUDE",
+            &root.join("include/headers")
+        ));
+        for suffix in ["", "include/", "/include", "./include", "include/./headers"] {
+            let value = format!("{}/{suffix}", root.display());
+            assert!(accepts("DEP_NATIVE_ROOT", Path::new(&value)), "{value}");
+        }
+        assert!(!accepts("UNRELATED", &root));
+        assert!(!accepts("DEP_BAD", &root.join("../sibling")));
+        assert!(!accepts("DEP_BAD", &root.with_file_name("out-old")));
+        assert!(!accepts("DEP_BAD", &root.with_file_name("other")));
+        fs::remove_dir(&root).unwrap();
+        assert!(!accepts("DEP_MISSING", &root));
+        std::os::unix::fs::symlink(dir.path(), &root).unwrap();
+        assert!(!accepts("DEP_ALIAS", &root));
+    }
 
     #[test]
     fn inventory_accounts_for_names_and_per_entry_storage() {

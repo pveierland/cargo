@@ -4095,9 +4095,15 @@ Pass `-v` or run `cargo report cache` to learn why a script is not shared.
 On Linux, combining `-Zvirtual-paths` and `-Zbuild-cache` can reuse files
 that contain their own `OUT_DIR` without changing its name. This applies to
 observed registry build scripts that declare `links`. The path must be the
-same in both builds. A script can also embed the logical output path of a
-direct dependency that supplies it through Cargo metadata. Cargo checks the
-observed inputs on each use.
+same in both builds.
+
+Workspace, Git and registry build scripts can also use a private directory
+when their files embed the logical output path of a dependency. A direct
+dependency must supply that path through Cargo metadata. It may forward a
+path received from one of its own dependencies. Cargo checks the declared
+dependency chain, the metadata and the observed inputs on each use.
+Receiving a path without embedding it leaves the usual folder policy in
+effect.
 
 The first run keeps its ordinary build directory. Another worktree with
 empty output and run directories can receive private copies there. Cargo

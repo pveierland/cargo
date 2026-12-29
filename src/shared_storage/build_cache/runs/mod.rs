@@ -73,7 +73,7 @@ pub(crate) struct Recipe {
     folders: Folders,
     may_wait: bool,
     native_folder: bool,
-    /// Metadata directory for a native script at stable virtual paths.
+    /// Private output for a native script or a consumer of dependency metadata.
     fixed_run: Option<Box<directory::Layout>>,
 }
 
@@ -112,13 +112,16 @@ impl Recipe {
         let id = unit.pkg.package_id();
         let source = id.source_id();
         let native_folder = surroundings.cache.native_folders && native_output_candidate(unit);
-        let fixed_run = (cfg!(target_os = "linux")
-            && !native_folder
-            && native_output_candidate(unit)
-            && surroundings.fixed_locations())
-        .then(|| directory::Layout::new(runner, unit));
+        let fixed_run =
+            if cfg!(target_os = "linux") && !native_folder && surroundings.fixed_locations() {
+                directory::Layout::new(runner, unit)
+            } else {
+                None
+            };
         let mut key = KeyHasher::new(SCRIPT_RUN_DOMAIN);
-        if let Some(run) = &fixed_run {
+        if let Some(run) = &fixed_run
+            && run.native
+        {
             // Keep old folder-promotion records out of this lookup and its lease.
             key.field(
                 SCRIPT_DIRECTORY_DOMAIN,
@@ -172,8 +175,14 @@ impl Recipe {
         self.key
     }
 
+    /// Only native producers always need their ordinary virtual directory.
+    /// A consumer can ignore a DEP_* value and still reuse a permanent folder.
+    fn private_native_output(&self) -> bool {
+        self.fixed_run.as_ref().is_some_and(|run| run.native)
+    }
+
     /// Add what is only known once the dependencies of the script are ready.
-    pub(crate) fn request(self, cmd: &ProcessBuilder, out: &Path) -> Option<Request> {
+    pub(crate) fn request(mut self, cmd: &ProcessBuilder, out: &Path) -> Option<Request> {
         // A withheld native run must be able to pin a private output even
         // after this mount namespace disappears. Check before running it.
         if self.native_folder
@@ -187,7 +196,9 @@ impl Recipe {
         hash.hash_field("index", b"", self.key.as_hash());
         let executable = self.digest(&program)?;
         hash.hash_field("program", b"", executable);
-        let directory = self.fixed_run.as_ref().and_then(|run| {
+        let directory = if let Some(run) = &mut self.fixed_run
+            && run.select(cmd)
+        {
             directory::Destination::capture(
                 &self.surroundings,
                 cmd,
@@ -196,7 +207,10 @@ impl Recipe {
                 executable,
                 &mut hash,
             )
-        });
+        } else {
+            self.fixed_run = None;
+            None
+        };
         for (name, value) in cmd.get_envs() {
             if VOLATILE.contains(&name.as_str())
                 || name == paths::dylib_path_envvar()
@@ -455,6 +469,15 @@ pub(crate) enum Verdict {
 }
 
 impl Request {
+    // Even an occupied run directory can have valid dependency metadata.
+    // Keep location checks independent of whether we can install a tree.
+    fn dependency_outputs(&self) -> &[PathBuf] {
+        self.recipe
+            .fixed_run
+            .as_deref()
+            .map_or(&[], |run| &run.outputs)
+    }
+
     pub(crate) fn outcomes(&self) -> Admission<'_> {
         Admission {
             key: self.recipe.key,
@@ -470,7 +493,7 @@ impl Request {
         measurement: Option<&Measurement>,
         notify: impl FnOnce(),
     ) -> Plan<'_> {
-        if self.recipe.fixed_run.is_some() && self.previous == PreviousFiles::Present {
+        if self.recipe.private_native_output() && self.previous == PreviousFiles::Present {
             return Plan::RunLocally(None);
         }
         if let Some(found) = self.find(cmd) {
@@ -625,7 +648,15 @@ impl Request {
             else {
                 continue;
             };
-            if manifest.evidence.request != self.digest
+            let request = if matches!(manifest.result, RunResult::BuildDirectory { .. }) {
+                let Some(destination) = &self.directory else {
+                    continue;
+                };
+                destination.request_hash(self)
+            } else {
+                self.digest
+            };
+            if manifest.evidence.request != request
                 || (requires_folder.is_some()
                     && matches!(manifest.result, RunResult::RequiresFolder {}))
                 || !self.is_met(&manifest.evidence, cmd, None)
@@ -673,7 +704,7 @@ impl Request {
             }
             RunResult::RequiresFolder {} => {
                 ensure!(
-                    self.recipe.fixed_run.is_none(),
+                    !self.recipe.private_native_output(),
                     "unexpected folder promotion"
                 );
                 return Ok(Match::RequiresFolder(manifest.evidence));
@@ -960,11 +991,7 @@ impl Request {
             .map_or(self.out.as_path(), Initial::path)
             .to_owned();
         let fixed_temporary = self.directory.is_some() && watch.fixed_temporary();
-        let dependencies = self
-            .directory
-            .as_ref()
-            .map_or(&[][..], |dir| dir.dependencies.as_slice());
-        let evidence = match watch.finish(started, dependencies) {
+        let evidence = match watch.finish(started, self.dependency_outputs()) {
             Ok(evidence) => evidence,
             Err(Unshared { reason, placement }) => {
                 let output = match placement {
@@ -1043,8 +1070,8 @@ impl Request {
                 measurement,
             );
         }
-        if placement == Placement::Fixed {
-            if self.recipe.fixed_run.is_some() {
+        if placement != Placement::Anywhere {
+            if placement == Placement::Dependency || self.recipe.private_native_output() {
                 let Some(destination) = &self.directory else {
                     return Ok(Verdict::Local);
                 };
