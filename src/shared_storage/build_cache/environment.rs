@@ -406,11 +406,25 @@ pub(super) fn find_mentions(
         } else {
             bytes.len().max(1)
         };
-        for start in (0..bytes.len().max(1)).step_by(stride) {
+        let packed = prefilter.as_ref().map(|filter| filter.packed.as_slice());
+        let mut start = 0;
+        while start < bytes.len().max(1) {
+            if let Some([searcher]) = packed {
+                // Packed search returns the leftmost prefix. All long names
+                // require one, and we checked short names above. Skip only
+                // earlier starts, leaving the hit and any overlaps to the
+                // exact search. Exhausting this block still requires reading
+                // the rest of the file.
+                let Some(hit) = searcher.find(&bytes[start..]) else {
+                    break;
+                };
+                start += hit.start();
+            }
             let bytes = &bytes[start..bytes.len().min(start + stride + overlap)];
-            if let Some(filter) = &prefilter
-                && !filter
-                    .packed
+            start += stride;
+            if let Some(searchers) = packed
+                && searchers.len() != 1
+                && !searchers
                     .iter()
                     .any(|searcher| searcher.find(bytes).is_some())
             {
@@ -830,6 +844,36 @@ mod tests {
     }
 
     #[test]
+    fn sparse_prefixes_preserve_overlapping_starts_at_shifted_windows() {
+        for stride in [4096, 8192] {
+            let mut bytes = vec![0; 137];
+            bytes[..2].copy_from_slice(b"CC");
+            bytes.extend_from_slice(b"ABCDEFGH");
+            bytes.resize(137 + stride - 1, 0);
+            bytes.extend_from_slice(b"WINDOW");
+            bytes.resize(bytes.len() + stride, b'X');
+            // The longer name starts during WINDOW and ends beyond the
+            // overlap of the first confirmation window.
+            for count in [6, 33] {
+                let mut names: Vec<OsString> = ["CC", "CDEF", "ABCDEFGH", "WINDOW", "ABSENT"]
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect();
+                names.push(format!("INDOW{}", "X".repeat(stride - 4)).into());
+                names.extend((6..count).map(|i| OsString::from(format!("KEY_{i}"))));
+                let found = find_mentions(bytes.as_slice(), &names).unwrap();
+                for (name, result) in names.iter().zip(found) {
+                    assert_eq!(
+                        matches!(result, Mention::Present),
+                        memchr::memmem::find(&bytes, name.as_encoded_bytes()).is_some(),
+                        "{stride} {count} {name:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn short_names_use_bounded_searches() {
         // Only the short name matches. A tiny haystack would bypass SIMD
         // even on targets with a packed searcher.
@@ -867,6 +911,8 @@ mod tests {
         let bytes = vec![b'A'; SEARCH_BLOCK];
         let file = bytes.as_slice().chain(Fails);
         assert!(find_mentions(file, &[OsString::from("A")]).is_none());
+        let names = ["AA", "BCDE", "CDEF", "DEFG"].map(OsString::from);
+        assert!(find_mentions(bytes.as_slice().chain(Fails), &names).is_none());
     }
 
     #[test]
