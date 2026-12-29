@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use super::{
     Blob, Candidate, ContentHash, Fetch, Index, LookupKey, MAX_MANIFEST, Payload,
     SharedStorageLayout, Tier, decode_index, decode_manifest, edit_index, install, read_manifest,
-    verify,
 };
 use crate::CargoResult;
 use crate::shared_storage::read_limited;
@@ -107,8 +106,7 @@ fn put_batch(
             source.symlink_metadata()?.len() == *size,
             "invalid virtual snapshot object size"
         );
-        verify(blob, &source)?;
-        tier.put(blob, Payload::Path(&source))?;
+        tier.put_object(*hash, &source)?;
         return Ok(*hash);
     }
     let mut bytes = Vec::with_capacity(batch.size as usize);

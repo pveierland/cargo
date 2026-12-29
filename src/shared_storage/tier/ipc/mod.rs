@@ -201,6 +201,41 @@ impl Client {
             .tempdir_in(&self.staging)?)
     }
 
+    fn stage_upload(
+        &self,
+        blob: Blob,
+        source: Payload<'_>,
+        deadline: Instant,
+    ) -> CargoResult<(TempDir, Instant)> {
+        let dir = self.stage()?;
+        let path = dir.path().join(FILE);
+        let mut file = File::create_new(&path)?;
+        match source {
+            Payload::Path(source) => stream(blob, source, &mut file, None, deadline)?,
+            Payload::Stream(source, check) => stream_checked(blob, source, &mut file, None, check)?,
+            #[cfg(target_os = "linux")]
+            Payload::Bytes(bytes) => {
+                ensure!(
+                    bytes.len() as u64 <= blob.limit()
+                        && ContentHash::of_bytes(bytes) == blob.hash(),
+                    "invalid storage payload"
+                );
+                file.write_all(bytes)?;
+            }
+        }
+        drop(file);
+        // Cold local reads used to happen during verification, before
+        // the service operation started. Keep them under the publication
+        // budget without charging the request.
+        let deadline = if let Payload::Stream(_, check) = source {
+            check()?;
+            Instant::now() + self.timeout
+        } else {
+            deadline
+        };
+        Ok((dir, deadline))
+    }
+
     fn send(
         &mut self,
         key: &Key,
@@ -284,6 +319,18 @@ fn stream(
     expected: Option<u64>,
     deadline: Instant,
 ) -> CargoResult<()> {
+    stream_checked(blob, source, into, expected, &|| {
+        remaining(deadline).map(|_| ())
+    })
+}
+
+pub(super) fn stream_checked(
+    blob: Blob,
+    source: &Path,
+    into: &mut impl Write,
+    expected: Option<u64>,
+    check: &dyn Fn() -> io::Result<()>,
+) -> CargoResult<()> {
     let mut source = super::regular_file(source, blob.limit())?;
     let size = source.metadata()?.len();
     ensure!(
@@ -294,7 +341,7 @@ fn stream(
     let mut hash = blake3::Hasher::new();
     let mut left = size;
     while left != 0 {
-        remaining(deadline)?;
+        check()?;
         let len = left.min(buffer.len() as u64) as usize;
         source.read_exact(&mut buffer[..len])?;
         hash.update(&buffer[..len]);
@@ -306,7 +353,7 @@ fn stream(
         "invalid storage object {}",
         blob.hash()
     );
-    remaining(deadline)?;
+    check()?;
     Ok(())
 }
 
@@ -412,6 +459,12 @@ impl Tier for Client {
         self.acknowledge_pack(hash, size)
     }
 
+    fn verifies_object_on_put(&self) -> bool {
+        // stream checks the regular file, length, EOF and digest while
+        // copying to a private directory, before send can expose it.
+        true
+    }
+
     fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
         let deadline = Instant::now() + self.timeout;
         #[cfg(target_os = "linux")]
@@ -420,22 +473,7 @@ impl Tier for Client {
         {
             return Ok(());
         }
-        let dir = self.stage()?;
-        let path = dir.path().join(FILE);
-        let mut file = File::create_new(&path)?;
-        match source {
-            Payload::Path(source) => stream(blob, source, &mut file, None, deadline)?,
-            #[cfg(target_os = "linux")]
-            Payload::Bytes(bytes) => {
-                ensure!(
-                    bytes.len() as u64 <= blob.limit()
-                        && ContentHash::of_bytes(bytes) == blob.hash(),
-                    "invalid storage payload"
-                );
-                file.write_all(bytes)?;
-            }
-        }
-        drop(file);
+        let (dir, deadline) = self.stage_upload(blob, source, deadline)?;
         let reply = self.send(&blob.into(), Operation::Put, &dir, deadline)?;
         ensure!(reply == Reply::Stored, "immutable storage write failed");
         Ok(())
@@ -556,6 +594,60 @@ mod tests {
             assert_eq!(error.to_string(), "storage repository changed");
             server.join().unwrap()
         })?;
+        assert_eq!(fs::read_dir(staging)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn staging_a_local_object_preserves_the_request_budget() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let timeout = Duration::from_secs(1);
+        let client = Client::new(
+            tmp.path().join("socket"),
+            tmp.path().to_owned(),
+            None,
+            timeout,
+        );
+        let path = tmp.path().join("object");
+        fs::write(&path, b"contents")?;
+        let blob = Blob::Object(ContentHash::of_bytes(b"contents"));
+        let start = Instant::now();
+        let source = Payload::Stream(&path, &|| Ok(()));
+        let (dir, deadline) = client.stage_upload(blob, source, start)?;
+        assert!(deadline >= start + timeout);
+        assert_eq!(fs::read(dir.path().join(FILE))?, b"contents");
+        // An ordinary path still has to finish within the initial deadline.
+        assert!(
+            client
+                .stage_upload(blob, Payload::Path(&path), start)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_local_objects_never_reach_the_service() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let staging = tmp.path().join("staging");
+        fs::create_dir(&staging)?;
+        let mut client = Client::new(
+            tmp.path().join("missing-socket"),
+            staging.clone(),
+            None,
+            Duration::from_secs(5),
+        );
+        let path = tmp.path().join("object");
+        let hash = ContentHash::of_bytes(b"expected");
+        for bytes in [b"modified".as_slice(), b"short", b"expected!"] {
+            fs::write(&path, bytes)?;
+            assert!(client.put_object(hash, &path).is_err());
+        }
+        fs::write(&path, b"expected")?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(client.put_object(hash, &link).is_err());
+        assert!(client.put_object(hash, tmp.path()).is_err());
+        assert_eq!(client.failures, 0, "attempted a connection");
         assert_eq!(fs::read_dir(staging)?.count(), 0);
         Ok(())
     }

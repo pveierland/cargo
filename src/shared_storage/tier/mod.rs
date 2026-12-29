@@ -102,6 +102,10 @@ enum Fetch {
 /// through the normal publication queue without another staging copy.
 enum Payload<'a> {
     Path(&'a Path),
+    /// Check the local object's contents while staging, under the
+    /// publisher's budget. Only tiers opting into this receive it.
+    #[cfg(unix)]
+    Stream(&'a Path, &'a dyn Fn() -> io::Result<()>),
     #[cfg(target_os = "linux")]
     Bytes(&'a [u8]),
 }
@@ -199,6 +203,26 @@ trait Tier: Send {
     #[cfg(target_os = "linux")]
     fn pack_stored(&mut self, _hash: ContentHash, _size: u64) -> CargoResult<bool> {
         Ok(false)
+    }
+
+    /// True only if putting an object path always checks the source digest
+    /// before sending anything, including when the upload can be skipped.
+    #[cfg(unix)]
+    fn verifies_object_on_put(&self) -> bool {
+        false
+    }
+
+    fn put_object(&mut self, hash: ContentHash, source: &Path) -> CargoResult<()> {
+        let blob = Blob::Object(hash);
+        #[cfg(unix)]
+        if self.verifies_object_on_put() {
+            // Keep the partition, file type and size checks before waiting
+            // for another publisher. Only defer reading the contents.
+            regular_file(source, blob.limit())?;
+            return self.put(blob, Payload::Stream(source, &|| Ok(())));
+        }
+        verify(blob, source)?;
+        self.put(blob, Payload::Path(source))
     }
 
     fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()>;
@@ -527,10 +551,7 @@ fn publish(
         return Ok(());
     }
     for hash in objects {
-        let blob = Blob::Object(hash);
-        let source = blob.path(local);
-        verify(blob, &source)?;
-        tier.put(blob, Payload::Path(&source))?;
+        tier.put_object(hash, &local.object_path(hash))?;
     }
     tier.put(
         Blob::Manifest(candidate.entry),

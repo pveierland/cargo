@@ -164,6 +164,8 @@ impl Tier for Directory {
         self.staging()?;
         super::install(blob, &blob.path(&self.layout), |dest| match source {
             Payload::Path(path) => copy(blob, path, dest),
+            #[cfg(unix)]
+            Payload::Stream(..) => anyhow::bail!("directory uploads require a verified source"),
             #[cfg(target_os = "linux")]
             Payload::Bytes(bytes) => {
                 dest.write_all(bytes)?;

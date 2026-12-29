@@ -1084,17 +1084,49 @@ impl Tier for Transfer<'_> {
         Ok(result)
     }
 
+    #[cfg(unix)]
+    fn verifies_object_on_put(&self) -> bool {
+        self.tier.verifies_object_on_put()
+    }
+
     fn put(&mut self, blob: Blob, source: Payload<'_>) -> CargoResult<()> {
         // Each replay first checks that the connection still identifies
         // this worker's repository. Only reuse acknowledged immutable puts.
         let slot = self.uploaded.slot(blob);
         let mut status = slot.as_ref().map(|slot| slot.lock().unwrap());
+        #[cfg(unix)]
+        let check;
+        #[cfg(unix)]
+        let source = if let Payload::Stream(path, previous) = source {
+            let budget = self.budget;
+            check = move || {
+                previous()?;
+                if budget.expired(Instant::now()) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok(())
+            };
+            Payload::Stream(path, &check)
+        } else {
+            source
+        };
         if matches!(status.as_deref(), Some(Upload::Stored)) {
+            // Stored is terminal. Let other publishers check their own
+            // files in parallel, even for a large shared object.
+            drop(status);
+            // An acknowledgement covers the destination, not the local
+            // file from which this caller would have uploaded the object.
+            #[cfg(unix)]
+            if let Payload::Stream(path, check) = source {
+                super::ipc::stream_checked(blob, path, &mut io::sink(), None, check)?;
+            }
             self.totals.reused_uploads += 1;
             return Ok(());
         }
         let len = match &source {
             Payload::Path(path) => path.symlink_metadata()?.len(),
+            #[cfg(unix)]
+            Payload::Stream(path, _) => path.symlink_metadata()?.len(),
             #[cfg(target_os = "linux")]
             Payload::Bytes(bytes) => bytes.len() as u64,
         };
@@ -2789,6 +2821,121 @@ mod tests {
         assert_eq!(totals.blob_writes, 2);
         assert_eq!(totals.reused_uploads, 2);
         assert_eq!(totals.index_writes, 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_can_expire_while_staging_or_rechecking_an_object() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut client = super::super::ipc::Client::new(
+            tmp.path().join("missing-socket"),
+            tmp.path().to_owned(),
+            None,
+            Duration::from_secs(5),
+        );
+        let bytes = vec![7; 256 << 10];
+        let hash = ContentHash::of_bytes(&bytes);
+        let path = tmp.path().join("source");
+        fs::write(&path, bytes)?;
+        for reused in [false, true] {
+            let stop = OnceLock::new();
+            let uploaded = Uploads::default();
+            if reused {
+                *uploaded.slot(Blob::Object(hash)).unwrap().lock().unwrap() = Upload::Stored;
+            }
+            let mut transfer = Transfer {
+                tier: &mut client,
+                totals: &mut Totals::default(),
+                budget: Budget::Publish(&stop),
+                uploaded: &uploaded,
+                operations: 0,
+            };
+            let checks = std::cell::Cell::new(0);
+            let check = || {
+                let slot = uploaded.slot(Blob::Object(hash)).unwrap();
+                assert_eq!(slot.try_lock().is_ok(), reused);
+                checks.set(checks.get() + 1);
+                if checks.get() == 2 {
+                    stop.set(Instant::now()).unwrap();
+                }
+                Ok(())
+            };
+            let source = Payload::Stream(&path, &check);
+            let error = transfer.put(Blob::Object(hash), source).unwrap_err();
+            assert_eq!(
+                error.downcast::<io::Error>()?.kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert_eq!(checks.get(), 2);
+            assert_eq!(transfer.totals.blob_writes, 0);
+            assert_eq!(transfer.totals.reused_uploads, 0);
+            assert_eq!(transfer.operations, usize::from(!reused));
+            assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reusing_a_streamed_upload_requires_a_matching_source() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut client = super::super::ipc::Client::new(
+            tmp.path().join("missing-socket"),
+            tmp.path().to_owned(),
+            None,
+            Duration::from_secs(5),
+        );
+        let hash = ContentHash::of_bytes(b"contents");
+        let uploaded = Uploads::default();
+        *uploaded.slot(Blob::Object(hash)).unwrap().lock().unwrap() = Upload::Stored;
+        let mut transfer = Transfer {
+            tier: &mut client,
+            totals: &mut Totals::default(),
+            budget: Budget::Publish(&OnceLock::new()),
+            uploaded: &uploaded,
+            operations: 0,
+        };
+        assert!(transfer.verifies_object_on_put());
+        let path = tmp.path().join("source");
+        fs::write(&path, b"modified")?;
+        assert!(transfer.put_object(hash, &path).is_err());
+        assert_eq!(transfer.totals.reused_uploads, 0);
+        fs::write(&path, b"contents")?;
+        transfer.put_object(hash, &path)?;
+        assert_eq!(transfer.totals.reused_uploads, 1);
+        assert_eq!(transfer.operations, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn acknowledged_upload_still_checks_the_local_object() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let mut remote = Directory::new(&tmp.path().join("remote"));
+        let item = candidate(&store, b"contents");
+        let mut totals = Totals::default();
+        let mut transfer = Transfer {
+            tier: &mut remote,
+            totals: &mut totals,
+            budget: Budget::Publish(&OnceLock::new()),
+            uploaded: &Uploads::default(),
+            operations: 0,
+        };
+        let key = |bytes| LookupKey::from_hash(ContentHash::of_bytes(bytes));
+        publish(&mut transfer, &store.layout, key(b"one"), item.clone())?;
+        let path = store.layout.object_path(ContentHash::of_bytes(b"contents"));
+        fs::remove_file(&path)?;
+        fs::write(&path, b"modified")?;
+        assert!(publish(&mut transfer, &store.layout, key(b"two"), item.clone()).is_err());
+        assert_eq!(totals.reused_uploads, 0);
+        assert!(remote.read(key(b"two"))?.is_none());
+        // A new connection may also skip the copy on finding a valid
+        // destination object. It must still reject a damaged source.
+        assert!(publish(&mut remote, &store.layout, key(b"two"), item.clone()).is_err());
+        assert!(remote.read(key(b"two"))?.is_none());
+        fs::write(path, b"contents")?;
+        publish(&mut remote, &store.layout, key(b"two"), item)?;
         Ok(())
     }
 
