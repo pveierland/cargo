@@ -102,11 +102,20 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
         }
     }
 
-    /// For the graph built once and then only read by a Resolve. Do not
-    /// use for backtracking: a write after cloning copies the outer tree.
+    /// Start with an unshared tree for resolution. Before backtracking,
+    /// call `prepare_for_backtracking` so writes can share subtrees.
     pub(crate) fn for_resolve() -> Self {
         Self {
             nodes: OrderedMap::default(),
+        }
+    }
+
+    /// Move the outer tree into a persistent map before the first snapshot.
+    /// Each node keeps its existing adjacency list and edge values.
+    pub(crate) fn prepare_for_backtracking(&mut self) {
+        if let OrderedMap::Tree(nodes) = &mut self.nodes {
+            let nodes = std::mem::take(Rc::make_mut(nodes));
+            self.nodes = OrderedMap::Persistent(nodes.into_iter().collect());
         }
     }
 
@@ -205,6 +214,13 @@ impl<N: Eq + Ord + Clone, E: Default + Clone> Graph<N, E> {
 
     pub fn iter(&self) -> impl Iterator<Item = &N> {
         self.nodes.keys()
+    }
+
+    /// Walk every node and its outgoing edges in order without looking up each node again.
+    pub(crate) fn nodes_with_edges(
+        &self,
+    ) -> impl Iterator<Item = (&N, impl Iterator<Item = (&N, &E)>)> {
+        self.nodes.iter().map(|(node, edges)| (node, edges.iter()))
     }
 
     pub fn len(&self) -> usize {
@@ -357,6 +373,42 @@ fn backtracking_preserves_edges_and_order() {
         alternate.edges(&1).collect::<Vec<_>>(),
         [(&2, &3), (&3, &1), (&4, &4)]
     );
+}
+
+#[test]
+fn preparing_for_backtracking_preserves_order_and_snapshots() {
+    let mut graph = Graph::for_resolve();
+    let mut reference = Graph::new();
+    for g in [&mut graph, &mut reference] {
+        g.add(0);
+        for i in (1..=128).rev() {
+            *g.link(i, 0) = i;
+            *g.link(1, i) = i;
+        }
+    }
+    let before = graph.clone();
+    assert!(matches!(before.nodes, OrderedMap::Tree(_)));
+    graph.prepare_for_backtracking();
+    let frame = graph.clone();
+    graph.prepare_for_backtracking();
+    assert!(matches!(frame.nodes, OrderedMap::Persistent(_)));
+    assert_eq!(before, reference);
+    assert_eq!(frame, reference);
+    assert!(
+        graph
+            .nodes_with_edges()
+            .map(|(node, _)| node)
+            .eq(reference.iter())
+    );
+    for (node, edges) in graph.nodes_with_edges() {
+        assert!(edges.eq(reference.edges(node)));
+    }
+    graph.update_edge(1, 64, |v| *v += 1);
+    graph.update_edge(129, 0, |v| *v = 129);
+    assert_eq!(graph.edge(&1, &64), Some(&65));
+    assert_eq!(graph.edge(&129, &0), Some(&129));
+    assert_eq!(frame, reference);
+    assert_eq!(before, reference);
 }
 
 #[test]

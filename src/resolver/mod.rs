@@ -380,7 +380,7 @@ fn activate_deps_loop(
             // if we can.
             let backtrack = if has_another {
                 Some(BacktrackFrame {
-                    context: ResolverContext::clone(&resolver_ctx),
+                    context: resolver_ctx.snapshot(),
                     remaining_deps: remaining_deps.clone(),
                     remaining_candidates: remaining_candidates.clone(),
                     parent: Summary::clone(&parent),

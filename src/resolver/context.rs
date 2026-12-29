@@ -84,8 +84,16 @@ impl ResolverContext {
             activations: im_rc::HashMap::default(),
             resolve_features: im_rc::HashMap::default(),
             links: im_rc::HashMap::default(),
-            parents: Graph::new(),
+            parents: Graph::for_resolve(),
         }
+    }
+
+    /// Resolutions with only one candidate per dependency never need a snapshot.
+    /// Switch both the live context and the saved frame to persistent parent maps
+    /// when we first have an alternative to try.
+    pub(super) fn snapshot(&mut self) -> Self {
+        self.parents.prepare_for_backtracking();
+        self.clone()
     }
 
     /// Activate this summary by inserting it into our list of known activations.
@@ -227,9 +235,9 @@ impl ResolverContext {
         self.activations
             .values()
             .for_each(|(r, _)| graph.add(r.package_id()));
-        for i in self.parents.iter() {
+        for (i, parents) in self.parents.nodes_with_edges() {
             graph.add(*i);
-            for (o, e) in self.parents.edges(i) {
+            for (o, e) in parents {
                 let old_link = graph.link(*o, *i);
                 assert!(old_link.is_empty());
                 *old_link = e.iter().cloned().collect();
@@ -265,7 +273,7 @@ fn parent_deps_preserve_order_and_backtracking() -> crate::CargoResult<()> {
         cx.parents.update_edge(child, parent, |edge| {
             assert_eq!(edge.insert(dep.clone()), reference.insert(dep));
         });
-        snapshots.push((cx.clone(), reference.clone()));
+        snapshots.push((cx.snapshot(), reference.clone()));
     }
 
     // Revisit earlier frames after both promotion and duplicate replacement.
