@@ -866,7 +866,13 @@ impl IndexSummary {
         // Make sure to consider the INDEX_V_MAX and CURRENT_CACHE_VERSION
         // values carefully when making changes here.
         let index_summary = (|| {
-            let index = serde_json::from_slice::<IndexPackage<'_>>(line)?;
+            // Check UTF-8 once per row so serde_json can skip checking each
+            // field name and value. Keep the byte parser for invalid UTF-8,
+            // which can occur in a field the schema ignores.
+            let index: IndexPackage<'_> = match std::str::from_utf8(line) {
+                Ok(text) => serde_json::from_str(text)?,
+                Err(_) => serde_json::from_slice(line)?,
+            };
             let subset = IndexSubset {
                 v: index.v,
                 yanked: index.yanked,
@@ -1086,6 +1092,32 @@ fn snapshot(name: &str, data: &[u8]) -> Option<Vec<u8>> {
         }
     }
     (!bytes.is_empty()).then_some(bytes)
+}
+
+#[test]
+fn index_row_preserves_ignored_bytes_and_invalid_field_recovery() -> CargoResult<()> {
+    let home = tempfile::tempdir()?;
+    let id = SourceId::for_local_registry(home.path())?;
+    let parse = |suffix: &[u8]| {
+        let prefix = br#"{"name":"a\u0062","vers":"1.0.0","deps":[],"cksum":"z","#;
+        IndexSummary::parse(
+            &[prefix.as_slice(), suffix].concat(),
+            id,
+            &CliUnstable::default(),
+        )
+    };
+    for suffix in [br#""extra":"\u00e9"}"#.as_slice(), b"\"extra\":\"\xff\"}"] {
+        let row = parse(suffix)?;
+        assert_eq!(row.package_id().name().as_str(), "ab");
+        assert!(matches!(row, IndexSummary::Candidate(_)));
+    }
+    for suffix in [
+        br#""cksum":"duplicate"}"#.as_slice(),
+        b"\"links\":\"\xff\"}",
+    ] {
+        assert!(matches!(parse(suffix)?, IndexSummary::Invalid(_)));
+    }
+    Ok(())
 }
 
 #[test]
