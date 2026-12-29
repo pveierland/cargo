@@ -1,4 +1,4 @@
-//! Shared concurrency limit for capture and installation. The calling
+//! Shared concurrency limit for capture, installation and verification. The calling
 //! thread does work too. No helper waits for a jobserver token.
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,16 +10,21 @@ use crate::context::JobsConfig;
 use crate::{CargoResult, GlobalContext};
 
 #[derive(Clone, Copy)]
-pub(super) struct Workers<'a> {
+pub(crate) struct Workers<'a> {
     limit: usize,
     client: Option<&'a jobserver::Client>,
 }
 
 impl<'a> Workers<'a> {
     pub(super) fn new(gctx: &'a GlobalContext) -> CargoResult<Self> {
+        Self::with_default(gctx, 1)
+    }
+
+    /// The default applies only when the user has not set a worker limit.
+    pub(crate) fn with_default(gctx: &'a GlobalContext, default: u32) -> CargoResult<Self> {
         let workers = gctx
             .get::<Option<u32>>(["virtual-paths", "workers"])?
-            .unwrap_or(1);
+            .unwrap_or(default);
         ensure!(
             (1..=4).contains(&workers),
             "virtual-paths.workers must be between 1 and 4"
@@ -40,11 +45,26 @@ impl<'a> Workers<'a> {
         })
     }
 
+    pub(crate) fn serial() -> Self {
+        Self {
+            limit: 1,
+            client: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(limit: usize) -> Self {
+        Self {
+            limit,
+            client: None,
+        }
+    }
+
     pub(super) fn parallel(self) -> bool {
         self.limit > 1
     }
 
-    pub(super) fn run<I, R>(
+    pub(crate) fn run<I, R>(
         self,
         operation: &'static str,
         items: I,

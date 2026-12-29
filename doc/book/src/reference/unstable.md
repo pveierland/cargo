@@ -2935,6 +2935,12 @@ and tool identities must match. Receipts require nonterminal output,
 immutable Nix host tools and no scripts, wrappers or Cargo configuration.
 Additional input mounts and portable bundles use normal Cargo.
 
+When Cargo itself runs outside the immutable store, each lookup verifies the
+complete running executable. Large images can use up to four workers for
+this read. The limit respects `virtual-paths.workers`, configured build jobs
+and available parallelism. Cargo reads serially under an inherited jobserver.
+This can reduce latency at the cost of extra CPU time.
+
 Start with an empty or absent target profile. Cargo stores up to eight successful
 commands per profile under `checks-v1` in local storage, up to 1 MiB total.
 Like the rest of Cargo home, this storage must be trusted. Receipts can

@@ -17,7 +17,7 @@ use cargo_util::paths;
 use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 
-use self::workers::Workers;
+pub(crate) use self::workers::Workers;
 use super::analysis::SnapshotWork;
 use super::keys::{ContentHash, LookupKey};
 use super::store::{self, Candidate, Index, LoadedManifest, Store, StoredFile};

@@ -135,6 +135,72 @@ fn immutable(path: &Path) -> bool {
             .is_ok_and(|m| m.is_file() && m.permissions().readonly())
 }
 
+fn running_image(gctx: &GlobalContext) -> Option<blake3::Hash> {
+    let file = fs::File::open("/proc/self/exe").ok()?;
+    let before = file.metadata().ok()?;
+    if !before.is_file() || before.len() == 0 {
+        return None;
+    }
+    // Stay within the caller's slot when running under a jobserver.
+    let workers = if before.len() < 4 * 1024 * 1024 || gctx.jobserver_from_env().is_some() {
+        snapshot::Workers::serial()
+    } else {
+        snapshot::Workers::with_default(gctx, 4).unwrap_or_else(|_| snapshot::Workers::serial())
+    };
+    let digest = image_digest(&file, before.len(), workers)?;
+    let after = file.metadata().ok()?;
+    (before.len() == after.len()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec())
+    .then_some(digest)
+}
+
+// Twelve fixed ranges divide evenly over two, three or four workers.
+// The split and ordered digest are independent of the available CPUs.
+fn image_digest(file: &fs::File, len: u64, workers: snapshot::Workers<'_>) -> Option<blake3::Hash> {
+    use std::os::unix::fs::FileExt as _;
+
+    const PARTS: usize = 12;
+    let width = len / PARTS as u64;
+    let mut parts = [None; PARTS];
+    workers
+        .run(
+            "verify Cargo image",
+            parts.iter_mut().enumerate(),
+            |(index, slot), buffer: &mut Vec<u8>| {
+                buffer.resize(64 * 1024, 0);
+                let mut offset = index as u64 * width;
+                let end = if index == PARTS - 1 {
+                    len
+                } else {
+                    offset + width
+                };
+                let size = end - offset;
+                let mut hasher = blake3::Hasher::new();
+                while offset < end {
+                    let n = (end - offset).min(buffer.len() as u64) as usize;
+                    file.read_exact_at(&mut buffer[..n], offset)?;
+                    hasher.update(&buffer[..n]);
+                    offset += n as u64;
+                }
+                *slot = Some((size, hasher.finalize()));
+                Ok(())
+            },
+        )
+        .ok()?;
+    if file.read_at(&mut [0], len).ok()? != 0 {
+        return None;
+    }
+    let mut image = blake3::Hasher::new_derive_key("cargo.virtual-check.image.v1");
+    image.update(&len.to_le_bytes());
+    for part in parts {
+        let (size, digest) = part?;
+        image.update(&size.to_le_bytes());
+        image.update(digest.as_bytes());
+    }
+    Some(image.finalize())
+}
+
 impl<'a> Check<'a> {
     #[allow(
         clippy::disallowed_methods,
@@ -204,18 +270,9 @@ impl<'a> Check<'a> {
             }
             field(&mut h, path.as_os_str());
         }
-        let cargo = std::env::current_exe().ok()?;
-        field(&mut h, cargo.as_os_str());
-        if !immutable(&cargo) {
-            let mut binary = blake3::Hasher::new();
-            binary
-                .update_reader(fs::File::open("/proc/self/exe").ok()?)
-                .ok()?;
-            h.update(binary.finalize().as_bytes());
-        }
+        // Reject unsupported inputs before reading the running image.
         let mut environment = std::env::vars_os().collect::<Vec<_>>();
-        environment.sort();
-        for (name, value) in environment {
+        for (name, _) in &environment {
             let key = name.to_str()?;
             if (key.starts_with("CARGO_")
                 && !matches!(
@@ -229,6 +286,14 @@ impl<'a> Check<'a> {
             {
                 return None;
             }
+        }
+        let cargo = std::env::current_exe().ok()?;
+        field(&mut h, cargo.as_os_str());
+        if !immutable(&cargo) {
+            h.update(running_image(gctx)?.as_bytes());
+        }
+        environment.sort();
+        for (name, value) in environment {
             field(&mut h, &name);
             field(&mut h, &value);
         }
@@ -880,6 +945,56 @@ mod tests {
         let parent = Products::observe(&profile, None, None).unwrap();
         assert_ne!(parent.generation, child.generation);
         assert_ne!(parent.units, receipt.units);
+    }
+
+    #[test]
+    fn image_digest_covers_ordered_ranges_independently_of_workers() {
+        let width = 64 * 1024 + 1;
+        let bytes: Vec<u8> = (0..12 * width + 11).map(|i| (i % 251) as u8).collect();
+        let len = bytes.len() as u64;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        // Independent whole-slice reference, including a partial final read
+        // in every range and a remainder in the last.
+        let mut expected = blake3::Hasher::new_derive_key("cargo.virtual-check.image.v1");
+        expected.update(&len.to_le_bytes());
+        for i in 0..12 {
+            let end = if i == 11 {
+                bytes.len()
+            } else {
+                (i + 1) * width
+            };
+            let part = &bytes[i * width..end];
+            expected.update(&(part.len() as u64).to_le_bytes());
+            expected.update(blake3::hash(part).as_bytes());
+        }
+        let expected = expected.finalize();
+        for workers in 1..=4 {
+            assert_eq!(
+                image_digest(&file, len, snapshot::Workers::for_test(workers)),
+                Some(expected)
+            );
+            assert_eq!(file.stream_position().unwrap(), len);
+        }
+        file.rewind().unwrap();
+        file.write_all(&[bytes[0] ^ 1]).unwrap();
+        assert_ne!(
+            image_digest(&file, len, snapshot::Workers::for_test(2)).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn image_digest_requires_exact_length_and_readable_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        let mut writer = fs::File::create(&path).unwrap();
+        writer.write_all(&[42; 100]).unwrap();
+        assert!(image_digest(&writer, 100, snapshot::Workers::for_test(2)).is_none());
+        let file = fs::File::open(&path).unwrap();
+        assert!(image_digest(&file, 99, snapshot::Workers::for_test(2)).is_none());
+        assert!(image_digest(&file, 101, snapshot::Workers::for_test(2)).is_none());
+        assert!(image_digest(&file, 100, snapshot::Workers::for_test(2)).is_some());
     }
 
     #[test]
