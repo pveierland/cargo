@@ -1638,6 +1638,12 @@ impl GlobalCacheTracker {
 /// Unfortunately it is a bit tricky to share this code without a macro.
 macro_rules! insert_or_update_parent {
     ($self:expr, $conn:expr, $table_name:expr, $timestamps_field:ident, $keys_field:ident, $encoded_name:ident) => {
+        // A workspace-only build can record build directories without
+        // touching a registry or Git database. Don't compile SQL for
+        // an empty set of parent entries.
+        if $self.$timestamps_field.is_empty() {
+            return Ok(());
+        }
         let mut select_stmt = $conn.prepare_cached(concat!(
             "SELECT id, timestamp FROM ",
             $table_name,
@@ -2216,4 +2222,26 @@ fn du(path: &Path, table_name: &str) -> CargoResult<u64> {
     } else {
         cargo_util::du(&path, &[])
     }
+}
+
+#[test]
+fn empty_source_batches_do_not_prepare_sql() -> CargoResult<()> {
+    // Preparing even an unused statement would fail without the schema.
+    let mut conn = Connection::open_in_memory()?;
+    let mut pending = DeferredGlobalLastUse::new();
+    pending.insert_registry_index_from_cache(&conn)?;
+    pending.insert_git_db_from_cache(&conn)?;
+
+    sqlite::migrate(&mut conn, &migrations())?;
+    pending.mark_registry_index_used(RegistryIndex {
+        encoded_registry_name: "example".into(),
+    });
+    pending.insert_registry_index_from_cache(&conn)?;
+    assert!(pending.is_empty());
+    assert_eq!(
+        conn.query_row("SELECT name FROM registry_index", [], |row| row
+            .get::<_, String>(0))?,
+        "example"
+    );
+    Ok(())
 }

@@ -82,14 +82,20 @@ pub fn basic_migration(stmt: &'static str) -> Migration {
 ///
 /// See [`Migration`] for more information.
 pub fn migrate(conn: &mut Connection, migrations: &[Migration]) -> CargoResult<()> {
-    // EXCLUSIVE ensures that it starts with an exclusive write lock. No other
-    // readers will be allowed. This generally shouldn't be needed if there is
-    // a file lock, but might be helpful in cases where cargo's `FileLock`
-    // failed.
+    fn version(conn: &Connection) -> rusqlite::Result<usize> {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+    }
+
+    // Migrations only add to the schema, so a concurrent upgrade cannot
+    // invalidate a version that already satisfies this Cargo.
+    if version(conn)? >= migrations.len() {
+        return Ok(());
+    }
+
+    // Another connection may have migrated between the read and the lock.
+    // Recheck under exclusive access before applying any changes.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-    let user_version = tx.query_row("SELECT user_version FROM pragma_user_version", [], |row| {
-        row.get(0)
-    })?;
+    let user_version = version(&tx)?;
     if user_version < migrations.len() {
         for migration in &migrations[user_version..] {
             migration(&tx)?;
@@ -103,6 +109,32 @@ pub fn migrate(conn: &mut Connection, migrations: &[Migration]) -> CargoResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_schema_allows_concurrent_readers() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut conn = Connection::open(&path)?;
+        conn.pragma_update(None, "journal_mode", "DELETE")?;
+        let mut migrations = vec![basic_migration("CREATE TABLE foo (a)")];
+        migrate(&mut conn, &migrations)?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+
+        let mut reader = Connection::open(&path)?;
+        let tx = reader.transaction()?;
+        tx.query_row("SELECT COUNT(*) FROM foo", [], |_| Ok(()))?;
+        migrate(&mut conn, &migrations)?;
+        // Newer databases retain compatibility with earlier Cargo versions.
+        migrate(&mut conn, &[])?;
+
+        // A real migration must still wait for exclusive access.
+        migrations.push(basic_migration("ALTER TABLE foo ADD COLUMN b"));
+        assert!(migrate(&mut conn, &migrations).is_err());
+        tx.commit()?;
+        migrate(&mut conn, &migrations)?;
+        conn.execute("INSERT INTO foo VALUES (1, 2)", [])?;
+        Ok(())
+    }
 
     #[test]
     fn migrate_twice() -> CargoResult<()> {
