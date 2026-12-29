@@ -27,15 +27,15 @@ use cargo_util::{ProcessBuilder, paths};
 use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 
-use super::effects::{Evidence, Placement, Surroundings, Unshared, Watch};
+use super::effects::{Evidence, ObservedInput, Placement, Surroundings, Unshared, Watch};
 use super::environment::SEARCH_PATH;
 use super::lease::Turn;
 use super::macros::{NativeOutput, Program, UncoveredInput, Withheld};
 use super::relocation::Relocation;
 use super::report::{Measurement, PublicationStatus};
 use super::{
-    Admission, BuildRunner, Candidate, CandidateEnv, CandidateFile, ContentHash, KeyHasher,
-    LookupKey, Publication, RootedPath, StoredFile, Unit, valid_env_name, within_root,
+    Admission, BuildRunner, Candidate, CandidateEnv, ContentHash, KeyHasher, LookupKey,
+    Publication, RootedPath, StoredFile, Unit, valid_env_name, within_root,
 };
 use crate::CargoResult;
 use crate::compiler::BuildOutput;
@@ -400,7 +400,7 @@ struct Conditions {
     /// the manifest supplies this input along with the finished files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     initial: Option<FolderName>,
-    inputs: Vec<CandidateFile>,
+    inputs: Vec<ObservedInput>,
     env: Vec<CandidateEnv>,
     /// Programs that can use other variables.
     programs: Vec<RootedPath>,

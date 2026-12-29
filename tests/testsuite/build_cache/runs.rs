@@ -286,6 +286,65 @@ fn changed_input() {
     assert_eq!(folders().len(), 2);
 }
 
+#[cfg(unix)]
+#[cargo_test]
+fn observed_package_root_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = r#"
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+        let value = std::fs::metadata(root).unwrap().mode() & 0o777;
+        std::fs::create_dir(out.join("dir")).unwrap();
+        std::fs::write(out.join("dir/value.rs"), format!("pub const VALUE: u32 = {value};")).unwrap();
+    "#;
+    let tree = |name, mode| {
+        let p = worktree(name, script, INCLUDE);
+        std::fs::set_permissions(p.root(), std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    };
+    executes(&tree("first", 0o750));
+    reuses(&tree("same", 0o750));
+    executes(&tree("private", 0o700));
+    reuses(&tree("again", 0o700));
+}
+
+#[cargo_test]
+fn inspection_distinguishes_plain_and_missing_paths_from_links() {
+    let run = |root: &str, kind: &str| {
+        let p = worktree(
+            root,
+            r#"
+                let kind = match std::fs::symlink_metadata("probe") {
+                    Ok(m) if m.is_symlink() => 1,
+                    Ok(_) => 2,
+                    Err(_) => 3,
+                };
+                // A failed open also records absence in the same input slot.
+                let opened = std::fs::File::open("probe").is_ok();
+                std::fs::create_dir(out.join("dir")).unwrap();
+                std::fs::write(out.join("dir/value.rs"),
+                    format!("pub const VALUE: (u32, bool) = ({kind}, {opened});")).unwrap();
+            "#,
+            INCLUDE,
+        );
+        match kind {
+            "plain" => p.change_file("probe", "42"),
+            "missing" => {}
+            target => std::os::unix::fs::symlink(target, p.root().join("probe")).unwrap(),
+        }
+        p
+    };
+    executes(&run("first", "plain"));
+    reuses(&run("same", "plain"));
+    // The followed file has identical bytes, permissions, size and link count.
+    executes(&run("linked", "input"));
+    executes(&run("absent", "missing"));
+    reuses(&run("still-absent", "missing"));
+    executes(&run("dangling", "nonexistent"));
+    reuses(&run("absent-again", "missing"));
+}
+
 #[cargo_test]
 fn same_files_from_another_script() {
     executes(&worktree("first", GENERATE, INCLUDE));
@@ -2905,6 +2964,117 @@ fn virtual_native_output_follows_forwarded_metadata() {
     run("restored", "one", 0);
     // Same metadata path, new bytes. The relay only forwards the name.
     run("changed", "two", 4);
+}
+
+#[cargo_test]
+fn virtual_native_output_rechecks_observed_permissions() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        use std::os::unix::fs::PermissionsExt;
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        println!("cargo::metadata=root={}", out.display());
+        let mode = std::env::var("NATIVE_INPUT").unwrap();
+        let file = out.join("file");
+        std::fs::write(&file, "unchanged").unwrap();
+        let bits = if mode == "original" { 0o600 } else { 0o400 };
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(bits)).unwrap();
+        let dir = out.join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        if mode == "private" {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let probe = out.join("probe");
+        let bytes = if matches!(mode.as_str(), "longer" | "linked") { "longer" } else { "x" };
+        std::fs::write(&probe, bytes).unwrap();
+        if mode == "linked" {
+            std::fs::hard_link(probe, out.join("alias")).unwrap();
+        }
+    "#,
+    );
+    Package::new("relay", "1.0.0")
+        .links("bridge")
+        .dep("generated", "1")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='relay'\nversion='1.0.0'\nlinks='bridge'\nedition='2021'\n\
+             [dependencies]\ngenerated='1'",
+        )
+        .file(
+            "build.rs",
+            r#"fn main() {
+                use std::{env, fs, path::PathBuf};
+                let root = PathBuf::from(env::var_os("DEP_NATIVE_ROOT").unwrap());
+                let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+                println!("cargo::metadata=root={}", root.display());
+                fs::write(out.join("root"), root.as_os_str().as_encoded_bytes()).unwrap();
+                fs::copy(root.join("file"), out.join("file")).unwrap();
+                fs::create_dir(out.join("dir")).unwrap();
+                fs::set_permissions(out.join("dir"), fs::metadata(root.join("dir")).unwrap().permissions()).unwrap();
+            }"#,
+        )
+        .file("src/lib.rs", r#"pub const OUT: &str = env!("OUT_DIR");"#)
+        .publish();
+    let run = |root: &str, value: &str, expected: usize| {
+        let p = project()
+            .at(root)
+            .file("Cargo.toml", &format!("{MANIFEST}\n[dependencies]\nrelay='1'"))
+            // This consumer sees only the forwarded path and embeds no paths.
+            .file(
+                "build.rs",
+                r#"fn main() {
+                    use std::{env, fs, os::unix::fs::MetadataExt};
+                    let root = env::var("DEP_BRIDGE_ROOT").unwrap();
+                    let mode = |name| fs::metadata(format!("{root}/{name}")).unwrap().mode() & 0o777;
+                    let out = env::var("OUT_DIR").unwrap();
+                    fs::write(format!("{out}/modes"), format!("{} {}", mode("file"), mode("dir"))).unwrap();
+                    let probe = fs::metadata(format!("{root}/probe")).unwrap();
+                    fs::write(format!("{out}/stat"), format!("{} {}", probe.len(), probe.nlink())).unwrap();
+                }"#,
+            )
+            .file(
+                "src/main.rs",
+                r#"fn main() {
+                    use std::{fs, os::unix::fs::MetadataExt};
+                    let root = fs::read_to_string(format!("{}/root", relay::OUT)).unwrap();
+                    let modes = |dir: &str| {
+                        let mode = |name| fs::metadata(format!("{dir}/{name}")).unwrap().mode() & 0o777;
+                        format!("{} {}", mode("file"), mode("dir"))
+                    };
+                    assert_eq!(modes(relay::OUT), modes(&root));
+                    assert_eq!(include_str!(concat!(env!("OUT_DIR"), "/modes")), modes(&root));
+                    let probe = fs::metadata(format!("{root}/probe")).unwrap();
+                    assert_eq!(include_str!(concat!(env!("OUT_DIR"), "/stat")),
+                        format!("{} {}", probe.len(), probe.nlink()));
+                    println!("{}", modes(&root));
+                }"#,
+            )
+            .build();
+        let output = virtual_native(&p, value).run();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            log.matches("/build_script_build`").count(),
+            expected,
+            "{log}"
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let original = run("first", "original", 3);
+    assert_eq!(run("restored", "original", 0), original);
+    let readonly = run("readonly", "readonly", 3);
+    assert_ne!(readonly, original);
+    // Only the final consumer inspects probe, without opening it.
+    assert_eq!(run("longer", "longer", 2), readonly);
+    assert_eq!(run("linked", "linked", 2), readonly);
+    assert_eq!(run("linked-again", "linked", 0), readonly);
+    // With a restrictive umask the directory can already be private.
+    if !readonly.ends_with(&format!(" {}\n", 0o700)) {
+        let private = run("private", "private", 3);
+        assert_ne!(private, readonly);
+        assert_eq!(run("again", "private", 0), private);
+    }
 }
 
 #[cargo_test]

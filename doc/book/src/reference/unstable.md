@@ -4058,9 +4058,14 @@ processor frequencies change.
 A result is reused only where all of the following are the same:
 
 - The executable of the script and the variables that Cargo sets for it.
-- The contents of each file that the script or one of its programs read, the
-  names in each directory that they listed, and the absence of each file that
-  they looked for. Files in the package or the workspace can be at another
+- The contents of each file that the script or one of its programs read,
+  the names in each directory they listed, and the absence of files they
+  looked for. Cargo also compares the Unix permission bits of observed
+  mutable files and directories. This includes generated files whose
+  permissions a dependent script copies. For metadata probes Cargo also
+  compares regular file sizes and hard link counts, and checks whether the
+  final path component is a symbolic link and where it points, even for
+  dangling links. Files in the package or the workspace can be at another
   location.
 - `PATH`, and which of the files that they found there can be executed. The
   directories of `PATH` in the worktree can be at another location.
