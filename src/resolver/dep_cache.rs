@@ -12,11 +12,12 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::hash::{BuildHasher as _, Hash, Hasher};
 use std::rc::Rc;
 use std::task::Poll;
 
 use anyhow::Context as _;
-use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::collections::{BuildHasher, HashMap, HashSet};
 use tracing::debug;
 
 use crate::resolver::context::ResolverContext;
@@ -35,6 +36,29 @@ use crate::util::interning::{INTERNED_DEFAULT, InternedString};
 use crate::workspace::{
     Dependency, FeatureValue, PackageId, PackageIdSpec, PackageIdSpecQuery, Registry, Summary,
 };
+
+// The poller hashes a miss again on insertion, when its map grows, and
+// when a pending query completes. Hash the dependency just once per call.
+// Keep the full key for equality, including the original version requirement.
+#[derive(Clone, Eq, PartialEq)]
+struct QueryKey {
+    query: (Dependency, Option<VersionOrdering>),
+    hash: u64,
+}
+
+impl QueryKey {
+    fn new(dep: &Dependency, first_version: Option<VersionOrdering>) -> Self {
+        let query = (dep.clone(), first_version);
+        let hash = BuildHasher.hash_one(&query);
+        Self { query, hash }
+    }
+}
+
+impl Hash for QueryKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
 
 pub struct RegistryQueryerAsync<'a, T: Registry> {
     pub registry: &'a T,
@@ -64,11 +88,8 @@ impl<'a, T: Registry> RegistryQueryerAsync<'a, T> {
     /// any candidates are returned which match an override then the override is
     /// applied by performing a second query for what the override should
     /// return.
-    async fn query(
-        &self,
-        key: &(Dependency, Option<VersionOrdering>),
-    ) -> CargoResult<Rc<Vec<Summary>>> {
-        let (dep, first_version) = key;
+    async fn query(&self, key: &QueryKey) -> CargoResult<Rc<Vec<Summary>>> {
+        let (dep, first_version) = &key.query;
         let mut summaries = Vec::new();
         self.registry
             .query(dep, QueryKind::Exact, &mut |s| match s {
@@ -210,7 +231,7 @@ pub struct RegistryQueryer<'a, T: Registry> {
     poller: LocalPollAdapter<
         'a,
         Rc<RegistryQueryerAsync<'a, T>>,
-        (Dependency, Option<VersionOrdering>),
+        QueryKey,
         CargoResult<Rc<Vec<Summary>>>,
     >,
 
@@ -256,8 +277,10 @@ impl<'a, T: Registry> RegistryQueryer<'a, T> {
         dep: &Dependency,
         first_version: Option<VersionOrdering>,
     ) -> Poll<CargoResult<Rc<Vec<Summary>>>> {
-        self.poller
-            .poll(RegistryQueryerAsync::query, (dep.clone(), first_version))
+        self.poller.poll(
+            RegistryQueryerAsync::query,
+            QueryKey::new(dep, first_version),
+        )
     }
 
     pub fn wait(&mut self) -> CargoResult<bool> {
@@ -702,4 +725,22 @@ fn features_enabling_dependency_sorted(
         .map(|(name, _)| *name);
     // iter is already sorted because it was constructed from a BTreeMap.
     iter
+}
+
+#[test]
+fn query_hash_collisions_keep_distinct_requests() -> CargoResult<()> {
+    let source = crate::workspace::SourceId::for_builtin()?;
+    let mut dep = Dependency::parse("example", Some("1"), source)?;
+    let key = QueryKey::new(&dep, None);
+    let mut ordered = QueryKey::new(&dep, Some(VersionOrdering::MinimumVersionsFirst));
+    dep.set_optional(true);
+    let mut optional = QueryKey::new(&dep, None);
+    ordered.hash = key.hash;
+    optional.hash = key.hash;
+    let mut cache = HashSet::default();
+    assert!(cache.insert(key.clone()));
+    assert!(cache.insert(ordered));
+    assert!(cache.insert(optional));
+    assert!(!cache.insert(key));
+    Ok(())
 }
