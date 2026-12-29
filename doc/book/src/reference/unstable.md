@@ -3379,6 +3379,40 @@ objects and linker configuration, including inputs referenced by Rust
 dependencies. Change it whenever any input changes. Omit this setting when
 inputs can change independently. Reusing an identifier for different
 native inputs can cause a stale executable to be restored.
+
+Alternatively, on a trusted immutable native toolchain, set
+`storage.build-cache-observe-links = true` in Cargo home, on the command
+line or with `CARGO_STORAGE_BUILD_CACHE_OBSERVE_LINKS=true`. The packaged
+`cargo-casita` launcher enables this option by default. Set it to `false`
+to opt out. An explicit host link ID takes precedence. A cache report records
+`unverified-linker` when the observed configuration cannot be verified,
+for example because a required linker is outside the immutable roots.
+
+This mode assumes cooperative, deterministic native tools installed in
+`storage.immutable-roots` (by default, `/nix/store`). Cargo observes the
+default driver and its children, records immutable locations and missing
+configuration files, and checks them again before reuse. The search path
+and relevant inherited environment must match. For open environments
+without procedural macro dependencies, Cargo assumes the native tools
+treat target and build directory overrides that exactly name a virtual
+mount's host location as output locations. The corresponding logical
+mounts must match. Rust `env!` reads still require the original value.
+Mutable tools, unsupported
+reads, active sockets and unavailable observations prevent publication.
+The tools and their inputs must stay stable throughout a build. As with
+macro observation, this is not a security boundary.
+
+When the compiler links an external dependency without running procedural
+macros in an open environment, Cargo treats an `[env]` value marked
+`relative = true` that names the workspace root as a location. An immutable
+linker may use this as a directory. A linker that derives other data from
+the spelling of the path is unsupported. If the linker reads an input
+through the workspace, even a link to an immutable file, reuse requires
+the same workspace location. Cargo still compares compiler
+`env!` reads exactly and rejects outputs containing the workspace path.
+Literal values, inherited overrides and settings naming subdirectories
+retain their ordinary comparisons.
+
 The compilation can depend on completed Rust libraries, including transitive
 dependencies with build scripts. A `links` namespace used only for metadata
 is supported. A build script can add native libraries with
@@ -3402,10 +3436,10 @@ and bundled tools. Repeated identical selections are supported. Conflicting
 selections, relative `PATH` entries and custom library search paths prevent
 reuse. Include any wrappers and tools located through the driver's internal
 search paths in the native link identity.
-Cargo checks the compiler driver and linker binaries, but does not track every
+With a host link ID, Cargo checks the driver and linker binaries but does not track every
 native library or linker configuration file.
 
-`PATH` can differ between two shells that share linked outputs. Cargo observes
+With a host link ID, `PATH` can differ between shells. Cargo observes
 which programs the compiler and the linker look for, and reuses the result
 wherever a search for each of these names leads to the same location or still
 finds nothing. If a program lists a directory of `PATH`, or if Cargo cannot
@@ -3793,6 +3827,18 @@ no publication decision was recorded. A registry package with its physical
 source path embedded can report `local` even with a provider configured.
 Other embedded paths, including paths to build outputs, can still prevent
 publication.
+
+`previously-embedded-path` means a recent executable contained a local
+path and rustc read a generated file containing one. After a miss Cargo
+can skip observing the same link for five minutes. This local hint
+covers the package, compiler, arguments, compared environment, linker,
+library search paths, compiled dependencies, build-script directives
+and generated files. Cargo normalizes local directory names in the
+generated text. All generated outputs, including those of dependencies,
+must fit within eight files of at most 64 KiB each, without any NUL
+bytes. Cargo skips this hint for source symlinks, procedural macros,
+native search directories and outputs in shared folders. It still
+attempts every lookup and repairs incomplete entries.
 
 The `build-cache-summary-v1 ` JSON groups job counts (`jobs`) and sums of both
 durations by outcome. Absent groups have zero jobs. Divide installed jobs

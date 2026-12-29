@@ -18,6 +18,7 @@ use super::{
     file_digest, snapshot,
 };
 
+const ADMISSION_DEPENDENCIES_DOMAIN: &str = "admission-dependencies-v1";
 const LIBRARY_DEPENDENCIES_DOMAIN: &str = "library-dependencies-v1";
 const MACRO_REVIEW: &str = "reviewed-v1";
 const RUSTC_METADATA_DEPENDENCIES_DOMAIN: &str = "rustc-metadata-dependencies-v1";
@@ -120,6 +121,8 @@ pub(super) struct Inputs {
 
 pub(super) struct Snapshot {
     pub(super) digest: ContentHash,
+    /// Compiled artifacts and generator directives for advisory admission.
+    pub(super) compiled: Option<ContentHash>,
     /// Only files observed in completed script output trees. Paths are
     /// relative to the build directory, just like the artifact keys.
     pub(super) generated: BTreeMap<PathBuf, ContentHash>,
@@ -345,6 +348,17 @@ impl Inputs {
         self.artifacts.contains_key(path)
     }
 
+    /// Path ordering compares components, so an exact match and all its
+    /// descendants form a contiguous range starting at the search key.
+    pub(super) fn is_artifact_or_ancestor(&self, path: &Path) -> bool {
+        use std::ops::Bound::{Included, Unbounded};
+
+        self.artifacts
+            .range::<Path, _>((Included(path), Unbounded))
+            .next()
+            .is_some_and(|(artifact, _)| artifact.starts_with(path))
+    }
+
     /// Direct externs have already been checked against the artifact map.
     /// Give each indirect search path a private view in the same order,
     /// including empty directories. No stale archive or shadow crate from
@@ -419,12 +433,28 @@ impl Inputs {
                 cache.artifacts.digest(path, &cache.store.layout.root)?,
             );
         }
+        // Keep the ordinary request digest and its field order unchanged.
+        let mut compiled = (!self.generated.is_empty()).then(|| {
+            let mut prefix = KeyHasher::new(ADMISSION_DEPENDENCIES_DOMAIN);
+            prefix.hash_field("compiled", b"", hash.checkpoint());
+            prefix
+        });
         let mut files = BTreeMap::new();
         for (relative, generated) in &self.generated {
             // Frame each output tree, including empty ones, by producer.
             hash.field("out-dir", relative.as_os_str().as_encoded_bytes());
-            hash.hash_field("directives", b"", generated.directives(&self.native)?);
+            let directives = generated.directives(&self.native)?;
+            hash.hash_field("directives", b"", directives);
+            if let Some(prefix) = &mut compiled {
+                prefix.hash_field(
+                    "directives",
+                    relative.as_os_str().as_encoded_bytes(),
+                    directives,
+                );
+            }
             if let Some(folder) = generated.shared_folder() {
+                // A shared tree has no complete local file map.
+                compiled = None;
                 hash.field("shared-out-dir", folder.as_os_str().as_encoded_bytes());
                 continue;
             }
@@ -436,6 +466,7 @@ impl Inputs {
         self.native.hash_contents(&mut hash)?;
         Some(Snapshot {
             digest: hash.finish_hash(),
+            compiled: compiled.map(KeyHasher::finish_hash),
             generated: files,
         })
     }
@@ -518,6 +549,48 @@ impl Artifacts {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn artifact_ancestor_matches_linear_search() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut inputs = Inputs::empty(Consumption::Objects);
+        let non_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/build/\xff"));
+        let probes = [
+            "/",
+            "/build",
+            "/build/dep",
+            "/build/deps",
+            "/build//deps/./",
+            "/build/deps/../deps",
+            "/build/deps/lib",
+            "/build/deps/lib42.rlib",
+            "/build/deps/lib42.rlib/child",
+            "/build/deps-old",
+            "/build/z",
+            "build/deps",
+        ];
+        let check = |inputs: &Inputs| {
+            for path in probes.iter().map(Path::new).chain([non_utf8]) {
+                assert_eq!(
+                    inputs.is_artifact_or_ancestor(path),
+                    inputs.artifacts().any(|dep| dep.starts_with(path)),
+                    "{path:?}"
+                );
+            }
+        };
+        check(&inputs);
+        // A sibling can sort before descendants in byte order.
+        for path in [PathBuf::from("/build/deps-old/a"), non_utf8.join("b")] {
+            inputs.artifacts.insert(path, PathBuf::new());
+        }
+        check(&inputs);
+        for i in 0..64 {
+            let path = PathBuf::from(format!("/build/deps/lib{i}.rlib"));
+            inputs.artifacts.insert(path, PathBuf::new());
+        }
+        check(&inputs);
+    }
 
     #[test]
     fn search_projection_exposes_only_selected_artifacts_in_order() {

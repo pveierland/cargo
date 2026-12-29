@@ -29,7 +29,8 @@ pub(super) enum Searches {
 impl Recipe {
     pub(super) fn searches(&self) -> Searches {
         // In a closed environment, `PATH` is the same everywhere.
-        if self.product.is_linked() && !self.cache.environment.is_closed() {
+        if self.product.is_linked() && !self.observes_link() && !self.cache.environment.is_closed()
+        {
             Searches::Observed
         } else {
             Searches::Unobserved

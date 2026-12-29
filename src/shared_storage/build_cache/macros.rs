@@ -136,15 +136,24 @@ impl Request {
             {
                 return None;
             }
-        } else if self.recipe.dependencies.macros().is_empty() {
+        } else if self.recipe.dependencies.macros().is_empty() && !self.recipe.observes_link() {
             return is_observed.then(|| recorder.scope(Scope::Searches));
         }
-        // The request covers the linker, and the host link identity covers
-        // everything it reads.
+        // Either collect evidence for the native driver and its children
+        // or rely on the user's link identity for their inputs.
         let linker = (self.recipe.product.is_linked())
             .then(|| super::find_program(cmd, "cc"))
             .flatten();
         Some(match linker {
+            Some(linker) if self.recipe.observes_link() => {
+                let recorder = recorder.track(linker);
+                if self.build_alias.is_some() {
+                    // Physical seeds launch rustc through a trusted mount wrapper.
+                    recorder.setup_wrapper(cmd.get_program().into())
+                } else {
+                    recorder
+                }
+            }
             Some(linker) if is_observed => {
                 (recorder.delegate(linker)).search(searches::directories(cmd))
             }
@@ -183,7 +192,9 @@ impl Request {
                 | Access::Execute(path)
                 | Access::Modify(path)
                 | Access::Replace(path) => path,
-                Access::Socket => return Err(withheld(UncoveredInput::Socket)),
+                Access::Socket | Access::MissingSocket(_) => {
+                    return Err(withheld(UncoveredInput::Socket));
+                }
                 Access::Delegated(_) => continue,
             };
             let location = Location::of(path);
@@ -202,7 +213,7 @@ impl Request {
                                 dir.starts_with(&location.path) || location.path.starts_with(dir)
                             })
                     }
-                    Access::Modify(_) => {
+                    Access::Modify(_) | Access::Replace(_) => {
                         incremental.is_some_and(|dir| location.path.starts_with(dir))
                     }
                     Access::Open(_) | Access::List(_) => {
@@ -479,7 +490,7 @@ impl<'a> Known<'a> {
             Access::Inspect(path) => (!self.covers(&path) && !self.is_ancestor(&path))
                 .then_some(UncoveredInput::File(path)),
             Access::Execute(path) => Some(UncoveredInput::Program(path)),
-            Access::Socket => Some(UncoveredInput::Socket),
+            Access::Socket | Access::MissingSocket(_) => Some(UncoveredInput::Socket),
             Access::Delegated(_) => None,
         }
     }
@@ -586,6 +597,7 @@ impl<'a> Known<'a> {
             | Access::Replace(_)
             | Access::Execute(_)
             | Access::Socket
+            | Access::MissingSocket(_)
             | Access::Delegated(_) => return None,
         };
         let location = self.request.recipe.cache.immutable.locate(path)?;

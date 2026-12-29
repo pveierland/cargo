@@ -81,11 +81,14 @@ impl Recipe {
         match (&file.path, &file.digest) {
             (RootedPath::Program(_) | RootedPath::SearchPath, _) => searches::is_current(file, cmd),
             (RootedPath::Build(_) | RootedPath::Pkg(_), _) => true,
+            (RootedPath::Absolute(_), InputDigest::Absent) if self.observes_link() => self
+                .recorded_path(&file.path)
+                .is_some_and(|path| super::links::absent(&path)),
             (path, InputDigest::Blake3(expected)) => (self.recorded_path(path))
                 .and_then(|path| self.cache.artifacts.digest(&path, self.storage()))
                 .is_some_and(|digest| digest == *expected),
             (path, InputDigest::Immutable(expected)) => (self.recorded_path(path))
-                .and_then(|path| self.cache.immutable.resolve(&path))
+                .and_then(|path| self.cache.immutable.recorded(&path))
                 .is_some_and(|target| paths::path2bytes(&target).is_ok_and(|t| t == expected)),
             _ => false,
         }
@@ -99,27 +102,30 @@ impl Recipe {
         request: ContentHash,
         inputs: &[CandidateFile],
     ) -> Option<ContentHash> {
+        let macros = !self.dependencies.macros().is_empty();
         let absolute: Vec<_> = inputs
             .iter()
-            .filter_map(|input| match &input.path {
-                RootedPath::Absolute(path) => paths::bytes2path(path).ok(),
-                _ => None,
+            .filter_map(|input| {
+                let RootedPath::Absolute(path) = &input.path else {
+                    return None;
+                };
+                let path = paths::bytes2path(path).ok()?;
+                // Macros can derive paths from a common ancestor. Linker
+                // probes and immutable names have fixed search locations,
+                // but even a missing probe can be relative to a moving cwd.
+                let computed = macros
+                    && input.digest != InputDigest::Absent
+                    && self.cache.immutable.recorded(&path).is_none();
+                Some((path, computed))
             })
             .collect();
         if absolute.is_empty() {
             return None;
         }
-        // Without macros, an absolute path is a literal or the value of an
-        // environment variable, which dep-info contains.
-        let can_compute_paths = !self.dependencies.macros().is_empty();
-        // The user names an immutable root by its fixed location.
-        let computed: Vec<_> = absolute
-            .iter()
-            .filter(|path| can_compute_paths && self.cache.immutable.resolve(path).is_none())
-            .collect();
         let depends_on = |location: &Path| {
-            absolute.iter().any(|path| path.starts_with(location))
-                || computed.iter().any(|path| have_ancestor(path, location))
+            absolute.iter().any(|(path, computed)| {
+                path.starts_with(location) || (*computed && have_ancestor(path, location))
+            })
         };
         let mut locations = [
             ("package", &self.package),
@@ -127,15 +133,31 @@ impl Recipe {
             ("build", &self.build),
         ]
         .into_iter()
-        .filter(|(_, location)| {
-            depends_on(location) || location.canonicalize().is_ok_and(|real| depends_on(&real))
+        // For external dependencies the compiler's cwd is the package.
+        // A linker can still follow a relative [env] setting through a
+        // symlink in the invoking workspace to a different immutable input.
+        .chain(
+            self.relocated_workspace
+                .then_some(("link-workspace", &self.workspace)),
+        )
+        .filter_map(|(name, location)| {
+            let real = location.canonicalize().ok();
+            (depends_on(location) || real.as_deref().is_some_and(depends_on))
+                .then_some((name, location, real))
         })
         .peekable();
         locations.peek()?;
         let mut hash = KeyHasher::new(RUSTC_LOCATED_INPUTS_DOMAIN);
         hash.hash_field("request", b"", request);
-        for (name, location) in locations {
+        for (name, location, real) in locations {
             hash.field(name, location.as_os_str().as_encoded_bytes());
+            // Retargeting a symlink can preserve the spelling of a location
+            // while changing which absolute names a relative open reaches.
+            if let Some(real) = real
+                && real != *location
+            {
+                hash.field("resolved-location", real.as_os_str().as_encoded_bytes());
+            }
         }
         Some(hash.finish_hash())
     }

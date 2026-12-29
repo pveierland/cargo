@@ -110,6 +110,7 @@ enum Aspect {
     Contents,
     Execution,
     Names,
+    Socket,
 }
 
 impl Surroundings {
@@ -251,9 +252,10 @@ impl Surroundings {
             InputDigest::Execution(_) => self.state(&path, Aspect::Execution),
             InputDigest::Listing(_) => self.state(&path, Aspect::Names),
             InputDigest::Link(_) => link(&path),
-            InputDigest::Immutable(_) => (self.cache.immutable.resolve(&path))
+            InputDigest::Immutable(_) => (self.cache.immutable.recorded(&path))
                 .and_then(|target| Some(paths::path2bytes(&target).ok()?.to_vec()))
                 .map(InputDigest::Immutable),
+            InputDigest::MissingSocket => self.state(&path, Aspect::Socket),
             InputDigest::DirTree(_) => None,
         };
         state.as_ref() == Some(&input.digest)
@@ -284,11 +286,13 @@ impl Surroundings {
         let mut seen = HashSet::default();
         let mut used = BTreeSet::new();
         let mut programs = BTreeSet::new();
+        let mut inputs = BTreeMap::new();
         for access in accesses {
             if !seen.insert(access.clone()) {
                 continue;
             }
             let (path, aspect) = match access {
+                Access::MissingSocket(path) => (path, Aspect::Socket),
                 Access::Socket => return Err(UncoveredInput::Socket),
                 // A script has no delegates.
                 Access::Delegated(_) => continue,
@@ -333,7 +337,6 @@ impl Surroundings {
             };
             used.insert((path, aspect));
         }
-        let mut inputs = BTreeMap::new();
         let fixed = self.fixed_locations();
         for (path, aspect) in &used {
             let location = Location::of(path);
@@ -354,7 +357,10 @@ impl Surroundings {
             if *aspect == Aspect::Contents && is_native_code(path) {
                 programs.insert(path.clone());
             }
-            let uncovered = || UncoveredInput::File(path.clone());
+            let uncovered = || match aspect {
+                Aspect::Socket => UncoveredInput::Socket,
+                _ => UncoveredInput::File(path.clone()),
+            };
             for input in self
                 .describe(path, *aspect, started)
                 .ok_or_else(uncovered)?
@@ -406,7 +412,12 @@ impl Surroundings {
             for above in location.ancestors().skip(1) {
                 if let Ok(name) = path.strip_prefix(above) {
                     let previous = below.join(name);
-                    let aspects = [Aspect::Existence, Aspect::Contents, Aspect::Names];
+                    let aspects = [
+                        Aspect::Existence,
+                        Aspect::Contents,
+                        Aspect::Names,
+                        Aspect::Socket,
+                    ];
                     return (aspects.into_iter())
                         .any(|aspect| used.contains(&(previous.clone(), aspect)))
                         .then(|| name.to_owned());
@@ -450,6 +461,9 @@ impl Surroundings {
     }
 
     fn state(&self, path: &Path, aspect: Aspect) -> Option<InputDigest> {
+        if aspect == Aspect::Socket {
+            return Access::missing_socket(path).then_some(InputDigest::MissingSocket);
+        }
         let metadata = match path.metadata() {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -461,6 +475,7 @@ impl Surroundings {
         Some(if metadata.is_dir() {
             match aspect {
                 Aspect::Names => InputDigest::Listing(listing(path)?),
+                Aspect::Socket => return None,
                 Aspect::Existence | Aspect::Contents | Aspect::Execution => {
                     InputDigest::Kind(EntryKind::Directory)
                 }
@@ -515,6 +530,7 @@ enum Slot {
     Existence,
     Link,
     Names,
+    Socket,
 }
 
 impl Slot {
@@ -523,6 +539,7 @@ impl Slot {
             InputDigest::Blake3(_) | InputDigest::Immutable(_) => Self::Contents,
             InputDigest::Absent | InputDigest::Kind(_) => Self::Existence,
             InputDigest::Execution(_) => Self::Execution,
+            InputDigest::MissingSocket => Self::Socket,
             InputDigest::Link(_) => Self::Link,
             InputDigest::Listing(_) | InputDigest::DirTree(_) => Self::Names,
         }

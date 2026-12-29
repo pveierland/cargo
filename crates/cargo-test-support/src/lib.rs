@@ -1405,7 +1405,7 @@ pub trait TestEnvCommandExt: Sized {
         // environment. Our tests all assume a "default configuration" unless
         // specified otherwise.
         for (k, _v) in env::vars() {
-            if k.starts_with("CARGO_") {
+            if k.starts_with("CARGO_") || k.starts_with("__CARGO_CASITA_") {
                 self = self.env_remove(&k);
             }
         }

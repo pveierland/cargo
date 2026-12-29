@@ -23,6 +23,9 @@ use crate::{CargoResult, GlobalContext};
 pub(super) struct ImmutableRoots {
     /// Existing directories, without links.
     roots: Vec<PathBuf>,
+    /// A verified bind of an immutable toolchain. Keep the host location
+    /// in the evidence so a different mount at the same name misses.
+    toolchain: Option<(PathBuf, PathBuf)>,
     /// Entries that are read-only, which many compilations use. Any other
     /// entry can still change, for example while it is being installed.
     entries: Mutex<BTreeSet<PathBuf>>,
@@ -46,9 +49,13 @@ impl ImmutableRoots {
     pub(super) fn configured(gctx: &GlobalContext, folders: &Folders) -> CargoResult<Self> {
         paths::create_dir_all(folders.root())?;
         let roots = crate::shared_storage::tier::immutable_roots(gctx)?;
-        Ok(Self::new(
-            roots.into_iter().chain([folders.root().to_owned()]),
-        ))
+        let mut roots = Self::new(roots.into_iter().chain([folders.root().to_owned()]));
+        if let Some(layout) = &gctx.virtual_paths
+            && let Some((logical, source)) = layout.toolchain_mount()
+        {
+            roots.bind_toolchain(logical, source);
+        }
+        Ok(roots)
     }
 
     pub(super) fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
@@ -60,6 +67,26 @@ impl ImmutableRoots {
                 .collect(),
             ..Self::default()
         }
+    }
+
+    fn bind_toolchain(&mut self, logical: &Path, source: &Path) {
+        if let Ok(source) = source.canonicalize()
+            && self.is_protected(&source)
+            && same_file::is_same_file(logical, &source).unwrap_or(false)
+        {
+            self.toolchain = Some((logical.to_path_buf(), source));
+        }
+    }
+
+    /// Resolve symlinks in the namespace *before* translating. A relative
+    /// symlink can leave the mount and point to a mutable host file.
+    fn translate(&self, path: PathBuf) -> PathBuf {
+        if let Some((logical, source)) = &self.toolchain
+            && let Ok(relative) = path.strip_prefix(logical)
+        {
+            return join(source, relative);
+        }
+        path
     }
 
     pub(super) fn roots(&self) -> impl Iterator<Item = &Path> {
@@ -77,29 +104,42 @@ impl ImmutableRoots {
     }
 
     /// Follow all links of a path. Return the location if neither it nor its
-    /// absence can change.
+    /// absence can change. A logical mount alone is insufficient here.
+    /// In particular an output symlink is stored without target evidence.
     pub(super) fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        let location = self.canonical(path)?;
+        self.is_protected(&location).then_some(location)
+    }
+
+    /// For recorded inputs only. The caller must retain the returned host
+    /// identity and compare it on every hit, since the mount can change.
+    pub(super) fn recorded(&self, path: &Path) -> Option<PathBuf> {
+        let location = self.translate(self.canonical(path)?);
+        self.is_protected(&location).then_some(location)
+    }
+
+    fn canonical(&self, path: &Path) -> Option<PathBuf> {
         if self.roots.is_empty() {
             return None;
         }
-        let location = match path.canonicalize() {
-            Ok(location) => location,
-            Err(error) if error.kind() == ErrorKind::NotFound => missing(path)?,
-            Err(_) => return None,
-        };
-        self.is_protected(&location).then_some(location)
+        match path.canonicalize() {
+            Ok(location) => Some(location),
+            Err(error) if error.kind() == ErrorKind::NotFound => missing(path),
+            Err(_) => None,
+        }
     }
 
     /// Reduce a path to the part that determines its location, so that many
     /// files of an entry have the same evidence.
     pub(super) fn locate(&self, path: &Path) -> Option<ImmutableLocation> {
-        let location = self.resolve(path)?;
+        let location = self.recorded(path)?;
         let mut ancestors: Vec<_> = path.ancestors().collect();
         ancestors.reverse();
         for ancestor in ancestors {
             let Ok(target) = ancestor.canonicalize() else {
                 break;
             };
+            let target = self.translate(target);
             if self.is_protected(&target) {
                 let rest = path.strip_prefix(ancestor).unwrap();
                 if join(&target, rest) == location {
@@ -207,6 +247,48 @@ mod tests {
         fn drop(&mut self) {
             protect(self.0, 0o755);
         }
+    }
+
+    #[test]
+    fn only_matching_immutable_toolchains_can_be_translated() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = dir.path().join("tools");
+        let source = tools.join("compiler");
+        let logical = dir.path().join("mounted");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir(&logical).unwrap();
+        fs::write(source.join("rust-lld"), b"linker").unwrap();
+        fs::hard_link(source.join("rust-lld"), logical.join("rust-lld")).unwrap();
+        let mut roots = ImmutableRoots::new([tools]);
+        let _writable = Writable(&source);
+        protect(&source, 0o555);
+        roots.bind_toolchain(&logical, &source);
+        assert!(roots.toolchain.is_none());
+        // A bind keeps the inode while canonicalization preserves the
+        // logical name. Model that mapping after checking the real guard.
+        roots.bind_toolchain(&source, &source);
+        assert!(roots.toolchain.is_some());
+        roots.toolchain = Some((logical.clone(), source.clone()));
+        assert!(roots.resolve(&logical).is_none());
+        assert!(roots.library_directory(&logical).is_none());
+        assert!(roots.resolve(&logical.join("rust-lld")).is_none());
+        assert_eq!(
+            roots.recorded(&logical.join("rust-lld")),
+            Some(source.join("rust-lld"))
+        );
+        assert_eq!(
+            roots.recorded(&logical.join("absent")),
+            Some(source.join("absent"))
+        );
+        let evidence = roots.locate(&logical.join("absent")).unwrap();
+        assert_eq!(evidence.path, logical);
+        assert_eq!(roots.recorded(&evidence.path), Some(source.clone()));
+        roots.toolchain = Some((logical.clone(), source.join("other-version")));
+        assert_ne!(roots.recorded(&evidence.path), Some(evidence.target));
+        let outside = dir.path().join("elsewhere");
+        fs::write(&outside, b"mutable").unwrap();
+        symlink(&outside, logical.join("escape")).unwrap();
+        assert!(roots.locate(&logical.join("escape")).is_none());
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! until that thread has recorded it and let it continue. A tracer could do
 //! the same, but would stop the child at every call and signal.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsString, c_int, c_long, c_uint, c_ulong};
 use std::fs;
 use std::io;
@@ -33,6 +33,8 @@ const WAIT_KILLABLE: c_ulong = 1 << 5;
 /// `linux/seccomp.h`.
 const RECEIVE: libc::Ioctl = exchange::<libc::seccomp_notif>(0);
 const SEND: libc::Ioctl = exchange::<libc::seccomp_notif_resp>(1);
+/// `SECCOMP_IOCTL_NOTIF_ID_VALID` is write-only, unlike RECEIVE and SEND.
+const ID_VALID: libc::Ioctl = exchange::<u64>(2) & !(2 << 30);
 
 /// Encode an operation that passes a `T` in both directions, like `_IOWR`.
 const fn exchange<T>(number: libc::Ioctl) -> libc::Ioctl {
@@ -142,6 +144,7 @@ pub(super) fn attach(
     delegates: &Delegates,
 ) -> Option<Receiver<Observation>> {
     let (sender, observation) = channel();
+    let filter = filter(scope, delegates.track);
     let delegates = delegates.clone();
     let Ok((ours, theirs)) = UnixStream::pair() else {
         return Some(observation);
@@ -150,7 +153,7 @@ pub(super) fn attach(
         .name("cargo-observe".into())
         .spawn(move || {
             let observation = match receive_listener(&ours) {
-                Some(listener) => Supervisor::new(listener, delegates).run(),
+                Some(listener) => Supervisor::new(listener, delegates, scope).run(),
                 None => Observation::Unavailable(Unavailable::Unsupported),
             };
             let _ = sender.send(observation);
@@ -158,7 +161,6 @@ pub(super) fn attach(
     if supervisor.is_err() {
         return Some(observation);
     }
-    let filter = filter(scope);
     // SAFETY: the closure runs between fork and exec, where another thread may
     // have held any lock. It only makes system calls and does not allocate.
     unsafe {
@@ -199,7 +201,7 @@ pub(crate) fn disable_io_uring(command: &mut Command) {
 
 /// Suspend the observed calls and allow every other call of the native ABI.
 /// Suspend all calls of another ABI, since their numbers mean something else.
-fn filter(scope: Scope) -> Vec<libc::sock_filter> {
+fn filter(scope: Scope, track: bool) -> Vec<libc::sock_filter> {
     const ARCH: u32 = std::mem::offset_of!(libc::seccomp_data, arch) as u32;
     const NUMBER: u32 = std::mem::offset_of!(libc::seccomp_data, nr) as u32;
     let load = |offset| statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, offset);
@@ -217,8 +219,49 @@ fn filter(scope: Scope) -> Vec<libc::sock_filter> {
         Scope::Changes => (&INPUTS, &CHANGES),
         Scope::Searches => (&SEARCHES, &[]),
     };
-    for number in reads.iter().chain(changes) {
+    // A tracked driver or a build script can probe for a local name
+    // service. Decode the connection so absence can be validated.
+    let network: &[c_long] = if track || scope == Scope::Changes {
+        &[
+            libc::SYS_connect,
+            libc::SYS_bind,
+            libc::SYS_accept,
+            libc::SYS_accept4,
+        ]
+    } else {
+        &[]
+    };
+    // A reused codegen unit can be linked from the incremental
+    // directory into rustc's transient object files.
+    // A later relative open only exposes the resolved cwd. A chdir can
+    // lose a symlink used to reach it. The decoder rejects both forms
+    // for tracked drivers and their descendants.
+    let tracked: &[c_long] = if track && scope == Scope::Inputs {
+        &[
+            libc::SYS_link,
+            libc::SYS_linkat,
+            libc::SYS_chdir,
+            libc::SYS_fchdir,
+        ]
+    } else {
+        &[]
+    };
+    for number in reads.iter().chain(changes).chain(network).chain(tracked) {
         filter.extend([jump(libc::BPF_JEQ, *number as u32, 0, 1), suspend]);
+    }
+    if !network.is_empty() {
+        // Even an unconnected stream can query network interfaces via
+        // SIOC* ioctls. Filter the request group in the kernel so normal
+        // terminal and file ioctls don't all become notifications.
+        let request = std::mem::offset_of!(libc::seccomp_data, args) as u32 + 8;
+        filter.extend([
+            jump(libc::BPF_JEQ, libc::SYS_ioctl as u32, 0, 5),
+            load(request),
+            statement(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, 0xff00),
+            jump(libc::BPF_JEQ, 0x8900, 1, 0),
+            jump(libc::BPF_JEQ, 0x8b00, 0, 1),
+            suspend,
+        ]);
     }
     filter.push(statement(
         libc::BPF_RET | libc::BPF_K,
@@ -355,19 +398,35 @@ enum PathArgument {
 struct Supervisor {
     listener: OwnedFd,
     delegates: Delegates,
+    scope: Scope,
+    /// Pin the command we launched. Another task can also become our
+    /// direct child after reparenting in a container or a subreaper.
+    command: Option<(libc::pid_t, Identity)>,
+    /// The trusted setup executable has started but has not run its tool.
+    in_setup: bool,
+    /// A driver can leave surviving children after its identity expires.
+    /// Only skip ancestry checks before the very first registration.
+    had_delegate: bool,
     /// Processes that run a delegate.
-    delegated: BTreeSet<libc::pid_t>,
+    delegated: BTreeMap<libc::pid_t, Identity>,
+    /// Recently observed paths to a delegate, most recent first.
+    lineages: VecDeque<Lineage>,
     /// The first undecodable request ends recording. The supervisor still
     /// has to let every later call continue.
     accesses: Result<Vec<Access>, Unavailable>,
 }
 
 impl Supervisor {
-    fn new(listener: OwnedFd, delegates: Delegates) -> Self {
+    fn new(listener: OwnedFd, delegates: Delegates, scope: Scope) -> Self {
         Self {
             listener,
             delegates,
-            delegated: BTreeSet::new(),
+            scope,
+            command: None,
+            in_setup: false,
+            had_delegate: false,
+            delegated: BTreeMap::new(),
+            lineages: VecDeque::new(),
             accesses: Ok(Vec::new()),
         }
     }
@@ -418,11 +477,33 @@ impl Supervisor {
             return;
         }
         let task = request.pid as libc::pid_t;
-        let decoded = if self.is_delegated(task) {
-            self.decode_search(task, &request.data)
-        } else {
-            self.decode(task, &request.data)
+        let decoded = match self.is_delegated(task) {
+            // A setup wrapper can enter the compiler's cwd. Once the
+            // compiler starts even an untracked macro can lose the
+            // symlink used to reach a subsequent relative input.
+            Some(false)
+                if self.in_setup
+                    && request.data.arch == NATIVE_ARCH
+                    && matches!(
+                        c_long::from(request.data.nr),
+                        libc::SYS_chdir | libc::SYS_fchdir
+                    ) =>
+            {
+                Some(Vec::new())
+            }
+            Some(true) if self.delegates.track => self
+                .decode_streams(request)
+                .map(|events| events.into_iter().map(delegated).collect()),
+            Some(true) => self.decode_search(request),
+            None if self.delegates.track => None,
+            _ if self.scope == Scope::Changes => self.decode_streams(request),
+            _ => self.decode(request),
         };
+        if self.valid(request.id) == Some(false) {
+            // The kernel cancelled this notification before the system
+            // call could run. Its argument memory may already be gone.
+            return;
+        }
         match (decoded, &mut self.accesses) {
             (Some(decoded), Ok(accesses)) => accesses.extend(decoded),
             (_, Err(_)) => {}
@@ -440,28 +521,57 @@ impl Supervisor {
         }
     }
 
+    /// A local stream cannot exchange data before connecting or accepting.
+    /// Keep all non-filesystem sockets opaque. A filesystem endpoint is
+    /// only useful to the caller when the socket is demonstrably absent.
+    fn decode_streams(&mut self, request: &libc::seccomp_notif) -> Option<Vec<Access>> {
+        let task = request.pid as libc::pid_t;
+        let call = &request.data;
+        if call.arch != NATIVE_ARCH {
+            return None;
+        }
+        match c_long::from(call.nr) {
+            libc::SYS_socket
+                if call.args[0] as c_int == libc::AF_UNIX
+                    && call.args[1] as c_int & !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
+                        == libc::SOCK_STREAM =>
+            {
+                Some(Vec::new())
+            }
+            libc::SYS_connect => {
+                let mut buffer = [0; size_of::<libc::sockaddr_un>()];
+                let Some(address) = buffer.get_mut(..usize::try_from(call.args[2]).ok()?) else {
+                    return Some(vec![Access::Socket]);
+                };
+                if read_memory(task, call.args[1], address) != Some(address.len()) {
+                    return Some(vec![Access::Socket]);
+                }
+                Some(vec![socket_access(address)])
+            }
+            _ => self.decode(request),
+        }
+    }
+
     /// Return the part of a delegate's request that searches a directory.
-    fn decode_search(
-        &mut self,
-        task: libc::pid_t,
-        call: &libc::seccomp_data,
-    ) -> Option<Vec<Access>> {
+    fn decode_search(&mut self, request: &libc::seccomp_notif) -> Option<Vec<Access>> {
+        let call = &request.data;
         if self.delegates.search.is_empty() || !SEARCHES.contains(&c_long::from(call.nr)) {
             return Some(Vec::new());
         }
-        let mut accesses = self.decode(task, call)?;
+        let mut accesses = self.decode(request)?;
         let is_searched = |path: &Path| self.delegates.search.iter().any(|dir| dir == path);
         accesses.retain(|access| match access {
             Access::Execute(path) | Access::Inspect(path) => path.parent().is_some_and(is_searched),
             Access::List(path) => is_searched(path),
             _ => false,
         });
-        let delegated = |access| Access::Delegated(Box::new(access));
         Some(accesses.into_iter().map(delegated).collect())
     }
 
     /// Return `None` for a request that cannot be decoded.
-    fn decode(&mut self, task: libc::pid_t, call: &libc::seccomp_data) -> Option<Vec<Access>> {
+    fn decode(&mut self, request: &libc::seccomp_notif) -> Option<Vec<Access>> {
+        let task = request.pid as libc::pid_t;
+        let call = &request.data;
         if call.arch != NATIVE_ARCH {
             return None;
         }
@@ -505,10 +615,15 @@ impl Supervisor {
                 } => return Some(Vec::new()),
                 resolved => Access::Inspect(resolved.path),
             },
-            libc::SYS_execve => return self.execute(task, direct(0)?),
-            libc::SYS_execveat => return self.execute(task, at(0)?.path),
+            libc::SYS_execve => return self.execute(request, direct(0)?),
+            libc::SYS_execveat => return self.execute(request, at(0)?.path),
             libc::SYS_getdents | libc::SYS_getdents64 => Access::List(descriptor()?),
-            libc::SYS_socket => Access::Socket,
+            libc::SYS_socket
+            | libc::SYS_ioctl
+            | libc::SYS_connect
+            | libc::SYS_bind
+            | libc::SYS_accept
+            | libc::SYS_accept4 => Access::Socket,
 
             libc::SYS_chmod
             | libc::SYS_chown
@@ -557,38 +672,271 @@ impl Supervisor {
         Some(vec![access])
     }
 
-    fn execute(&mut self, task: libc::pid_t, program: PathBuf) -> Option<Vec<Access>> {
+    /// A false result means the caller was killed. Other errors are not
+    /// evidence that a call was cancelled.
+    fn valid(&self, id: u64) -> Option<bool> {
+        // SAFETY: the argument is a readable notification ID.
+        let result = retry(|| unsafe { libc::ioctl(self.listener.as_raw_fd(), ID_VALID, &id) });
+        match result {
+            Ok(_) => Some(true),
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    fn execute(&mut self, request: &libc::seccomp_notif, program: PathBuf) -> Option<Vec<Access>> {
+        self.in_setup = false;
+        if self.delegates.track && self.command.is_none() {
+            let status = Status::read(request.pid as libc::pid_t)?;
+            if status.parent != std::process::id() as libc::pid_t {
+                return None;
+            }
+            let handle = Identity::open(status.process)?;
+            if !self.valid(request.id)? {
+                return Some(Vec::new());
+            }
+            self.command = Some((status.process, handle));
+            self.in_setup = self.delegates.setup.as_ref() == Some(&program);
+        }
         if self.delegates.programs.contains(&program) {
-            self.delegated.insert(Status::read(task)?.process);
+            let process = Status::read(request.pid as libc::pid_t)?.process;
+            let handle = Identity::open(process)?;
+            // A task can die and its PID can be reused between reading
+            // status and acquiring the handle. Never install that handle.
+            if !self.valid(request.id)? {
+                return Some(Vec::new());
+            }
+            self.register(process, handle)?;
+            if self.delegates.track {
+                return Some(vec![delegated(Access::Execute(program))]);
+            }
             return Some(Vec::new());
         }
         // A search for the delegate can fail in other directories first.
-        let searching = !program.exists()
-            && (self.delegates.programs.iter())
-                .any(|delegate| delegate.file_name() == program.file_name());
-        Some(if searching {
-            Vec::new()
-        } else {
-            vec![Access::Execute(program)]
-        })
+        // A driver can also try a different compiler with the same name.
+        // Preserve both probes for callers validating the entire search.
+        // PATH may also contain a file or an inaccessible directory.
+        // The caller validating tracked inputs must prove absence itself,
+        // including rejecting dangling symlinks and inaccessible paths.
+        if (self.delegates.programs.iter())
+            .any(|delegate| delegate.file_name() == program.file_name())
+            && !program.exists()
+        {
+            return Some(if self.delegates.track {
+                vec![delegated(Access::Execute(program))]
+            } else {
+                Vec::new()
+            });
+        }
+        Some(vec![Access::Execute(program)])
     }
 
-    fn is_delegated(&self, task: libc::pid_t) -> bool {
-        if self.delegated.is_empty() {
-            return false;
+    fn register(&mut self, process: libc::pid_t, handle: Identity) -> Option<()> {
+        // Keep one identity per live delegate. A driver can start many
+        // other drivers concurrently and they can outlive it. Reclaim
+        // exited roots, but never treat I/O errors as evidence of death.
+        let mut stale = Vec::new();
+        for (&pid, identity) in &self.delegated {
+            if !identity.alive()? {
+                stale.push(pid);
+            }
         }
+        for pid in stale {
+            self.delegated.remove(&pid);
+        }
+        self.had_delegate = true;
+        self.delegated.entry(process).or_insert(handle);
+        Some(())
+    }
+
+    fn is_delegated(&mut self, task: libc::pid_t) -> Option<bool> {
+        if !self.had_delegate {
+            return Some(false);
+        }
+        if let Some(index) = self.lineages.iter().position(|line| line.task == task) {
+            let line = self.lineages.remove(index).unwrap();
+            if line.covers(task) {
+                self.lineages.push_front(line);
+                return Some(true);
+            }
+        }
+        // A dead root or reparenting may invalidate the walk. Start again
+        // from the request, never from a potentially recycled parent PID.
+        for _ in 0..2 {
+            if let Some(result) = self.walk(task) {
+                return Some(result);
+            }
+        }
+        None
+    }
+
+    fn walk(&mut self, task: libc::pid_t) -> Option<bool> {
         let supervisor = std::process::id() as libc::pid_t;
-        let mut current = Status::read(task);
-        while let Some(status) = current {
-            if self.delegated.contains(&status.process) {
-                return true;
+        let mut current = task;
+        let mut handles = Vec::new();
+        let mut child = None;
+        loop {
+            let handle = if child.is_none() {
+                Identity::task(current)?
+            } else {
+                Identity::open(current)?
+            };
+            if let Some(child) = child
+                && Status::read(child)?.parent != current
+            {
+                return None;
             }
-            if status.parent == supervisor || status.parent <= 1 {
-                break;
+            handles.push(handle);
+            let status = Status::read(current)?;
+            if let Some(root) = self.delegated.get(&status.process) {
+                if !root.alive()? {
+                    self.delegated.remove(&status.process);
+                    return None;
+                }
+                let lineage = Lineage { task, handles };
+                if !lineage.covers(task) {
+                    return None;
+                }
+                const MAX_CACHED_HANDLES: usize = 8;
+                if matches!(root, Identity::Pid(_))
+                    && lineage.handles.len() <= MAX_CACHED_HANDLES
+                    && lineage
+                        .handles
+                        .iter()
+                        .all(|h| matches!(h, Identity::Pid(_)))
+                {
+                    // Reuse short, recently active chains across thread
+                    // switches. Longer chains and wider thread pools still
+                    // require walks to keep the descriptor budget bounded.
+                    self.lineages.push_front(lineage);
+                    let mut count = self
+                        .lineages
+                        .iter()
+                        .map(|line| line.handles.len())
+                        .sum::<usize>();
+                    while count > MAX_CACHED_HANDLES {
+                        count -= self.lineages.pop_back().unwrap().handles.len();
+                    }
+                }
+                return Some(true);
             }
-            current = Status::read(status.parent);
+            if status.parent == supervisor {
+                if self.delegates.track {
+                    let (process, original) = self.command.as_ref()?;
+                    if status.process != *process || !original.alive()? {
+                        return None;
+                    }
+                }
+                return handles
+                    .iter()
+                    .all(|h| h.alive() == Some(true))
+                    .then_some(false);
+            }
+            if status.parent <= 1 {
+                return None;
+            }
+            child = Some(current);
+            current = status.parent;
         }
-        false
+    }
+}
+
+/// A child can be reparented if its parent exits. Checking the leaf alone
+/// would miss this, so retain and recheck the whole chain to the delegate.
+/// Never cache a negative result: an ancestor may execute a delegate later.
+struct Lineage {
+    task: libc::pid_t,
+    handles: Vec<Identity>,
+}
+
+impl Lineage {
+    fn covers(&self, task: libc::pid_t) -> bool {
+        self.task == task && self.handles.iter().all(|h| h.alive() == Some(true))
+    }
+}
+
+/// Both kinds of handle stay bound to the original process across PID reuse.
+/// A procfs handle also works for nonleader threads and without pidfd_open.
+enum Identity {
+    Pid(OwnedFd),
+    Proc(fs::File),
+}
+
+impl Identity {
+    fn task(tid: libc::pid_t) -> Option<Self> {
+        // PIDFD_THREAD from linux/pidfd.h. On older kernels a process
+        // handle still works for a leader and procfs covers other tasks.
+        Self::pidfd(tid, libc::O_EXCL).or_else(|| Self::open(tid))
+    }
+
+    fn open(process: libc::pid_t) -> Option<Self> {
+        Self::pidfd(process, 0).or_else(|| Self::proc(process))
+    }
+
+    fn pidfd(pid: libc::pid_t, flags: c_int) -> Option<Self> {
+        // SAFETY: pidfd_open takes a PID and flags.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) };
+        // SAFETY: on success the kernel returned a fresh descriptor.
+        (fd >= 0).then(|| Self::Pid(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
+    }
+
+    fn proc(process: libc::pid_t) -> Option<Self> {
+        fs::File::open(format!("/proc/{process}/status"))
+            .ok()
+            .map(Self::Proc)
+    }
+
+    fn alive(&self) -> Option<bool> {
+        match self {
+            Self::Pid(handle) => {
+                let mut event = libc::pollfd {
+                    fd: handle.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: event is writable and contains the borrowed descriptor.
+                let count = retry(|| unsafe { libc::poll(&mut event, 1, 0) }).ok()?;
+                if count == 0 {
+                    Some(true)
+                } else if event.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Self::Proc(file) => {
+                use std::os::unix::fs::FileExt as _;
+                match file.read_at(&mut [0], 0) {
+                    Ok(1) => Some(true),
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Some(false),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+fn socket_access(bytes: &[u8]) -> Access {
+    match unix_endpoint(bytes) {
+        Some(path) if Access::missing_socket(&path) => Access::MissingSocket(path),
+        _ => Access::Socket,
+    }
+}
+
+fn unix_endpoint(bytes: &[u8]) -> Option<PathBuf> {
+    let (family, name) = bytes.split_first_chunk::<2>()?;
+    if libc::sa_family_t::from_ne_bytes(*family) as c_int != libc::AF_UNIX {
+        return None;
+    }
+    let end = name.iter().position(|&b| b == 0)?;
+    let path = PathBuf::from(OsString::from_vec(name[..end].to_vec()));
+    path.is_absolute().then_some(path)
+}
+
+fn delegated(access: Access) -> Access {
+    match access {
+        Access::Delegated(_) => access,
+        _ => Access::Delegated(Box::new(access)),
     }
 }
 
@@ -688,8 +1036,12 @@ fn read_path(task: libc::pid_t, address: u64) -> Option<PathBuf> {
     let mut address = address;
     while bytes.len() < libc::PATH_MAX as usize {
         // The next page may not be mapped. Never ask for more than this one.
-        let mut page = [0_u8; PAGE];
-        let length = PAGE - usize::try_from(address).ok()? % PAGE;
+        // Most paths fit in the first short read. Avoid copying the
+        // remainder of an unrelated page from every suspended command.
+        let mut page = [0_u8; 256];
+        let length = (PAGE - usize::try_from(address).ok()? % PAGE)
+            .min(page.len())
+            .min(libc::PATH_MAX as usize - bytes.len());
         let read = read_memory(task, address, &mut page[..length])?;
         if let Some(end) = page[..read].iter().position(|byte| *byte == 0) {
             bytes.extend_from_slice(&page[..end]);
@@ -722,6 +1074,7 @@ mod tests {
     use super::*;
     use crate::accesses::AccessRecorder;
     use crate::{ProcessBuilder, paths};
+    use std::collections::BTreeSet;
 
     fn run(script: &str, recorder: &AccessRecorder) -> Observation {
         let mut command = ProcessBuilder::new("/bin/sh");
@@ -832,6 +1185,328 @@ mod tests {
     }
 
     #[test]
+    fn cached_lineage_expires_with_any_ancestor() {
+        let task = std::process::id() as libc::pid_t;
+        let Some(leaf) = Identity::open(task) else {
+            // Kernels or sandboxes without pidfds use uncached observation.
+            return;
+        };
+        let mut child = Command::new(program("cat"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let parent = Identity::open(child.id() as libc::pid_t).unwrap();
+        let lineage = Lineage {
+            task,
+            handles: vec![leaf, parent],
+        };
+        assert!(lineage.covers(task));
+        assert!(!lineage.covers(task + 1));
+        assert!(child.wait().unwrap().success());
+        assert!(!lineage.covers(task));
+    }
+
+    #[test]
+    fn live_delegates_are_not_limited_by_the_lineage_cache() {
+        let mut supervisor = Supervisor::new(
+            UnixStream::pair().unwrap().0.into(),
+            Delegates::default(),
+            Scope::Inputs,
+        );
+        let mut children = Vec::new();
+        for _ in 0..10 {
+            let child = Command::new(program("cat"))
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as libc::pid_t;
+            supervisor
+                .register(pid, Identity::open(pid).unwrap())
+                .unwrap();
+            assert_eq!(supervisor.is_delegated(pid), Some(true));
+            children.push(child);
+        }
+        assert_eq!(supervisor.delegated.len(), children.len());
+        assert!(
+            supervisor
+                .lineages
+                .iter()
+                .map(|line| line.handles.len())
+                .sum::<usize>()
+                <= 8
+        );
+        for mut child in children {
+            assert_eq!(
+                supervisor.is_delegated(child.id() as libc::pid_t),
+                Some(true)
+            );
+            assert!(child.wait().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn recognizes_individual_threads_of_a_delegate() {
+        let mut supervisor = Supervisor::new(
+            UnixStream::pair().unwrap().0.into(),
+            Delegates::default(),
+            Scope::Inputs,
+        );
+        let pid = std::process::id() as libc::pid_t;
+        supervisor
+            .register(pid, Identity::open(pid).unwrap())
+            .unwrap();
+        let (send, receive) = channel();
+        let worker = thread::spawn(move || {
+            // SAFETY: gettid takes no arguments.
+            send.send(unsafe { libc::gettid() }).unwrap();
+            thread::park();
+        });
+        let tid = receive.recv().unwrap();
+        let pinned = Identity::pidfd(tid, libc::O_EXCL).is_some();
+        for task in [tid, pid, tid] {
+            assert_eq!(supervisor.is_delegated(task), Some(true));
+        }
+        if pinned {
+            assert_eq!(supervisor.lineages.len(), 2);
+        }
+        worker.thread().unpark();
+        worker.join().unwrap();
+        // pthread_join can wake before exit_notify marks a thread pidfd
+        // readable. Wait for the pinned identity, never the numeric TID.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while supervisor.lineages.iter().any(|line| line.covers(tid)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thread pidfd still live"
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn procfs_root_and_recycled_pid() {
+        let mut supervisor = Supervisor::new(
+            UnixStream::pair().unwrap().0.into(),
+            Delegates::default(),
+            Scope::Inputs,
+        );
+        let mut child = Command::new(program("cat"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let task = child.id() as libc::pid_t;
+        let root = Identity::proc(task).unwrap();
+        assert_eq!(root.alive(), Some(true));
+        supervisor.register(task, root).unwrap();
+        assert_eq!(supervisor.is_delegated(task), Some(true));
+        assert!(supervisor.lineages.is_empty());
+        assert!(child.wait().unwrap().success());
+        let expired = supervisor.delegated.remove(&task).unwrap();
+        assert_eq!(expired.alive(), Some(false));
+
+        // Model PID reuse deterministically: the new live task now has
+        // the numeric PID of an exited delegate but a different identity.
+        let mut replacement = Command::new(program("cat"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let new = replacement.id() as libc::pid_t;
+        supervisor.delegated.insert(new, expired);
+        assert_eq!(supervisor.is_delegated(new), Some(false));
+        assert!(!supervisor.delegated.contains_key(&new));
+        assert!(replacement.wait().unwrap().success());
+    }
+
+    #[test]
+    fn delegated_walk_rechecks_an_exited_parent() {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        use std::process::Stdio;
+        let mut supervisor = Supervisor::new(
+            UnixStream::pair().unwrap().0.into(),
+            Delegates::default(),
+            Scope::Inputs,
+        );
+        let mut parent = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec 3<&0; cat <&3 & echo $!; wait")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = parent.stdin.take().unwrap();
+        let mut output = BufReader::new(parent.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let child: libc::pid_t = line.trim().parse().unwrap();
+        let pid = parent.id() as libc::pid_t;
+        supervisor
+            .register(pid, Identity::open(pid).unwrap())
+            .unwrap();
+        assert_eq!(supervisor.is_delegated(child), Some(true));
+        assert_eq!(supervisor.is_delegated(pid), Some(true));
+        assert_eq!(supervisor.is_delegated(child), Some(true));
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        // Model a concurrent walk reclaiming this last expired root.
+        supervisor.delegated.remove(&pid);
+        assert_eq!(supervisor.is_delegated(child), None);
+        assert_eq!(supervisor.is_delegated(child), None);
+        drop(input);
+        assert_eq!(output.read_to_end(&mut Vec::new()).unwrap(), 0);
+    }
+
+    #[test]
+    fn read_paths_across_short_reads_and_page_boundaries() {
+        let task = std::process::id() as libc::pid_t;
+        let mut memory = vec![b'x'; 3 * 4096];
+        let base = memory.as_ptr() as usize;
+        let offset = 4096 - base % 4096 - 1;
+        for length in [0, 1, 255, 256, 257, 511, 4095] {
+            memory[offset + length] = 0;
+            let path = read_path(task, (base + offset) as u64).unwrap();
+            assert_eq!(path.as_os_str().as_encoded_bytes(), vec![b'x'; length]);
+            memory[offset + length] = b'x';
+        }
+        assert!(read_path(task, (base + offset) as u64).is_none());
+    }
+
+    #[test]
+    fn only_the_setup_wrapper_can_change_the_compiler_cwd() {
+        let tracked = || AccessRecorder::new().track(program("cat"));
+        let setup = || tracked().setup_wrapper("/bin/sh".into());
+        accesses("cd /", &setup());
+        for (script, recorder) in [
+            ("cd /", tracked()),
+            ("cd /; exec /bin/sh -c 'cd /'", setup()),
+            ("cd /", tracked().setup_wrapper("/other/wrapper".into())),
+        ] {
+            assert_eq!(
+                run(script, &recorder),
+                Observation::Unavailable(Unavailable::Undecodable),
+            );
+        }
+    }
+
+    #[test]
+    fn records_failed_search_by_a_tracked_program_with_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = program("env");
+        let missing = dir.path().join("other").join(driver.file_name().unwrap());
+        let script = format!("{} {} || true", driver.display(), missing.display());
+        let events = accesses(&script, &AccessRecorder::new().track(driver));
+        assert!(
+            events.contains(&delegated(Access::Execute(missing))),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn failed_driver_probes_are_not_unrelated_executions() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = program("env");
+        let driver = dir.path().join("driver");
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+        let dangling = dir.path().join("bin/driver");
+        fs::create_dir(dangling.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("missing", &dangling).unwrap();
+        for candidate in [file.join("driver"), dangling] {
+            let script = format!("{} {} || true", env.display(), candidate.display());
+            let trusted = accesses(&script, &AccessRecorder::new().delegate(driver.clone()));
+            let tracked = accesses(&script, &AccessRecorder::new().track(driver.clone()));
+            let probe = Access::Execute(candidate);
+            assert!(!trusted.contains(&probe));
+            assert!(tracked.contains(&delegated(probe)));
+        }
+    }
+
+    #[test]
+    fn reparented_direct_children_have_unknown_lineage() {
+        let mut supervisor = Supervisor::new(
+            UnixStream::pair().unwrap().0.into(),
+            Delegates {
+                track: true,
+                ..Delegates::default()
+            },
+            Scope::Inputs,
+        );
+        let child = || {
+            Command::new(program("cat"))
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut command = child();
+        let mut other = child();
+        let pid = command.id() as libc::pid_t;
+        supervisor.command = Some((pid, Identity::open(pid).unwrap()));
+        assert_eq!(supervisor.walk(pid), Some(false));
+        // An orphan adopted by this process would have the same ppid.
+        assert_eq!(supervisor.walk(other.id() as libc::pid_t), None);
+        assert!(command.wait().unwrap().success());
+        assert!(other.wait().unwrap().success());
+    }
+
+    #[test]
+    fn tracks_the_driver_and_its_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input");
+        fs::write(&file, "data").unwrap();
+        let shell = dir.path().join("driver");
+        std::os::unix::fs::symlink(program("sh"), &shell).unwrap();
+        let cat = program("cat");
+        let script = format!(
+            "{} -c '{} {}; true'; read x < {}; true",
+            shell.display(),
+            cat.display(),
+            file.display(),
+            file.display(),
+        );
+        let recorder = AccessRecorder::new().track(shell.clone());
+        let events = accesses(&script, &recorder);
+        for event in [
+            Access::Execute(shell),
+            Access::Execute(cat),
+            Access::Open(file.clone()),
+        ] {
+            assert!(events.contains(&delegated(event)), "{events:?}");
+        }
+        assert!(events.contains(&Access::Open(file)), "{events:?}");
+    }
+
+    #[test]
+    fn only_absent_named_streams_are_probes() {
+        use std::os::unix::net::UnixListener;
+        let address = |name: &[u8]| {
+            let family = (libc::AF_UNIX as libc::sa_family_t).to_ne_bytes();
+            [family.as_slice(), name, &[0]].concat()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("socket");
+        let bytes = address(endpoint.as_os_str().as_encoded_bytes());
+        assert_eq!(
+            socket_access(&bytes),
+            Access::MissingSocket(endpoint.clone())
+        );
+        // Use the actual endpoint when the platform's sockaddr can hold it.
+        if bytes.len() <= size_of::<libc::sockaddr_un>() {
+            let _service = UnixListener::bind(&endpoint).unwrap();
+            assert_eq!(socket_access(&bytes), Access::Socket);
+        }
+        let mut internet = bytes.clone();
+        internet[..2].copy_from_slice(&(libc::AF_INET as libc::sa_family_t).to_ne_bytes());
+        for opaque in [
+            vec![],
+            address(b"relative"),
+            address(b"\0abstract"),
+            internet,
+            bytes[..bytes.len() - 1].to_vec(),
+        ] {
+            assert_eq!(socket_access(&opaque), Access::Socket);
+        }
+    }
+
+    #[test]
     fn searches_of_delegates() {
         let dir = tempfile::tempdir().unwrap();
         let [first, second, other] = ["first", "second", "other"].map(|name| {
@@ -912,9 +1587,70 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_notification_does_not_record_reused_task_memory() {
+        // Leave execve alone so spawn can return a Child before the first
+        // openat made by the dynamic loader or the shell.
+        let filter = [
+            statement(
+                libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
+                std::mem::offset_of!(libc::seccomp_data, nr) as u32,
+            ),
+            jump(libc::BPF_JEQ, libc::SYS_openat as u32, 0, 1),
+            statement(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_USER_NOTIF),
+            statement(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW),
+        ];
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exec 3</dev/null"]);
+        // SAFETY: the closure only uses system calls and stack storage.
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | WAIT_KILLABLE;
+                if let Ok(listener) = install(&filter, flags) {
+                    send_listener(&theirs, listener);
+                    libc::close(listener);
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let Some(listener) = receive_listener(&ours) else {
+            // No listener support in this sandbox.
+            assert!(child.wait().unwrap().success());
+            return;
+        };
+        let mut supervisor = Supervisor::new(listener, Delegates::default(), Scope::Inputs);
+        // SAFETY: RECEIVE requires a zero-initialized notification buffer.
+        let mut request: libc::seccomp_notif = unsafe { zeroed() };
+        // SAFETY: request has the buffer type expected by RECEIVE.
+        retry(|| unsafe { libc::ioctl(supervisor.listener.as_raw_fd(), RECEIVE, &mut request) })
+            .unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(supervisor.valid(request.id), Some(false));
+        supervisor.record(&request);
+
+        // Model the same numeric task now exposing a valid, different
+        // argument. The old notification ID must still be discarded.
+        request.pid = std::process::id();
+        request.data.args[1] = c"/dev/null".as_ptr() as u64;
+        request.data.args[2] = 0;
+        assert!(supervisor.decode(&request).is_some());
+        supervisor.record(&request);
+        request.data.nr = libc::SYS_execve as c_int;
+        request.data.args[0] = c"/bin/sh".as_ptr() as u64;
+        supervisor.delegates.programs.push("/bin/sh".into());
+        supervisor.record(&request);
+        assert!(!supervisor.had_delegate);
+        assert!(supervisor.delegated.is_empty());
+        assert_eq!(supervisor.accesses, Ok(Vec::new()));
+    }
+
+    #[test]
     fn a_ring_ends_observation() {
         let listener = UnixStream::pair().unwrap().0.into();
-        let mut supervisor = Supervisor::new(listener, Delegates::default());
+        let mut supervisor = Supervisor::new(listener, Delegates::default(), Scope::Inputs);
         // SAFETY: all members are integers.
         let mut request: libc::seccomp_notif = unsafe { zeroed() };
         request.data.arch = NATIVE_ARCH;

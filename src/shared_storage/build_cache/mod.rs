@@ -2,6 +2,7 @@
 //! computable without constructing a command. Only the full request and the
 //! predicates from the compiler's dep-info can authorize reuse.
 
+mod admission;
 #[cfg(target_os = "linux")]
 pub(crate) mod compiler_probe;
 mod components;
@@ -17,6 +18,7 @@ mod external;
 mod file_identity;
 mod immutable;
 pub(crate) mod lease;
+mod links;
 pub(crate) mod macros;
 #[cfg(target_os = "linux")]
 mod memo;
@@ -163,6 +165,7 @@ pub(crate) struct UnitCache {
     check: CheckPolicy,
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
+    observe_links: bool,
     immutable: immutable::ImmutableRoots,
     folders: Folders,
     virtual_paths: Option<Arc<crate::context::VirtualPaths>>,
@@ -188,6 +191,8 @@ pub(crate) struct UnitCache {
     environment: Arc<BuildEnvironment>,
     /// The variables that the `[env]` table adds.
     configured: Arc<HashMap<String, OsString>>,
+    /// Variables configured as relative paths, excluding literals and inherited overrides.
+    relative_environment: BTreeSet<String>,
     verification: Option<verify::Verification>,
 }
 
@@ -226,10 +231,22 @@ impl UnitCache {
             && gctx
                 .get::<Option<bool>>(["build-cache", "local-archives"])?
                 .unwrap_or(false);
+        let configured = gctx.env_config()?.clone();
+        let relative_environment = if configured.is_empty() {
+            BTreeSet::new()
+        } else {
+            gctx.get::<crate::context::EnvConfig>(["env"])?
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    (value.is_relative() && configured.contains_key(&name)).then_some(name)
+                })
+                .collect()
+        };
         Ok(Some(Self {
             check,
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
+            observe_links: super::tier::observe_links(gctx)?,
             immutable: immutable::ImmutableRoots::configured(gctx, &folders)?,
             folders,
             virtual_paths: gctx.virtual_paths.clone(),
@@ -252,7 +269,8 @@ impl UnitCache {
             artifacts: dependencies::Artifacts::default(),
             mentions: environment::Mentions::default(),
             environment: gctx.build_environment()?.clone(),
-            configured: gctx.env_config()?.clone(),
+            configured,
+            relative_environment,
             verification: verify::Verification::new(gctx)?,
         }))
     }
@@ -517,6 +535,7 @@ pub(crate) enum Bypass {
     Dependencies,
     NativeLinks,
     HostLinkIdentity,
+    UnverifiedLinker,
     HostPlatform,
     HostOutputLayout,
     HostDependency,
@@ -706,12 +725,14 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
         // Neither the rustc command nor dep-info describes the full link.
         // A tool digest cannot identify startup objects, linker scripts or
         // the libraries of the system.
-        let id = runner
-            .unit_cache
-            .as_ref()
-            .and_then(|cache| cache.host_link_id.as_deref())
-            .ok_or(Bypass::HostLinkIdentity)?;
-        key.str_field("host-link-id", id);
+        let cache = runner.unit_cache.as_ref().ok_or(Bypass::HostLinkIdentity)?;
+        if let Some(id) = &cache.host_link_id {
+            key.str_field("host-link-id", id);
+        } else if cache.observe_links {
+            key.field("tracked-link-inputs-v1", b"");
+        } else {
+            return Err(Bypass::HostLinkIdentity);
+        }
     }
     match product {
         Product::Library | Product::Metadata => {}
@@ -809,10 +830,13 @@ impl Product {
         {
             Self::ProcMacro
         } else if unit.mode.is_rustc_test() || unit.target.is_executable() {
-            let identity =
-                (runner.unit_cache.as_ref()).and_then(|cache| cache.host_link_id.as_deref());
-            // Name the missing setting before any other requirement.
-            identity.ok_or(Bypass::ExecutableLinkInputs)?;
+            if !runner
+                .unit_cache
+                .as_ref()
+                .is_some_and(|cache| cache.observe_links || cache.host_link_id.is_some())
+            {
+                return Err(Bypass::ExecutableLinkInputs);
+            }
             Self::Executable
         } else {
             return Err(Bypass::TargetKind);
@@ -894,6 +918,10 @@ pub(crate) struct Recipe {
     links: Option<SourceLinks>,
     /// The workspace, or the package itself if it is outside.
     cwd: PathBuf,
+    /// The invoking workspace, including when rustc runs in a dependency.
+    workspace: PathBuf,
+    /// Set when hashing the effective environment, after script overrides.
+    relocated_workspace: bool,
     dependencies: dependencies::Inputs,
     /// Rustc's private incremental state never enters the cached outputs.
     incremental: Option<PathBuf>,
@@ -915,6 +943,7 @@ impl Recipe {
     /// results in a separate local index for this exact pair of spellings.
     fn local_registry_key(&self) -> Option<LookupKey> {
         if !self.registry
+            || self.relocated_workspace
             || self.cache.virtual_paths.is_some()
             || self.cwd != self.package
             || !matches!(self.trim, TomlTrimPaths::All)
@@ -1033,6 +1062,8 @@ impl Recipe {
             excluded,
             dependencies: dependencies::Inputs::prepare(runner, unit, product)?,
             cwd,
+            workspace: workspace.to_owned(),
+            relocated_workspace: false,
             cache,
             outputs,
             unpacked: dwo::supported(unit, product),
@@ -1082,15 +1113,17 @@ impl Recipe {
         cmd: &ProcessBuilder,
         width: Option<DiagnosticWidth>,
         has_seed_plan: bool,
-    ) -> Option<Request> {
+    ) -> Result<Request, Bypass> {
+        // Existing incremental companions belong to rustc. A seed plan
+        // still needs a request to validate its private session.
         if !has_seed_plan && self.occupied_debug_output() {
-            return None;
+            return Err(Bypass::HostOutputLayout);
         }
         self.diagnostic_width = width;
         let key = self.key;
         let request = self.prepare_request(cmd);
-        if request.is_none() {
-            tracing::trace!(%key, "build cache request rejected");
+        if let Err(reason) = &request {
+            tracing::trace!(%key, ?reason, "build cache request rejected");
         }
         request
     }
@@ -1112,54 +1145,11 @@ impl Recipe {
         &self.cache.store.layout.root
     }
 
-    fn occupied_debug_output(&self) -> bool {
-        self.unpacked
-            && match fs::read_dir(&self.output) {
-                Ok(mut entries) => entries.next().is_some(),
-                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-            }
-    }
-
-    fn prepare_request(self, cmd: &ProcessBuilder) -> Option<Request> {
-        if cmd.get_cwd()? != self.cwd
-            || self.output.to_str()?.contains(['\n', '\r'])
-            || self.package.to_str()?.contains(['\n', '\r', '='])
-        {
-            return None;
-        }
-        let Some(dependencies) = self.dependencies.snapshot(&self.cache) else {
-            tracing::trace!("build cache bypass: dependency inputs not ready");
-            return None;
-        };
-        let compiler = self.cache.toolchains.digest(
-            cmd,
-            &self.sysroot,
-            &self.target_libdir,
-            &self.cache.store.layout.root,
-        )?;
-        let mut hash = KeyHasher::new(RUSTC_REQUEST_DOMAIN);
-        if self.unpacked {
-            hash.field(
-                "unpacked-output-v1",
-                self.output
-                    .strip_prefix(&self.build)
-                    .ok()?
-                    .as_os_str()
-                    .as_encoded_bytes(),
-            );
-        }
-        hash.hash_field("index", b"", self.key.as_hash());
-        hash.hash_field("compiler", b"", compiler);
-        if !self.dependencies.is_empty() {
-            hash.hash_field("dependencies", b"", dependencies.digest);
-        }
-        let dependency_key = hash.checkpoint();
-        hash_arguments(&mut hash, cmd, &self)?;
-        let arguments = hash.checkpoint();
-        if self.product.is_linked() {
-            hash_linker(&mut hash, cmd, &self.sysroot, self.linker, self.searches())?;
-        }
-        let linker = hash.checkpoint();
+    fn hash_compiler_environment(
+        &self,
+        hash: &mut KeyHasher,
+        cmd: &ProcessBuilder,
+    ) -> Option<bool> {
         // Other environment reads are reported in dep-info by env!/option_env!.
         for key in environment::COMPILER_ENVIRONMENT {
             let value = cmd.get_env(key);
@@ -1172,7 +1162,73 @@ impl Recipe {
                 },
             );
         }
-        self.hash_visible_environment(&mut hash, cmd)?;
+        self.hash_visible_environment(hash, cmd)
+    }
+
+    fn occupied_debug_output(&self) -> bool {
+        self.unpacked
+            && match fs::read_dir(&self.output) {
+                Ok(mut entries) => entries.next().is_some(),
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
+    }
+
+    fn prepare_request(mut self, cmd: &ProcessBuilder) -> Result<Request, Bypass> {
+        let rejected = Bypass::RequestRejected;
+        if cmd.get_cwd().ok_or(rejected)? != self.cwd
+            || self.output.to_str().ok_or(rejected)?.contains(['\n', '\r'])
+            || self
+                .package
+                .to_str()
+                .ok_or(rejected)?
+                .contains(['\n', '\r', '='])
+        {
+            return Err(rejected);
+        }
+        let Some(dependencies) = self.dependencies.snapshot(&self.cache) else {
+            tracing::trace!("build cache bypass: dependency inputs not ready");
+            return Err(rejected);
+        };
+        let compiler = self
+            .cache
+            .toolchains
+            .digest(
+                cmd,
+                &self.sysroot,
+                &self.target_libdir,
+                &self.cache.store.layout.root,
+            )
+            .ok_or(rejected)?;
+        let mut hash = KeyHasher::new(RUSTC_REQUEST_DOMAIN);
+        if self.unpacked {
+            hash.field(
+                "unpacked-output-v1",
+                self.output
+                    .strip_prefix(&self.build)
+                    .map_err(|_| rejected)?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+        }
+        hash.hash_field("index", b"", self.key.as_hash());
+        hash.hash_field("compiler", b"", compiler);
+        if !self.dependencies.is_empty() {
+            hash.hash_field("dependencies", b"", dependencies.digest);
+        }
+        let dependency_key = hash.checkpoint();
+        hash_arguments(&mut hash, cmd, &self).ok_or(rejected)?;
+        let arguments = hash.checkpoint();
+        if self.product.is_linked() {
+            hash_linker(&mut hash, cmd, &self).ok_or(if self.observes_link() {
+                Bypass::UnverifiedLinker
+            } else {
+                rejected
+            })?;
+        }
+        let linker = hash.checkpoint();
+        self.relocated_workspace = self
+            .hash_compiler_environment(&mut hash, cmd)
+            .ok_or(rejected)?;
         let environment = hash.checkpoint();
         for name in &self.outputs {
             hash.field("output", name.as_os_str().as_encoded_bytes());
@@ -1188,7 +1244,7 @@ impl Recipe {
                         .any(|file| self.package.join(file).starts_with(dir))
                 })
             {
-                return None;
+                return Err(rejected);
             }
             hash.field(
                 "virtual-check-closure-v4",
@@ -1200,11 +1256,12 @@ impl Recipe {
                 ..Default::default()
             }
         } else {
-            let sources = package_snapshot(&self.package, &self.excluded, self.links.as_ref())?;
+            let sources = package_snapshot(&self.package, &self.excluded, self.links.as_ref())
+                .ok_or(rejected)?;
             if let Some(observed) = &self.isolated {
                 for (path, digest) in &observed.files {
                     if sources.files.get(path) != Some(digest) || sources.links.contains_key(path) {
-                        return None;
+                        return Err(rejected);
                     }
                     hash.hash_field(
                         "virtual-library-source-v3",
@@ -1245,7 +1302,7 @@ impl Recipe {
         } else {
             None
         };
-        Some(Request {
+        Ok(Request {
             local_turn,
             build_alias: None,
             components: components::Components {
@@ -1487,13 +1544,13 @@ fn hash_input(file: fs::File, buffer: &mut [u8]) -> Option<blake3::Hasher> {
 
 // Restrict host linking to the verified default driver and tool search path.
 // As for rustc itself, require a stable installation during the build.
-fn hash_linker(
-    hash: &mut KeyHasher,
-    cmd: &ProcessBuilder,
-    sysroot: &Path,
-    selection: options::LinkerSelection,
-    searches: Searches,
-) -> Option<()> {
+fn hash_linker(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> Option<()> {
+    if recipe.observes_link() && !recipe.empty_macro_output() {
+        return None;
+    }
+    let sysroot = &recipe.sysroot;
+    let selection = recipe.linker;
+    let searches = recipe.searches();
     // The compiler can run in a different working directory. Only resolve
     // the inherited search path when every entry is absolute.
     let path = cmd.get_env("PATH")?;
@@ -1517,6 +1574,30 @@ fn hash_linker(
     }
     if searches == Searches::Unobserved {
         hash.field("link-path", path.as_encoded_bytes());
+    }
+    if recipe.observes_link() {
+        // Cargo adds its own output directories to the dynamic library
+        // search path. Relocate those only, and keep the exact order.
+        for dir in cmd
+            .get_env(paths::dylib_path_envvar())
+            .filter(|value| !value.is_empty())
+            .iter()
+            .flat_map(std::env::split_paths)
+        {
+            if !dir.is_absolute()
+                || dir
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                return None;
+            }
+            match dir.strip_prefix(&recipe.build) {
+                Ok(relative) => {
+                    hash.field("build-library", relative.as_os_str().as_encoded_bytes())
+                }
+                Err(_) => hash.field("system-library", dir.as_os_str().as_encoded_bytes()),
+            }
+        }
     }
     // On GNU hosts rustc can prepend its own driver shim to the
     // linker's search path. Fingerprint both the shim and rust-lld.
@@ -1547,11 +1628,19 @@ fn hash_linker(
         if !can_execute(&tool) {
             return None;
         }
-        hash.hash_field(
-            "linker",
-            tool.as_os_str().as_encoded_bytes(),
-            file_digest(&tool)?,
-        );
+        if recipe.observes_link() {
+            // Record the backing store entry as well as the command
+            // spelling. The virtual sysroot alone is stable across upgrades.
+            let real = recipe.cache.immutable.recorded(&tool)?;
+            hash.field("linker", tool.as_os_str().as_encoded_bytes());
+            hash.field("immutable-linker", real.as_os_str().as_encoded_bytes());
+        } else {
+            hash.hash_field(
+                "linker",
+                tool.as_os_str().as_encoded_bytes(),
+                file_digest(&tool)?,
+            );
+        }
     }
     Some(())
 }
@@ -2204,7 +2293,7 @@ impl Request {
         cmd: &ProcessBuilder,
         dep_info: &Path,
         started: filetime::FileTime,
-        observation: Observation,
+        mut observation: Observation,
         projection: Option<&dependencies::Projection>,
     ) -> CargoResult<Capture> {
         let recipe = &self.recipe;
@@ -2278,6 +2367,13 @@ impl Request {
         if inputs.is_empty() {
             return Ok(Capture::Rejected(PublicationStatus::MissingInputs));
         }
+        if recipe.observes_link() {
+            let Some(link) = recipe.link_inputs(cmd, &mut observation, self.build_alias.as_deref())
+            else {
+                return Ok(Capture::Rejected(PublicationStatus::UnverifiedLinker));
+            };
+            inputs.extend(link);
+        }
         inputs.extend(recipe.record_searches(&observation, cmd)?);
         let projection = projection.map(dependencies::Projection::directory);
         let reviewed = match self.review(observation, projection, &external) {
@@ -2307,6 +2403,7 @@ impl Request {
                 digest: InputDigest::Immutable(target),
             });
         }
+        let extra_reads = !external.is_empty() || !reviewed.files.is_empty();
         for path in external.into_iter().chain(reviewed.files) {
             let Some(location) = recipe.recorded_path(&path) else {
                 return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
@@ -2344,7 +2441,9 @@ impl Request {
                 digest: InputDigest::Blake3(digest),
             });
         }
-        inputs.sort_by(|a, b| a.path.cmp(&b.path));
+        if !links::merge_inputs(&mut inputs) {
+            return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
+        }
         let request = self.request_digest(&inputs);
         let mut env = Vec::new();
         for (name, value) in dep.env {
@@ -2382,7 +2481,13 @@ impl Request {
             } else {
                 // Never relax the build/output path checks. Preserve the
                 // usual pipeline validation for unfinished dependencies.
-                let Some(key) = recipe.local_registry_key() else {
+                let Some(key) = recipe
+                    .local_registry_key()
+                    .filter(|_| self.build_alias.is_none())
+                else {
+                    if !extra_reads && let Err(error) = self.remember_embedded(cmd, &inputs) {
+                        tracing::debug!(%error, "could not remember a local resource");
+                    }
                     return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
                 };
                 let local = ArtifactScanner::new(
@@ -2527,6 +2632,9 @@ impl UnitCache {
 fn artifact_scanner(recipe: &Recipe, build_alias: Option<&PathBuf>) -> Arc<ArtifactScanner> {
     let mut roots = vec![&recipe.build, &recipe.output];
     roots.extend(build_alias);
+    if recipe.relocated_workspace {
+        roots.push(&recipe.workspace);
+    }
     if recipe.cache.virtual_paths.is_some() || matches!(recipe.trim, TomlTrimPaths::All) {
         roots.push(&recipe.cwd);
         roots.push(&recipe.package);

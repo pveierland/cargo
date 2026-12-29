@@ -231,6 +231,7 @@ mod tests {
             check: Default::default(),
             report: None,
             host_link_id: None,
+            observe_links: false,
             immutable: Default::default(),
             folders: crate::shared_storage::folders::Folders::new(&store.layout),
             virtual_paths: None,
@@ -252,6 +253,7 @@ mod tests {
             mentions: Default::default(),
             environment: Arc::new(BuildEnvironment::Open(Arc::default())),
             configured: Arc::default(),
+            relative_environment: BTreeSet::new(),
             verification: None,
         });
         (

@@ -53,6 +53,23 @@ pub(crate) fn host_link_id(gctx: &GlobalContext) -> CargoResult<Option<String>> 
     identity(gctx, "build-cache-host-link-id")
 }
 
+/// Selecting the trust model for native tools is a user decision.
+pub(crate) fn observe_links(gctx: &GlobalContext) -> CargoResult<bool> {
+    let key = "build-cache-observe-links";
+    let enabled = match gctx.get::<Option<Value<bool>>>(["storage", key])? {
+        Some(value) => {
+            ensure!(
+                trusted(gctx, &value.definition),
+                "storage.{key} must be configured by the user"
+            );
+            value.val
+        }
+        // A launcher default must not override a user's configuration.
+        None => gctx.get_env("__CARGO_CASITA_OBSERVE_LINKS").ok() == Some("1"),
+    };
+    Ok(enabled && cfg!(all(target_os = "linux", target_arch = "x86_64")))
+}
+
 /// The budget also opts into executing eligible compilers in a private
 /// mount namespace. A project cannot enable this for its users.
 pub(crate) fn seed_budget(gctx: &GlobalContext) -> CargoResult<Option<u64>> {

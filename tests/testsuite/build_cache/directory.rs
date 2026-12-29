@@ -207,6 +207,17 @@ fn project_cannot_select_storage_directory() {
             "[ERROR] storage.build-cache-host-link-id must be configured by the user",
         )
         .run();
+    p.change_file(
+        ".cargo/config.toml",
+        "[storage]\nbuild-cache-observe-links = true\n",
+    );
+    p.cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-observe-links must be configured by the user",
+        )
+        .run();
     p.change_file(".cargo/config.toml", "");
     p.cargo("build -Zbuild-cache")
         .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", " ")

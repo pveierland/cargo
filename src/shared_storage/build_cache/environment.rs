@@ -320,13 +320,29 @@ fn find_mentions(mut file: impl std::io::Read, names: &[OsString]) -> Option<Vec
 }
 
 impl Recipe {
+    /// Only observed immutable linkers can treat path-valued project
+    /// settings as locations. Keep a closed environment and all procedural
+    /// macro consumers on the exact comparisons they requested.
+    fn can_relocate_link_environment(&self) -> bool {
+        self.observes_link()
+            && self.cache.virtual_paths.is_none()
+            && !self.cache.environment.is_closed()
+            && !self.cache.relative_environment.is_empty()
+            && self.dependencies.macros().is_empty()
+            && self.cwd == self.package
+            && !self.package.starts_with(&self.workspace)
+    }
+
     /// Add the variables that can affect the macros or the linker of this
-    /// compilation.
+    /// compilation. Report whether a variable actually named the
+    /// invoking workspace, which then needs an additional artifact scan.
     pub(super) fn hash_visible_environment(
         &self,
         hash: &mut KeyHasher,
         cmd: &ProcessBuilder,
-    ) -> Option<()> {
+    ) -> Option<bool> {
+        let mut relocated_workspace = false;
+        let can_relocate = self.can_relocate_link_environment();
         if self.runs_programs() {
             self.cache.environment.hash_kind(hash);
         }
@@ -337,6 +353,25 @@ impl Recipe {
                 continue;
             };
             hash.field("macro-env", name.as_encoded_bytes());
+            // rustc's env! reads also have to match byte for byte in dep-info.
+            // Only the invoking workspace root can move. A subdirectory, an
+            // inherited override or a literal setting retains its spelling.
+            if can_relocate
+                && self.cache.relative_environment.contains(name.to_str()?)
+                && self.cache.configured.get(name.to_str()?) == Some(&value)
+                && let Some(suffix) = value
+                    .as_encoded_bytes()
+                    .strip_prefix(self.workspace.as_os_str().as_encoded_bytes())
+                && matches!(suffix, b"" | b"/" | b"/.")
+            {
+                hash.field("relative-link-workspace-v3", suffix);
+                relocated_workspace = true;
+                continue;
+            }
+            if let Some(logical) = self.virtual_output(name.to_str()?, &value) {
+                hash.field("virtual-output-v2", logical.as_os_str().as_encoded_bytes());
+                continue;
+            }
             if name == SEARCH_PATH || !cmd.get_envs().contains_key(name.to_str()?) {
                 let locations = locations.get_or_init(|| {
                     Relocation::new([
@@ -354,7 +389,26 @@ impl Recipe {
             let (root, value) = self.relocate(&value);
             hash.field(root, value.as_encoded_bytes());
         }
-        Some(())
+        Some(relocated_workspace)
+    }
+
+    /// Only Cargo's selected output roots may move. Keep arbitrary values,
+    /// aliases, configured settings and environments visible to macros exact.
+    /// rustc's env! still records the original value in dep-info and the
+    /// physical output paths are scanned before publication.
+    pub(super) fn virtual_output(&self, name: &str, value: &OsStr) -> Option<&Path> {
+        let layout = self.cache.virtual_paths.as_ref()?;
+        let logical = match name {
+            "CARGO_TARGET_DIR" | "CARGO_BUILD_TARGET_DIR" => layout.target(),
+            "CARGO_BUILD_BUILD_DIR" => layout.build(),
+            _ => return None,
+        };
+        (self.observes_link()
+            && self.dependencies.macros().is_empty()
+            && !self.cache.environment.is_closed()
+            && !self.cache.configured.contains_key(name)
+            && value == layout.host(logical).as_os_str())
+        .then_some(logical)
     }
 
     /// Whether macros or a linker can read variables during this compilation.
@@ -368,7 +422,7 @@ impl Recipe {
         let macros = self.dependencies.macros();
         let environment = &self.cache.environment;
         let mut compared = BTreeSet::new();
-        if environment.is_closed() && self.runs_programs() {
+        if (environment.is_closed() && self.runs_programs()) || self.observes_link() {
             // The result can depend on anything that is visible. The request
             // already contains what Cargo itself derives from the package.
             let configured = self.cache.configured.keys().map(String::as_str);

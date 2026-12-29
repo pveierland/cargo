@@ -35,6 +35,10 @@ enum Coverage {
 }
 
 impl Directories {
+    pub(super) fn is_empty(&self) -> bool {
+        self.directories.is_empty()
+    }
+
     pub(super) fn insert(
         &mut self,
         path: &LibraryPath,

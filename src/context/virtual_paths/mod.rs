@@ -209,6 +209,13 @@ impl VirtualPaths {
             .map_or_else(|| self.build(), |m| &m.logical)
     }
 
+    /// Return the actual source of the read-only sysroot mount. Its name
+    /// inside a namespace is stable across compiler upgrades.
+    pub(crate) fn toolchain_mount(&self) -> Option<(&Path, &Path)> {
+        let mount = self.find(Role::Toolchain)?;
+        Some((&mount.logical, mount.source()))
+    }
+
     pub(crate) fn registry(&self) -> &Path {
         self.path(Role::Registry)
     }

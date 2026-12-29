@@ -112,6 +112,81 @@ fn inputs_that_can_be_compared() {
 }
 
 #[cargo_test]
+fn missing_unix_service_is_rechecked() {
+    use std::os::unix::net::UnixListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("service");
+    assert!(socket.as_os_str().as_encoded_bytes().len() < 108);
+    let body = format!(
+        r#"
+        let result = std::os::unix::net::UnixStream::connect({socket:?});
+        if result.is_ok() {{ println!("cargo::warning=service appeared"); }}
+        "#
+    );
+    let first = package("first", &body);
+    let again = package("same", &body);
+    let changed = package("changed", &body);
+    let run = "[RUNNING] `[ROOT]/[..]/out/build_script_build`";
+    cargo(&first).with_stderr_contains(run).run();
+    cargo(&again).with_stderr_does_not_contain(run).run();
+    let _service = UnixListener::bind(&socket).unwrap();
+    cargo(&changed)
+        .with_stderr_contains(run)
+        .with_stderr_contains("[WARNING] member@0.1.0: service appeared")
+        .with_stderr_contains(format!("{NOTE} opened a socket"))
+        .run();
+}
+
+#[cargo_test]
+fn unix_service_probes_that_cannot_be_compared() {
+    for (name, script) in [
+        (
+            "listener",
+            r#"std::os::unix::net::UnixListener::bind("service").unwrap();"#,
+        ),
+        (
+            "abstract",
+            r#"
+            use std::os::linux::net::SocketAddrExt;
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(b"cargo-cache-test").unwrap();
+            std::os::unix::net::UnixStream::connect_addr(&addr).ok();
+        "#,
+        ),
+        (
+            "datagram",
+            "std::os::unix::net::UnixDatagram::unbound().unwrap();",
+        ),
+        (
+            "descriptor",
+            r#"
+            use std::os::fd::AsRawFd;
+            let dir = std::fs::File::open(".").unwrap();
+            let socket = format!("/proc/self/fd/{}/service", dir.as_raw_fd());
+            std::os::unix::net::UnixStream::connect(socket).ok();
+        "#,
+        ),
+    ] {
+        withholds(name, script, "opened a socket");
+    }
+    for (name, request) in [("interface", "0x8912"), ("wireless", "0x8b01")] {
+        let script = r#"
+            unsafe extern "C" {
+                fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+                fn ioctl(fd: i32, request: u64, ...) -> i32;
+            }
+            unsafe {
+                let fd = socket(1, 1, 0);
+                assert!(fd >= 0);
+                ioctl(fd, REQUEST, std::ptr::null_mut::<u8>());
+            }
+        "#
+        .replace("REQUEST", request);
+        withholds(name, &script, "opened a socket");
+    }
+}
+
+#[cargo_test]
 fn report_names_the_build_script() {
     let p = package("private", r#"std::fs::write("generated", "").unwrap();"#);
     let output = cargo(&p)
@@ -182,6 +257,16 @@ fn dependence_on_the_worktree() {
         assert!(start.ancestors().all(|dir| !dir.join("marker").exists()));
         "#,
         "searched above the worktree for `marker`",
+    );
+    withholds(
+        "service-search",
+        r#"
+        let start = std::env::current_dir().unwrap();
+        for dir in start.ancestors() {
+            std::os::unix::net::UnixStream::connect(dir.join("svc")).ok();
+        }
+        "#,
+        "searched above the worktree for `svc`",
     );
     withholds(
         "siblings",

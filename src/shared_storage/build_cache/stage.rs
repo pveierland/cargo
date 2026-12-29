@@ -182,9 +182,16 @@ impl Request {
             }
             let digest = match &file.digest {
                 InputDigest::Blake3(digest) => digest,
-                // Only a macro used it, which the compiler does not report.
+                // Additional evidence from a macro or link is not a source input.
                 InputDigest::Immutable(_) => continue,
                 InputDigest::Absent
+                    if self.recipe.observes_link()
+                        && matches!(file.path, RootedPath::Absolute(_)) =>
+                {
+                    continue;
+                }
+                InputDigest::Absent
+                | InputDigest::MissingSocket
                 | InputDigest::DirTree(_)
                 | InputDigest::Execution(_)
                 | InputDigest::Kind(_)

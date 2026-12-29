@@ -5,7 +5,7 @@
 //! arguments in between. Reads that need no system call, such as environment
 //! variables, never appear.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -44,11 +44,52 @@ pub enum Access {
     Inspect(PathBuf),
     /// Try to start a program. A search through `PATH` makes several attempts.
     Execute(PathBuf),
-    /// Create a network or local socket.
+    /// A socket whose communication cannot be accounted for.
     Socket,
-    /// A delegate looked for a name in one of the directories given to
-    /// [`AccessRecorder::search`], or listed that directory.
+    /// A local stream tried to connect at an absent absolute path. The
+    /// caller must check the absence again before using the observation.
+    MissingSocket(PathBuf),
+    /// A search by a delegate, or a request made by a tracked program
+    /// and its descendants (including the initial exec).
     Delegated(Box<Access>),
+}
+
+impl Access {
+    /// An absolute path can still be process relative through /proc/self
+    /// or a magic link. Require ordinary directories up to the missing
+    /// name. The common /var/run -> /run alias is also safe when /run
+    /// itself is an ordinary directory.
+    pub fn missing_socket(path: &Path) -> bool {
+        if !path.is_absolute() || path.starts_with("/proc") || path.starts_with("/dev") {
+            return false;
+        }
+        let mut current = PathBuf::new();
+        for component in path.components() {
+            if !matches!(component, Component::RootDir | Component::Normal(_)) {
+                return false;
+            }
+            current.push(component);
+            match current.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(meta) if meta.is_symlink() && current == Path::new("/var/run") => {
+                    if !current
+                        .read_link()
+                        .is_ok_and(|p| p == Path::new("/run") || p == Path::new("../run"))
+                        || !Path::new("/run")
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_dir())
+                    {
+                        return false;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return path.components().all(|c| c != Component::ParentDir);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
 }
 
 /// The kinds of requests to record.
@@ -58,6 +99,7 @@ pub enum Scope {
     #[default]
     Inputs,
     /// Also requests that change the file system without opening a file.
+    /// Distinguish failed Unix stream probes from other sockets.
     /// Moving to another root or mount ends the observation.
     Changes,
     /// Only requests that can be part of a search for a program. Opening a
@@ -101,12 +143,16 @@ pub struct AccessRecorder {
     observation: Arc<Mutex<Option<Receiver<Observation>>>>,
 }
 
-/// Programs whose accesses are not recorded.
+/// Programs whose requests are recorded separately or omitted.
 #[derive(Clone, Debug, Default)]
 struct Delegates {
     programs: Vec<PathBuf>,
     /// Searches in these directories are recorded regardless.
     search: Vec<PathBuf>,
+    /// Preserve every access and identify it as coming from the delegate.
+    track: bool,
+    /// A trusted launcher may set the cwd before starting the observed tool.
+    setup: Option<PathBuf>,
 }
 
 impl AccessRecorder {
@@ -124,6 +170,20 @@ impl AccessRecorder {
     /// whose inputs the caller accounts for in another way.
     pub fn delegate(mut self, program: PathBuf) -> Self {
         self.delegates.programs.push(program);
+        self
+    }
+
+    /// Record the accesses of this program and its descendants separately
+    /// from those of the main process. This applies to all delegates.
+    pub fn track(mut self, program: PathBuf) -> Self {
+        self.delegates.track = true;
+        self.delegate(program)
+    }
+
+    /// Allow a trusted launcher to change directory during setup, until
+    /// it tries to execute the next program. Only applies to tracked inputs.
+    pub fn setup_wrapper(mut self, program: PathBuf) -> Self {
+        self.delegates.setup = Some(program);
         self
     }
 

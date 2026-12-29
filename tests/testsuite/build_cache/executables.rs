@@ -133,6 +133,59 @@ fn without_a_link_identity() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn observing_links_requires_an_immutable_driver() {
+    for (root, key, value) in [
+        (
+            "configured",
+            "CARGO_STORAGE_BUILD_CACHE_OBSERVE_LINKS",
+            "true",
+        ),
+        ("launcher", "__CARGO_CASITA_OBSERVE_LINKS", "1"),
+    ] {
+        cargo(&package(root, PORTABLE), "build")
+            .arg("--config")
+            .arg("storage.immutable-roots=[]")
+            .env_remove("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID")
+            .env(key, value)
+            .with_stderr_contains("[..]build cache request rejected[..]reason=UnverifiedLinker[..]")
+            .with_stderr_contains(APP)
+            .run();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn explicit_link_identity_takes_precedence_over_observation() {
+    let build = |root| {
+        let mut cmd = cargo(&package(root, PORTABLE), "build");
+        cmd.arg("--config")
+            .arg("storage.immutable-roots=[]")
+            .env("CARGO_STORAGE_BUILD_CACHE_OBSERVE_LINKS", "true");
+        cmd
+    };
+    build("first").with_stderr_contains(APP).run();
+    build("second").with_stderr_does_not_contain(APP).run();
+}
+
+#[cargo_test]
+fn observation_default_respects_user_configuration() {
+    let p = package("consumer", PORTABLE);
+    let home = cargo_test_support::paths::cargo_home();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "[storage]\nbuild-cache-observe-links = false\n",
+    )
+    .unwrap();
+    cargo(&p, "build")
+        .env_remove("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID")
+        .env("__CARGO_CASITA_OBSERVE_LINKS", "1")
+        .with_stderr_contains("[..]build cache bypass[..]reason=ExecutableLinkInputs[..]")
+        .run();
+}
+
 /// Add a build script that compiles a C function returning `value`.
 fn native(root: &str, value: u32, directive: &str) -> Project {
     let p = package(root, "#[test] fn empty() {}");

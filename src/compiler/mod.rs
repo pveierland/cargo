@@ -758,11 +758,7 @@ fn rustc(
             .as_ref()
             .map(|r| timer(&r.timings.request_us));
         let mut request = cache_recipe
-            .and_then(|recipe| {
-                recipe
-                    .request(&rustc, diagnostic_width, seed.is_some())
-                    .ok_or(Bypass::RequestRejected)
-            })
+            .and_then(|recipe| recipe.request(&rustc, diagnostic_width, seed.is_some()))
             .inspect_err(|&reason| {
                 if let Some(report) = &state.measurement {
                     report.decide(Decision::Bypass(reason));
@@ -858,6 +854,15 @@ fn rustc(
                     tracing::debug!(%package_name,"keeping generated source edit private");
                 }
                 // Another worktree must not receive this result either.
+                request = None;
+            } else if restorable.previously_embedded(&rustc, miss) {
+                // Always try restoration first. Only skip recording the
+                // new link after finding no usable candidate.
+                if let Some(report) = &state.measurement {
+                    report
+                        .publication
+                        .set(Some(PublicationStatus::PreviouslyEmbeddedPath));
+                }
                 request = None;
             }
         }

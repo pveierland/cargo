@@ -246,6 +246,8 @@ pub(crate) enum InputDigest {
     Link(Vec<u8>),
     /// A directory whose entries have the given names and types.
     Listing(ContentHash),
+    /// No process-relative symlink or live Unix service at this path.
+    MissingSocket,
 }
 
 /// A search for a program skips a file that the user cannot run.
