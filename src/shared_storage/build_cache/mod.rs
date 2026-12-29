@@ -180,7 +180,7 @@ pub(crate) struct UnitCache {
     checksum_freshness: bool,
     /// Non-root units for which all local consumers use separate metadata.
     metadata_only: BTreeSet<UnitIndex>,
-    /// Terminal development programs whose edits can stay in this target.
+    /// Terminal development targets whose edits can stay in this build directory.
     edit_roots: BTreeSet<UnitIndex>,
     publish_edits: bool,
     publication_wait: Option<std::time::Duration>,
@@ -267,13 +267,16 @@ impl UnitCache {
             scripts: Outcomes::default(),
             lookups: OnceLock::new(),
             publication_wait,
+            edit_roots: persistence
+                .as_ref()
+                .map(|_| Self::edit_roots(runner))
+                .unwrap_or_default(),
             persistence,
             local_archives,
             checksum_freshness: gctx.cli_unstable().checksum_freshness
                 && gctx.build_config()?.fingerprint
                     == Some(crate::context::FingerprintMethod::Content),
             metadata_only: Self::metadata_only_dependencies(runner)?,
-            edit_roots: Self::edit_roots(runner),
             publish_edits: gctx
                 .get::<Option<bool>>(["build-cache", "publish-edits"])?
                 .unwrap_or(false),

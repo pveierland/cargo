@@ -1,8 +1,8 @@
 //! Caching a subset of a check must not alter which targets are checked.
 use super::app;
 use crate::prelude::*;
-use cargo_test_support::Execs;
 use cargo_test_support::registry::Package;
+use cargo_test_support::{Execs, Project, paths, project};
 
 fn check(dir: &str, scope: &str) -> Execs {
     let mut cmd = app(dir).cargo("check --all-targets -v -Zbuild-cache");
@@ -16,6 +16,120 @@ fn check(dir: &str, scope: &str) -> Execs {
 const SCRIPT: &str = "[RUNNING] [..]rustc --crate-name build_script_build [..]";
 const LIBRARY: &str = "[RUNNING] [..]rustc --crate-name regdep [..]";
 const APP: &str = "[RUNNING] [..]rustc --crate-name app [..]";
+
+fn incremental_check(p: &Project) -> Execs {
+    let mut cmd = p.cargo("check -v -Zbuild-cache");
+    cmd.masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_INCREMENTAL", "1")
+        .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all")
+        .env("CARGO_STORAGE_DIR", paths::root().join("shared"))
+        .env("CARGO_LOG", "cargo::build_cache_report=debug");
+    cmd
+}
+
+const SUBMITTED: &str = r#"[..]"package":"app"[..]"publication":"submitted"[..]"#;
+const PRIVATE: &str = r#"[..]"package":"app"[..]"publication":"private-edit"[..]"#;
+const INSTALLED: &str = r#"[..]"outcome":"installed"[..]"package":"app"[..]"#;
+
+#[cargo_test]
+fn binary_check_edits_keep_lookups_and_local_diagnostics() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .publish();
+    let writer = app("writer");
+    let reader = app("reader");
+    let original = writer.read_file("src/main.rs");
+    incremental_check(&writer)
+        .with_stderr_contains(SUBMITTED)
+        .run();
+    incremental_check(&reader)
+        .with_stderr_contains(INSTALLED)
+        .run();
+
+    reader.change_file(
+        "src/main.rs",
+        "fn main() { let _: bool = regdep::value(); }",
+    );
+    incremental_check(&reader)
+        .with_status(101)
+        .with_stderr_contains("error[E0308]: mismatched types")
+        .run();
+    let edited = "fn main() { let unused = regdep::value(); }";
+    reader.change_file("src/main.rs", edited);
+    incremental_check(&reader)
+        .with_stderr_contains(APP)
+        .with_stderr_contains(PRIVATE)
+        .with_stderr_contains("[WARNING] unused variable: `unused`")
+        .run();
+    incremental_check(&reader)
+        .args(&["--config", "build-cache.publish-edits=true"])
+        .with_stderr_does_not_contain(APP)
+        .with_stderr_contains("[..]is fresh and will not be published[..]")
+        .with_stderr_does_not_contain("[..]check-min-ms[..]")
+        .with_stderr_contains("[WARNING] unused variable: `unused`")
+        .run();
+    incremental_check(&reader)
+        .args(&["--config", "build-cache.publish-edits=true"])
+        .args(&["--config", "build-cache.check-scope='dependencies'"])
+        .with_stderr_does_not_contain(APP)
+        .with_stderr_does_not_contain("[..]is fresh and will not be published[..]")
+        .run();
+    incremental_check(&reader)
+        .args(&["--config", "storage.build-cache-wait=15"])
+        .args(&["--config", "build-cache.check-min-ms=600000"])
+        .with_stderr_does_not_contain(APP)
+        .with_stderr_contains(
+            "[..]is fresh and will not be published[..]build-cache.check-min-ms = 0[..]",
+        )
+        .run();
+    reader.change_file("src/main.rs", &original);
+    incremental_check(&reader)
+        .with_stderr_contains(INSTALLED)
+        .run();
+
+    // The edited result was never shared. A clean peer still publishes it.
+    let peer = app("peer");
+    peer.change_file("src/main.rs", edited);
+    incremental_check(&peer)
+        .with_stderr_contains(APP)
+        .with_stderr_contains(SUBMITTED)
+        .run();
+}
+
+#[cargo_test]
+fn check_edits_respect_publication_policy_and_library_roots() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &cargo_test_support::basic_manifest("app", "0.1.0"),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    incremental_check(&p).with_stderr_contains(SUBMITTED).run();
+    let below = r#"[..]"publication":"below-threshold"[..]"#;
+    for (i, (policy, expected)) in [
+        ("build-cache.publish-edits=true", SUBMITTED),
+        ("storage.build-cache-wait=15", SUBMITTED),
+        ("build-cache.verify='macros'", SUBMITTED),
+        ("build-cache.check-min-ms=600000", below),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p.change_file("src/main.rs", &format!("fn main() {{ let _ = {i}; }}"));
+        incremental_check(&p)
+            .args(&["--config", policy])
+            .with_stderr_contains(expected)
+            .run();
+    }
+    for value in [1, 2] {
+        p.change_file("src/lib.rs", &format!("pub const VALUE: u32 = {value};"));
+        incremental_check(&p)
+            .arg("--lib")
+            .with_stderr_contains(SUBMITTED)
+            .run();
+    }
+}
 
 #[cargo_test]
 fn dependencies_scope_runs_tools_and_checks_all_targets() {

@@ -65,7 +65,7 @@ pub struct JobState<'a, 'gctx> {
     pub(in crate::compiler) cache_publication:
         Cell<Option<Box<crate::shared_storage::build_cache::Publication>>>,
 
-    /// Only remember programs whose outputs and fingerprint succeeded.
+    /// Only remember results after outputs and fingerprint succeeded.
     pub(in crate::compiler) cache_edit:
         Cell<Option<Box<crate::shared_storage::build_cache::EditHint>>>,
 

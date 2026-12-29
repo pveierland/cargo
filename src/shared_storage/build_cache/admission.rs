@@ -22,6 +22,15 @@ const MAX_RESOURCE: u64 = 64 * 1024;
 // lifetime of a hint on a suppressed miss. Retry even if no sources change.
 const RETRY_AFTER: Duration = Duration::from_secs(300);
 
+fn edit_target(unit: &Unit) -> bool {
+    unit.is_local()
+        && match unit.mode {
+            CompileMode::Build | CompileMode::Test => true,
+            CompileMode::Check { test: false } => unit.target.is_bin(),
+            _ => false,
+        }
+}
+
 impl UnitCache {
     /// Find development roots with no consumers, including artifact users.
     /// Traverse the edges once even with many test and example targets.
@@ -34,8 +43,7 @@ impl UnitCache {
             .roots
             .iter()
             .filter(|unit| {
-                unit.is_local()
-                    && matches!(unit.mode, CompileMode::Build | CompileMode::Test)
+                edit_target(unit)
                     && unit.profile.incremental
                     && unit.profile.opt_level.as_str() == "0"
                     && bcx.ws.is_member(&unit.pkg)
@@ -59,15 +67,20 @@ impl UnitCache {
         if (self.publish_edits || self.publication_wait.is_some())
             // A previously private root may now have a consumer, such as
             // an integration test depending on a binary.
-            && unit.is_local()
-            && matches!(unit.mode, CompileMode::Build | CompileMode::Test)
+            && edit_target(unit)
+            && self.includes_check_unit(runner, unit)
             && EditRecord::read(&runner.files().fingerprint_file_path(unit, "dep-"))
                 .is_some_and(|record| record.private)
         {
+            let threshold = if unit.mode.is_check() && !self.check.minimum.is_zero() {
+                ". To share even short checks, also set `build-cache.check-min-ms = 0`"
+            } else {
+                ""
+            };
             runner.bcx.gctx.shell().warn(format!(
                 "the private edit to `{}` is fresh and will not be published. \
                  To rebuild and share it, first run `cargo clean -p {}` with the same \
-                 --target, --profile and --target-dir options as the build",
+                 --target, --profile and --target-dir options as the build or check{threshold}",
                 unit.target.name(),
                 unit.pkg.name()
             ))?;
@@ -76,7 +89,7 @@ impl UnitCache {
     }
 }
 
-/// Keep the last successful program separate from the diagnostic table,
+/// Keep the last successful result separate from the diagnostic table,
 /// which can be empty after an install into a new Cargo home. Match the
 /// translated dep-info to ignore old hints after other kinds of builds.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -118,7 +131,7 @@ impl EditHint {
     /// Called only after the local unit and any publication have succeeded.
     pub(crate) fn remember(&self) {
         if let Err(error) = self.write() {
-            tracing::trace!(%error, "could not remember incremental program");
+            tracing::trace!(%error, "could not remember incremental result");
         }
     }
 
@@ -139,7 +152,7 @@ impl EditHint {
     /// ordinary capture. The hint can never authorize an installation.
     pub(crate) fn private_edit(&self, miss: Miss) -> bool {
         // The more specific reason for a request mismatch can describe a
-        // different candidate. Only use the last program at this target.
+        // different candidate. Only use the last result at this target.
         if !self.allow_private || !can_suppress(miss) || matches!(miss, Miss::EmptyIndex) {
             return false;
         }
@@ -153,12 +166,15 @@ impl EditHint {
 impl Request {
     pub(crate) fn edit_hint(&self, cmd: &ProcessBuilder, dep_info: &Path) -> Option<EditHint> {
         let recipe = &self.recipe;
-        if recipe.product != Product::Executable
-            || !recipe.observes_link()
-            || recipe.unpacked
-            || !recipe.cache.edit_roots.contains(&recipe.unit)
-        {
+        if recipe.unpacked || !recipe.cache.edit_roots.contains(&recipe.unit) {
             return None;
+        }
+        match recipe.product {
+            Product::Executable if recipe.observes_link() => {}
+            // Only ordinary binary checks reach here. Preserve the explicit
+            // duration policy, which needs to time the compiler on a miss.
+            Product::Metadata if self.minimum_duration().is_zero() => {}
+            _ => return None,
         }
         let tier = recipe.cache.persistence.as_ref()?;
         // Compute settings separately from the request's cumulative prefix
@@ -168,7 +184,9 @@ impl Request {
         hash.hash_field("index", b"", recipe.key.as_hash());
         hash.hash_field("compiler", b"", self.components.compiler);
         hash_arguments(&mut hash, cmd, recipe)?;
-        hash_linker(&mut hash, cmd, recipe)?;
+        if recipe.product.is_linked() {
+            hash_linker(&mut hash, cmd, recipe)?;
+        }
         recipe.hash_compiler_environment(&mut hash, cmd)?;
         for name in &recipe.outputs {
             hash.field("output", name.as_os_str().as_encoded_bytes());

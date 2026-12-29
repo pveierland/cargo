@@ -3634,24 +3634,31 @@ Regular builds keep their usual cache policy.
 
 ### Publishing incremental edits
 
-With a writable provider and automatic link observation, Cargo can keep
-edits to a development executable or test in the current build directory.
-This applies only to unoptimized incremental workspace roots without
-consumers. Cargo still looks up each result. After installing a program or submitting it
-for publication, Cargo tracks its request beside the local fingerprint.
-If changed sources or dependencies cause a miss, Cargo may skip link
+With a writable provider, Cargo can keep edits to a development executable
+or test in the current build directory. Linked programs require automatic
+link observation. For `cargo check`, this applies only to binary targets
+outside test mode with `check-min-ms` set to zero (the default).
+In all cases the target must be an unoptimized incremental workspace
+root without consumers.
+
+Cargo still looks up each result. After installing a result or submitting
+it for publication, Cargo tracks its request beside the local fingerprint.
+If changed sources or dependencies cause a miss, Cargo may skip cache
 observation and publication. The cache report calls this `private-edit`.
-Cargo still compiles the program normally. It can reuse it while fresh,
-but returning to that edit later or building it in another checkout may
-require recompilation. Cleaning the target also removes the local hint.
+Cargo still compiles or checks the target normally. It can reuse the
+result while fresh, but returning to that edit later or building it in
+another checkout may require recompilation. Cleaning the target also
+removes the local hint.
 
 To share future edits, set `build-cache.publish-edits = true` in
 `config.toml` or use `--config build-cache.publish-edits=true`. The
 environment variable form can itself change compiler and linker inputs
 and prevent reuse by checkouts without that variable. Neither this
-option nor an explicit publication wait rebuilds a fresh program. To
+option nor an explicit publication wait rebuilds a fresh target. To
 share a previously private edit, use `cargo clean -p <package>` to
-remove the package's build outputs, then rebuild with publication enabled.
+remove the package's build outputs, then repeat the build or check with
+publication enabled. For checks, `check-scope` must include the target and
+`check-min-ms` still applies.
 Use the same target, profile and target directory for both commands,
 including any `--target`, `--profile` or `--target-dir` options.
 Cold builds, cache verification, explicit publication waits, private
