@@ -9,6 +9,15 @@
 //! Observation does not reveal the time, randomness or features of the
 //! processor. A script with such inputs has different results in the same
 //! worktree as well.
+//!
+//! Observation records the name a script used. A PATH probe or immutable
+//! file can also be reached by walking up from the package, and a workspace
+//! read can start at OUT_DIR. Check the different interpretations when the
+//! roots can move independently. In particular the real cwd of a linked
+//! package can reach the old link by name even when the new link resolves
+//! to the same file. Within a single checkout, sharing assumes that names
+//! under its root follow the checkout. The observer cannot tell whether a
+//! script constructed one of those names by hardcoding the checkout name.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -23,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use super::environment::TEMPORARY_DIRECTORY;
 use super::macros::{Kind, Location, Program, UncoveredInput, Withheld, is_native_code};
-use super::relocation::{Relocation, Role};
+use super::relocation::{Parents, Relocation, Role};
 use super::{
     BuildRunner, ContentHash, InputDigest, KeyHasher, RootedPath, Unit, UnitCache, file_digest,
     sharing,
@@ -42,23 +51,18 @@ pub(super) struct Surroundings {
     pub(super) cache: Arc<UnitCache>,
     name: String,
     package: PathBuf,
-    source: Source,
+    /// The registry checksum or git revision covers files under this
+    /// resolved root, but not siblings reached from the script's cwd.
+    immutable_package: Option<PathBuf>,
     workspace: PathBuf,
     build: PathBuf,
-}
-
-/// Whether the files of a package can change.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Source {
-    /// The package identity covers all files.
-    Immutable,
-    Editable,
 }
 
 /// A run of a script that is being observed.
 pub(crate) struct Watch<'a> {
     surroundings: &'a Surroundings,
     recorder: AccessRecorder,
+    program: PathBuf,
     /// The directories in which the script finds programs.
     search: BTreeSet<PathBuf>,
     out: PathBuf,
@@ -69,7 +73,7 @@ pub(crate) struct Watch<'a> {
 
 /// Older readers reject extra fields on their `CandidateFile`. Preserve
 /// the original encoding for observations that need no extra evidence.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ObservedInput {
     path: RootedPath,
@@ -105,10 +109,28 @@ impl ObservedInput {
 /// What another worktree needs to know about a run.
 pub(super) struct Evidence {
     pub(super) inputs: Vec<ObservedInput>,
+    pub(super) parents: Parents,
     /// The programs and libraries that could read the environment.
     pub(super) programs: BTreeSet<PathBuf>,
     pub(super) missing_programs: BTreeSet<String>,
     pub(super) placement: Placement,
+}
+
+type Inputs = (Vec<ObservedInput>, BTreeSet<PathBuf>, Parents);
+
+/// A permanent refusal takes precedence over a race on the launcher, an
+/// observed file or an alias. Remember the first change and keep looking.
+fn defer_change<T>(
+    result: Result<T, UncoveredInput>,
+    changed: &mut Option<UncoveredInput>,
+) -> Result<Option<T>, UncoveredInput> {
+    match result {
+        Err(reason @ UncoveredInput::InputChanged(_)) => {
+            changed.get_or_insert(reason);
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
 }
 
 /// A run that another worktree cannot reuse.
@@ -157,6 +179,24 @@ enum Aspect {
     Socket,
 }
 
+/// A trailing slash or dot requires a directory and follows the last link,
+/// even for lstat. Path comparison and strip_prefix erase that distinction.
+fn follows_directory(path: &Path) -> bool {
+    let raw = path.as_os_str().as_encoded_bytes();
+    raw.ends_with(b"/") || raw.ends_with(b"/.")
+}
+
+fn relative_bytes(path: &Path, relative: &Path) -> Option<Vec<u8>> {
+    let mut bytes = paths::path2bytes(relative).ok()?.to_vec();
+    if follows_directory(path) {
+        if !bytes.is_empty() {
+            bytes.push(b'/');
+        }
+        bytes.push(b'.');
+    }
+    Some(bytes)
+}
+
 impl Surroundings {
     pub(super) fn new(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let cache = runner.unit_cache.clone()?;
@@ -170,10 +210,10 @@ impl Surroundings {
             cache,
             name: unit.pkg.name().to_string(),
             package: unit.pkg.root().to_owned(),
-            source: if source.is_registry() || source.is_git() {
-                Source::Immutable
+            immutable_package: if source.is_registry() || source.is_git() {
+                Some(unit.pkg.root().canonicalize().ok()?)
             } else {
-                Source::Editable
+                None
             },
             workspace: runner.bcx.ws.root().to_owned(),
             build: runner.bcx.ws.build_dir().into_path_unlocked(),
@@ -213,6 +253,7 @@ impl Surroundings {
         Ok(Watch {
             surroundings: self,
             recorder,
+            program: cmd.get_program().into(),
             search,
             out: out.to_owned(),
             temporary,
@@ -221,7 +262,10 @@ impl Surroundings {
 
     /// The directories that differ between worktrees.
     fn locations(&self) -> impl Iterator<Item = &Path> {
-        let package = (self.source == Source::Editable).then_some(self.package.as_path());
+        let package = self
+            .immutable_package
+            .is_none()
+            .then_some(self.package.as_path());
         [self.build.as_path(), &self.workspace]
             .into_iter()
             .chain(package)
@@ -249,19 +293,45 @@ impl Surroundings {
                 key.field("logical-root", location.as_os_str().as_encoded_bytes());
             }
         }
+        // CARGO_MANIFEST_DIR already binds the logical name. A vendored
+        // package can have the same checksum and name but a different
+        // real cwd. Its parent is then a different source of inputs.
+        if let Some(real) = &self.immutable_package
+            && real != &self.package
+        {
+            let workspace = self.workspace.canonicalize().ok();
+            let name = workspace
+                .as_ref()
+                .and_then(|base| real.strip_prefix(base).ok())
+                .unwrap_or(real);
+            // A link to the workspace alone does not move the package
+            // within it. A separate vendor link can do so.
+            if self.package.strip_prefix(&self.workspace).ok() != Some(name) {
+                key.field("resolved-package", name.as_os_str().as_encoded_bytes());
+            }
+        }
     }
 
     /// Replace the locations that differ between worktrees.
     pub(super) fn relocation(&self, out: Option<&Path>) -> Relocation {
-        let package = (self.source == Source::Editable).then_some((Role::Package, &self.package));
+        let package = self
+            .immutable_package
+            .is_none()
+            .then_some((Role::Package, &self.package));
         let known = [
             (Role::Build, &self.build),
             (Role::Workspace, &self.workspace),
         ];
-        Relocation::new(
+        let mut relocation = Relocation::new(
             (out.map(|out| (Role::Out, out.to_owned())).into_iter())
                 .chain((package.into_iter().chain(known)).map(|(role, path)| (role, path.clone()))),
-        )
+        );
+        if let Some(real) = &self.immutable_package
+            && real != &self.package
+        {
+            relocation.observe_package_link(&self.package, real);
+        }
+        relocation
     }
 
     /// Find an input that another worktree recorded.
@@ -316,11 +386,9 @@ impl Surroundings {
                         .virtual_paths
                         .as_ref()
                         .map_or_else(std::env::temp_dir, |layout| layout.temporary().to_owned());
-                    let root = self
-                        .relocation(None)
-                        .spellings()
-                        .any(|(_, dir)| dir == path);
-                    self.guard_listing(&path, root, &Private::new(out, &temp))
+                    let relocation = self.relocation(None);
+                    let root = relocation.spellings().any(|(_, dir)| dir == path);
+                    self.guard_listing(&path, root, &relocation, &Private::new(out, &temp))
                 });
                 self.state(&path, Aspect::Names, staging, started).ok()
             }
@@ -336,15 +404,14 @@ impl Surroundings {
 
     /// Describe a path so that it can be found from another worktree.
     pub(super) fn rooted(&self, path: &Path) -> Option<RootedPath> {
-        let bytes = |path| Some(paths::path2bytes(path).ok()?.to_vec());
         Some(if let Ok(relative) = path.strip_prefix(&self.package) {
-            RootedPath::Pkg(bytes(relative)?)
+            RootedPath::Pkg(relative_bytes(path, relative)?)
         } else if let Ok(relative) = path.strip_prefix(&self.build) {
-            RootedPath::Build(bytes(relative)?)
+            RootedPath::Build(relative_bytes(path, relative)?)
         } else if let Ok(relative) = path.strip_prefix(&self.workspace) {
-            RootedPath::Ws(bytes(relative)?)
+            RootedPath::Ws(relative_bytes(path, relative)?)
         } else {
-            RootedPath::Absolute(bytes(path)?)
+            RootedPath::Absolute(paths::path2bytes(path).ok()?.to_vec())
         })
     }
 
@@ -352,27 +419,33 @@ impl Surroundings {
     fn inputs(
         &self,
         accesses: Vec<Access>,
+        program: &Path,
         search: &BTreeSet<PathBuf>,
         private: &Private,
+        relocation: &Relocation,
         started: FileTime,
-    ) -> Result<(Vec<ObservedInput>, BTreeSet<PathBuf>), UncoveredInput> {
-        let mut seen = HashSet::default();
+    ) -> Result<Inputs, UncoveredInput> {
+        let mut changes = HashSet::default();
         let mut used = BTreeSet::new();
         let mut programs = BTreeSet::new();
         let mut inputs = BTreeMap::new();
-        for access in accesses {
-            if !seen.insert(access.clone()) {
-                continue;
-            }
+        let mut changed = None;
+        let mut launcher = program.strip_prefix(&self.build).ok();
+        for access in &accesses {
             let (path, aspect) = match access {
                 Access::MissingSocket(path) => (path, Aspect::Socket),
                 Access::Socket => return Err(UncoveredInput::Socket),
                 // A script has no delegates.
                 Access::Delegated(_) => continue,
+                Access::Modify(path) | Access::Replace(path)
+                    if !changes.insert((std::mem::discriminant(access), path.as_os_str())) =>
+                {
+                    continue;
+                }
                 Access::Modify(path) => {
-                    let real = Location::of(&path).path;
-                    if !is_device(&path) && !is_descriptor(&path) && !private.contains(&real) {
-                        return Err(UncoveredInput::Change(path));
+                    let real = Location::of(path).path;
+                    if !is_device(path) && !is_descriptor(path) && !private.contains(&real) {
+                        return Err(UncoveredInput::Change(path.clone()));
                     }
                     continue;
                 }
@@ -381,85 +454,134 @@ impl Surroundings {
                     let is_private = parent.is_some_and(|parent| private.contains(&parent));
                     // Creating a directory often starts with its parents,
                     // which fails without an effect if they exist.
-                    if !is_private && !self.leads_to_known(&path, private) {
-                        return Err(UncoveredInput::Change(path));
+                    if !is_private && !self.leads_to_known(path, private) {
+                        return Err(UncoveredInput::Change(path.clone()));
                     }
                     continue;
                 }
                 Access::Inspect(path) => {
                     // A shell looks for a program without trying to run it.
                     if path.parent().is_some_and(|parent| search.contains(parent)) {
-                        used.insert((path.clone(), Aspect::Execution));
+                        used.insert((path.as_path(), Aspect::Execution, follows_directory(path)));
                     }
                     (path, Aspect::Existence)
                 }
                 Access::List(path) => (path, Aspect::Names),
                 Access::Open(path) => {
                     // Cargo compares all variables of a closed environment.
-                    let is_compared = self.cache.environment.is_closed() && is_process_state(&path);
-                    if reveals_environment(&path) && !is_compared {
-                        return Err(UncoveredInput::File(path));
+                    let is_compared = self.cache.environment.is_closed() && is_process_state(path);
+                    if reveals_environment(path) && !is_compared {
+                        return Err(UncoveredInput::File(path.clone()));
                     }
                     (path, Aspect::Contents)
                 }
+                // Cargo supplied this exact spelling for the initial exec.
+                // Request::mentioned always scans it. Later execs and reads
+                // (even of this file) can come from a literal package path.
                 Access::Execute(path) => {
+                    if let Some(relative) = launcher.take()
+                        && path.as_os_str() == program.as_os_str()
+                    {
+                        let bytes = relative_bytes(path, relative)
+                            .ok_or_else(|| UncoveredInput::File(path.to_owned()))?;
+                        for aspect in [Aspect::Execution, Aspect::Contents] {
+                            let result = self.describe(path, aspect, Some(started));
+                            let Some(observed) = defer_change(result, &mut changed)? else {
+                                continue;
+                            };
+                            for mut input in observed {
+                                if !matches!(input.digest, InputDigest::Immutable(_)) {
+                                    input.path = RootedPath::Build(bytes.clone());
+                                }
+                                let key = (input.path.clone(), Slot::of(&input.digest));
+                                inputs.insert(key, input);
+                            }
+                        }
+                        continue;
+                    }
                     programs.insert(path.clone());
-                    used.insert((path.clone(), Aspect::Execution));
+                    used.insert((path.as_path(), Aspect::Execution, follows_directory(path)));
                     (path, Aspect::Contents)
                 }
             };
-            used.insert((path, aspect));
+            used.insert((path.as_path(), aspect, follows_directory(path)));
         }
         let fixed = self.fixed_locations();
-        let mut changed = None;
-        let mut rejected = 0;
-        for (path, aspect) in &used {
+        let mut parents = Parents::default();
+        let mut observations = inputs.len();
+        for &(path, aspect, _) in &used {
             let location = Location::of(path);
             // Scripts can inspect the mutable roots themselves, for example
             // to copy the permissions of CARGO_MANIFEST_DIR. A probe of a
             // root is not a search for a file above some other root.
-            let root = self.locations().any(|dir| dir == path);
+            let root = relocation
+                .spellings()
+                .any(|(role, dir)| role != Role::Out && (dir == path || dir == location.path));
+            let intermediate = !root && self.between_roots(path, relocation);
             if is_device(path)
                 || is_descriptor(path)
                 || is_process_state(path)
                 || private.contains(&location.path)
                 || self.covers(path, &location)
-                || (!root && *aspect != Aspect::Names && self.leads_to_known(path, private))
+                || (!root
+                    && !intermediate
+                    && aspect != Aspect::Names
+                    && self.leads_to_known(path, private))
             {
                 continue;
             }
-            if !root
-                && (!fixed || *aspect == Aspect::Names)
+            if !intermediate
+                && (!root || !self.locations().any(|dir| dir.starts_with(path)))
+                && (!fixed || aspect == Aspect::Names)
                 && let Some(name) = self.search_above(path, &used)
             {
                 return Err(UncoveredInput::Search(name));
             }
-            if *aspect == Aspect::Contents && is_native_code(path) {
-                programs.insert(path.clone());
+            if aspect == Aspect::Contents && is_native_code(path) {
+                programs.insert(path.to_owned());
             }
-            let check_time = *aspect != Aspect::Names || self.guard_listing(path, root, private);
-            // A later permanent reason takes precedence over a race.
-            match self.describe(path, *aspect, check_time.then_some(started)) {
-                Err(reason @ UncoveredInput::InputChanged(_)) => {
-                    changed.get_or_insert(reason);
-                    rejected += 1;
-                }
-                result => {
-                    for input in result? {
-                        inputs.insert((input.path.clone(), Slot::of(&input.digest)), input);
+            let check_time =
+                aspect != Aspect::Names || self.guard_listing(path, root, relocation, private);
+            let result = self
+                .describe(path, aspect, check_time.then_some(started))
+                .and_then(|mut observed| {
+                    let raw = observed.len();
+                    self.record_aliases(
+                        path,
+                        &location,
+                        (!fixed).then_some(&mut parents),
+                        relocation,
+                        &mut observed,
+                    )?;
+                    Ok((raw, observed))
+                });
+            if let Some((raw, observed)) = defer_change(result, &mut changed)? {
+                // Count only the original evidence. Many immutable reads share
+                // one protected ancestor, and aliases add no new observations.
+                for (index, input) in observed.into_iter().enumerate() {
+                    let key = (input.path.clone(), Slot::of(&input.digest));
+                    if inputs.insert(key, input).is_none() && index < raw {
+                        observations += 1;
                     }
                 }
+            } else {
+                observations += 1;
             }
-            if inputs.len() + rejected > MAX_INPUTS {
+            if observations > MAX_INPUTS {
                 return Err(UncoveredInput::Excessive);
             }
         }
         if let Some(reason) = changed {
             return Err(reason);
         }
+        if let Some(real) = &self.immutable_package
+            && self.package.canonicalize().ok().as_ref() != Some(real)
+        {
+            return Err(UncoveredInput::InputChanged(self.package.clone()));
+        }
         // A search for a program tries paths that do not exist.
         programs.retain(|path| path.is_file() && !private.contains(&Location::of(path).path));
-        Ok((inputs.into_values().collect(), programs))
+        Ok((inputs.into_values().collect(), programs, parents))
     }
 
     fn is_in_build(&self, path: &Path) -> bool {
@@ -469,16 +591,49 @@ impl Surroundings {
 
     /// Whether the identity of the package determines what is at a path.
     fn covers(&self, path: &Path, location: &Location) -> bool {
-        self.source == Source::Immutable
-            && location.kind != Kind::Unknown
-            && path.starts_with(&self.package)
-            && location.path.starts_with(Location::of(&self.package).path)
+        let Some(real) = &self.immutable_package else {
+            return false;
+        };
+        // The observer resolves cwd-relative reads from the real directory.
+        // Require an existing entry with the same suffix there. An absent
+        // path may hide a dangling link, and a link or parent traversal can
+        // make a lookup depend on files outside the package. The package
+        // checksum covers the resolved file. A lookup through a link to
+        // the package also depends on that link being present.
+        let Ok(relative) = location.path.strip_prefix(real) else {
+            return false;
+        };
+        matches!(location.kind, Kind::File | Kind::Directory)
+            && !relative.as_os_str().is_empty()
+            && path.strip_prefix(real).ok() == Some(relative)
+    }
+
+    /// A script can inspect a directory between the workspace and the
+    /// package or build root. Its mode and links are independent inputs.
+    fn between_roots(&self, path: &Path, relocation: &Relocation) -> bool {
+        relocation
+            .spellings()
+            .any(|(role, dir)| role == Role::Workspace && path.starts_with(dir))
+            && (self.package.starts_with(path)
+                || self
+                    .immutable_package
+                    .as_ref()
+                    .is_some_and(|real| real.starts_with(path))
+                || relocation.spellings().any(|(role, dir)| {
+                    matches!(role, Role::Package | Role::Build) && dir.starts_with(path)
+                }))
     }
 
     /// Creating a private directory changes the ctime of its parent.
     /// Still compare that directory's mode and listing on every check.
-    fn guard_listing(&self, path: &Path, root: bool, private: &Private) -> bool {
-        root || !self.leads_to_known(path, private)
+    fn guard_listing(
+        &self,
+        path: &Path,
+        root: bool,
+        relocation: &Relocation,
+        private: &Private,
+    ) -> bool {
+        root || self.between_roots(path, relocation) || !self.leads_to_known(path, private)
     }
 
     /// Whether a program resolves this path on the way to a known directory.
@@ -492,7 +647,7 @@ impl Surroundings {
 
     /// Recognize a search for a name in each directory above the worktree.
     /// Another worktree has other directories above it.
-    fn search_above(&self, path: &Path, used: &BTreeSet<(PathBuf, Aspect)>) -> Option<PathBuf> {
+    fn search_above(&self, path: &Path, used: &BTreeSet<(&Path, Aspect, bool)>) -> Option<PathBuf> {
         self.locations().find_map(|location| {
             if path.starts_with(location) {
                 return None;
@@ -511,13 +666,143 @@ impl Surroundings {
                         Aspect::Socket,
                     ];
                     return (aspects.into_iter())
-                        .any(|aspect| used.contains(&(previous.clone(), aspect)))
+                        .any(|aspect| {
+                            used.contains(&(previous.as_path(), aspect, false))
+                                || used.contains(&(previous.as_path(), aspect, true))
+                        })
                         .then(|| name.to_owned());
                 }
                 below = above;
             }
             None
         })
+    }
+
+    /// A raw package lookup and a name derived from OUT_DIR can coincide.
+    /// Retain the raw evidence and also check the independently movable names.
+    fn record_aliases(
+        &self,
+        path: &Path,
+        location: &Location,
+        parents: Option<&mut Parents>,
+        relocation: &Relocation,
+        inputs: &mut Vec<ObservedInput>,
+    ) -> Result<(), UncoveredInput> {
+        let count = inputs.len();
+        let protected = if matches!(inputs[0].digest, InputDigest::Immutable(_)) {
+            self.locate(&inputs[0].path)
+        } else {
+            None
+        };
+        let fixed = parents.is_none();
+        if let Some(parents) = parents
+            && parents.observe(path, relocation)
+            && !matches!(inputs[0].path, RootedPath::Absolute(_))
+        {
+            let original = protected.as_deref().unwrap_or(path);
+            let bytes = paths::path2bytes(original).map_err(|_| UncoveredInput::Unobserved)?;
+            for index in 0..count {
+                inputs.push(ObservedInput {
+                    path: RootedPath::Absolute(bytes.to_vec()),
+                    ..inputs[index].clone()
+                });
+            }
+        }
+        for (role, dir) in relocation.spellings() {
+            let (logical, name): (&Path, fn(Vec<u8>) -> RootedPath) = match role {
+                Role::Build => (&self.build, RootedPath::Build),
+                Role::Package => (&self.package, RootedPath::Pkg),
+                Role::Workspace => (&self.workspace, RootedPath::Ws),
+                Role::Out => continue,
+            };
+            // The run key already binds an editable member's workspace
+            // spelling. A canonical path outside that member is independent.
+            if role == Role::Workspace
+                && dir == logical
+                && self.immutable_package.is_none()
+                && self.package.starts_with(dir)
+                && path.starts_with(&self.package)
+                && (dir != location.path || self.package == self.workspace)
+            {
+                continue;
+            }
+            // In a physical layout any of the roots may enclose another.
+            // Fixed virtual mounts need only the real cwd and link aliases.
+            if fixed && dir == logical && protected.is_none() {
+                continue;
+            }
+            if dir == location.path && path != logical && location.kind == Kind::Directory {
+                // A canonical spelling or a parent traversal read the
+                // directory, not the link at the logical root. A trailing
+                // dot follows that root even for symlink_metadata.
+                let mut followed = self.alias(path, &inputs[0], name(b".".to_vec()))?;
+                if let Some(probe) = &mut followed.probe {
+                    probe.symlink = false;
+                }
+                inputs.push(followed);
+            }
+            if !path.starts_with(dir) {
+                continue;
+            }
+            // A protected ancestor covers the suffix in either spelling.
+            // Keep the alias at or below its own root even if the protected
+            // entry encloses the whole package.
+            let path = match protected.as_deref() {
+                Some(entry) if dir.starts_with(entry) => dir,
+                Some(entry) => entry,
+                None => path,
+            };
+            let relative = path
+                .strip_prefix(dir)
+                .map_err(|_| UncoveredInput::Unobserved)?;
+            if dir != logical && relative.as_os_str().is_empty() && protected.is_none() {
+                continue;
+            }
+            let bytes = relative_bytes(path, relative)
+                .ok_or_else(|| UncoveredInput::File(path.to_owned()))?;
+            let alias = name(bytes);
+            if alias != inputs[0].path {
+                for i in 0..count {
+                    inputs.push(self.alias(path, &inputs[i], alias.clone())?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn alias(
+        &self,
+        path: &Path,
+        input: &ObservedInput,
+        alias: RootedPath,
+    ) -> Result<ObservedInput, UncoveredInput> {
+        let mut copy = input.clone();
+        copy.path = alias;
+        if matches!(input.digest, InputDigest::Immutable(_)) {
+            // The raw evidence can stop at a store entry above the
+            // movable root. A lookup of the alias resolves its full name.
+            let uncovered = || UncoveredInput::File(path.to_owned());
+            let actual = self.locate(&copy.path).ok_or_else(uncovered)?;
+            let roots = &self.cache.immutable;
+            let target = roots.recorded(&actual).ok_or_else(uncovered)?;
+            if roots.recorded(path).as_ref() != Some(&target) {
+                return Err(UncoveredInput::InputChanged(path.to_owned()));
+            }
+            copy.digest = InputDigest::Immutable(
+                paths::path2bytes(&target)
+                    .map_err(|_| uncovered())?
+                    .to_vec(),
+            );
+        } else if input.digest == InputDigest::MissingSocket
+            && !self
+                .locate(&copy.path)
+                .is_some_and(|p| Access::missing_socket(&p))
+        {
+            // An otherwise ordinary missing name can acquire a symlink
+            // prefix in this spelling. Keep the socket guard intact.
+            return Err(UncoveredInput::Socket);
+        }
+        Ok(copy)
     }
 
     /// Record the state of an input. A link has a state of its own.
@@ -528,14 +813,16 @@ impl Surroundings {
         started: Option<FileTime>,
     ) -> Result<Vec<ObservedInput>, UncoveredInput> {
         let uncovered = || UncoveredInput::File(path.to_owned());
-        if let Some(location) = self.cache.immutable.locate(path) {
+        if aspect != Aspect::Socket
+            && let Some(location) = self.cache.immutable.locate(path)
+        {
             let bytes = |path: &Path| {
                 paths::path2bytes(path)
                     .map(|b| b.to_vec())
                     .map_err(|_| uncovered())
             };
             return Ok(vec![ObservedInput {
-                path: RootedPath::Absolute(bytes(&location.path)?),
+                path: self.rooted(&location.path).ok_or_else(uncovered)?,
                 digest: InputDigest::Immutable(bytes(&location.target)?),
                 mode: None,
                 probe: None,
@@ -833,7 +1120,75 @@ impl Slot {
     }
 }
 
+/// Sample the build filesystem clock without changing Cargo's invocation
+/// timestamp. Use the same file for a second sample so filesystems supporting
+/// finer timestamps on a queried inode can distinguish the two writes.
+fn publication_start(timestamp: &Path, mut tied: impl FnMut(FileTime) -> bool) -> Option<FileTime> {
+    use std::io::Write as _;
+
+    let mut probe = tempfile::tempfile_in(timestamp.parent()?).ok()?;
+    let mut sample = || {
+        probe.write_all(b".").ok()?;
+        Some(FileTime::from_last_modification_time(
+            &probe.metadata().ok()?,
+        ))
+    };
+    let mut started = sample()?;
+    if tied(started) {
+        started = sample()?;
+        if tied(started) {
+            tracing::debug!("temporary parent and publication probe share a timestamp");
+        }
+    }
+    Some(started)
+}
+
+#[test]
+fn publication_probe_preserves_the_invocation_stamp() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let timestamp = dir.path().join("invoked.timestamp");
+    fs::write(&timestamp, "freshness").unwrap();
+    let old = FileTime::from_unix_time(1_000_000_000, 0);
+    filetime::set_file_mtime(&timestamp, old).unwrap();
+    for (tie, expected) in [(false, 1), (true, 2)] {
+        let mut calls = 0;
+        let result = publication_start(&timestamp, |_| {
+            calls += 1;
+            tie
+        });
+        assert!(result.unwrap() > old);
+        assert_eq!(calls, expected);
+        assert_eq!(paths::mtime(&timestamp).unwrap(), old);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    assert!(publication_start(&timestamp.join("missing"), |_| false).is_none());
+}
+
 impl Watch<'_> {
+    /// Measure after creating the temporary directory and before validating
+    /// the trial. Its parent might itself be an input. If resampling cannot
+    /// resolve a timestamp tie, retain the ordinary conservative check.
+    pub(crate) fn start(&self, timestamp: &Path, invocation: FileTime) -> FileTime {
+        // TMPDIR may also name the build directory, a path dependency
+        // or the resolved spelling of any of the roots a script inspects.
+        let parent = self
+            .temporary
+            .path()
+            .parent()
+            .and_then(|p| Some((p, p.metadata().ok()?)));
+        publication_start(timestamp, |started| {
+            parent.as_ref().is_some_and(|(path, info)| {
+                matches!(
+                    observed_mode(path, info, Some(started)),
+                    Err(UncoveredInput::InputChanged(_))
+                )
+            })
+        })
+        .unwrap_or(invocation)
+    }
+
     pub(super) fn fixed_temporary(&self) -> bool {
         self.surroundings.fixed_locations()
             && self.surroundings.logical_temporary(&self.out).as_deref()
@@ -842,7 +1197,7 @@ impl Watch<'_> {
 
     /// A failed trial can only reject its folder if observation completed.
     /// Leave missing-program diagnostics to the ordinary run.
-    pub(crate) fn observed(self) -> bool {
+    pub(crate) fn observed(&self) -> bool {
         matches!(self.recorder.finish(), Observation::Complete(_))
     }
 
@@ -880,7 +1235,7 @@ impl Watch<'_> {
     /// Return what another worktree needs to know about the finished run, or
     /// the reason why it has to run the script again.
     pub(super) fn finish(
-        self,
+        &self,
         started: FileTime,
         dependencies: &[PathBuf],
     ) -> Result<Evidence, Unshared> {
@@ -900,20 +1255,31 @@ impl Watch<'_> {
         };
         let missing_programs = self.request_missing_programs(&accesses);
         let private = Private::new(&self.out, self.temporary.path());
-        let inputs = (self.surroundings).inputs(accesses, &self.search, &private, started);
+        let relocation = self.surroundings.relocation(Some(&self.out));
+        let inputs = self.surroundings.inputs(
+            accesses,
+            &self.program,
+            &self.search,
+            &private,
+            &relocation,
+            started,
+        );
         // Another file of the build can contain the path of `OUT_DIR`.
         if let Err(UncoveredInput::Change(path)) = &inputs
             && self.surroundings.is_in_build(path)
         {
             return Err(unshared(UncoveredInput::Change(path.clone()), None));
         }
-        let placement = self.placement(dependencies).unwrap_or_else(|error| {
-            tracing::debug!(%error, "script output unreadable");
-            Err(UncoveredInput::UnreadableOutput)
-        });
+        let placement = self
+            .placement(dependencies, &relocation)
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, "script output unreadable");
+                Err(UncoveredInput::UnreadableOutput)
+            });
         match (inputs, placement) {
-            (Ok((inputs, programs)), Ok(placement)) => Ok(Evidence {
+            (Ok((inputs, programs, parents)), Ok(placement)) => Ok(Evidence {
                 inputs,
+                parents,
                 programs,
                 missing_programs,
                 placement,
@@ -931,8 +1297,8 @@ impl Watch<'_> {
     fn placement(
         &self,
         dependencies: &[PathBuf],
+        relocation: &Relocation,
     ) -> CargoResult<Result<Placement, UncoveredInput>> {
-        let relocation = self.surroundings.relocation(Some(&self.out));
         let temporary = [
             self.temporary.path().to_owned(),
             Location::of(self.temporary.path()).path,

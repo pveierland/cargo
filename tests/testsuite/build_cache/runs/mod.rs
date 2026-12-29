@@ -7,6 +7,7 @@ use cargo_test_support::registry::Package;
 use cargo_test_support::{Execs, Project, execs, paths, project};
 
 mod publication;
+mod relocation;
 
 const MANIFEST: &str = r#"
     [package]

@@ -31,7 +31,7 @@ use super::effects::{Evidence, ObservedInput, Placement, Surroundings, Unshared,
 use super::environment::SEARCH_PATH;
 use super::lease::Turn;
 use super::macros::{NativeOutput, Program, UncoveredInput, Withheld};
-use super::relocation::Relocation;
+use super::relocation::{Parents, Relocation, Role};
 use super::report::{Measurement, Miss, PublicationStatus};
 use super::{
     Admission, BuildRunner, Candidate, CandidateEnv, ContentHash, KeyHasher, LookupKey,
@@ -51,21 +51,10 @@ const SCRIPT_FOLDER_INPUTS_DOMAIN: &str = "script-folder-inputs-v1";
 const SCRIPT_LOCAL_DOMAIN: &str = "script-local-v1";
 const SCRIPT_REQUIRES_FOLDER_DOMAIN: &str = "script-requires-folder-v1";
 const SCRIPT_NATIVE_OUTPUT_DOMAIN: &str = "script-native-container-v1";
+const SCRIPT_OBSERVED_METADATA: &[u8] = b"modes-probes-ancestors-and-root-aliases";
 const SCRIPT_RUN_DOMAIN: &str = "cargo-script-run-v1";
 const SCRIPT_RUN_REQUEST_DOMAIN: &str = "script-run-request-v1";
 const SCRIPT_TURN_DOMAIN: &str = "script-turn-v1";
-
-/// Sample the build filesystem clock without changing the timestamp
-/// Cargo uses to decide whether another build is fresh.
-pub(crate) fn publication_start(timestamp: &Path) -> Option<FileTime> {
-    use std::io::Write as _;
-
-    let mut probe = tempfile::tempfile_in(timestamp.parent()?).ok()?;
-    probe.write_all(b".").ok()?;
-    Some(FileTime::from_last_modification_time(
-        &probe.metadata().ok()?,
-    ))
-}
 
 /// Variables that Cargo sets for a single run. None of them changes the
 /// result, or observation covers what the script does with it.
@@ -206,6 +195,16 @@ impl Recipe {
         let relocation = self.surroundings.relocation(None);
         let mut hash = KeyHasher::new(SCRIPT_RUN_REQUEST_DOMAIN);
         hash.hash_field("index", b"", self.key.as_hash());
+        // Older records can omit directory probes or name a build input
+        // only by its package path. No per-file check can recover that.
+        hash.field("observed-metadata", SCRIPT_OBSERVED_METADATA);
+        // Profiles with identical settings can share a unit ID and PROFILE,
+        // but a script can walk up from OUT_DIR to a different profile tree.
+        // Bind [target/]profile/build/package, excluding the movable build
+        // root and the final unit-hash/out already identified by the unit.
+        let [build, _] = relocation.roots(Role::Build)?;
+        let layout = out.strip_prefix(build).ok()?.parent()?.parent()?;
+        hash.field("out-layout", layout.as_os_str().as_encoded_bytes());
         let executable = self.digest(&program)?;
         hash.hash_field("program", b"", executable);
         let directory = if let Some(run) = &mut self.fixed_run
@@ -412,6 +411,8 @@ struct Conditions {
     /// the manifest supplies this input along with the finished files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     initial: Option<FolderName>,
+    #[serde(default, skip_serializing_if = "Parents::is_empty")]
+    parents: Parents,
     inputs: Vec<ObservedInput>,
     env: Vec<CandidateEnv>,
     /// Programs that can use other variables.
@@ -844,10 +845,11 @@ impl Request {
         {
             return Err(FailedCheck::Environment);
         }
-        if conditions
-            .inputs
-            .iter()
-            .any(|input| !surroundings.has_state(input, staging, started, &self.out))
+        if !conditions.parents.matches(&self.relocation)
+            || conditions
+                .inputs
+                .iter()
+                .any(|input| !surroundings.has_state(input, staging, started, &self.out))
         {
             return Err(FailedCheck::Inputs);
         }
@@ -1028,15 +1030,25 @@ impl Request {
         }
     }
 
-    /// Observe the next run in a permanent folder.
-    pub(crate) fn watch_in(
+    /// Establish a single publication guard before rechecking the inputs
+    /// that selected this folder. Keep the watch (and its temporary directory)
+    /// alive until a decision has been made, including on failure.
+    pub(crate) fn prepare_trial(
         &self,
         rerun: &Rerun<'_>,
-        cmd: &mut ProcessBuilder,
-    ) -> CargoResult<Watch<'_>> {
+        cmd: &ProcessBuilder,
+        timestamp: &Path,
+        invocation: FileTime,
+    ) -> CargoResult<Option<(ProcessBuilder, Watch<'_>, FileTime)>> {
+        let mut trial = cmd.clone();
+        trial.env("OUT_DIR", rerun.path());
+        let watch = self.recipe.surroundings.watch(&mut trial, rerun.path())?;
+        let started = watch.start(timestamp, invocation);
+        if !self.trial_inputs_match(rerun, cmd, started) {
+            return Ok(None);
+        }
         tracing::debug!("starting a build script trial in a permanent folder");
-        cmd.env("OUT_DIR", rerun.path());
-        self.recipe.surroundings.watch(cmd, rerun.path())
+        Ok(Some((trial, watch, started)))
     }
 
     /// Prepare the folder of a finished run for this worktree. `write` records
@@ -1106,7 +1118,11 @@ impl Request {
             .map_or(self.out.as_path(), Initial::path)
             .to_owned();
         let fixed_temporary = self.recipe.fixed_run.is_some() && watch.fixed_temporary();
-        let evidence = match watch.finish(started, self.dependency_outputs()) {
+        let observed = watch.finish(started, self.dependency_outputs());
+        // Native output verification checks that the temporary directory
+        // has already gone away. Only a trial needs it during rejection.
+        drop(watch);
+        let evidence = match observed {
             Ok(evidence) => evidence,
             Err(Unshared { reason, placement }) => {
                 let output = match placement {
@@ -1231,7 +1247,7 @@ impl Request {
     pub(crate) fn finish_in(
         &self,
         rerun: &mut Rerun<'_>,
-        watch: Watch<'_>,
+        watch: &Watch<'_>,
         cmd: &ProcessBuilder,
         output: &std::process::Output,
         parsed: &BuildOutput,
@@ -1269,7 +1285,7 @@ impl Request {
     /// A trial cannot publish if a known input already fails the timestamp
     /// guard. Check again after failure, including an unsuccessful command
     /// with no observation, before attributing it to the original inputs.
-    pub(crate) fn trial_inputs_match(
+    fn trial_inputs_match(
         &self,
         rerun: &Rerun<'_>,
         cmd: &ProcessBuilder,
@@ -1318,6 +1334,7 @@ impl Request {
         Some(Conditions {
             request: self.digest,
             initial: None,
+            parents: evidence.parents,
             inputs: evidence.inputs,
             env: (used.iter())
                 .map(|name| CandidateEnv {
@@ -1556,19 +1573,6 @@ mod tests {
     }
 
     #[test]
-    fn publication_probe_preserves_the_invocation_stamp() {
-        let dir = tempfile::tempdir().unwrap();
-        let timestamp = dir.path().join("invoked.timestamp");
-        fs::write(&timestamp, "freshness").unwrap();
-        let old = FileTime::from_unix_time(1_000_000_000, 0);
-        filetime::set_file_mtime(&timestamp, old).unwrap();
-        assert!(publication_start(&timestamp).unwrap() > old);
-        assert_eq!(paths::mtime(&timestamp).unwrap(), old);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        assert!(publication_start(&timestamp.join("missing")).is_none());
-    }
-
-    #[test]
     fn script_misses_follow_lookup_order() {
         let checks = [
             (FailedCheck::Index, "empty-index"),
@@ -1595,6 +1599,7 @@ mod tests {
             let conditions = Conditions {
                 request: ContentHash::of_bytes(b"same request"),
                 initial: Some(FolderName::new(entry, "native", "1.0.0").with_parent()),
+                parents: Parents::default(),
                 inputs: Vec::new(),
                 env: Vec::new(),
                 programs: Vec::new(),
@@ -1623,6 +1628,7 @@ mod tests {
                 evidence: Conditions {
                     request: hash,
                     initial: None,
+                    parents: Parents::default(),
                     inputs: Vec::new(),
                     env: Vec::new(),
                     programs: Vec::new(),

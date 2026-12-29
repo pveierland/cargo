@@ -4080,6 +4080,14 @@ A result is reused only where all of the following are the same:
   each inherited variable with a name that occurs in the executable of the
   script or of a program that it started.
 
+Cargo assumes that a path inside the checkout follows the checkout when it
+moves. For example, a script in `first` can open `first/input` by joining
+`input` to its manifest directory or by appending the literal `first/input` to
+the parent directory. Cargo sees the same lookup. If the script needs the
+original checkout by name even when run elsewhere, set `share = false` for
+that package. A linked package can reach a file from a different working
+directory, so Cargo checks both names where they can move separately.
+
 Variables that describe the terminal or the shell and the settings of the
 standard library such as `RUST_BACKTRACE` are only compared if the script
 declares them. Cargo cannot detect that a script reads a variable with a name it

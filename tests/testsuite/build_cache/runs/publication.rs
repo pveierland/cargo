@@ -3,6 +3,87 @@
 use super::*;
 
 #[cargo_test]
+fn trial_can_inspect_the_parent_of_its_temporary_directory() {
+    temporary_parent_trial(false, false);
+}
+
+#[cargo_test]
+fn trial_can_use_an_external_target_as_its_temporary_parent() {
+    temporary_parent_trial(false, true);
+}
+
+#[cargo_test]
+fn rejected_trial_can_inspect_the_parent_of_its_temporary_directory() {
+    temporary_parent_trial(true, false);
+}
+
+fn temporary_parent_trial(reject: bool, external: bool) {
+    let inspect = if external {
+        "std::env::temp_dir().parent().unwrap()"
+    } else {
+        r#""scratch""#
+    };
+    let script = format!(
+        r#"{EMBED}
+        use std::os::unix::fs::MetadataExt;
+        let mode = std::fs::metadata({inspect}).unwrap().mode();
+        std::fs::write(out.join("mode"), mode.to_string()).unwrap();
+        if {reject} && !out.ends_with("out") {{
+            panic!("ordinary output required");
+        }}
+    "#
+    );
+    let check = |name| {
+        let p = worktree(name, &script, EMBEDDED);
+        let (scratch, target) = if external {
+            let dir = paths::root().join("scratch").join(name);
+            (dir.clone(), dir)
+        } else {
+            let dir = p.root().join("scratch");
+            (dir.clone(), dir.join("target"))
+        };
+        std::fs::create_dir_all(&scratch).unwrap();
+        let mut cmd = cargo(&p, "check");
+        cmd.env("TMPDIR", &scratch)
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=debug")
+            .arg("--target-dir")
+            .arg(target);
+        cmd
+    };
+    let trial = "starting a build script trial";
+    let tied = "temporary parent and publication probe share a timestamp";
+    let run = |name| {
+        let output = check(name).with_stderr_contains(RUN).run();
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // A coarse clock can make the parent indistinguishable from an edit
+    // during the run. In that case the only safe action is a local run.
+    let first = run("first");
+    if first.contains(tied) {
+        assert!(
+            first.contains("observed an input") && first.contains("scratch"),
+            "{first}"
+        );
+        assert!(folders().is_empty());
+        return;
+    }
+    let second = run("trial");
+    if !second.contains(trial) {
+        assert!(second.contains(tied), "{second}");
+        assert!(folders().is_empty());
+        return;
+    }
+    if reject {
+        assert!(folders().is_empty());
+        let last = run("last");
+        assert!(!last.contains(trial), "{last}");
+    } else {
+        assert_eq!(folders().len(), 1);
+        check("last").with_stderr_does_not_contain(RUN).run();
+    }
+}
+
+#[cargo_test]
 fn trial_retries_after_object_storage_recovers() {
     let script = format!(
         r#"{EMBED}

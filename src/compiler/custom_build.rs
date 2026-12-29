@@ -1045,17 +1045,12 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             shared.outcomes().miss(state.measurement.as_deref(), miss);
         }
         state.running(&cmd);
-        // Keep the invocation timestamp for Cargo freshness. Publication
-        // guards only cover the attempt itself, excluding waits and retries.
-        let publication_start = || runs::publication_start(&timestamp_file).unwrap_or(timestamp);
-        let trial_started = rerun.as_ref().map_or(timestamp, |_| publication_start());
         // The files of the first run contained the path of `OUT_DIR`.
         if let Some(shared) = &shared
             && let Some(mut rerun) = rerun
-            && shared.trial_inputs_match(&rerun, &cmd, trial_started)
+            && let Some((trial, watch, trial_started)) =
+                shared.prepare_trial(&rerun, &cmd, &timestamp_file, timestamp)?
         {
-            let mut trial = cmd.clone();
-            let watch = shared.watch_in(&rerun, &mut trial)?;
             let (stats, output) = trial.exec_with_streaming(
                 &mut |_| Ok(()),
                 &mut |_| Ok(()),
@@ -1080,7 +1075,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             let verdict = match execution {
                 Ok((output, parsed)) => shared.finish_in(
                     &mut rerun,
-                    watch,
+                    &watch,
                     &trial,
                     &output,
                     &parsed,
@@ -1132,7 +1127,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             .measurement
             .as_ref()
             .map(|r| timer(&r.timings.command_us));
-        let started = watch.as_ref().map_or(timestamp, |_| publication_start());
+        let started = watch
+            .as_ref()
+            .map_or(timestamp, |w| w.start(&timestamp_file, timestamp));
         let (stats, output) = span.in_scope(|| {
             let (stats, result) = cmd.exec_with_streaming(
                 &mut |stdout| {
