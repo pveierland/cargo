@@ -2773,11 +2773,14 @@ fn scan_artifact(
     scanner: &ArtifactScanner,
     mut hash: Option<&mut blake3::Hasher>,
 ) -> io::Result<bool> {
+    const BLOCK: usize = 64 * 1024;
     let overlap = scanner.overlap;
-    let mut bytes = vec![0; 64 * 1024 + overlap];
+    let mut bytes = vec![0; BLOCK + overlap];
     let mut retained = 0;
     loop {
-        let n = file.read(&mut bytes[retained..])?;
+        // Reserve the overlap even on the first read. Full reads then give
+        // BLAKE3 a power of two of fresh bytes on every update.
+        let n = file.read(&mut bytes[retained..retained + BLOCK])?;
         if n == 0 {
             break;
         }
@@ -3244,6 +3247,25 @@ mod tests {
         assert_eq!(manifest(unused, "lib.rlib")?, silent);
         assert_ne!(manifest(Diagnostics::Silent, "other.rlib")?, silent);
         Ok(())
+    }
+
+    #[test]
+    fn scan_artifact_across_short_reads() {
+        use std::io::Read;
+
+        let scanner = ArtifactScanner::new([b"/path/to/source".to_vec()]);
+        let start = b"abc/path";
+        let middle = b"/to/";
+        let chunks = || start.as_slice().chain(middle.as_slice());
+        let leaking = chunks().chain(b"source".as_slice());
+        assert!(!scan_artifact(leaking, &scanner, None).unwrap());
+
+        let tail = vec![42; 128 * 1024 + 3];
+        let clean = chunks().chain(tail.as_slice());
+        let mut hash = blake3::Hasher::new();
+        assert!(scan_artifact(clean, &scanner, Some(&mut hash)).unwrap());
+        let expected = [start.as_slice(), middle.as_slice(), &tail].concat();
+        assert_eq!(hash.finalize(), blake3::hash(&expected));
     }
 
     #[test]
