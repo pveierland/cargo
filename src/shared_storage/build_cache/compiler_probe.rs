@@ -1,6 +1,7 @@
 //! Reuse bare host queries across empty target directories. The
 //! workspace's .rustc_info.json is never a source for these records.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::ExitStatusExt;
@@ -32,6 +33,26 @@ pub(crate) struct Shared {
     evidence: ContentHash,
 }
 
+/// The environment of an immutable host probe must not select a different
+/// compiler, load mutable libraries, or introduce target-specific flags.
+fn unsupported_environment(name: &str, value: &OsStr) -> bool {
+    matches!(
+        name,
+        "RUSTC"
+            | "RUSTUP_HOME"
+            | "RUSTUP_TOOLCHAIN"
+            | "RUST_TARGET_PATH"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+    ) || (!value.is_empty()
+        && (name.starts_with("LD_")
+            || matches!(
+                name,
+                "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
+            )
+            || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))))
+}
+
 impl Shared {
     pub(crate) fn new(gctx: &GlobalContext, rustc: &Path) -> Option<Self> {
         if !gctx.cli_unstable().build_cache
@@ -41,7 +62,14 @@ impl Shared {
                 .get::<Option<crate::context::StringList>>(["build", "rustflags"])
                 .ok()?
                 .is_some_and(|flags| !flags.as_slice().is_empty())
-            || !gctx.env_config().ok()?.is_empty()
+            // apply_env_config puts effective overrides into the command.
+            // key() hashes their exact spellings, including relative values
+            // resolved against a checkout. PATH is special: executable
+            // discovery here searches the parent process's PATH.
+            || gctx.env_config().ok()?.iter().any(|(name, value)| {
+                matches!(name.as_str(), "PATH" | "MAKEFLAGS" | "MFLAGS" | "CARGO_MAKEFLAGS")
+                    || unsupported_environment(name, value)
+            })
             || gctx.jobserver_from_env().is_some()
         {
             return None;
@@ -62,13 +90,7 @@ impl Shared {
         env.sort_unstable();
         for (name, value) in env {
             match name.to_str()? {
-                "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" if !value.is_empty() => return None,
-                name if name.starts_with("CARGO_TARGET_")
-                    && name.ends_with("_RUSTFLAGS")
-                    && !value.is_empty() =>
-                {
-                    return None;
-                }
+                name if unsupported_environment(name, &value) => return None,
                 // Bare rustc does not consult Cargo's output directories.
                 "CARGO_TARGET_DIR" | "CARGO_BUILD_TARGET_DIR" | "CARGO_BUILD_BUILD_DIR" => continue,
                 // The launcher and check proof channel allocate a private
@@ -79,13 +101,6 @@ impl Shared {
                 {
                     continue;
                 }
-                "RUSTC"
-                | "RUSTUP_HOME"
-                | "RUSTUP_TOOLCHAIN"
-                | "RUST_TARGET_PATH"
-                | "RUSTC_WRAPPER"
-                | "RUSTC_WORKSPACE_WRAPPER" => return None,
-                key if key.starts_with("LD_") && !value.is_empty() => return None,
                 _ => {}
             }
             hash.field("name", name.as_encoded_bytes());

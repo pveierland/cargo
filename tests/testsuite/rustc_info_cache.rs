@@ -408,10 +408,6 @@ fn immutable_host_probes_across_build_directories() {
         hits(check(wrapper).env(wrapper, "env"), "none");
     }
     hits(
-        check("configured").args(&["--config", "env.FOO='value'"]),
-        "none",
-    );
-    hits(
         check("loader").env("LD_LIBRARY_PATH", root.join("lib")),
         "none",
     );
@@ -578,6 +574,38 @@ fn immutable_host_probes_across_build_directories() {
                 .with_stderr_contains("[..]rustc info cache hit[..]")
                 .with_stderr_does_not_contain("[..]reused immutable compiler probe[..]")
                 .run();
+        }
+    }
+
+    // Each distinct configuration can evict an earlier probe in the
+    // bounded memo. Finish all checks on the original configuration first.
+    for (dir, value, expected) in [
+        ("configured", "one", "cold"),
+        ("same-value", "one", "warm"),
+        ("other-value", "two", "cold"),
+        ("same-other-value", "two", "warm"),
+    ] {
+        hits(
+            check(dir).args(&["--config", &format!("env.PROBE_SETTING='{value}'")]),
+            expected,
+        );
+    }
+    for (i, key) in ["PATH", "LD_LIBRARY_PATH", "RUST_TARGET_PATH", "RUSTFLAGS"]
+        .iter()
+        .enumerate()
+    {
+        let value = match *key {
+            "PATH" => path.to_string_lossy().into_owned(),
+            "RUSTFLAGS" => "-Ctarget-cpu=native".to_string(),
+            _ => root.join("lib").display().to_string(),
+        };
+        let value = toml::Value::String(value);
+        p.change_file(
+            ".cargo/config.toml",
+            &format!("[env]\n{key} = {{ value = {value}, force = true }}\n"),
+        );
+        for attempt in 0..2 {
+            hits(&mut check(&format!("configured-{i}-{attempt}")), "none");
         }
     }
 }

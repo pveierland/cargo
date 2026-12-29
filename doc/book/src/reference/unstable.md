@@ -3220,10 +3220,15 @@ for both the compiler driver and LLVM. Use only installations whose answers
 to these queries are independent of the working directory, the shell
 session and temporary and output directories.
 
+Cargo compares the exact values set by `[env]` on each query, including
+the expanded paths of relative settings. Overrides of `PATH`, `MAKEFLAGS`,
+`MFLAGS` or `CARGO_MAKEFLAGS` disable sharing. The same restrictions on
+compiler selection, library loading and flags apply to configured and
+inherited settings.
+
 An explicit compiler, a local `./rustc`, rustup toolchain selection,
-`RUST_TARGET_PATH`, nonempty `LD_*` variables, `[env]` configuration,
-rustflags from the environment or `build.rustflags`,
-or an inherited jobserver disable this optimization. A virtual layout can
+`RUST_TARGET_PATH`, nonempty `LD_*` variables, rustflags from the environment
+or `build.rustflags`, or an inherited jobserver disable this optimization. A virtual layout can
 also reuse the launcher's sysroot query and the host information for the
 same immutable compiler. Cargo requires the original sysroot mounted at
 the same logical path for host information inside the layout. Restricted
