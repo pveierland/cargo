@@ -16,6 +16,7 @@ use crate::util::hash_u64;
 pub(super) const FILE: &str = "usage.json";
 pub(super) const BYTES: u64 = 16 * 1024;
 const MAX_SAMPLES: usize = 64;
+const UNUSED_LIMIT: usize = 4;
 const WINDOW: u64 = 24 * 60 * 60;
 const FOLLOW_UP: u64 = 10 * 60;
 
@@ -94,6 +95,22 @@ struct Sample {
     family: u64,
     time: u64,
     cost: Cost,
+    // For a run of captures, keep up to three earlier (age in seconds
+    // relative to time, cost in microseconds) pairs. Each expires separately.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<(u64, u64)>,
+}
+
+impl Cost {
+    fn overflow(&self) -> bool {
+        matches!(
+            self,
+            Cost::Capture {
+                overflow_permille: Some(_),
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -108,6 +125,25 @@ impl History {
             ensure!(history.0.len() <= MAX_SAMPLES);
             let now = now();
             history.0.retain(|s| s.time <= now && now - s.time < WINDOW);
+            for sample in &mut history.0 {
+                ensure!(sample.earlier.len() < UNUSED_LIMIT);
+                ensure!(
+                    sample.earlier.is_empty()
+                        || matches!(
+                            sample.cost,
+                            Cost::Capture {
+                                overflow_permille: None,
+                                ..
+                            }
+                        )
+                );
+                sample.earlier.retain(|&(age, _)| {
+                    sample
+                        .time
+                        .checked_sub(age)
+                        .is_some_and(|t| now - t < WINDOW)
+                });
+            }
             Ok(history)
         };
         read().unwrap_or_default()
@@ -135,6 +171,34 @@ impl History {
     }
 
     fn append(&mut self, codegen: bool, family: u64, cost: Cost) {
+        let time = now();
+        // A wide workspace can fill the history before any family reaches
+        // the unused limit. Keep each short run in one slot. Packing hints
+        // don't count as captures, and an intervening edit ends the run.
+        let mut earlier = Vec::new();
+        if matches!(
+            cost,
+            Cost::Capture {
+                overflow_permille: None,
+                ..
+            }
+        ) && let Some(i) = self
+            .0
+            .iter()
+            .rposition(|s| s.family == family && !s.cost.overflow())
+            && self.0[i].codegen == codegen
+            && let Cost::Capture { capture_us, .. } = self.0[i].cost
+            && self.0[i].earlier.len() + 1 < UNUSED_LIMIT
+            && let Some(age) = time.checked_sub(self.0[i].time)
+            && age < WINDOW
+        {
+            earlier = self.0.remove(i).earlier;
+            earlier.retain_mut(|(offset, _)| {
+                *offset += age;
+                *offset < WINDOW
+            });
+            earlier.push((age, capture_us));
+        }
         if self.0.len() == MAX_SAMPLES {
             // Checks and codegen may borrow each other's unused capacity.
             // When both are active, retain half for each.
@@ -150,8 +214,9 @@ impl History {
         self.0.push(Sample {
             codegen,
             family,
-            time: now(),
+            time,
             cost,
+            earlier,
         });
     }
 
@@ -224,23 +289,27 @@ impl History {
     /// longer checkout history for warm-session and revert protection.
     fn recent(&self, family: u64) -> Recent {
         let mut recent = Recent::default();
-        let published = self.0.iter().rev().filter(|s| {
-            s.family == family
-                && !matches!(
-                    s.cost,
-                    Cost::Capture {
-                        overflow_permille: Some(_),
-                        ..
-                    }
-                )
-        });
-        for sample in published.take(8) {
+        let published = self
+            .0
+            .iter()
+            .rev()
+            .filter(|s| s.family == family && !s.cost.overflow());
+        let mut remaining = 8;
+        for sample in published {
+            if remaining == 0 {
+                break;
+            }
             match sample.cost {
                 Cost::Capture { capture_us, .. } => {
-                    if recent.edits == 0 {
-                        recent.unused += 1;
+                    let captures = std::iter::once(capture_us)
+                        .chain(sample.earlier.iter().rev().map(|&(_, cost)| cost));
+                    for cost in captures.take(remaining) {
+                        remaining -= 1;
+                        if recent.edits == 0 {
+                            recent.unused += 1;
+                        }
+                        recent.savings -= i128::from(cost);
                     }
-                    recent.savings -= i128::from(capture_us);
                 }
                 Cost::Edit {
                     cold_us,
@@ -249,6 +318,7 @@ impl History {
                     downstream_us,
                     ..
                 } => {
+                    remaining -= 1;
                     recent.edits += 1;
                     recent.savings += i128::from(cold_us)
                         - i128::from(restore_us)
@@ -294,14 +364,14 @@ impl History {
 
 #[derive(Default)]
 struct Recent {
-    unused: u32,
+    unused: usize,
     edits: u32,
     savings: i128,
 }
 
 impl Recent {
     fn unprofitable(&self) -> bool {
-        self.unused >= 4 || (self.edits >= 2 && self.savings <= 0)
+        self.unused >= UNUSED_LIMIT || (self.edits >= 2 && self.savings <= 0)
     }
 }
 
@@ -394,6 +464,88 @@ mod tests {
             edit_us: 50_000,
             downstream_us: None,
         }
+    }
+
+    fn capture(capture_us: u64) -> Cost {
+        Cost::Capture {
+            capture_us,
+            overflow_permille: None,
+        }
+    }
+
+    #[test]
+    fn unused_captures_back_off_across_wide_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let _lock = store::lock_store(&root).unwrap();
+        let mut history = History::default();
+        // A full rotation of check and codegen families in each round.
+        for _ in 0..4 {
+            for i in 0..MAX_SAMPLES {
+                let family = u64::MAX - i as u64;
+                assert!(history.admit(family, None));
+                history.append(i % 2 == 0, family, capture(u64::MAX));
+            }
+            history.save(&root).unwrap();
+            history = History::read(&root);
+        }
+        assert_eq!(history.0.len(), MAX_SAMPLES);
+        for i in 0..MAX_SAMPLES {
+            let family = u64::MAX - i as u64;
+            assert!(!history.admit(family, None));
+            assert_eq!(history.savings(family, 42), 0);
+        }
+    }
+
+    #[test]
+    fn recent_window_counts_individual_captures_across_edits() {
+        let mut history = History::default();
+        for cost in [100_000, 1, 2, 3] {
+            history.append(false, 1, capture(cost));
+        }
+        history.append(false, 1, edit(1));
+        history.append(false, 1, edit(2));
+        history.append(false, 1, capture(4));
+        history.append(
+            false,
+            1,
+            Cost::Capture {
+                capture_us: 100_000,
+                overflow_permille: Some(500),
+            },
+        );
+        history.append(false, 1, capture(5));
+        history.append(false, 1, capture(6));
+        // Only the oldest capture is outside the eight published events.
+        assert_eq!(history.recent(1).unused, 3);
+        assert_eq!(history.recent(1).savings, 80_000 - 21);
+        assert!(history.admit(1, None));
+        assert!(!history.can_pack(1, 500));
+        history.append(false, 1, capture(7));
+        assert!(!history.admit(1, None));
+        assert!(history.admit(1, Some(1)));
+    }
+
+    #[test]
+    fn legacy_capture_expires_separately_from_its_successors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let _lock = store::lock_store(&root).unwrap();
+        let mut history: History = serde_json::from_value(serde_json::json!([
+            {"family": 1, "time": now() - 7200, "cost": {"Capture": {"capture_us": 99}}}
+        ]))
+        .unwrap();
+        for cost in 1..=3 {
+            history.append(false, 1, capture(cost));
+        }
+        assert!(!history.admit(1, None));
+        assert_eq!(history.0.len(), 1);
+        history.0[0].time -= WINDOW - 3600;
+        history.save(&root).unwrap();
+        let history = History::read(&root);
+        assert!(history.admit(1, None));
+        assert_eq!(history.recent(1).unused, 3);
+        assert_eq!(history.recent(1).savings, -6);
     }
 
     #[test]
