@@ -643,6 +643,7 @@ fn is_virtual(path: &Path) -> bool {
         "/cargo/build-dir",
         "/cargo/deps",
         "/cargo/git",
+        "/cargo/native-out",
         "/cargo/out",
         "/cargo/registry",
         "/rustc",

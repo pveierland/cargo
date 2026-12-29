@@ -94,6 +94,9 @@ pub struct Compilation<'gctx> {
     /// The order should be deterministic.
     pub native_dirs: BTreeSet<PathBuf>,
 
+    /// Permanent output directories and the corresponding ordinary paths.
+    pub(super) shared_native_roots: HashMap<CompileKind, BTreeSet<(PathBuf, PathBuf)>>,
+
     /// Root output directory (for the local package's artifacts)
     pub root_output: HashMap<CompileKind, PathBuf>,
 
@@ -198,6 +201,7 @@ impl<'gctx> Compilation<'gctx> {
             cdylibs: Vec::new(),
             root_crate_names: Vec::new(),
             native_dirs: BTreeSet::new(),
+            shared_native_roots: HashMap::default(),
             root_output: HashMap::default(),
             dylibs_path: HashMap::default(),
             sysroot_target_libdir,
@@ -372,6 +376,48 @@ impl<'gctx> Compilation<'gctx> {
         Ok(builder)
     }
 
+    fn runtime_native_dirs(&self, kind: CompileKind) -> Vec<PathBuf> {
+        let root = &self.root_output[&kind];
+        let Some(shared) = self.shared_native_roots.get(&kind) else {
+            return super::filter_dynamic_search_path(self.native_dirs.iter(), root, &[]);
+        };
+        // Use the same ordering as native_dirs would have without relocation,
+        // including the search kind prefix. A DEP_* variable can convey the
+        // producer's path to another script that emits the link directive.
+        let roots: Vec<_> = shared
+            .iter()
+            .map(|(folder, ordinary)| {
+                let root = super::SharedRuntimeRoot::new(folder);
+                let original = if root.literal != folder {
+                    ordinary.parent().expect("OUT_DIR has a parent")
+                } else {
+                    ordinary.as_path()
+                };
+                (root, original)
+            })
+            .collect();
+        let mut dirs = Vec::new();
+        for raw in &self.native_dirs {
+            let dir = super::get_dynamic_search_path(raw);
+            if dir.starts_with(root) {
+                dirs.push((raw.clone(), dir.to_owned()));
+            } else if let Some(original) = roots.iter().find_map(|(folder, ordinary)| {
+                folder.suffix(dir).map(|suffix| ordinary.join(suffix))
+            }) {
+                let mut key = OsString::new();
+                if dir != raw {
+                    let (prefix, _) = raw.to_str().unwrap().split_once('=').unwrap();
+                    key.push(prefix);
+                    key.push("=");
+                }
+                key.push(original);
+                dirs.push((PathBuf::from(key), dir.to_owned()));
+            }
+        }
+        dirs.sort_unstable();
+        dirs.into_iter().map(|(_, dir)| dir).collect()
+    }
+
     /// Prepares a new process with an appropriate environment to run against
     /// the artifacts produced by the build process.
     ///
@@ -394,20 +440,14 @@ impl<'gctx> Compilation<'gctx> {
                 // However, there is no way to separate these two phase, so this
                 // hack is added for both phases.
                 // TODO: handle doctest-xcompile
-                search_path.extend(super::filter_dynamic_search_path(
-                    self.native_dirs.iter(),
-                    &self.root_output[&CompileKind::Host],
-                ));
+                search_path.extend(self.runtime_native_dirs(CompileKind::Host));
             }
             if let Some(paths) = self.dylibs_path.get(&CompileKind::Host) {
                 search_path.extend(paths.clone());
             }
         } else {
             if let Some(path) = self.root_output.get(&kind) {
-                search_path.extend(super::filter_dynamic_search_path(
-                    self.native_dirs.iter(),
-                    path,
-                ));
+                search_path.extend(self.runtime_native_dirs(kind));
                 search_path.push(path.clone());
             }
             if let Some(paths) = self.dylibs_path.get(&kind) {

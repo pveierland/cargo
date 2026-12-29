@@ -4030,13 +4030,61 @@ Generated code, native libraries and debug information can contain the path of
 shared result a permanent folder in `$CARGO_HOME/storage`. `OUT_DIR` contains its
 path when Cargo compiles the package, and when it runs its programs and tests.
 With `trim-paths`, messages and debug information show the folder as
-`/cargo/out/<name>`.
+`/cargo/out/<name>` for ordinary results and `/cargo/native-out/<name>/out`
+for native first runs. These mappings also apply when a later build
+reuses the script output without `-Zbuild-cache`.
 
 Usually Cargo moves the files there after the first run. The name of the folder
 then depends on their contents, so a script that generates the same files again
 does not cause a compilation. If the files contain the path of `OUT_DIR` itself,
 the first run stays in the worktree. The next worktree runs the script in the
 permanent folder and shares that result.
+
+For native registry packages on x86-64 Linux, set
+`storage.build-cache-native-folders = true` in your personal Cargo
+configuration, on the command line or with
+`CARGO_STORAGE_BUILD_CACHE_NATIVE_FOLDERS=true` to try a permanent
+`OUT_DIR` from the first run. This changes the observable path. Use it for
+cooperative scripts that can start in an empty folder and do not rely on
+its name or on paths above its parent directory. A project cannot enable
+this option. It applies to registry
+packages declaring `links` with no previous files in the ordinary output
+directory. Virtual builds and Cargo commands nested inside their
+namespaces use their own output locations.
+
+Cargo creates a new, exclusively owned parent directory containing
+`out` and runs the command once. Files left next to `out` belong to
+the same private run and prevent publication. So do references to the
+private parent itself in files or script messages. A failed command
+loses its partial files. Only a verified result
+can be installed in another worktree. A successful script whose output
+cannot be shared keeps its own private files until the local build record
+is replaced or garbage collection finds the record gone. This also applies
+to withheld runs with relocatable files. Another file changed by the script
+could refer to the original directory. For programs and tests Cargo includes
+native library search directories inside a used script output folder
+or its private native parent in the runtime library path for the corresponding
+target. This includes
+paths advertised by dependent scripts through `DEP_*` metadata. Cargo
+orders the paths by their original locations in the build directory.
+
+All first native runs keep their random folder name, even for plain
+output. A program can encode its output path or derive file names from
+a hash of it. Builds after eviction or in independent stores can produce
+different debug information even with `trim-paths`. Independent paths
+count as different inputs. Cargo therefore cannot detect inconsistent
+output between those runs, including changes caused by an unobserved
+input. Identical files from separate runs no longer share a folder.
+When a script cannot be shared, the distinct private path can also cost
+compilation reuse for its package and for consumers of `DEP_*` values
+containing the path.
+
+Native first-run directories and their ownership records have separate
+locations in the v2 store. Older collectors can retain or evict the cache
+objects and leave these directories alone. Use a client with the native
+folder option to collect unused installations. A client can try another
+matching installation if a damaged object prevents restoration before
+the build record is written.
 
 With virtual paths, a configure log can also contain the stable logical
 temporary directory derived from `OUT_DIR`. The same permanent folder rules
@@ -4045,7 +4093,8 @@ local if a log contains a randomly chosen temporary directory.
 For a tool that searches parent directories for configuration, Cargo compares
 the files and missing names at the same logical paths in each worktree.
 
-A script that has to run in every worktree can get a folder as well, unless it
+Outside the native first-run option, a script that has to run in every
+worktree can get a folder as well, unless it
 also changes other files in the build directory. If it generates the same files
 in another worktree, Cargo reuses what was compiled from them.
 
@@ -4053,7 +4102,7 @@ A script always starts with an empty `OUT_DIR` if its files have a folder. A
 native build system therefore cannot continue an earlier build there. Disable
 sharing for a package while you develop its native code.
 
-The folder is **read-only**, because several worktrees use it. A procedural macro,
+A shared folder is **read-only**, because several worktrees use it. A procedural macro,
 a test or another build script cannot write to it. If a package depends on this,
 disable [sharing](#keeping-the-results-of-a-package-local) for it, or use
 [`CARGO_TARGET_TMPDIR`](environment-variables.md#environment-variables-cargo-sets-for-crates)

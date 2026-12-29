@@ -148,3 +148,43 @@ fn search_path_for_rust_libraries() {
         }
     }
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cargo_test]
+fn private_search_directory_of_a_transitive_native_dependency() {
+    let mark = paths::root().join("mark");
+    let script = SCRIPT.replace(
+        "let kind =",
+        &format!(
+            r#"
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        std::fs::write(out.join("location"), out.as_os_str().as_encoded_bytes()).unwrap();
+        std::fs::write({mark:?}, b"external effect").unwrap();
+        let kind ="#
+        ),
+    );
+    Package::new("native-sys", "0.1.0")
+        .links("native")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='native-sys'\nversion='0.1.0'\nlinks='native'\nedition='2021'",
+        )
+        .file("build.rs", &script)
+        .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .publish();
+    Package::new("regdep", "0.1.0")
+        .dep("native-sys", "0.1.0")
+        .file("src/lib.rs", DEPENDENT)
+        .publish();
+    let build = |dir, version| {
+        let mut cmd = cargo(dir, "build");
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_NATIVE_FOLDERS", "true")
+            .env("NATIVE_VERSION", version);
+        cmd
+    };
+    build("first", "1").with_stderr_contains(REGDEP).run();
+    build("other", "1")
+        .with_stderr_does_not_contain(REGDEP)
+        .run();
+    build("changed", "2").with_stderr_contains(REGDEP).run();
+}

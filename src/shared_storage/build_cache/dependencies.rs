@@ -112,7 +112,7 @@ pub(super) struct Inputs {
     mutable_sources: BTreeSet<PathBuf>,
     /// Output directories of the build scripts of other packages, which only
     /// matter if the compiler reads one of their files.
-    script_outputs: BTreeSet<PathBuf>,
+    script_outputs: BTreeMap<PathBuf, Generated>,
     artifacts: BTreeMap<PathBuf, PathBuf>,
     generated: BTreeMap<PathBuf, Generated>,
     /// Known only after the build scripts of dependencies have run.
@@ -135,7 +135,7 @@ struct Generated {
 }
 
 impl Generated {
-    /// The permanent folder of the files, which never change there.
+    /// The permanent folder, possibly private to this build.
     fn shared_folder(&self) -> Option<PathBuf> {
         let outputs = self.outputs.lock().unwrap();
         outputs.get(self.unit)?.shared_out_dir.clone()
@@ -181,7 +181,7 @@ impl Inputs {
             macros: Macros::default(),
             immutable_sources: BTreeSet::new(),
             mutable_sources: BTreeSet::new(),
-            script_outputs: BTreeSet::new(),
+            script_outputs: BTreeMap::new(),
             artifacts: BTreeMap::new(),
             generated: BTreeMap::new(),
             native: native::Directories::default(),
@@ -216,7 +216,15 @@ impl Inputs {
                 && dep.mode.is_run_custom_build()
                 && dep.pkg != unit.pkg
             {
-                inputs.script_outputs.insert(runner.files().out_dir(dep));
+                let out_dir = runner.files().out_dir(dep);
+                inputs.script_outputs.insert(
+                    out_dir.clone(),
+                    Generated {
+                        outputs: runner.build_script_outputs.clone(),
+                        unit: runner.get_run_build_script_metadata(dep),
+                        out_dir,
+                    },
+                );
                 continue;
             }
             let source = dep.pkg.package_id().source_id();
@@ -304,6 +312,26 @@ impl Inputs {
         Some(inputs)
     }
 
+    /// Keep a script's identity stable across private reruns and distinct
+    /// from other producers of the same package and version.
+    pub(super) fn native_locations(
+        &self,
+        outputs: &BuildScriptOutputs,
+    ) -> BTreeMap<PathBuf, PathBuf> {
+        if !self.generated.is_empty() || !self.macros.is_empty() {
+            return BTreeMap::new();
+        }
+        self.script_outputs
+            .iter()
+            .filter_map(|(ordinary, script)| {
+                Some((
+                    outputs.get(script.unit)?.shared_out_dir.clone()?,
+                    ordinary.clone(),
+                ))
+            })
+            .collect()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.producers.is_empty()
     }
@@ -324,9 +352,28 @@ impl Inputs {
         self.mutable_sources.iter().map(PathBuf::as_path)
     }
 
+    /// Resolve private locations only when building the final request, after
+    /// producers have run. Keep ordering by the ordinary output path so the
+    /// indexes used in macro evidence never depend on the private name.
+    pub(super) fn resolve_private(&mut self, cache: &UnitCache) {
+        for generated in self
+            .generated
+            .values_mut()
+            .chain(self.script_outputs.values_mut())
+        {
+            if let Some(folder) = generated.shared_folder()
+                && cache.folders.private_directory(&folder)
+            {
+                generated.out_dir = folder;
+            }
+        }
+    }
+
     /// The order is the same in each worktree.
     pub(super) fn script_outputs(&self) -> impl Iterator<Item = &Path> {
-        self.script_outputs.iter().map(PathBuf::as_path)
+        self.script_outputs
+            .values()
+            .map(|generated| generated.out_dir.as_path())
     }
 
     /// Complete output trees of build scripts, which the snapshot covers.
@@ -452,13 +499,20 @@ impl Inputs {
                     directives,
                 );
             }
-            if let Some(folder) = generated.shared_folder() {
+            let folder = generated.shared_folder();
+            if let Some(folder) = &folder {
                 // A shared tree has no complete local file map.
                 compiled = None;
                 hash.field("shared-out-dir", folder.as_os_str().as_encoded_bytes());
-                continue;
+                if !cache.folders.is_private(folder) {
+                    continue;
+                }
+                if *folder != generated.out_dir {
+                    return None;
+                }
             }
-            for (path, digest) in snapshot(&generated.out_dir)? {
+            let root = folder.as_deref().unwrap_or(&generated.out_dir);
+            for (path, digest) in snapshot(root)? {
                 hash.hash_field("generated", path.as_os_str().as_encoded_bytes(), digest);
                 files.insert(relative.join(path), digest);
             }
@@ -608,7 +662,7 @@ mod tests {
             macros: Macros::default(),
             immutable_sources: BTreeSet::new(),
             mutable_sources: BTreeSet::new(),
-            script_outputs: BTreeSet::new(),
+            script_outputs: BTreeMap::new(),
             generated: BTreeMap::new(),
             native: native::Directories::default(),
             artifacts: BTreeMap::from([(metadata, PathBuf::from("producer/libdep.rmeta"))]),

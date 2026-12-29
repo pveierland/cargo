@@ -673,6 +673,22 @@ impl Drop for Stage {
 }
 
 impl VirtualPaths {
+    /// An inherited namespace can outlive the environment marker, e.g.
+    /// inside a closed build script or a writable vfs command. Every layout
+    /// binds a read-only descriptor, independent of the configured prefix.
+    pub(crate) fn may_be_mounted() -> bool {
+        let Ok(table) = fs::read("/proc/self/mountinfo") else {
+            return true;
+        };
+        table.split(|&b| b == b'\n').any(|line| {
+            let mount = line.split(|&b| b == b' ').nth(4);
+            mount.is_some_and(|path| {
+                path.strip_suffix(DESCRIPTOR.as_bytes())
+                    .is_some_and(|prefix| prefix.ends_with(b"/"))
+            })
+        })
+    }
+
     // Output trees were explicitly omitted when capturing this source.
     // A fixture under an output is independent, unless it follows a link
     // outside that directory. Pinned and immutable trees have no such gaps.

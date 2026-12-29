@@ -94,7 +94,7 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
     if unit.mode.is_check() && !cache.check.minimum.is_zero() {
         return None;
     }
-    let recipe = Recipe::from_lookup(runner, unit, cache, super::lookup(runner, unit).ok()?)?;
+    let mut recipe = Recipe::from_lookup(runner, unit, cache, super::lookup(runner, unit).ok()?)?;
     // Predict what prepare_out_dir will preserve. The worker still checks
     // the entire directory after cleanup, including unexpected new files.
     if recipe.unpacked && unit.profile.incremental && has_retained_debug_files(&recipe.output) {
@@ -133,6 +133,9 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
         sources
     };
     if !index.candidates.is_empty() {
+        // Resolve the same script output locations as the full request
+        // before checking evidence from the previous compilation.
+        recipe.dependencies.resolve_private(&recipe.cache);
         let cmd = runner
             .compilation
             .rustc_process(

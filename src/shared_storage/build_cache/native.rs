@@ -5,7 +5,7 @@
 //! contain any of them. The request then covers the contents of each directory,
 //! or its location if nothing in it can change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::compiler::LibraryPath;
@@ -17,6 +17,8 @@ use crate::shared_storage::folders::Folders;
 #[derive(Default)]
 pub(super) struct Directories {
     directories: BTreeMap<PathBuf, Directory>,
+    /// Random components that must not escape through compiler products.
+    private_names: BTreeSet<PathBuf>,
 }
 
 struct Directory {
@@ -46,6 +48,7 @@ impl Directories {
         build: &Path,
         immutable: &ImmutableRoots,
         folders: &Folders,
+        locations: &BTreeMap<PathBuf, PathBuf>,
     ) -> Result<(), Bypass> {
         // Any other kind of directory can also contain Rust libraries.
         let path = path
@@ -62,7 +65,35 @@ impl Directories {
                 identity: folders.without_digest(path).unwrap_or(identity),
                 coverage: Coverage::Location,
             },
-            _ if relative.is_some() => Directory {
+            Product::Library if !locations.is_empty() && folders.private_directory(path) => {
+                // For a downstream library without macros or its own script,
+                // a native search directory contributes only its files. As
+                // with build-relative inputs, reject embedded locations.
+                let name = path
+                    .strip_prefix(folders.native_root())
+                    .ok()
+                    .and_then(|p| p.components().next())
+                    .ok_or(Bypass::NativeLinks)?;
+                let identity = if let Some((private, ordinary)) =
+                    locations.iter().find(|(dir, _)| path.starts_with(dir))
+                {
+                    self.private_names.insert(PathBuf::from(name.as_os_str()));
+                    let base = ordinary
+                        .strip_prefix(build)
+                        .map_err(|_| Bypass::NativeLinks)?;
+                    base.join(
+                        path.strip_prefix(private)
+                            .map_err(|_| Bypass::NativeLinks)?,
+                    )
+                } else {
+                    identity
+                };
+                Directory {
+                    identity,
+                    coverage: Coverage::Contents,
+                }
+            }
+            _ if relative.is_some() || folders.private_directory(path) => Directory {
                 identity,
                 coverage: Coverage::Contents,
             },
@@ -74,6 +105,10 @@ impl Directories {
         };
         self.directories.insert(path.to_owned(), directory);
         Ok(())
+    }
+
+    pub(super) fn private_names(&self) -> impl Iterator<Item = &PathBuf> {
+        self.private_names.iter()
     }
 
     /// Return the same path in each worktree for a directory of the build.
@@ -88,7 +123,21 @@ impl Directories {
     }
 
     pub(super) fn hash_contents(&self, hash: &mut KeyHasher) -> Option<()> {
-        for (path, directory) in &self.directories {
+        // The arguments retain the search order. File evidence uses
+        // stable identities because private locations have random names.
+        let mut directories: Vec<_> = self.directories.iter().collect();
+        if !self.private_names.is_empty() {
+            directories.sort_by_key(|(_, directory)| &directory.identity);
+            if directories.windows(2).any(|pair| {
+                pair[0].1.identity == pair[1].1.identity
+                    && pair
+                        .iter()
+                        .any(|(_, dir)| matches!(dir.coverage, Coverage::Contents))
+            }) {
+                return None;
+            }
+        }
+        for (path, directory) in directories {
             match directory.coverage {
                 Coverage::Location => {}
                 Coverage::Immutable => {
@@ -109,5 +158,83 @@ impl Directories {
             }
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn immutable_aliases_alongside_private_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("lib");
+        let alias = root.path().join("lib64");
+        let private = root.path().join("private");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let identity = real.canonicalize().unwrap();
+        let mut dirs = Directories::default();
+        dirs.private_names.insert("private".into());
+        for path in [real, alias] {
+            dirs.directories.insert(
+                path,
+                Directory {
+                    identity: identity.clone(),
+                    coverage: Coverage::Immutable,
+                },
+            );
+        }
+        dirs.directories.insert(
+            private.clone(),
+            Directory {
+                identity: "ordinary".into(),
+                coverage: Coverage::Contents,
+            },
+        );
+        let hash = |dirs: &Directories| {
+            dirs.hash_contents(&mut KeyHasher::new("test-directory-collisions"))
+        };
+        assert!(hash(&dirs).is_some());
+        dirs.directories.get_mut(&private).unwrap().identity = identity;
+        assert!(hash(&dirs).is_none());
+    }
+
+    #[test]
+    fn registry_fallback_still_rejects_private_output_names() {
+        let mut dirs = Directories::default();
+        dirs.private_names.insert("private-folder".into());
+        let scanner = super::super::output_scanner(Path::new("/build"), Path::new("/out"), &dirs);
+        assert!(!scanner.contains(b"/registry/src/demo"));
+        assert!(scanner.contains(b"/out/dep"));
+        assert!(scanner.contains(b"/build/generated"));
+        assert!(scanner.contains(b"/other/private-folder/lib"));
+    }
+
+    #[test]
+    fn private_directory_order_is_independent_of_physical_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let digest = |physical: [&str; 3]| {
+            let mut dirs = Directories::default();
+            for (name, stable) in physical.into_iter().zip(["one", "two", "three"]) {
+                let path = temp.path().join(name);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("lib.a"), stable).unwrap();
+                dirs.private_names.insert(name.into());
+                dirs.directories.insert(
+                    path,
+                    Directory {
+                        identity: stable.into(),
+                        coverage: Coverage::Contents,
+                    },
+                );
+            }
+            let mut hash = KeyHasher::new("test-private-directories");
+            dirs.hash_contents(&mut hash).unwrap();
+            hash.finish_hash()
+        };
+        assert_eq!(digest(["a", "b", "c"]), digest(["f", "e", "d"]));
     }
 }

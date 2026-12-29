@@ -232,6 +232,7 @@ mod tests {
             report: None,
             host_link_id: None,
             observe_links: false,
+            native_folders: false,
             immutable: Default::default(),
             folders: crate::shared_storage::folders::Folders::new(&store.layout),
             virtual_paths: None,

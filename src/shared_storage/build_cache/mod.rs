@@ -166,6 +166,7 @@ pub(crate) struct UnitCache {
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
     observe_links: bool,
+    pub(crate) native_folders: bool,
     immutable: immutable::ImmutableRoots,
     folders: Folders,
     virtual_paths: Option<Arc<crate::context::VirtualPaths>>,
@@ -225,6 +226,7 @@ impl UnitCache {
         };
         let check = CheckPolicy::for_build(runner)?;
         let folders = Folders::of_user(gctx);
+        let native_folders = super::tier::native_folders(gctx)?;
         let persistence = Persistence::start(gctx, store.clone())?;
         let local_archives = persistence.is_none()
             && gctx.virtual_paths.is_some()
@@ -247,7 +249,8 @@ impl UnitCache {
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
             observe_links: super::tier::observe_links(gctx)?,
-            immutable: immutable::ImmutableRoots::configured(gctx, &folders)?,
+            native_folders,
+            immutable: immutable::ImmutableRoots::configured(gctx, &folders, native_folders)?,
             folders,
             virtual_paths: gctx.virtual_paths.clone(),
             #[cfg(target_os = "linux")]
@@ -1093,6 +1096,7 @@ impl Recipe {
         build_scripts: &BuildScripts,
         outputs: &BuildScriptOutputs,
     ) -> Result<(), Bypass> {
+        let locations = self.dependencies.native_locations(outputs);
         for (_, metadata) in &build_scripts.to_link {
             let output = outputs.get(*metadata).ok_or(Bypass::NativeLinks)?;
             for path in &output.library_paths {
@@ -1102,6 +1106,7 @@ impl Recipe {
                     &self.build,
                     &self.cache.immutable,
                     &self.cache.folders,
+                    &locations,
                 )?;
             }
         }
@@ -1185,6 +1190,7 @@ impl Recipe {
         {
             return Err(rejected);
         }
+        self.dependencies.resolve_private(&self.cache);
         let Some(dependencies) = self.dependencies.snapshot(&self.cache) else {
             tracing::trace!("build cache bypass: dependency inputs not ready");
             return Err(rejected);
@@ -1443,7 +1449,9 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
                 aliases.insert(to);
             } else if from == recipe.build {
                 hash.str_field("mapped-build", to);
-            } else if from == recipe.cache.folders.root() {
+            } else if from == recipe.cache.folders.root()
+                || from == recipe.cache.folders.native_root()
+            {
                 hash.str_field("mapped-out", to);
             } else {
                 hash.str_field("arg", value);
@@ -2490,10 +2498,8 @@ impl Request {
                     }
                     return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
                 };
-                let local = ArtifactScanner::new(
-                    [&recipe.build, &recipe.output]
-                        .map(|path| path.as_os_str().as_encoded_bytes().to_vec()),
-                );
+                let local =
+                    output_scanner(&recipe.build, &recipe.output, &recipe.dependencies.native);
                 let Some(hash) = artifact_digest(&path, &local)? else {
                     return Ok(Capture::Rejected(PublicationStatus::EmbeddedPath));
                 };
@@ -2629,12 +2635,24 @@ impl UnitCache {
     }
 }
 
+/// The local registry fallback can retain the package's exact path.
+/// Build paths and per-run native directory names must never survive it.
+fn output_scanner(build: &Path, output: &Path, native: &native::Directories) -> ArtifactScanner {
+    ArtifactScanner::new(
+        [build, output]
+            .into_iter()
+            .chain(native.private_names().map(PathBuf::as_path))
+            .map(|path| path.as_os_str().as_encoded_bytes().to_vec()),
+    )
+}
+
 fn artifact_scanner(recipe: &Recipe, build_alias: Option<&PathBuf>) -> Arc<ArtifactScanner> {
     let mut roots = vec![&recipe.build, &recipe.output];
     roots.extend(build_alias);
     if recipe.relocated_workspace {
         roots.push(&recipe.workspace);
     }
+    roots.extend(recipe.dependencies.native.private_names());
     if recipe.cache.virtual_paths.is_some() || matches!(recipe.trim, TomlTrimPaths::All) {
         roots.push(&recipe.cwd);
         roots.push(&recipe.package);

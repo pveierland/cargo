@@ -43,6 +43,7 @@ const SCRIPT_FOLDER_CONTENTS_DOMAIN: &str = "script-folder-contents-v1";
 const SCRIPT_FOLDER_INPUTS_DOMAIN: &str = "script-folder-inputs-v1";
 const SCRIPT_LOCAL_DOMAIN: &str = "script-local-v1";
 const SCRIPT_REQUIRES_FOLDER_DOMAIN: &str = "script-requires-folder-v1";
+const SCRIPT_NATIVE_OUTPUT_DOMAIN: &str = "script-native-container-v1";
 const SCRIPT_RUN_DOMAIN: &str = "cargo-script-run-v1";
 const SCRIPT_RUN_REQUEST_DOMAIN: &str = "script-run-request-v1";
 const SCRIPT_TURN_DOMAIN: &str = "script-turn-v1";
@@ -58,6 +59,15 @@ pub(crate) struct Recipe {
     package: String,
     version: String,
     folders: Folders,
+    native_folder: bool,
+}
+
+/// The run and its consumers must agree on which scripts can allocate
+/// native folders, even when a different process wins admission.
+pub(crate) fn native_output_candidate(unit: &Unit) -> bool {
+    unit.mode.is_run_custom_build()
+        && unit.pkg.package_id().source_id().is_registry()
+        && unit.pkg.manifest().links().is_some()
 }
 
 impl Recipe {
@@ -73,7 +83,13 @@ impl Recipe {
         let surroundings = Surroundings::new(runner, unit)?;
         let id = unit.pkg.package_id();
         let source = id.source_id();
+        let native_folder = surroundings.cache.native_folders
+            && surroundings.cache.virtual_paths.is_none()
+            && native_output_candidate(unit);
         let mut key = KeyHasher::new(SCRIPT_RUN_DOMAIN);
+        if native_folder {
+            key.field(SCRIPT_NATIVE_OUTPUT_DOMAIN, b"");
+        }
         key.str_field("name", &id.name());
         key.str_field("version", &id.version().to_string());
         if source.is_registry() {
@@ -100,6 +116,7 @@ impl Recipe {
         surroundings.cache.environment.hash_kind(&mut key);
         surroundings.cache.environment.hash_script_policy(&mut key);
         Some(Self {
+            native_folder,
             surroundings,
             key: key.finish_key(),
             package: id.name().to_string(),
@@ -189,6 +206,26 @@ struct Claim<'a> {
     _lock: StorageLock,
 }
 
+/// A first run can already contain the path of its output. Never repeat it
+/// if observation withholds the result, or if the script fails.
+pub(crate) struct Initial<'a>(Claim<'a>);
+
+impl Initial<'_> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// Even a local result needs its files until the build record changes.
+    pub(crate) fn keep(&mut self, record: &Path) -> CargoResult<()> {
+        if self.0.state == ClaimState::Complete {
+            return self.0.folders.retain(&self.0.name, record);
+        }
+        self.0.folders.retain_private(&self.0.name, record)?;
+        self.0.state = ClaimState::Complete;
+        Ok(())
+    }
+}
+
 /// A permanent folder in which to run a script again.
 pub(crate) struct Rerun<'a> {
     claim: Claim<'a>,
@@ -264,6 +301,11 @@ struct Manifest {
 #[derive(Serialize, Deserialize)]
 struct Conditions {
     request: ContentHash,
+    /// Independent cold producers can embed different fixed locations.
+    /// Their candidates must coexist in the provider's index. On a hit
+    /// the manifest supplies this input along with the finished files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial: Option<FolderName>,
     inputs: Vec<CandidateFile>,
     env: Vec<CandidateEnv>,
     /// Programs that can use other variables.
@@ -456,9 +498,34 @@ impl Request {
     }
 
     fn find(&self, cmd: &ProcessBuilder) -> Option<Match> {
+        self.find_excluding(cmd, &BTreeSet::new())
+    }
+
+    pub(crate) fn alternative(
+        &self,
+        cmd: &ProcessBuilder,
+        failed: &BTreeSet<ContentHash>,
+    ) -> Option<Finished> {
+        if !self.recipe.native_folder {
+            return None;
+        }
+        match self.find_excluding(cmd, failed)? {
+            Match::Finished(run) => Some(run),
+            _ => None,
+        }
+    }
+
+    fn find_excluding(
+        &self,
+        cmd: &ProcessBuilder,
+        failed: &BTreeSet<ContentHash>,
+    ) -> Option<Match> {
         let store = &self.recipe.surroundings.cache.store;
         let mut requires_folder = None;
         for candidate in store.read_index(self.recipe.key).candidates {
+            if failed.contains(&candidate.entry) {
+                continue;
+            }
             let LoadedManifest::Found(_pin, manifest) =
                 store.load_manifest::<Manifest>(candidate.entry)
             else {
@@ -494,6 +561,16 @@ impl Request {
             RunResult::Local {} => return Ok(Match::Local),
         };
         let folder = manifest.folder.context("missing folder")?;
+        ensure!(
+            manifest
+                .evidence
+                .initial
+                .as_ref()
+                .map_or(!folder.has_parent(), |name| self.recipe.native_folder
+                    && folder.has_parent()
+                    && *name == folder),
+            "incorrect initial folder"
+        );
         let output = self.place(folder, tree, manifest.files, &stdout, &stderr)?;
         Ok(Match::Finished(Finished {
             entry,
@@ -630,14 +707,46 @@ impl Request {
         }))
     }
 
+    /// Inputs are not yet known, so the folder name cannot be derived from
+    /// the request alone. Reserve an unused name exclusively. Only a verified
+    /// manifest may later advertise it, together with the observed inputs.
+    pub(crate) fn initial_folder(&self) -> Option<Initial<'_>> {
+        if !self.recipe.native_folder || self.previous != PreviousFiles::Absent {
+            return None;
+        }
+        let name = self
+            .folder_name(ContentHash::of_bytes(&rand::random::<[u8; 32]>()))
+            .with_parent();
+        let folders = &self.recipe.folders;
+        let lock = folders
+            .lock(&name)
+            .inspect_err(|error| tracing::debug!(%error,"could not lock initial script folder"))
+            .ok()?;
+        let path = folders
+            .create_private(&name)
+            .inspect_err(|error| tracing::debug!(%error,"could not create initial script folder"))
+            .ok()?;
+        Some(Initial(Claim {
+            folders,
+            name,
+            path,
+            state: ClaimState::Incomplete,
+            _lock: lock,
+        }))
+    }
+
     /// Observe the next run in the ordinary `OUT_DIR`, either to share its result
     /// or to find out which hidden programs it looks for.
-    pub(crate) fn watch(&self, cmd: &mut ProcessBuilder) -> CargoResult<Option<Watch<'_>>> {
+    pub(crate) fn watch(
+        &self,
+        cmd: &mut ProcessBuilder,
+        out: &Path,
+    ) -> CargoResult<Option<Watch<'_>>> {
         let surroundings = &self.recipe.surroundings;
         match self.previous {
             PreviousFiles::Present if !surroundings.cache.environment.is_closed() => Ok(None),
             PreviousFiles::Absent | PreviousFiles::Present => {
-                Ok(Some(surroundings.watch(cmd, &self.out)?))
+                Ok(Some(surroundings.watch(cmd, out)?))
             }
         }
     }
@@ -680,9 +789,10 @@ impl Request {
         Ok(bytes)
     }
 
-    /// Judge a run in the ordinary `OUT_DIR` and share its result.
+    /// Judge a successful run without ever retrying it.
     pub(crate) fn finish(
         &self,
+        initial: Option<&mut Initial<'_>>,
         watch: Watch<'_>,
         cmd: &ProcessBuilder,
         output: &std::process::Output,
@@ -694,36 +804,98 @@ impl Request {
             watch.abandon();
             return Ok(Verdict::Local);
         }
+        let written = initial
+            .as_deref()
+            .map_or(self.out.as_path(), Initial::path)
+            .to_owned();
         let evidence = match watch.finish(started) {
             Ok(evidence) => evidence,
             Err(Unshared { reason, placement }) => {
                 let output = match placement {
-                    Some(Placement::Anywhere) => {
-                        let (folder, tree, files) = self.store_by_contents()?;
-                        (self.generalize(&self.out, output))
+                    // A withheld run may have written its output path into
+                    // other files, including through a storage alias. The
+                    // first uncovered input need not be that write.
+                    Some(Placement::Anywhere) if initial.is_none() => {
+                        let (folder, tree, files) = self.store_by_contents(&written)?;
+                        (self.generalize(&written, output))
                             .map(|(stdout, stderr)| {
                                 self.place(folder, tree, files, &stdout, &stderr)
                             })
                             .transpose()?
                     }
-                    Some(Placement::Fixed) | None => None,
+                    _ => None,
                 };
                 return Ok(Verdict::Withheld { reason, output });
             }
         };
+        if let Some(initial) = initial.as_deref()
+            && (!initial.0.folders.only_output(&initial.0.name)
+                || self.generalize(&written, output).is_none())
+        {
+            return Ok(Verdict::Local);
+        }
         let placement = evidence.placement;
-        let Some(conditions) = self.conditions(evidence, cmd, parsed) else {
+        let Some(mut conditions) = self.conditions(evidence, cmd, parsed) else {
             return Ok(Verdict::Local);
         };
+        // Even when the paths are absent in plain text, a tool can encode
+        // them or derive archive member names from a directory hash. Keep
+        // every initial installation at its exact location and include that
+        // input in the provider's conflict check.
+        if let Some(initial) = initial {
+            let claim = &mut initial.0;
+            // Sealing changes permissions and times. Never touch an inode
+            // that could belong to a file outside the private directory.
+            if !claim.path.symlink_metadata()?.is_dir() {
+                return Ok(Verdict::Local);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let mut links = BTreeMap::new();
+                for entry in walkdir::WalkDir::new(&claim.path).min_depth(1) {
+                    let entry = entry?;
+                    if entry.file_type().is_dir() {
+                        continue;
+                    }
+                    let meta = entry.metadata()?;
+                    if meta.nlink() > 1 {
+                        let (expected, seen) = links
+                            .entry((meta.dev(), meta.ino()))
+                            .or_insert((meta.nlink(), 0u64));
+                        if *expected != meta.nlink() {
+                            return Ok(Verdict::Local);
+                        }
+                        *seen += 1;
+                    }
+                }
+                if links.values().any(|(expected, seen)| expected != seen) {
+                    tracing::debug!("script output has external hard links");
+                    return Ok(Verdict::Local);
+                }
+            }
+            let (tree, files) = self.store(&claim.path)?;
+            claim.seal()?;
+            conditions.initial = Some(claim.name.clone());
+            return self.share(
+                conditions,
+                &claim.path,
+                claim.name.clone(),
+                tree,
+                files,
+                output,
+                measurement,
+            );
+        }
         if placement == Placement::Fixed {
             let result = RunResult::RequiresFolder {};
             self.publish(&Manifest::without_files(conditions, result), measurement)?;
             return Ok(Verdict::Local);
         }
-        let (folder, tree, files) = self.store_by_contents()?;
+        let (folder, tree, files) = self.store_by_contents(&written)?;
         self.share(
             conditions,
-            &self.out,
+            &written,
             folder,
             tree,
             files,
@@ -781,10 +953,16 @@ impl Request {
         let mentioned: BTreeSet<_> = (self.mentioned(&names, programs)?.into_iter())
             .filter_map(|name| name.into_string().ok())
             .collect();
-        let declared = parsed.rerun_if_env_changed.iter();
+        // Cargo supplies the installed folder as OUT_DIR. A fresh initial
+        // name is never an environment input from the calling worktree.
+        let declared = parsed
+            .rerun_if_env_changed
+            .iter()
+            .filter(|name| !self.recipe.native_folder || *name != "OUT_DIR");
         let used: BTreeSet<_> = declared.chain(&mentioned).cloned().collect();
         Some(Conditions {
             request: self.digest,
+            initial: None,
             inputs: evidence.inputs,
             env: (used.iter())
                 .map(|name| CandidateEnv {
@@ -805,8 +983,11 @@ impl Request {
 
     /// Copy the files in the ordinary `OUT_DIR` to the storage, and name their
     /// folder after them.
-    fn store_by_contents(&self) -> CargoResult<(FolderName, Tree, BTreeMap<PathBuf, StoredFile>)> {
-        let (tree, files) = self.store(&self.out)?;
+    fn store_by_contents(
+        &self,
+        written: &Path,
+    ) -> CargoResult<(FolderName, Tree, BTreeMap<PathBuf, StoredFile>)> {
+        let (tree, files) = self.store(written)?;
         let mut hash = KeyHasher::new(SCRIPT_FOLDER_CONTENTS_DOMAIN);
         hash.field("tree", &serde_json::to_vec(&(&tree, &files))?);
         Ok((self.folder_name(hash.finish_hash()), tree, files))
@@ -820,7 +1001,25 @@ impl Request {
         output: &std::process::Output,
     ) -> Option<(String, String)> {
         let relocation = self.recipe.surroundings.relocation(Some(written));
-        let generalize = |text: &[u8]| String::from_utf8(relocation.generalize(text)?).ok();
+        let parent = self
+            .recipe
+            .folders
+            .parent_digest(written)
+            .map(|name| memchr::memmem::Finder::new(name.as_bytes()));
+        let generalize = |text: &[u8]| {
+            if parent
+                .as_ref()
+                .is_some_and(|marker| relocation.references_parent(marker, text))
+            {
+                return None;
+            }
+            let text = String::from_utf8(relocation.generalize(text)?).ok()?;
+            // Every complete OUT_DIR must also have generalized.
+            (!parent
+                .as_ref()
+                .is_some_and(|marker| marker.find(text.as_bytes()).is_some()))
+            .then_some(text)
+        };
         let stderr = String::from_utf8_lossy(&output.stderr);
         Some((generalize(&output.stdout)?, generalize(stderr.as_bytes())?))
     }
@@ -938,6 +1137,33 @@ mod tests {
     use crate::shared_storage::store::{OutputDigest, encode_manifest};
 
     #[test]
+    fn independent_fixed_folders_survive_provider_merge() -> CargoResult<()> {
+        use crate::shared_storage::store::Index;
+
+        let producer = |location: &[u8]| -> CargoResult<Index> {
+            let entry = ContentHash::of_bytes(location);
+            let conditions = Conditions {
+                request: ContentHash::of_bytes(b"same request"),
+                initial: Some(FolderName::new(entry, "native", "1.0.0").with_parent()),
+                inputs: Vec::new(),
+                env: Vec::new(),
+                programs: Vec::new(),
+                unused: BTreeSet::new(),
+                missing_programs: BTreeSet::new(),
+            };
+            Ok(Index::new(vec![Candidate {
+                request: Some(conditions.digest(SCRIPT_FINISHED_DOMAIN)?),
+                ..Candidate::unconditional(entry)
+            }]))
+        };
+        let merged = producer(b"one")?.merge_newer_with_limit(producer(b"two")?, 8, &mut |_| {
+            panic!("distinct input paths must not trigger an output conflict")
+        })?;
+        assert_eq!(merged.candidates.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn messages_do_not_change_the_output() -> CargoResult<()> {
         let hash = ContentHash::of_bytes(b"contents");
         let output = |stdout: &str, stderr: &str, file: &str| {
@@ -946,6 +1172,7 @@ mod tests {
             OutputDigest::of_manifest(&encode_manifest(&Manifest {
                 evidence: Conditions {
                     request: hash,
+                    initial: None,
                     inputs: Vec::new(),
                     env: Vec::new(),
                     programs: Vec::new(),

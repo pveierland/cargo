@@ -98,6 +98,7 @@ pub(crate) fn trim_paths_args(
 /// | Path dep†    | `<pkg-root>`                                     | `/cargo/deps/<name>-<version>`     |
 /// | Vendored     | `<pkg-root>` (by file location)                  | workspace or path rules above      |
 /// | Build dir    | `<build-dir>`                                    | `/cargo/build-dir`                 |
+/// | Native OUT_DIR | `$CARGO_HOME/storage/<version>/native-out`     | `/cargo/native-out`                |
 /// | Shared OUT_DIR | `$CARGO_HOME/storage/<version>/out`            | `/cargo/out`                       |
 ///
 /// **†**: path dependencies outside the workspace and other uncategorized dependencies.
@@ -128,7 +129,7 @@ pub(crate) fn remap_path(
 fn remap_pairs(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> impl Iterator<Item = RemapPair> {
     let package = package_remap(build_runner, unit);
     let build_dir = build_dir_remap(build_runner);
-    let shared_out = shared_out_remap(build_runner);
+    let shared_out = shared_out_remap(build_runner, unit);
 
     // Treat canonicalized paths as fallback mappings.
     let aliases: Vec<_> = package
@@ -326,12 +327,33 @@ fn build_dir_remap(build_runner: &BuildRunner<'_, '_>) -> RemapPair {
 }
 
 /// Path prefix remap rule for the permanent folders of build scripts.
-fn shared_out_remap(build_runner: &BuildRunner<'_, '_>) -> Option<RemapPair> {
+fn shared_out_remap(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Vec<RemapPair> {
     let gctx = build_runner.bcx.gctx;
-    gctx.cli_unstable().build_cache.then(|| {
-        let from = Folders::of_user(gctx).root().to_owned();
-        (from, "/cargo/out".to_owned())
-    })
+    if !gctx.cli_unstable().build_cache && !build_runner.may_use_shared_output {
+        return Vec::new();
+    }
+    let folders = Folders::of_user(gctx);
+    // A previous build can leave a fresh script output in either root,
+    // even after native folder allocation has been turned off.
+    let mut pairs = vec![(folders.root().to_owned(), "/cargo/out".to_owned())];
+    // A script's own remapping describes where it will execute. Consumers
+    // can keep a fresh native result even when new allocation is disabled.
+    let native_run = build_runner
+        .unit_cache
+        .as_ref()
+        .is_some_and(|cache| cache.native_folders)
+        && crate::shared_storage::build_cache::runs::native_output_candidate(unit);
+    let native_input = build_runner
+        .build_scripts
+        .get(unit)
+        .is_some_and(|scripts| scripts.native_input);
+    if gctx.virtual_paths.is_none() && (native_input || native_run) {
+        pairs.push((
+            folders.native_root().to_owned(),
+            "/cargo/native-out".to_owned(),
+        ));
+    }
+    pairs
 }
 
 /// On-disk schema of the unremap file.
@@ -388,7 +410,7 @@ fn unremap_pairs(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> BTreeMap<St
 
     insert(sysroot_remap(build_runner, unit));
     insert(build_dir_remap(build_runner));
-    if let Some(shared_out) = shared_out_remap(build_runner) {
+    for shared_out in shared_out_remap(build_runner, unit) {
         insert(shared_out);
     }
 

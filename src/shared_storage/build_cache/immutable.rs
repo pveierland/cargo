@@ -26,6 +26,7 @@ pub(super) struct ImmutableRoots {
     /// A verified bind of an immutable toolchain. Keep the host location
     /// in the evidence so a different mount at the same name misses.
     toolchain: Option<(PathBuf, PathBuf)>,
+    folders: Option<(PathBuf, Folders)>,
     /// Entries that are read-only, which many compilations use. Any other
     /// entry can still change, for example while it is being installed.
     entries: Mutex<BTreeSet<PathBuf>>,
@@ -46,10 +47,24 @@ pub(super) struct ImmutableLocation {
 impl ImmutableRoots {
     /// The output of shared build scripts is immutable in addition to the
     /// directories that the user names.
-    pub(super) fn configured(gctx: &GlobalContext, folders: &Folders) -> CargoResult<Self> {
+    pub(super) fn configured(
+        gctx: &GlobalContext,
+        folders: &Folders,
+        native: bool,
+    ) -> CargoResult<Self> {
         paths::create_dir_all(folders.root())?;
         let roots = crate::shared_storage::tier::immutable_roots(gctx)?;
         let mut roots = Self::new(roots.into_iter().chain([folders.root().to_owned()]));
+        // Allocation may be disabled while the local script record still
+        // points to a sealed native folder. Private pins remain mutable.
+        if native && gctx.virtual_paths.is_none() {
+            paths::create_dir_all(folders.native_root())?;
+        }
+        if gctx.virtual_paths.is_none() && folders.native_root().is_dir() {
+            let root = folders.native_root().canonicalize()?;
+            roots.roots.push(root.clone());
+            roots.folders = Some((root, folders.clone()));
+        }
         if let Some(layout) = &gctx.virtual_paths
             && let Some((logical, source)) = layout.toolchain_mount()
         {
@@ -197,6 +212,12 @@ impl ImmutableRoots {
             let is_read_only =
                 (entry.symlink_metadata()).is_ok_and(|meta| meta.permissions().readonly());
             if is_read_only {
+                if let Some((directory, folders)) = &self.folders
+                    && root == directory
+                    && folders.is_private(&folders.native_root().join(name))
+                {
+                    return false;
+                }
                 self.entries.lock().unwrap().insert(entry);
             }
             is_read_only

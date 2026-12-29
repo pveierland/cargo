@@ -87,6 +87,8 @@ pub struct BuildRunner<'a, 'gctx> {
     /// This is *only* populated from the output from previous runs.
     /// If the build script hasn't ever been run, then it must be run.
     pub build_explicit_deps: HashMap<Unit, BuildDeps>,
+    /// Keep remaps even after releasing provisional script observations.
+    pub(super) may_use_shared_output: bool,
     /// Previous run observations, including scripts awaiting read access.
     pub(super) previous_runs: HashMap<Unit, custom_build::PreviousRun>,
     /// Fingerprints used to detect if a unit is out-of-date.
@@ -228,6 +230,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
             build_explicit_deps: HashMap::default(),
+            may_use_shared_output: false,
             previous_runs: HashMap::default(),
             fingerprints: HashMap::default(),
             fingerprint_log: None,
@@ -532,7 +535,29 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             super::output_depinfo(self, unit)?;
         }
 
-        for (script_meta, output) in self.build_script_outputs.lock().unwrap().iter() {
+        let outputs = self.build_script_outputs.lock().unwrap();
+        // A script can supply native libraries outside the ordinary target.
+        // A dependent script may advertise that location via DEP_* metadata.
+        for unit in self
+            .bcx
+            .unit_graph
+            .keys()
+            .filter(|unit| unit.mode.is_run_custom_build())
+        {
+            let Some(output) = outputs.get(self.get_run_build_script_metadata(unit)) else {
+                continue;
+            };
+            let Some(shared) = &output.shared_out_dir else {
+                continue;
+            };
+            let ordinary = self.files().out_dir(unit);
+            self.compilation
+                .shared_native_roots
+                .entry(unit.kind)
+                .or_default()
+                .insert((shared.clone(), ordinary));
+        }
+        for (script_meta, output) in outputs.iter() {
             self.compilation
                 .extra_env
                 .entry(*script_meta)

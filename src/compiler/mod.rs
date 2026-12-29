@@ -1331,6 +1331,12 @@ fn add_plugin_deps(
     let var = paths::dylib_path_envvar();
     let search_path = rustc.get_env(var).unwrap_or_default();
     let mut search_path = env::split_paths(&search_path).collect::<Vec<_>>();
+    let shared: Vec<_> = build_scripts
+        .plugins
+        .iter()
+        .filter_map(|(_, hash)| build_script_outputs.get(*hash)?.shared_out_dir.as_deref())
+        .map(SharedRuntimeRoot::new)
+        .collect();
     for (pkg_id, metadata) in &build_scripts.plugins {
         let output = build_script_outputs
             .get(*metadata)
@@ -1338,13 +1344,8 @@ fn add_plugin_deps(
         search_path.append(&mut filter_dynamic_search_path(
             output.library_paths.iter().map(AsRef::as_ref),
             root_output,
+            &shared,
         ));
-        if let Some(out_dir) = &output.shared_out_dir {
-            search_path.append(&mut filter_dynamic_search_path(
-                output.library_paths.iter().map(AsRef::as_ref),
-                out_dir,
-            ));
-        }
     }
     let search_path = paths::join_paths(&search_path, var)?;
     rustc.env(var, &search_path);
@@ -1358,19 +1359,60 @@ fn get_dynamic_search_path(path: &Path) -> &Path {
     }
 }
 
+// An ordinary shared folder ends in the digest and package label.
+// First native runs own an additional parent with an "out" child.
+fn shared_runtime_root(folder: &Path) -> &Path {
+    if folder.ends_with("out") {
+        folder.parent().unwrap()
+    } else {
+        folder
+    }
+}
+
+// Match the same lexical search paths as an ordinary output. The
+// script may use a canonical spelling of Cargo home and link a subdirectory
+// to its system libraries. Never reorder those paths by their destinations.
+struct SharedRuntimeRoot<'a> {
+    literal: &'a Path,
+    canonical: std::cell::OnceCell<Option<PathBuf>>,
+}
+
+impl<'a> SharedRuntimeRoot<'a> {
+    fn new(folder: &'a Path) -> Self {
+        Self {
+            literal: shared_runtime_root(folder),
+            canonical: Default::default(),
+        }
+    }
+
+    fn suffix<'p>(&self, dir: &'p Path) -> Option<&'p Path> {
+        dir.strip_prefix(self.literal).ok().or_else(|| {
+            let alias = self
+                .canonical
+                .get_or_init(|| self.literal.canonicalize().ok());
+            dir.strip_prefix(alias.as_ref()?).ok()
+        })
+    }
+}
+
 // Determine paths to add to the dynamic search path from -L entries
 //
 // Strip off prefixes like "native=" or "framework=" and filter out directories
 // **not** inside our output directory since they are likely spurious and can cause
 // clashes with system shared libraries (issue #3366).
-fn filter_dynamic_search_path<'a, I>(paths: I, root_output: &Path) -> Vec<PathBuf>
+fn filter_dynamic_search_path<'a, I>(
+    paths: I,
+    root_output: &Path,
+    shared: &[SharedRuntimeRoot<'_>],
+) -> Vec<PathBuf>
 where
     I: Iterator<Item = &'a PathBuf>,
 {
     let mut search_path = vec![];
     for dir in paths {
         let dir = get_dynamic_search_path(dir);
-        if dir.starts_with(&root_output) {
+        if dir.starts_with(root_output) || shared.iter().any(|folder| folder.suffix(dir).is_some())
+        {
             search_path.push(dir.to_path_buf());
         } else {
             debug!(

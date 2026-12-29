@@ -202,6 +202,8 @@ pub struct BuildScriptOutputs {
 /// See [`build_map`] for more details.
 #[derive(Default)]
 pub struct BuildScripts {
+    /// A dependency can supply an output in the native storage root.
+    pub(super) native_input: bool,
     /// List of build script outputs this Unit needs to include for linking. Each
     /// element is an index into `BuildScriptOutputs`.
     ///
@@ -760,6 +762,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
     let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
     let id = unit.pkg.package_id();
     let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
+    let native_folders = runs::native_output_candidate(unit).then(|| Folders::of_user(bcx.gctx));
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let json_messages = bcx.build_config.emit_json();
     let extra_verbose = bcx.gctx.extra_verbose();
@@ -837,7 +840,15 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             )
         };
         let parse = |bytes: &[u8]| parse_in(bytes, &script_out_dir);
+        let previous = native_folders
+            .as_ref()
+            .and_then(|folders| folders.previous_private(&run_files.root_output));
         let finish = |parsed: BuildOutput| -> CargoResult<()> {
+            if let (Some(folders), Some(name)) = (&native_folders, &previous)
+                && let Err(error) = folders.release_private(name, &run_files.root_output)
+            {
+                tracing::debug!(%error, "failed to remove previous private script output");
+            }
             let names = parsed.rerun_if_env_changed.iter().map(String::as_str);
             environment.request(Recipient::BuildScript, &id.name(), names);
             if json_messages {
@@ -931,6 +942,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             Ok(())
         };
         let mut rerun = None;
+        let mut initial = None;
         let mut turn = None;
         if let Some(shared) = &shared {
             let _restore = state
@@ -946,22 +958,40 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 }
             };
             let miss = match shared.plan(&cmd, state.measurement.as_deref(), notify) {
-                Plan::Restore(run) => match install(shared, &run.output) {
-                    Ok(parsed) => {
-                        if let Some(report) = &state.measurement {
-                            report.entry.set(Some(run.entry));
+                Plan::Restore(mut run) => {
+                    let mut failed = BTreeSet::new();
+                    loop {
+                        match install(shared, &run.output) {
+                            Ok(parsed) => {
+                                if let Some(report) = &state.measurement {
+                                    report.entry.set(Some(run.entry));
+                                }
+                                shared.outcomes().hit(state.measurement.as_deref());
+                                environment.request_programs(&id.name(), &run.missing_programs);
+                                tracing::trace!(%id, "reused the run of a build script");
+                                show(&run.output.stdout, &run.output.stderr)?;
+                                return finish(parsed);
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "ignoring the shared run of a build script");
+                                // Independent producers can supply equivalent
+                                // native outputs. Retry only while no local record
+                                // could have been installed.
+                                if run_files
+                                    .root_output
+                                    .symlink_metadata()
+                                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                                    && failed.insert(run.entry)
+                                    && let Some(next) = shared.alternative(&cmd, &failed)
+                                {
+                                    run = next;
+                                    continue;
+                                }
+                                break Miss::StageError;
+                            }
                         }
-                        shared.outcomes().hit(state.measurement.as_deref());
-                        environment.request_programs(&id.name(), &run.missing_programs);
-                        tracing::trace!(%id, "reused the run of a build script");
-                        show(&run.output.stdout, &run.output.stderr)?;
-                        return finish(parsed);
                     }
-                    Err(error) => {
-                        tracing::debug!(%error, "ignoring the shared run of a build script");
-                        Miss::StageError
-                    }
-                },
+                }
                 Plan::RunInFolder(folder) => {
                     rerun = Some(folder);
                     Miss::NoMatch
@@ -971,6 +1001,14 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     Miss::NoMatch
                 }
             };
+            // A damaged shared object also reaches the local run. Give it
+            // the same chance to publish path-embedding output as a miss.
+            if rerun.is_none() && request.is_none() {
+                initial = shared.initial_folder();
+                if let Some(folder) = &initial {
+                    cmd.env("OUT_DIR", folder.path());
+                }
+            }
             shared.outcomes().miss(state.measurement.as_deref(), miss);
         }
         state.running(&cmd);
@@ -1012,8 +1050,11 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             }
             shared.reject(rerun, state.measurement.as_deref());
         }
+        let written = initial
+            .as_ref()
+            .map_or(script_out_dir.as_path(), runs::Initial::path);
         let watch = match &shared {
-            Some(shared) => shared.watch(&mut cmd)?,
+            Some(shared) => shared.watch(&mut cmd, written)?,
             None => None,
         };
         let mut log_messages_in_case_of_panic = Vec::new();
@@ -1114,8 +1155,16 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         // This is also the location where we provide feedback into the build
         // state informing what variables were discovered via our script as
         // well.
-        run_files.write(&output.stdout, &output.stderr, &script_out_dir, timestamp)?;
-        let mut parsed_output = parse(&output.stdout)?;
+        // A private folder needs a regular ownership record. Never redirect
+        // its pin into another build through a symlinked root-output.
+        if initial.is_some() && run_files.root_output.is_symlink() {
+            std::fs::remove_file(&run_files.root_output)?;
+        }
+        run_files.write(&output.stdout, &output.stderr, written, timestamp)?;
+        let mut parsed_output = parse_in(&output.stdout, written)?;
+        if let Some(initial) = &initial {
+            parsed_output.shared_out_dir = Some(initial.path().to_owned());
+        }
 
         if let Some(shared) = &shared
             && let Some(watch) = watch
@@ -1125,8 +1174,15 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 .as_ref()
                 .map(|r| timer(&r.timings.record_us));
             let measurement = state.measurement.as_deref();
-            let verdict =
-                shared.finish(watch, &cmd, &output, &parsed_output, timestamp, measurement);
+            let verdict = shared.finish(
+                initial.as_mut(),
+                watch,
+                &cmd,
+                &output,
+                &parsed_output,
+                timestamp,
+                measurement,
+            );
             if let Some(turn) = turn
                 && !matches!(verdict, Ok(Verdict::Shared(..)))
                 && let Err(error) = turn.forgo()
@@ -1165,15 +1221,30 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     placed
                 }
             };
-            if let Some(placed) = placed {
+            // A fixed initial folder is already under lock. Relocatable
+            // outputs instead use the ordinary content-based installation.
+            if let Some(placed) = placed
+                && initial
+                    .as_ref()
+                    .is_none_or(|folder| folder.path() != placed.out)
+            {
                 match install(shared, &placed) {
                     Ok(parsed) => parsed_output = parsed,
                     Err(error) => {
                         tracing::debug!(%error, "keeping the local files of a script");
                         let (stdout, stderr) = (&output.stdout, &output.stderr);
-                        run_files.write(stdout, stderr, &script_out_dir, timestamp)?;
+                        let out = parsed_output
+                            .shared_out_dir
+                            .as_deref()
+                            .unwrap_or(&script_out_dir);
+                        run_files.write(stdout, stderr, out, timestamp)?;
                     }
                 }
+            }
+            if let Some(initial) = &mut initial
+                && parsed_output.shared_out_dir.as_deref() == Some(initial.path())
+            {
+                initial.keep(&run_files.root_output)?;
             }
         }
         if let Some(request) = request {
@@ -1776,8 +1847,9 @@ impl BuildDeps {
 /// [`build_script_outputs`]: BuildRunner::build_script_outputs
 pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
     let mut ret = HashMap::default();
+    let mut hidden = HashMap::default();
     for unit in &build_runner.bcx.roots {
-        build(&mut ret, build_runner, unit)?;
+        build(&mut ret, &mut hidden, build_runner, unit)?;
     }
     for unit in ret.keys().filter(|unit| unit.mode.is_run_custom_build()) {
         read_previous_run(build_runner, unit);
@@ -1787,10 +1859,30 @@ pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
         .extend(ret.into_iter().map(|(k, v)| (k, Arc::new(v))));
     return Ok(());
 
+    // Preflight can prune a generator's implementation, but it must not
+    // change its consumers' remaps. Inspect hidden units without scheduling
+    // them, reading their previous outputs or populating linker metadata.
+    fn hidden_native_input(
+        memo: &mut HashMap<Unit, bool>,
+        runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+    ) -> bool {
+        if let Some(&value) = memo.get(unit) {
+            return value;
+        }
+        let value = runner.unit_deps(unit).iter().any(|dep| {
+            crate::shared_storage::build_cache::runs::native_output_candidate(&dep.unit)
+                || hidden_native_input(memo, runner, &dep.unit)
+        });
+        memo.insert(unit.clone(), value);
+        value
+    }
+
     // Recursive function to build up the map we're constructing. This function
     // memoizes all of its return values as it goes along.
     fn build<'a>(
         out: &'a mut HashMap<Unit, BuildScripts>,
+        hidden: &mut HashMap<Unit, bool>,
         build_runner: &mut BuildRunner<'_, '_>,
         unit: &Unit,
     ) -> CargoResult<&'a BuildScripts> {
@@ -1837,8 +1929,16 @@ pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
             .collect();
         dependencies.sort_by_key(|u| u.pkg.package_id());
 
+        if dependencies.is_empty() && unit.mode.is_run_custom_build() {
+            ret.native_input = hidden_native_input(hidden, build_runner, unit);
+        }
         for dep_unit in dependencies.iter() {
-            let dep_scripts = build(out, build_runner, dep_unit)?;
+            let dep_scripts = build(out, hidden, build_runner, dep_unit)?;
+            // Include transitive build dependencies and plugins as well as
+            // direct -L arguments. A concurrent writer can install a folder
+            // after planning, so don't condition this on observed freshness.
+            ret.native_input |= dep_scripts.native_input
+                || crate::shared_storage::build_cache::runs::native_output_candidate(dep_unit);
 
             if dep_unit.target.for_host() {
                 ret.plugins.extend(dep_scripts.to_link.iter().cloned());
@@ -1869,6 +1969,8 @@ pub fn build_map(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {
 /// An override has no disk inputs. A missing or invalid output supplies no
 /// directives and still carries its original error if replay is requested.
 pub(super) fn read_previous_run(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) {
+    // A concurrent writer can install a shared folder before admission.
+    build_runner.may_use_shared_output |= build_runner.locks.keys().is_some();
     let Some(ScriptSnapshot { previous, deps }) = snapshot(build_runner, unit) else {
         build_runner
             .previous_runs
@@ -1876,6 +1978,7 @@ pub(super) fn read_previous_run(build_runner: &mut BuildRunner<'_, '_>, unit: &U
         return;
     };
     build_runner.previous_runs.insert(unit.clone(), previous);
+    build_runner.may_use_shared_output |= deps.shared_out_dir.is_some();
     build_runner.build_explicit_deps.insert(unit.clone(), deps);
 }
 
@@ -1918,8 +2021,13 @@ fn prev_build_output(read: UnitRead<'_, '_, '_>) -> CargoResult<BuildOutput> {
         .unwrap_or_else(|_| script_out_dir.clone());
 
     // A permanent folder never moves with the build directory.
-    let shared_out_dir = (Folders::of_user(build_runner.bcx.gctx).name(&prev_script_out_dir))
-        .map(|_| prev_script_out_dir.clone());
+    let folders = Folders::of_user(build_runner.bcx.gctx);
+    let shared_out_dir = if let Some(name) = folders.name(&prev_script_out_dir) {
+        folders.check_user(&name, &run_files.root_output)?;
+        Some(prev_script_out_dir.clone())
+    } else {
+        None
+    };
     let output = BuildOutput::parse_file(
         &run_files.stdout,
         unit.pkg.library().map(|t| t.crate_name()),

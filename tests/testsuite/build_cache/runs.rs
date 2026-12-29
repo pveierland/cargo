@@ -72,10 +72,21 @@ fn reuses(p: &Project) {
 fn folders() -> Vec<std::path::PathBuf> {
     let storage = paths::cargo_home().join("storage");
     let version = std::fs::read_dir(storage).unwrap().next().unwrap().unwrap();
-    let Ok(folders) = std::fs::read_dir(version.path().join("out")) else {
-        return Vec::new();
-    };
-    folders.map(|entry| entry.unwrap().path()).collect()
+    let mut folders = Vec::new();
+    for root in ["out", "native-out"] {
+        let Ok(entries) = std::fs::read_dir(version.path().join(root)) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            folders.push(if root == "native-out" {
+                path.join("out")
+            } else {
+                path
+            });
+        }
+    }
+    folders
 }
 
 const GENERATE: &str = r#"
@@ -539,6 +550,410 @@ fn sharing_policy() {
     }
 }
 
+fn native_package(body: &str) {
+    Package::new("generated", "1.0.0")
+        .links("native")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='generated'\nversion='1.0.0'\nlinks='native'\nedition='2021'",
+        )
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+            fn main() {{
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("location"), out.as_os_str().as_encoded_bytes()).unwrap();
+                {body}
+            }}
+        "#
+            ),
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub const DIR: &str = include_str!(concat!(env!("OUT_DIR"), "/location"));"#,
+        )
+        .publish();
+}
+
+fn native_worktree(root: &str) -> Project {
+    project()
+        .at(root)
+        .file(
+            "Cargo.toml",
+            &format!("{MANIFEST}\n[dependencies]\ngenerated = '1.0'"),
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main(){println!("{}", generated::DIR);}"#,
+        )
+        .build()
+}
+
+const NATIVE: &str = "CARGO_STORAGE_BUILD_CACHE_NATIVE_FOLDERS";
+
+#[cargo_test]
+fn native_folder_remap_survives_disabling_allocation() {
+    native_package(
+        r#"
+        std::fs::create_dir(out.join("lib")).unwrap();
+        println!("cargo::rustc-link-search=native={}",out.join("lib").display());
+    "#,
+    );
+    let p = native_worktree("first");
+    cargo(&p, "check").env(NATIVE, "true").run();
+    assert_eq!(folders().len(), 1);
+    cargo(&p, "build")
+        .env(NATIVE, "false")
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stderr_does_not_contain("[..]native-links[..]")
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_contains("[RUNNING] `rustc --crate-name generated [..]--remap-path-prefix=[..]/native-out=/cargo/native-out[..]")
+        .run();
+}
+
+#[cargo_test]
+fn native_remap_without_build_cache() {
+    native_package("");
+    let p = native_worktree("first");
+    cargo(&p, "check").env(NATIVE, "true").run();
+    assert_eq!(folders().len(), 1);
+    p.cargo("build -v")
+        .masquerade_as_nightly_cargo(&["trim-paths"])
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_contains("[RUNNING] `rustc --crate-name generated [..]--remap-path-prefix=[..]/native-out=/cargo/native-out[..]")
+        .run();
+}
+
+#[cargo_test]
+fn native_folder_off_keeps_remaps_stable_under_unit_locks() {
+    let p = worktree("ordinary", GENERATE, INCLUDE);
+    for command in ["check", "build"] {
+        p.cargo(command)
+            .args(&["-v", "-Zbuild-cache", "-Zfine-grain-locking"])
+            .masquerade_as_nightly_cargo(&["build-cache", "fine-grain-locking"])
+            .env(NATIVE, "false")
+            .with_stderr_contains(COMPILE)
+            .with_stderr_does_not_contain(
+                "[..]--remap-path-prefix=[..]/native-out=/cargo/native-out[..]",
+            )
+            .run();
+    }
+}
+
+#[cargo_test]
+fn native_folder_released_after_disabling_allocation() {
+    native_package(
+        r#"
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        std::fs::write(out.join("../sibling"),"private").unwrap();
+    "#,
+    );
+    let p = native_worktree("owner");
+    cargo(&p, "build").env(NATIVE, "true").run();
+    let [dir] = folders().try_into().unwrap();
+    assert!(dir.join("../sibling").is_file());
+    cargo(&p, "build")
+        .env(NATIVE, "false")
+        .env("NATIVE_INPUT", "changed")
+        .with_stderr_contains(RUN)
+        .run();
+    assert!(!dir.parent().unwrap().exists());
+    let other = native_worktree("uncached");
+    cargo(&other, "build").env(NATIVE, "true").run();
+    let [dir] = folders().try_into().unwrap();
+    assert!(dir.join("../sibling").is_file());
+    other
+        .cargo("build -v")
+        .masquerade_as_nightly_cargo(&["trim-paths"])
+        .env("NATIVE_INPUT", "changed")
+        .with_stderr_contains(RUN)
+        .run();
+    assert!(!dir.parent().unwrap().exists());
+}
+
+#[cargo_test]
+fn native_folder_first_run() {
+    native_package(
+        r#"
+        println!("cargo::rerun-if-env-changed=OUT_DIR");
+        std::fs::hard_link(out.join("location"), out.join("alias")).unwrap();
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+    "#,
+    );
+    let first = native_worktree("first");
+    cargo(&first, "build")
+        .env(NATIVE, "true")
+        .with_stderr_contains(RUN)
+        .run();
+    let path = folders().pop().unwrap();
+    assert_eq!(
+        std::fs::read(path.join("location")).unwrap(),
+        path.as_os_str().as_encoded_bytes()
+    );
+    let second = native_worktree("second");
+    for p in [&first, &second] {
+        cargo(p, "build")
+            .env(NATIVE, "true")
+            .with_stderr_does_not_contain(RUN)
+            .run();
+        assert_eq!(
+            p.process(p.bin("member")).run().stdout,
+            format!("{}\n", path.display()).into_bytes()
+        );
+    }
+    cargo(&second, "build")
+        .env(NATIVE, "true")
+        .env("NATIVE_INPUT", "new")
+        .with_stderr_contains(RUN)
+        .run();
+    assert_eq!(folders().len(), 2);
+    cargo(&native_worktree("default"), "build")
+        .with_stderr_does_not_contain(
+            "[RUNNING] `rustc --crate-name build_script_build [..]--remap-path-prefix=[..]/native-out=/cargo/native-out[..]",
+        )
+        .with_stderr_contains(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn native_folder_preserves_the_first_location_even_for_plain_text() {
+    native_package(
+        r#"
+        std::fs::write(out.join("location"), b"stable").unwrap();
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+    "#,
+    );
+    let p = native_worktree("first");
+    for (count, value) in [(1, "one"), (2, "two")] {
+        cargo(&p, "build")
+            .env(NATIVE, "true")
+            .env("NATIVE_INPUT", value)
+            .with_stderr_contains(RUN)
+            .run();
+        assert_eq!(folders().len(), count);
+        assert_eq!(p.process(p.bin("member")).run().stdout, b"stable\n");
+        let peer = native_worktree(value);
+        cargo(&peer, "build")
+            .env(NATIVE, "true")
+            .env("NATIVE_INPUT", value)
+            .with_stderr_does_not_contain(RUN)
+            .run();
+        peer.build_dir().rm_rf();
+    }
+    let collect = || {
+        p.cargo("clean gc -Zgc --max-shared-storage-size=0")
+            .args(&["-Zbuild-cache", "-Zshared-object-storage"])
+            .masquerade_as_nightly_cargo(&["gc", "build-cache", "shared-object-storage"])
+            .run();
+    };
+    collect();
+    assert_eq!(folders().len(), 1);
+    p.build_dir().rm_rf();
+    collect();
+    assert!(folders().is_empty());
+}
+
+#[cargo_test]
+fn native_folder_provider_restores_the_exact_location() {
+    native_package("");
+    let shared = paths::root().join("provider");
+    let run = |root| {
+        let p = native_worktree(root);
+        let mut cmd = cargo(&p, "build");
+        cmd.env(NATIVE, "true")
+            .env("CARGO_STORAGE_DIR", &shared)
+            .args(&["--config", "storage.build-cache-wait=15"]);
+        (p, cmd)
+    };
+    let (first, mut cmd) = run("first");
+    cmd.with_stderr_contains(RUN).run();
+    let original = first.process(first.bin("member")).run().stdout;
+    let dir = folders().pop().unwrap();
+    first.build_dir().rm_rf();
+    paths::cargo_home().join("storage").rm_rf();
+    let (second, mut cmd) = run("second");
+    cmd.with_stderr_does_not_contain(RUN).run();
+    assert_eq!(second.process(second.bin("member")).run().stdout, original);
+    assert!(dir.join("location").is_file());
+}
+
+#[cargo_test]
+fn native_folder_local_outputs_live_until_cleanup() {
+    let mark = paths::root().join("mark");
+    native_package(&format!(
+        r#"
+        use std::io::Write;
+        println!("cargo::rustc-link-search=native={{}}",out.display());
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        std::fs::OpenOptions::new().append(true).create(true).open({mark:?}).unwrap().write_all(b"x").unwrap();
+    "#
+    ));
+    let first = native_worktree("first");
+    let second = native_worktree("second");
+    let home = paths::cargo_home().with_file_name("linked-home");
+    std::os::unix::fs::symlink(paths::cargo_home(), &home).unwrap();
+    let build = |p: &Project| {
+        let mut cmd = cargo(p, "build");
+        cmd.env("CARGO_HOME", &home);
+        cmd
+    };
+    for p in [&first, &second] {
+        build(p)
+            .env("CARGO_LOG", "cargo::build_cache_report=debug")
+            .with_stderr_does_not_contain("[..]native-links[..]")
+            .env(NATIVE, "true")
+            .with_stderr_contains(RUN)
+            .run();
+        build(p)
+            .env("CARGO_LOG", "cargo::build_cache_report=debug")
+            .with_stderr_does_not_contain("[..]native-links[..]")
+            .env(NATIVE, "true")
+            .with_stderr_does_not_contain(RUN)
+            .run();
+    }
+    assert_eq!(std::fs::read(mark).unwrap(), b"xx");
+    assert_eq!(folders().len(), 2);
+    build(&first)
+        .env(NATIVE, "true")
+        .env("NATIVE_INPUT", "changed")
+        .with_stderr_contains(RUN)
+        .run();
+    assert_eq!(folders().len(), 2);
+    let collect = || {
+        first
+            // Collect through the real Cargo home after building via a symlink.
+            .cargo("clean gc -Zgc --max-shared-storage-size=0")
+            .args(&["-Zbuild-cache", "-Zshared-object-storage"])
+            .masquerade_as_nightly_cargo(&["gc", "build-cache", "shared-object-storage"])
+            .run();
+    };
+    collect();
+    assert_eq!(folders().len(), 2);
+    first.build_dir().rm_rf();
+    collect();
+    assert_eq!(folders().len(), 1);
+}
+
+#[cargo_test]
+fn native_folder_concurrent_builds() {
+    native_package(SLEEP);
+    let trees: Vec<_> = (0..3)
+        .map(|i| native_worktree(&format!("tree{i}")))
+        .collect();
+    let messages = check_at_once(&trees, |_, cmd| {
+        cmd.env(NATIVE, "true");
+    });
+    assert_eq!(count(&messages, "/build_script_build`"), 1);
+    assert_eq!(folders().len(), 1);
+}
+
+#[cargo_test]
+fn native_folder_failure_runs_once() {
+    let mark = paths::root().join("mark");
+    native_package(&format!(
+        r#"
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).create(true).open({mark:?}).unwrap().write_all(b"x").unwrap();
+        std::process::exit(1);
+    "#
+    ));
+    cargo(&native_worktree("failure"), "check")
+        .env(NATIVE, "true")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] failed to run custom build command for `generated [..]`")
+        .run();
+    assert_eq!(std::fs::read(mark).unwrap(), b"x");
+    assert!(folders().is_empty());
+}
+
+#[cargo_test]
+fn nested_cargo_does_not_pin_a_namespace_local_record() {
+    native_package("");
+    let p = native_worktree("nested");
+    cargo(&p, "build")
+        .env(NATIVE, "true")
+        .env("__CARGO_VIRTUAL_ROOT", "/virtual")
+        .with_stderr_contains(RUN)
+        .run();
+    assert!(folders().is_empty());
+    let out = p.process(p.bin("member")).run().stdout;
+    assert!(
+        std::path::Path::new(std::str::from_utf8(&out).unwrap().trim()).starts_with(p.build_dir())
+    );
+}
+
+#[cargo_test]
+fn native_folder_replaces_a_symlinked_record() {
+    native_package(r#"println!("cargo::rerun-if-env-changed=NATIVE_INPUT");"#);
+    let p = native_worktree("linked");
+    cargo(&p, "build").env(NATIVE, "true").run();
+    let record = p
+        .glob(p.build_dir().join("debug/build/**/root-output"))
+        .next()
+        .unwrap()
+        .unwrap();
+    let original = paths::root().join("original");
+    std::fs::rename(&record, &original).unwrap();
+    let contents = std::fs::read(&original).unwrap();
+    std::os::unix::fs::symlink(&original, &record).unwrap();
+    cargo(&p, "build")
+        .env(NATIVE, "true")
+        .env("NATIVE_INPUT", "changed")
+        .with_stderr_contains(RUN)
+        .run();
+    assert!(record.symlink_metadata().unwrap().is_file());
+    assert_eq!(std::fs::read(original).unwrap(), contents);
+    assert_ne!(std::fs::read(record).unwrap(), contents);
+}
+
+#[cargo_test]
+fn closed_script_cannot_pin_a_namespace_local_record() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(r#"assert!(out.starts_with(std::env::var_os("EXPECTED_ROOT").unwrap()));"#);
+    let outer = worktree(
+        "closed",
+        r#"
+        assert!(std::env::var_os("__CARGO_VIRTUAL_ROOT").is_none());
+        let status=std::process::Command::new(std::env::var_os("CARGO").unwrap())
+            .args(["build","-Zbuild-cache","--manifest-path","nested/Cargo.toml"])
+            .env("EXPECTED_ROOT", out.join("nested"))
+            .env("CARGO_TARGET_DIR",out.join("nested"))
+            .env("CARGO_BUILD_BUILD_DIR",out.join("nested"))
+            .env("CARGO_STORAGE_BUILD_CACHE_NATIVE_FOLDERS","true")
+            .env("__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS","nightly")
+            .status().unwrap();
+        assert!(status.success());
+    "#,
+        "",
+    );
+    native_worktree("closed/nested");
+    crate::virtual_paths::virtual_cargo(&outer, "build")
+        .arg("-Zbuild-cache")
+        .env(
+            "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PATH",
+            std::env::var_os("PATH").unwrap(),
+        )
+        .run();
+}
+
+#[cargo_test]
+fn native_folder_policy_is_trusted() {
+    let p = worktree("untrusted", "", "");
+    p.change_file(
+        ".cargo/config.toml",
+        "[storage]\nbuild-cache-native-folders = true",
+    );
+    cargo(&p, "check")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-native-folders must be configured by the user",
+        )
+        .run();
+}
+
 #[cargo_test]
 fn registry_package() {
     Package::new("generated", "1.0.0")
@@ -754,4 +1169,544 @@ fn path_with_the_worktree() {
     };
     build("first", "runs");
     build("second", "reuses");
+}
+
+#[cargo_test]
+fn damaged_native_object_recovers_in_a_new_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    native_package("");
+    let first = native_worktree("first");
+    cargo(&first, "build").env(NATIVE, "true").run();
+    let [folder] = folders().try_into().unwrap();
+    let storage = paths::cargo_home().join("storage/v2");
+    let object = first
+        .glob(storage.join("objects/*/*"))
+        .map(Result::unwrap)
+        .find(|path| std::fs::read(path).unwrap() == folder.as_os_str().as_encoded_bytes())
+        .unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(
+        folder.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(folder.parent().unwrap()).unwrap();
+    std::fs::remove_file(&object).unwrap();
+    std::fs::write(&object, b"damaged").unwrap();
+
+    let second = native_worktree("second");
+    cargo(&second, "build")
+        .env(NATIVE, "true")
+        .with_stderr_contains(RUN)
+        .run();
+    let [replacement] = folders().try_into().unwrap();
+    assert_ne!(replacement, folder);
+    assert_eq!(
+        second.process(second.bin("member")).run().stdout,
+        format!("{}\n", replacement.display()).into_bytes()
+    );
+    cargo(&native_worktree("third"), "build")
+        .env(NATIVE, "true")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+
+    // Repair the older object and damage the most recent candidate.
+    // Recovery must consume the other verified producer before rebuilding.
+    let newer = first
+        .glob(storage.join("objects/*/*"))
+        .map(Result::unwrap)
+        .find(|path| std::fs::read(path).unwrap() == replacement.as_os_str().as_encoded_bytes())
+        .unwrap();
+    std::fs::write(&object, folder.as_os_str().as_encoded_bytes()).unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(
+        replacement.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(replacement.parent().unwrap()).unwrap();
+    std::fs::remove_file(&newer).unwrap();
+    std::fs::write(newer, b"damaged").unwrap();
+    let fourth = native_worktree("fourth");
+    cargo(&fourth, "build")
+        .env(NATIVE, "true")
+        .env("CARGO_LOG", "cargo::compiler::custom_build=debug")
+        .with_stderr_contains("[..]ignoring the shared run of a build script[..]")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    assert_eq!(
+        fourth.process(fourth.bin("member")).run().stdout,
+        format!("{}\n", folder.display()).into_bytes()
+    );
+}
+
+#[cargo_test]
+fn copied_target_needs_its_own_private_folder() {
+    let mark = paths::root().join("mark");
+    native_package(&format!(
+        r#"std::fs::write({mark:?}, b"side effect").unwrap();"#
+    ));
+    let p = native_worktree("original");
+    cargo(&p, "build").env(NATIVE, "true").run();
+    let [original] = folders().try_into().unwrap();
+    let copy = paths::root().join("copy");
+    p.process("cp")
+        .arg("-a")
+        .arg(p.build_dir())
+        .arg(&copy)
+        .run();
+    cargo(&p, "build")
+        .env(NATIVE, "true")
+        .env("CARGO_TARGET_DIR", &copy)
+        .with_stderr_contains(RUN)
+        .run();
+    assert_eq!(folders().len(), 2);
+    assert!(original.join("location").exists());
+    assert_ne!(
+        p.process(copy.join("debug/member")).run().stdout,
+        p.process(p.bin("member")).run().stdout
+    );
+    cargo(&p, "build")
+        .env(NATIVE, "true")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn writable_custom_layout_has_no_durable_private_pin() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    let help = std::process::Command::new(option_env!("CFG_BWRAP").unwrap_or("bwrap"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    if !String::from_utf8_lossy(&help.stdout).contains("--tmp-overlay") {
+        return;
+    }
+    native_package(r#"assert!(out.starts_with("/native-vfs/build"));"#);
+    let p = native_worktree("writable");
+    cargo(&p, "generate-lockfile").run();
+    crate::virtual_paths::virtual_cargo(&p, "vfs --writable --config virtual-paths.snapshot=true")
+        .env(NATIVE, "true")
+        .args(&["--config", "virtual-paths.root='/native-vfs'", "--"])
+        .arg(crate::utils::cargo_exe())
+        .args(&[
+            "build",
+            "-Zbuild-cache",
+            "--target-dir",
+            "/native-vfs/build",
+        ])
+        .run();
+}
+
+#[cargo_test]
+fn native_runtime_search_uses_the_declared_locations() {
+    native_package(
+        r#"
+        let case = std::env::var("CASE").unwrap();
+        let external = match case.as_str() {
+            "sdk" => {
+                let external = std::path::PathBuf::from(std::env::var_os("EXTERNAL_LIBS").unwrap());
+                std::fs::create_dir_all(external.join("headers")).unwrap();
+                std::os::unix::fs::symlink(external.join("headers"),out.join("a-sdk")).unwrap();
+                out.join("a-sdk/../lib")
+            }
+            "sibling" => out.join("../lib"),
+            "direct" => out.parent().unwrap().join("lib"),
+            _ => std::path::PathBuf::from(std::env::var_os("EXTERNAL_LIBS").unwrap()),
+        };
+        let src = out.join("answer.c");
+        for (dir, value) in [(out.join("m"), 1), (out.join("z"), 2), (external.clone(), 3)] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&src, format!("int answer(void){{return {value};}}")).unwrap();
+            assert!(std::process::Command::new("cc")
+                .args(["-shared","-fPIC","-o"]).arg(dir.join("libscript_answer.so"))
+                .arg(&src).status().unwrap().success());
+        }
+        match std::env::var("CASE").unwrap().as_str() {
+            "external" => std::os::unix::fs::symlink(&external, out.join("a")).unwrap(),
+            "sdk" | "sibling" | "direct" => (),
+            "internal" => std::os::unix::fs::symlink("z", out.join("a")).unwrap(),
+            _ => std::fs::create_dir(out.join("a")).unwrap(),
+        }
+        let first = match case.as_str() {
+            "parent" => out.join("a/../z"),
+            "sdk" | "sibling" | "direct" => external,
+            _ => out.join("a"),
+        };
+        println!("cargo::rustc-link-search=native={}",first.display());
+        println!("cargo::rustc-link-search=native={}",out.join("m").display());
+        println!("cargo::rustc-link-lib=dylib=script_answer");
+    "#,
+    );
+    for (case, expected) in [
+        ("external", "3\n"),
+        ("internal", "2\n"),
+        ("parent", "2\n"),
+        ("sdk", "3\n"),
+        ("sibling", "3\n"),
+        ("direct", "3\n"),
+    ] {
+        for opt in ["false", "true"] {
+            let p = native_worktree(&format!("{case}-{opt}"));
+            p.change_file(
+                "src/main.rs",
+                r#"
+                extern crate generated;
+                extern "C" { fn answer() -> i32; }
+                fn main() { println!("{}", unsafe { answer() }); }
+            "#,
+            );
+            cargo(&p, "run")
+                .env("EXTERNAL_LIBS", p.root().join("external"))
+                .env("CASE", case)
+                .env(NATIVE, opt)
+                .with_stdout_data(expected)
+                .run();
+        }
+    }
+}
+
+#[cargo_test]
+fn private_native_library_is_available_at_runtime() {
+    native_package(
+        r#"
+        let libs = out.join("lib");
+        std::fs::create_dir_all(&libs).unwrap();
+        let src = out.join("answer.c");
+        std::fs::write(&src, "int answer(void){return 42;}").unwrap();
+        assert!(std::process::Command::new("cc")
+            .args(["-shared","-fPIC","-o"]).arg(libs.join("libscript_answer.so"))
+            .arg(src).status().unwrap().success());
+        println!("cargo::rustc-link-search=native={}",libs.display());
+        println!("cargo::rustc-link-lib=dylib=script_answer");
+        std::fs::write(out.join("../effect"),b"private").unwrap();
+    "#,
+    );
+    let p = native_worktree("dynamic");
+    p.change_file("src/main.rs",r#"
+        extern "C" { fn answer() -> i32; }
+        fn main() {
+            let dir = std::path::Path::new(generated::DIR).join("lib");
+            assert!(std::env::split_paths(&std::env::var_os("LD_LIBRARY_PATH").unwrap()).any(|p|p==dir));
+            println!("{}",unsafe { answer() });
+        }
+        #[test]
+        fn check_answer() { main(); }
+    "#);
+    cargo(&p, "run")
+        .env(NATIVE, "true")
+        .with_stdout_data("42\n")
+        .run();
+    cargo(&p, "run")
+        .env(NATIVE, "true")
+        .with_stderr_does_not_contain(RUN)
+        .with_stdout_data("42\n")
+        .run();
+    cargo(&p, "test")
+        .env(NATIVE, "true")
+        .with_stdout_contains("[..]1 passed[..]")
+        .run();
+}
+
+#[cargo_test]
+fn native_effect_outside_initial_folder_retains_its_location() {
+    native_package(
+        r#"
+        std::fs::write(out.join("location"),b"relocatable").unwrap();
+        let effect = std::env::var_os("EFFECT").map(std::path::PathBuf::from)
+            .unwrap_or_else(||out.join("../effect"));
+        std::fs::write(effect,out.as_os_str().as_encoded_bytes()).unwrap();
+    "#,
+    );
+    cargo(&native_worktree("a"), "build")
+        .env(NATIVE, "true")
+        .run();
+    let [original] = folders().try_into().unwrap();
+    cargo(&native_worktree("peer"), "build")
+        .env(NATIVE, "true")
+        .run();
+    let p = native_worktree("gc");
+    p.cargo("clean gc -Zgc --max-shared-storage-size=0")
+        .args(&["-Zbuild-cache", "-Zshared-object-storage"])
+        .masquerade_as_nightly_cargo(&["gc", "build-cache", "shared-object-storage"])
+        .run();
+    assert_eq!(folders().len(), 2);
+    for folder in folders() {
+        assert_eq!(
+            std::fs::read(folder.join("../effect")).unwrap(),
+            folder.as_os_str().as_encoded_bytes()
+        );
+    }
+    assert_eq!(
+        std::fs::read(original.join("location")).unwrap(),
+        b"relocatable"
+    );
+    let effect = original.join("second");
+    cargo(&native_worktree("b"), "build")
+        .env(NATIVE, "true")
+        .env("EFFECT", &effect)
+        .run();
+    let second = std::path::PathBuf::from(std::fs::read_to_string(effect).unwrap());
+    assert_ne!(original, second);
+    assert_eq!(
+        std::fs::read(second.join("location")).unwrap(),
+        b"relocatable"
+    );
+}
+
+#[cargo_test]
+fn native_search_path_from_dependency_metadata() {
+    native_package(
+        r#"
+        std::fs::create_dir(out.join("build")).unwrap();
+        std::fs::create_dir(out.join("lib")).unwrap();
+        let src = out.join("answer.c");
+        std::fs::write(&src, "int answer(void){return 42;}").unwrap();
+        assert!(std::process::Command::new("cc")
+            .args(["-shared","-fPIC","-o"]).arg(out.join("lib/libdep_answer.so"))
+            .arg(src).status().unwrap().success());
+        println!("cargo::metadata=root={}",out.canonicalize().unwrap().display());
+        std::fs::write(out.join("../effect"),b"private").unwrap();
+    "#,
+    );
+    let p = native_worktree("consumer");
+    p.change_file(
+        "build.rs",
+        r#"
+        fn main() {
+            let dep = std::env::var("DEP_NATIVE_ROOT").unwrap();
+            let out = std::env::var("OUT_DIR").unwrap();
+            println!("cargo::rustc-link-search=native={dep}/build/../lib");
+            println!("cargo::rustc-link-search=native={out}");
+            println!("cargo::rustc-link-search={out}/first");
+            std::fs::create_dir_all(format!("{out}/first")).unwrap();
+            std::fs::write("local", b"ordinary").unwrap();
+            println!("cargo::rustc-link-lib=dylib=dep_answer");
+        }
+    "#,
+    );
+    p.change_file("src/main.rs",r#"
+        extern "C" { fn answer() -> i32; }
+        fn main() {
+            let dirs = std::env::split_paths(&std::env::var_os("LD_LIBRARY_PATH").unwrap()).collect::<Vec<_>>();
+            let dep = std::path::Path::new(generated::DIR).canonicalize().unwrap().join("build/../lib");
+            let own = std::path::Path::new(env!("OUT_DIR"));
+            let pos = |dir:&std::path::Path| dirs.iter().position(|p|p==dir).unwrap();
+            assert!(pos(&own.join("first")) < pos(&dep) && pos(&dep) < pos(own), "{dirs:?}");
+            println!("{}",unsafe { answer() });
+        }
+    "#);
+    let home = paths::cargo_home().with_file_name("linked-home");
+    std::os::unix::fs::symlink(paths::cargo_home(), &home).unwrap();
+    cargo(&p, "run")
+        .env("CARGO_HOME", &home)
+        .env(NATIVE, "true")
+        .with_stdout_data("42\n")
+        .run();
+}
+
+#[cargo_test]
+fn native_parent_in_generated_file() {
+    native_package(
+        r#"
+        let parent = out.parent().unwrap().canonicalize().unwrap();
+        std::fs::write(out.join("location"), parent.as_os_str().as_encoded_bytes()).unwrap();
+    "#,
+    );
+    let p = native_worktree("first");
+    cargo(&p, "build").env(NATIVE, "true").run();
+    let output = p.process(p.bin("member")).run().stdout;
+    let parent = std::path::PathBuf::from(String::from_utf8(output).unwrap().trim());
+    assert!(parent.join("out/location").is_file(), "{parent:?}");
+    cargo(&native_worktree("second"), "build")
+        .env(NATIVE, "true")
+        .with_stderr_contains(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn native_parent_in_directive() {
+    native_package(
+        r#"
+        std::fs::write(out.join("location"), "relocatable").unwrap();
+        println!("cargo::rustc-env=PRIVATE_ROOT={}",out.parent().unwrap().display());
+    "#,
+    );
+    let p = native_worktree("first");
+    cargo(&p, "build").env(NATIVE, "true").run();
+    let [folder] = folders().try_into().unwrap();
+    assert!(folder.ends_with("out"), "{folder:?}");
+    cargo(&native_worktree("second"), "build")
+        .env(NATIVE, "true")
+        .with_stderr_contains(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn native_parent_in_stderr() {
+    native_package(
+        r#"
+        std::fs::write(out.join("location"), "relocatable").unwrap();
+        eprintln!("generated in {}",out.parent().unwrap().display());
+    "#,
+    );
+    cargo(&native_worktree("first"), "build")
+        .env(NATIVE, "true")
+        .run();
+    let [folder] = folders().try_into().unwrap();
+    assert!(folder.ends_with("out"), "{folder:?}");
+    cargo(&native_worktree("second"), "build")
+        .env(NATIVE, "true")
+        .with_stderr_contains(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn native_parent_spellings_stay_private() {
+    native_package(
+        r#"
+        std::fs::write(out.join("location"), "relocatable").unwrap();
+        println!("cargo::rerun-if-env-changed=CASE");
+        match std::env::var("CASE").unwrap().as_str() {
+            "directive" => println!("cargo::rustc-env=PRIVATE_ROOT={}/..", out.display()),
+            "stderr" => eprintln!("parent={}/./../out", out.display()),
+            "quoted" => eprintln!("\"{}/..\"", out.display()),
+            "space" => {
+                std::fs::create_dir(out.join("a b")).unwrap();
+                eprintln!("path={}/a b/../..",out.display());
+            }
+            "newline" => {
+                std::fs::create_dir(out.join("a\nb")).unwrap();
+                std::fs::write(out.join("walk"),format!("{}/a\nb/../..",out.display())).unwrap();
+            }
+            "typographic" => eprintln!("‘{}/..’",out.display()),
+            "delimiter" => std::fs::write(out.join("uri"),format!("{}/..;",out.display())).unwrap(),
+            "file" => std::fs::write(out.join("uri"), out.display().to_string().replace('+', "%2B")).unwrap(),
+            "escaped" => println!("cargo::rustc-env=PATTERN={}", out.display().to_string().replace('+', "\\+")),
+            _ => unreachable!(),
+        }
+    "#,
+    );
+    for case in [
+        "directive",
+        "stderr",
+        "file",
+        "escaped",
+        "quoted",
+        "delimiter",
+        "space",
+        "typographic",
+        "newline",
+    ] {
+        for n in 0..2 {
+            cargo(&native_worktree(&format!("{case}-{n}")), "build")
+                .env(NATIVE, "true")
+                .env("CASE", case)
+                .with_stderr_contains(RUN)
+                .run();
+        }
+    }
+    assert_eq!(folders().len(), 18);
+    assert!(
+        folders()
+            .iter()
+            .all(|dir| !dir.metadata().unwrap().permissions().readonly())
+    );
+}
+
+#[cargo_test]
+fn native_relative_paths_inside_the_folder_are_shared() {
+    native_package(
+        r#"
+        std::fs::create_dir(out.join("build")).unwrap();
+        std::fs::create_dir(out.join("lib")).unwrap();
+        std::fs::create_dir(out.join("...")).unwrap();
+        let dir = out.join("build/../lib");
+        std::fs::write(out.join("search"),dir.as_os_str().as_encoded_bytes()).unwrap();
+        println!("cargo::rustc-link-search=native={}",dir.display());
+        eprintln!("\"{}\"",dir.display());
+        println!("OUT_DIR = Some({})\n-Ivendor/../include",out.display());
+        let record = format!("-I{}/lib ",out.display()).repeat(10000);
+        std::fs::write(out.join("log"),format!("{record}\n-Ivendor/../include")).unwrap();
+        eprintln!("{}",out.join("...").display());
+    "#,
+    );
+    cargo(&native_worktree("first"), "build")
+        .env(NATIVE, "true")
+        .run();
+    cargo(&native_worktree("second"), "build")
+        .env(NATIVE, "true")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+}
+
+#[cargo_test]
+fn native_parent_through_a_link_stays_private() {
+    native_package(
+        r#"
+        std::os::unix::fs::symlink(".", out.join("alias")).unwrap();
+        println!("cargo::rustc-env=ROOT={}/alias/..",out.display());
+    "#,
+    );
+    for name in ["first", "second"] {
+        cargo(&native_worktree(name), "build")
+            .env(NATIVE, "true")
+            .with_stderr_contains(RUN)
+            .run();
+    }
+}
+
+/// Set CARGO_TEST_PREVIOUS_COLLECTOR to exercise an older v2 collector.
+#[cargo_test]
+fn native_folders_survive_collection_by_another_client() {
+    native_package(
+        r#"
+        println!("cargo::rerun-if-env-changed=PRIVATE");
+        if std::env::var_os("PRIVATE").is_some() {
+            std::fs::write(out.join("../local"),"local").unwrap();
+        }
+    "#,
+    );
+    let published = native_worktree("published");
+    let private = native_worktree("private");
+    cargo(&published, "build").env(NATIVE, "true").run();
+    cargo(&private, "build")
+        .env(NATIVE, "true")
+        .env("PRIVATE", "1")
+        .run();
+    let collect = |limit: &str| {
+        let mut cmd = match std::env::var_os("CARGO_TEST_PREVIOUS_COLLECTOR") {
+            Some(bin) => published.process(bin),
+            None => published.cargo(""),
+        };
+        cmd.args(&[
+            "clean",
+            "gc",
+            "-Zgc",
+            "-Zbuild-cache",
+            "-Zshared-object-storage",
+        ])
+        .arg(format!("--max-shared-storage-size={limit}"))
+        .masquerade_as_nightly_cargo(&["gc", "build-cache", "shared-object-storage"])
+        .run();
+    };
+    let paths = folders();
+    assert_eq!(paths.len(), 2);
+    collect("1GB");
+    cargo(&native_worktree("reuse"), "build")
+        .env(NATIVE, "true")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    collect("0");
+    for folder in paths {
+        assert!(folder.join("location").is_file(), "{folder:?}");
+    }
+    cargo(&private, "build")
+        .env(NATIVE, "true")
+        .env("PRIVATE", "1")
+        .with_stderr_does_not_contain(RUN)
+        .run();
 }

@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -231,7 +231,13 @@ impl Recipe {
                 (Role::Workspace, &self.cwd),
             ],
             (resolved.iter().flatten().map(|path| path.as_path()))
-                .chain(self.dependencies.mutable_sources()),
+                .chain(self.dependencies.mutable_sources())
+                .chain(
+                    self.dependencies
+                        .native
+                        .private_names()
+                        .map(PathBuf::as_path),
+                ),
         )
     }
 }

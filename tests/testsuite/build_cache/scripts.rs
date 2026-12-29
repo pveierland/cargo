@@ -715,6 +715,57 @@ fn preflight_skips_only_verified_generator_prerequisites() {
 
 #[cfg(unix)]
 #[cargo_test]
+fn pruned_generator_preserves_native_remaps() {
+    cargo_test_support::registry::Package::new("native", "1.0.0")
+        .links("native")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='native'\nversion='1.0.0'\nedition='2021'\nlinks='native'",
+        )
+        .file("src/lib.rs", "")
+        .file("build.rs", "fn main() {}")
+        .publish();
+    let tool = paths::root().join("tool");
+    std::fs::write(&tool, "1").unwrap();
+    let run = |root| {
+        let p = generator(root, "schema", "a");
+        p.change_file(
+            "generator/src/lib.rs",
+            r#"pub const VALUE: &str = env!("VALUE");"#,
+        );
+        p.change_file(
+            "helper/Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\nnative='1'",
+                p.read_file("helper/Cargo.toml")
+            ),
+        );
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        let pin = blake3::hash(b"pure-closure");
+        cmd.arg(format!(
+            "-Zbuild-cache-script=generator@closure-{pin}:schema:config:{}",
+            tool.display()
+        ))
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-script"])
+        .env("CARGO_STORAGE_BUILD_CACHE_NATIVE_FOLDERS", "false")
+        .env("GENERATOR_TOOL", &tool)
+        .env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::script=trace",
+        );
+        cmd
+    };
+    run("seed").with_stderr_contains(RECORDED)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name generator [..]--remap-path-prefix=[..]/native-out=/cargo/native-out[..]").run();
+    run("other")
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain("[COMPILING] helper [..]")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name generator [..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
 fn closed_generator_skips_private_scripts_but_preserves_shared_roots() {
     let tool = paths::root().join("tool");
     std::fs::write(&tool, "1").unwrap();

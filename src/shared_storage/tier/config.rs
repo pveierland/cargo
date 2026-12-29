@@ -53,6 +53,27 @@ pub(crate) fn host_link_id(gctx: &GlobalContext) -> CargoResult<Option<String>> 
     identity(gctx, "build-cache-host-link-id")
 }
 
+/// Only the user can move a script's first run outside the build tree.
+pub(crate) fn native_folders(gctx: &GlobalContext) -> CargoResult<bool> {
+    let key = "build-cache-native-folders";
+    let Some(value) = gctx.get::<Option<Value<bool>>>(["storage", key])? else {
+        return Ok(false);
+    };
+    ensure!(
+        trusted(gctx, &value.definition),
+        "storage.{key} must be configured by the user"
+    );
+    // A nested Cargo can inherit the namespace without adopting its
+    // layout. Its apparent record path cannot pin host storage.
+    #[cfg(target_os = "linux")]
+    if value.val
+        && (super::in_virtual_paths(gctx) || crate::context::VirtualPaths::may_be_mounted())
+    {
+        return Ok(false);
+    }
+    Ok(value.val && cfg!(all(target_os = "linux", target_arch = "x86_64")))
+}
+
 /// Selecting the trust model for native tools is a user decision.
 pub(crate) fn observe_links(gctx: &GlobalContext) -> CargoResult<bool> {
     let key = "build-cache-observe-links";

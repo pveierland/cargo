@@ -5,8 +5,8 @@
 //! output of a shareable script a folder of its own that every worktree uses.
 //! Its name identifies the inputs of the script, so its contents never change.
 //!
-//! A folder becomes read-only once it is complete. A folder without this
-//! protection is left over from an interrupted build.
+//! A folder becomes read-only once it is complete. A writable folder belongs to a
+//! private run or was left over from an interrupted build.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -44,6 +44,27 @@ impl FolderName {
             .collect();
         Self(format!("{}-{label}", &digest[..DIGITS]))
     }
+
+    /// First runs own a parent as well as an output directory. This keeps
+    /// sibling files private and makes their lifetime follow the same pin.
+    pub(crate) fn with_parent(mut self) -> Self {
+        // Old v2 collectors must still decode manifest names. A package
+        // label cannot start with '+'.
+        self.0.insert(DIGITS + 1, '+');
+        self
+    }
+
+    pub(crate) fn has_parent(&self) -> bool {
+        self.0.as_bytes().get(DIGITS + 1) == Some(&b'+')
+    }
+
+    fn relative(&self) -> PathBuf {
+        let mut path = PathBuf::from(&self.0);
+        if self.has_parent() {
+            path.push("out");
+        }
+        path
+    }
 }
 
 impl TryFrom<String> for FolderName {
@@ -74,16 +95,24 @@ fn is_plain(c: char) -> bool {
 #[derive(Clone, Debug)]
 pub(crate) struct Folders {
     root: PathBuf,
+    // Older v2 collectors delete writable folders and do not understand
+    // private pins. Keep both trees outside their collection walks.
+    native_root: PathBuf,
+    native_users: PathBuf,
     paths: Option<std::sync::Arc<crate::context::VirtualPaths>>,
     /// For each folder, the build directories that use it.
     users: PathBuf,
     locks: PathBuf,
+    gc_lock: PathBuf,
 }
 
 impl Folders {
     pub(crate) fn new(layout: &SharedStorageLayout) -> Self {
         Self {
             root: layout.root.join("out"),
+            gc_lock: layout.gc_lock.clone(),
+            native_root: layout.root.join("native-out"),
+            native_users: layout.root.join("native-out-users"),
             paths: None,
             users: layout.root.join("out-users"),
             locks: layout.root.join(".locks/out"),
@@ -104,23 +133,164 @@ impl Folders {
         &self.root
     }
 
+    pub(crate) fn native_root(&self) -> &Path {
+        &self.native_root
+    }
+
+    fn root_for(&self, name: &FolderName) -> &Path {
+        if name.has_parent() {
+            &self.native_root
+        } else {
+            &self.root
+        }
+    }
+
+    fn users_for(&self, name: &FolderName) -> PathBuf {
+        let root = if name.has_parent() {
+            &self.native_users
+        } else {
+            &self.users
+        };
+        root.join(&name.0)
+    }
+
+    fn relative<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        path.strip_prefix(&self.root).ok().or_else(|| {
+            if self.paths.is_none() {
+                path.strip_prefix(&self.native_root).ok()
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn path(&self, name: &FolderName) -> PathBuf {
-        self.root.join(&name.0)
+        self.root_for(name).join(name.relative())
+    }
+
+    fn container(&self, name: &FolderName) -> PathBuf {
+        self.root_for(name).join(&name.0)
+    }
+
+    /// A sibling belongs to the current build but is outside the tree
+    /// covered by the manifest. Keep that run private.
+    pub(crate) fn only_output(&self, name: &FolderName) -> bool {
+        let parent = self.container(name);
+        parent.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && children(&parent).is_ok_and(|entries| entries == [self.path(name)])
+            && self.path(name).symlink_metadata().is_ok_and(|m| m.is_dir())
     }
 
     /// Return the name if `path` is a folder of this storage.
     pub(crate) fn name(&self, path: &Path) -> Option<FolderName> {
-        let relative = path.strip_prefix(&self.root).ok()?;
-        FolderName::try_from(relative.to_str()?.to_owned()).ok()
+        let relative = self.relative(path)?;
+        let first = relative.components().next()?.as_os_str().to_str()?;
+        let name = FolderName::try_from(first.to_owned()).ok()?;
+        (path == self.path(&name)).then_some(name)
+    }
+
+    /// The random hexadecimal prefix survives common forms of escaping
+    /// that change the separator or the package label.
+    pub(crate) fn parent_digest<'a>(&self, path: &'a Path) -> Option<&'a str> {
+        let name = self.name(path)?;
+        if !name.has_parent() {
+            return None;
+        }
+        path.parent()?.file_name()?.to_str()?.get(..DIGITS)
+    }
+
+    /// Only the originating build can use a private script output. Treat
+    /// uncertain ownership as mutable, including failures to inspect the pin.
+    pub(crate) fn is_private(&self, path: &Path) -> bool {
+        let Ok(relative) = path.strip_prefix(&self.native_root) else {
+            return false;
+        };
+        let Some(std::path::Component::Normal(name)) = relative.components().next() else {
+            return false;
+        };
+        self.native_users
+            .join(name)
+            .join("private")
+            .try_exists()
+            .unwrap_or(true)
+    }
+
+    /// Cargo home may itself be a symlink. Only allow literal components
+    /// below the actual folder root when taking a directory snapshot.
+    pub(crate) fn private_directory(&self, path: &Path) -> bool {
+        let Ok(relative) = path.strip_prefix(&self.native_root) else {
+            return false;
+        };
+        self.is_private(path)
+            && relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && self.native_root.canonicalize().is_ok_and(|root| {
+                path.canonicalize()
+                    .is_ok_and(|dir| root.join(relative) == dir)
+            })
+    }
+
+    // A symlinked target directory still names the same physical record.
+    // A symlink substituted for root-output itself is not an owner.
+    fn record_path(record: &Path) -> CargoResult<PathBuf> {
+        anyhow::ensure!(
+            record.symlink_metadata()?.is_file(),
+            "expected a regular build record"
+        );
+        Ok(record.canonicalize()?)
+    }
+
+    /// A copy of a build directory does not own its source's writable
+    /// output. That output can disappear as soon as the source reruns.
+    pub(crate) fn check_user(&self, name: &FolderName, record: &Path) -> CargoResult<()> {
+        let pin = self.users_for(name).join("private");
+        match read_limited(&pin, MAX_PATH) {
+            Ok(owner) => anyhow::ensure!(
+                paths::bytes2path(&owner)? == Self::record_path(record)?,
+                "private output belongs to a different build"
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                anyhow::ensure!(is_sealed(&self.path(name)), "script folder has no owner");
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn previous_private(&self, record: &Path) -> Option<FolderName> {
+        let record = Self::record_path(record).ok()?;
+        let path = paths::bytes2path(&read_limited(&record, MAX_PATH).ok()?).ok()?;
+        self.name(&path).filter(|_| self.is_private(&path))
+    }
+
+    /// Release a previous private run only after a successful replacement
+    /// and only when the exact record still owns the pin.
+    pub(crate) fn release_private(&self, name: &FolderName, record: &Path) -> CargoResult<()> {
+        let directory = self.users_for(name);
+        let pin = directory.join("private");
+        // A rerun without -Zbuild-cache can replace a private owner too.
+        let _pin = locking::lock(&self.gc_lock, flock::lock_shared)?;
+        let _lock = self.lock(name)?;
+        let record = Self::record_path(record)?;
+        if paths::bytes2path(&read_limited(&pin, MAX_PATH)?)? == record
+            && children(&directory)? == [pin.clone()]
+            && paths::bytes2path(&read_limited(&record, MAX_PATH)?)? != self.path(name)
+        {
+            self.discard(name)?;
+            fs::remove_file(pin)?;
+            fs::remove_dir(directory)?;
+        }
+        Ok(())
     }
 
     /// Describe a path in a folder without the inputs that the name identifies.
     pub(crate) fn without_digest(&self, path: &Path) -> Option<PathBuf> {
-        let relative = path.strip_prefix(&self.root).ok()?;
+        let relative = self.relative(path)?;
         let mut components = relative.components();
         let name = components.next()?.as_os_str().to_str()?.to_owned();
         let name = FolderName::try_from(name).ok()?;
-        let (_, label) = name.0.split_once('-')?;
+        let label = &name.0[DIGITS + 1 + usize::from(name.has_parent())..];
         Some(Path::new(label).join(components))
     }
 
@@ -135,12 +305,29 @@ impl Folders {
     /// a complete one. Requires the lock.
     pub(crate) fn create(&self, name: &FolderName) -> CargoResult<Option<PathBuf>> {
         let path = self.path(name);
-        if is_sealed(&path) {
+        if self.users_for(name).join("private").try_exists()? {
+            anyhow::bail!("private folder is in use");
+        }
+        if is_sealed(&self.container(name)) && is_sealed(&path) {
             return Ok(None);
         }
-        remove(&path)?;
+        self.discard(name)?;
         paths::create_dir_all(&path)?;
         Ok(Some(path))
+    }
+
+    /// Reserve a new output location without ever replacing an existing
+    /// entry. The caller holds the exclusive folder lock.
+    pub(crate) fn create_private(&self, name: &FolderName) -> CargoResult<PathBuf> {
+        paths::create_dir_all(&self.native_root)?;
+        let path = self.path(name);
+        let parent = self.container(name);
+        fs::create_dir(&parent)?;
+        if let Err(error) = fs::create_dir(&path) {
+            let _ = fs::remove_dir(parent);
+            return Err(error.into());
+        }
+        Ok(path)
     }
 
     /// Protect a complete folder.
@@ -149,7 +336,7 @@ impl Folders {
         // build compares it with the time of its own outputs.
         let time = FileTime::from_unix_time(1, 0);
         // The folder itself comes last.
-        for entry in WalkDir::new(self.path(name)).contents_first(true) {
+        for entry in WalkDir::new(self.container(name)).contents_first(true) {
             let entry = entry?;
             filetime::set_symlink_file_times(entry.path(), time, time)?;
             if !entry.path_is_symlink() {
@@ -165,7 +352,7 @@ impl Folders {
 
     /// Discard a folder that did not become complete. Requires the lock.
     pub(crate) fn discard(&self, name: &FolderName) -> CargoResult<()> {
-        remove(&self.path(name))
+        remove(&self.container(name))
     }
 
     /// Keep the folder as long as `record`, a file in a build directory,
@@ -174,10 +361,21 @@ impl Folders {
         // A collector in another process must be able to follow the pin.
         let host = self.paths.as_ref().map(|p| p.host(record));
         let bytes = paths::path2bytes(host.as_deref().unwrap_or(record))?;
-        let directory = self.users.join(&name.0);
+        let directory = self.users_for(name);
         paths::create_dir_all(&directory)?;
         let user = directory.join(ContentHash::of_bytes(bytes).to_string());
         paths::write_atomic(user, bytes)
+    }
+
+    /// This run was not verified for sharing. Only its originating build
+    /// can refer to the folder. Never treat it as a completed installation.
+    pub(crate) fn retain_private(&self, name: &FolderName, record: &Path) -> CargoResult<()> {
+        let directory = self.users_for(name);
+        paths::create_dir_all(&directory)?;
+        paths::write_atomic(
+            directory.join("private"),
+            paths::path2bytes(&Self::record_path(record)?)?,
+        )
     }
 
     /// Return everything that neither a stored result nor a build directory
@@ -185,7 +383,11 @@ impl Folders {
     pub(crate) fn garbage(&self, live: &BTreeSet<FolderName>) -> CargoResult<Vec<PathBuf>> {
         let mut garbage = Vec::new();
         let mut used = BTreeSet::new();
-        for directory in children(&self.users)? {
+        let mut private = BTreeSet::new();
+        for directory in children(&self.users)?
+            .into_iter()
+            .chain(children(&self.native_users)?)
+        {
             let name = directory.file_name().and_then(|name| name.to_str());
             let name = name.and_then(|name| FolderName::try_from(name.to_owned()).ok());
             let users = children(&directory)?;
@@ -198,13 +400,28 @@ impl Folders {
                 garbage.push(directory);
             } else {
                 garbage.extend(stale);
-                used.extend(name);
+                if current.iter().any(|path| path.ends_with("private")) {
+                    private.extend(name);
+                } else {
+                    used.extend(name);
+                }
             }
         }
-        for path in children(&self.root)? {
-            let is_needed = is_sealed(&path)
-                && (self.name(&path))
-                    .is_some_and(|name| live.contains(&name) || used.contains(&name));
+        for path in children(&self.root)?
+            .into_iter()
+            .chain(children(&self.native_root)?)
+        {
+            // An unshared native run can own a private, writable folder.
+            // Its local pin is sufficient, and only sealed outputs are
+            // eligible for reuse from cache manifests.
+            let is_needed = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|name| FolderName::try_from(name.to_owned()).ok())
+                .is_some_and(|name| {
+                    private.contains(&name)
+                        || (is_sealed(&path) && (used.contains(&name) || live.contains(&name)))
+                });
             if !is_needed {
                 garbage.push(path);
             }
@@ -220,10 +437,14 @@ impl Folders {
             .and_then(|record| read(&record))
             .is_some_and(|folder| {
                 folder == self.path(name)
-                    || folder == Path::new("/generated").join(&name.0)
+                    // The collector and the publisher can use different
+                    // spellings of Cargo home.
+                    || (folder.is_absolute() && folder.ends_with(name.relative())
+                        && folder.canonicalize().is_ok_and(|path| self.path(name).canonicalize().is_ok_and(|expected| path == expected)))
+                    || folder == Path::new("/generated").join(name.relative())
                     || (folder.is_absolute()
-                        && folder.components().count() == 4
-                        && folder.ends_with(Path::new("generated").join(&name.0)))
+                        && folder.components().count() == 3 + name.relative().components().count()
+                        && folder.ends_with(Path::new("generated").join(name.relative())))
             })
     }
 }
@@ -355,6 +576,51 @@ mod tests {
 
     fn name(text: &str) -> FolderName {
         FolderName::new(ContentHash::of_bytes(text.as_bytes()), text, "1.0.0+a")
+    }
+
+    #[test]
+    fn copied_record_cannot_use_or_release_private_output() -> CargoResult<()> {
+        let storage = tempfile::tempdir()?;
+        let build = tempfile::tempdir()?;
+        let folders = Folders::new(&SharedStorageLayout::new(storage.path()));
+        let name = name("native").with_parent();
+        let folder = folders.create_private(&name)?;
+        let owner = build.path().join("original");
+        let other = build.path().join("copy");
+        fs::write(&owner, paths::path2bytes(&folder)?)?;
+        folders.retain_private(&name, &owner)?;
+        fs::copy(&owner, &other)?;
+        folders.check_user(&name, &owner)?;
+        assert!(folders.check_user(&name, &other).is_err());
+        fs::write(&other, "/elsewhere")?;
+        folders.release_private(&name, &other)?;
+        assert!(folder.exists());
+        assert!(
+            !folders
+                .garbage(&BTreeSet::new())?
+                .contains(&folders.container(&name))
+        );
+        #[cfg(unix)]
+        let aliases = tempfile::tempdir()?;
+        #[cfg(unix)]
+        let owner = {
+            let alias = aliases.path().join("linked-build");
+            std::os::unix::fs::symlink(build.path(), &alias)?;
+            let through_alias = alias.join("original");
+            folders.check_user(&name, &through_alias)?;
+            assert_eq!(
+                folders.previous_private(&through_alias).as_ref(),
+                Some(&name)
+            );
+            let forged = alias.join("forged");
+            std::os::unix::fs::symlink(&owner, &forged)?;
+            assert!(folders.check_user(&name, &forged).is_err());
+            through_alias
+        };
+        fs::write(&owner, "/elsewhere")?;
+        folders.release_private(&name, &owner)?;
+        assert!(!folder.exists());
+        Ok(())
     }
 
     #[test]

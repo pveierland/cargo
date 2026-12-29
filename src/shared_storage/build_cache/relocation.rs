@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
+use memchr::memmem::Finder;
+
 use super::macros::Location;
 
 /// What a directory is to a build script.
@@ -53,6 +55,94 @@ impl Relocation {
             directories,
             spellings,
         }
+    }
+
+    /// Only accept the random digest inside a complete OUT_DIR spelling.
+    /// A bare parent, an escaped name or traversal outside the output needs
+    /// the original private directory, even in stdout and stderr.
+    pub(super) fn references_parent(&self, marker: &Finder<'_>, bytes: &[u8]) -> bool {
+        if marker.find(bytes).is_none() {
+            return false;
+        }
+        // Placement withholds directories and symlinks with newlines in
+        // their names. No walk inside a shared output can cross a line.
+        bytes
+            .split(|&b| matches!(b, 0 | b'\n'))
+            .any(|line| self.line_references_parent(marker, line))
+    }
+
+    fn line_references_parent(&self, marker: &Finder<'_>, bytes: &[u8]) -> bool {
+        let mut last_parent = None;
+        marker.find_iter(bytes).any(|pos| {
+            !self.spellings().any(|(role, path)| {
+                if role != Role::Out {
+                    return false;
+                }
+                let dir = path.as_os_str().as_encoded_bytes();
+                let Some(rest) = marker
+                    .find(dir)
+                    .and_then(|offset| pos.checked_sub(offset))
+                    .and_then(|start| bytes[start..].strip_prefix(dir))
+                else {
+                    return false;
+                };
+                if rest.first().is_some_and(|&next| is_name(next)) {
+                    return false;
+                }
+                // Locate the final parent once per record, even in a long
+                // generated command containing thousands of output paths.
+                // Spaces can be part of a directory and Unicode punctuation
+                // can mark the end of a path.
+                let end = *last_parent.get_or_insert_with(|| {
+                    bytes
+                        .windows(3)
+                        .enumerate()
+                        .rev()
+                        .find_map(|(i, part)| {
+                            let end = i + 3;
+                            (part == b"/.."
+                                && bytes.get(end).is_none_or(|&b| !b.is_ascii() || !is_name(b)))
+                            .then_some(end)
+                        })
+                        .unwrap_or(0)
+                });
+                let len = end.saturating_sub(bytes.len() - rest.len());
+                if len == 0 {
+                    return true;
+                }
+                // Require an unambiguous walk within Linux's pathname
+                // limit. Don't repeatedly inspect overlapping paths.
+                if len >= 4096 || marker.find(&rest[..len]).is_some() {
+                    return false;
+                }
+                // A lexical depth check alone would allow link/.. to
+                // escape when the link points back to the output itself.
+                let mut current = path.to_owned();
+                for part in rest[..len].split(|&b| b == b'/') {
+                    match part {
+                        b"" | b"." => continue,
+                        b".." => {
+                            if current == path || !current.pop() {
+                                return false;
+                            }
+                        }
+                        _ => {
+                            let Ok(name) = std::str::from_utf8(part) else {
+                                return false;
+                            };
+                            current.push(name);
+                            if !current
+                                .symlink_metadata()
+                                .is_ok_and(|m| m.is_dir() || m.is_file())
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            })
+        })
     }
 
     /// Replace the locations in a text. Return `None` if the result would be

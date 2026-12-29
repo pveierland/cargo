@@ -660,8 +660,20 @@ impl Watch<'_> {
             .chain(temporary.iter().map(PathBuf::as_path))
             .map(|path| (Finder::new(path.as_os_str().as_encoded_bytes()), path))
             .collect();
+        let parent = self
+            .surroundings
+            .cache
+            .folders
+            .parent_digest(&self.out)
+            .map(|name| Finder::new(name.as_bytes()));
         let mut placement = Placement::Anywhere;
         let mut check = |bytes: &[u8]| {
+            if parent
+                .as_ref()
+                .is_some_and(|marker| relocation.references_parent(marker, bytes))
+            {
+                return Err(UncoveredInput::Location(self.out.clone()));
+            }
             for (pattern, path) in &patterns {
                 for position in pattern.find_iter(bytes) {
                     // `OUT_DIR` is inside of other locations.
@@ -678,6 +690,11 @@ impl Watch<'_> {
         let mut bytes = Vec::new();
         for entry in walkdir::WalkDir::new(&self.out).min_depth(1) {
             let entry = entry?;
+            // Parent-reference checks treat line breaks as path
+            // boundaries. A real component can contain one on Unix.
+            if parent.is_some() && entry.file_name().as_encoded_bytes().contains(&b'\n') {
+                return Ok(Err(UncoveredInput::Location(entry.path().to_owned())));
+            }
             let checked = if entry.path_is_symlink() {
                 let target = std::fs::read_link(entry.path())?;
                 let real = Location::of(entry.path()).path;

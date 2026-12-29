@@ -157,7 +157,7 @@ fn collect_inner(
             if path.starts_with(snapshot::projection_root(&layout)) {
                 folders::unseal(path)?;
             }
-            if path.starts_with(folders.root()) {
+            if path.starts_with(folders.root()) || path.starts_with(folders.native_root()) {
                 folders::unseal(path)?;
             }
         }
