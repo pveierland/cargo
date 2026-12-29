@@ -301,6 +301,30 @@ fn known_environment_variants_make_independent_progress() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 #[cargo_test]
 fn tracked_macro_variants_make_independent_progress() {
+    macro_variants(MacroInput::Tracked);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn configured_macro_variants_make_independent_progress() {
+    macro_variants(MacroInput::Configured);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn macro_leases_use_the_script_override() {
+    macro_variants(MacroInput::Script);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+enum MacroInput {
+    Tracked,
+    Configured,
+    Script,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn macro_variants(input: MacroInput) {
     if !locking_supported() {
         return;
     }
@@ -318,15 +342,36 @@ fn tracked_macro_variants_make_independent_progress() {
             "#,
         )
         .publish();
-    Package::new("bar", "1.0.0")
-        .edition("2021")
+    let mut bar = Package::new("bar", "1.0.0");
+    bar.edition("2021")
         .dep("probe", "1.0.0")
-        .file("src/lib.rs", "pub const VALUE: &str = probe::value!();")
-        .publish();
+        .file("src/lib.rs", "pub const VALUE: &str = probe::value!();");
+    if matches!(input, MacroInput::Script) {
+        bar.file(
+            "build.rs",
+            r#"
+            fn main() {
+                let value = std::env::var("SCRIPT_VALUE").unwrap();
+                println!("cargo:rerun-if-env-changed=SCRIPT_VALUE");
+                println!("cargo:rustc-env=VARIANT={value}");
+            }
+            "#,
+        );
+    }
+    bar.publish();
     let run = |p, controls, value| {
         let mut cmd = build(p, controls, value);
-        cmd.env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_TRACK", "VARIANT")
-            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+        if matches!(input, MacroInput::Tracked) {
+            cmd.env("CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_TRACK", "VARIANT");
+        } else {
+            cmd.args(&["--config", "env.VARIANT='default'"]);
+        }
+        if matches!(input, MacroInput::Script) {
+            // The owner and independent build inherit the same value but
+            // receive different rustc-env directives.
+            cmd.env("VARIANT", "same").env("SCRIPT_VALUE", value);
+        }
         cmd
     };
     let first = app("first");
@@ -339,7 +384,12 @@ fn tracked_macro_variants_make_independent_progress() {
     cmd.env("WRAPPER_PAUSE", "bar");
     let mut owner = CargoProcess::spawn(cmd, &leader);
     owner.wait_entered("bar");
-    let mut waiter = CargoProcess::spawn(run(&third, &follower, "alpha"), &follower);
+    let mut cmd = run(&third, &follower, "alpha");
+    if matches!(input, MacroInput::Script) {
+        // A different caller input is immaterial after the same override.
+        cmd.env("VARIANT", "peer");
+    }
+    let mut waiter = CargoProcess::spawn(cmd, &follower);
     waiter.wait_for_stderr("waiting for build cache lease");
     let mut cmd = run(&second, &independent, "beta");
     cmd.env("WRAPPER_PAUSE", "bar");

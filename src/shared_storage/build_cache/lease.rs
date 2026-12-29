@@ -8,7 +8,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cargo_util::paths;
+use cargo_util::{ProcessBuilder, paths};
 
 use super::{
     Candidate, ContentHash, InputDigest, KeyHasher, Recipe, RootedPath, env_digest, valid_env_name,
@@ -34,7 +34,7 @@ fn bounded_digest(path: &Path, budget: &mut u64) -> Option<ContentHash> {
     Some(hash.finalize().into())
 }
 
-/// Only hash variables that have appeared in recorded conditions. Never
+/// Hash variables that have appeared in recorded conditions. Never
 /// use a value reported by another process as evidence of our own inputs.
 fn hash_environment(
     key: &mut KeyHasher,
@@ -51,6 +51,18 @@ fn hash_environment(
         match digest(name) {
             Some(hash) => key.hash_field("env", name.as_bytes(), hash),
             None => key.str_field("absent", name),
+        }
+    }
+}
+
+/// A macro can compute a variable name without leaving any dep-info.
+/// Use the same exact inputs even on the first miss. Other environment
+/// values may relocate between worktrees and must not split this lease.
+fn hash_macro_inputs(key: &mut KeyHasher, names: &BTreeSet<String>, cmd: &ProcessBuilder) {
+    for name in names {
+        if let Some(value) = cmd.get_env(name) {
+            key.str_field("macro-env", name);
+            key.field("value", value.as_encoded_bytes());
         }
     }
 }
@@ -135,11 +147,15 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
         }
         sources
     };
+    let macro_inputs =
+        !recipe.dependencies.macros().is_empty() && !recipe.cache.macro_environment.is_empty();
     if !index.candidates.is_empty() {
         // Resolve the same script output locations as the full request
         // before checking evidence from the previous compilation.
         recipe.dependencies.resolve_private(&recipe.cache);
-        let cmd = runner
+    }
+    if macro_inputs || !index.candidates.is_empty() {
+        let mut cmd = runner
             .compilation
             .rustc_process(
                 unit,
@@ -147,6 +163,12 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
                 runner.bcx.ws.is_member(&unit.pkg),
             )
             .ok()?;
+        if macro_inputs {
+            // A script can replace distinct caller values with the same
+            // rustc-env directive, or distinguish otherwise identical inputs.
+            crate::compiler::apply_script_outputs_for_lease(&mut cmd, runner, unit).ok()?;
+            hash_macro_inputs(&mut key, &recipe.cache.macro_environment, &cmd);
+        }
         for candidate in &index.candidates {
             let matches = candidate.files.iter().all(|file| {
                 if registry && matches!(file.path, RootedPath::Pkg(_)) {
@@ -418,6 +440,28 @@ mod tests {
     use std::fs::File;
 
     use super::*;
+
+    #[test]
+    fn macro_lease_uses_only_exact_inputs_before_the_first_publication() {
+        let names = BTreeSet::from(["DIR".to_owned()]);
+        let lease = |dir: Option<&str>, root: &str| {
+            let mut cmd = ProcessBuilder::new("rustc");
+            cmd.env("CARGO_MANIFEST_DIR", root);
+            if let Some(dir) = dir {
+                cmd.env("DIR", dir);
+            } else {
+                cmd.env_remove("DIR");
+            }
+            let mut key = KeyHasher::new(RUSTC_LEASE_DOMAIN);
+            hash_macro_inputs(&mut key, &names, &cmd);
+            key.finish_hash()
+        };
+        let first = lease(Some("/a/x"), "/a");
+        assert_ne!(first, lease(Some("/b/x"), "/b"));
+        assert_ne!(first, lease(Some("/a/x/."), "/a"));
+        assert_eq!(first, lease(Some("/a/x"), "/b"));
+        assert_ne!(lease(None, "/a"), lease(Some(""), "/a"));
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

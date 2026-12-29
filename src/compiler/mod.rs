@@ -2504,6 +2504,35 @@ fn build_deps_args(
     Ok(())
 }
 
+/// Apply the consumer's script outputs to the scheduler's provisional rustc
+/// command in the same order as in `build_deps_args` and the compiler worker.
+pub(crate) fn apply_script_outputs_for_lease(
+    cmd: &mut ProcessBuilder,
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<()> {
+    if !runner.build_scripts.contains_key(unit) {
+        return Ok(());
+    }
+    let Some(metadatas) = runner.find_build_script_metadatas(unit) else {
+        return Ok(());
+    };
+    let variables = script_directories(runner, unit)
+        .into_iter()
+        .map(|ScriptDirectory { variable, script }| {
+            cmd.env(&variable, runner.files().out_dir(script));
+            (variable, runner.get_run_build_script_metadata(script))
+        })
+        .collect::<Vec<_>>();
+    add_custom_flags(
+        cmd,
+        &runner.build_script_outputs.lock().unwrap(),
+        Some(metadatas),
+        &variables,
+        None,
+    )
+}
+
 /// Adds extra rustc flags and environment variables collected from the output
 /// of a build-script to the command to execute, include custom environment
 /// variables and `cfg`.
