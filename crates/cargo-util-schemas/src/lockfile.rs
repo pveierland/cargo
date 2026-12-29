@@ -104,10 +104,9 @@ pub struct TomlLockfileSourceId {
 
 impl TomlLockfileSourceId {
     pub fn new(source: String) -> Result<Self, TomlLockfileSourceIdError> {
-        let source_str = source.clone();
-        let (kind, url) = source
-            .split_once('+')
-            .ok_or_else(|| TomlLockfileSourceIdErrorKind::InvalidSource(source.clone()))?;
+        let Some((kind, url)) = source.split_once('+') else {
+            return Err(TomlLockfileSourceIdErrorKind::InvalidSource(source).into());
+        };
 
         // Sparse URLs store the kind prefix (sparse+) in the URL. Therefore, for sparse kinds, we
         // want to use the raw `source` instead of the split `url`.
@@ -134,7 +133,7 @@ impl TomlLockfileSourceId {
         };
 
         Ok(Self {
-            source_str,
+            source_str: source,
             kind,
             url,
         })
@@ -153,7 +152,7 @@ impl TomlLockfileSourceId {
     }
 
     pub fn as_url(&self) -> impl fmt::Display + '_ {
-        self.source_str.clone()
+        &self.source_str
     }
 }
 
