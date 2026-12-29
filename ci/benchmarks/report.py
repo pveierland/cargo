@@ -294,139 +294,202 @@ def merge(history, current):
     ]
 
 
-def paired_times(job, phases):
-    return {
-        tool: {
-            row["round"]: sum(row["samples"][phase]["wall"] for phase in phases)
-            for row in job["rows"]
-            if row["tool"] == tool
-        }
-        for tool in suite.CORE + suite.REPLAY
-    }
+def paired_times(job, phases, metric):
+    """Only compare complete series. Older runs have fewer configurations."""
+    rounds = {row["round"] for row in job["rows"]}
+    times = {}
+    for row in job["rows"]:
+        tool = row["tool"]
+        if tool in suite.CORE + suite.REPLAY and row["status"] == "ok":
+            total = sum(row["samples"][phase][metric] for phase in phases)
+            times.setdefault(tool, {})[row["round"]] = total
+    return {tool: values for tool, values in times.items() if values.keys() == rounds}
 
 
 def ratio(times, base, tool):
     return median(value / times[tool][i] for i, value in times[base].items())
 
 
-def overview(item, *, projects=suite.PROJECTS):
-    """README and Actions use the same paired wall times as the report."""
-    for job in item["jobs"]:
-        if job["project"] not in projects or job["case"] not in ("worktree", "4"):
-            continue
-        times = paired_times(job, ("fresh", "first"))
-        label = "Stress, 4 workers" if job["case"] == "4" else job["project"]
-        yield (
-            label,
-            median(times["cargo"].values()),
-            median(times["casita"].values()),
-            ratio(times, "cargo", "casita"),
-        )
+def score_phases(case: str) -> tuple[str, ...]:
+    """Phases to add within a round before comparing configurations."""
+    if case in suite.REUSE:
+        return ("cold", "switch")
+    if case == "repeat":
+        return ("noop",)
+    if case in ("check", "release"):
+        return ("cold",)
+    return ("fresh", "first")
+
+
+def phase_label(case):
+    if case in suite.REUSE:
+        label = case.capitalize().replace("-", " → ")
+        if case == "build-test":
+            label += " --no-run"
+        return label
+    if case == "repeat":
+        return "Repeated check"
+    if case in ("check", "release"):
+        return f"Cold {case}"
+    return "New worktree + first edit"
+
+
+def workload(job):
+    case = job["case"]
+    return f"Stress, {case} workers" if case.isdigit() else job["project"]
 
 
 def comparison_table(item):
-    """Keep the incremental effect of switching layouts visible in Actions."""
-    yield "### Paired wall times\n"
-    yield "| Workload | Phase | Cargo | Casita | Casita virtual | Cargo / Casita | Casita / virtual |"
-    yield "|---|---|---:|---:|---:|---:|---:|"
+    labels = {
+        "cargo": "Upstream Cargo",
+        "bare": "Default",
+        "local": "Built-in CAS · physical",
+        "local-virtual": "Built-in CAS · virtual",
+        "casita": "Casita · physical",
+        "virtual": "Casita · virtual",
+    }
+    yield "### Paired CPU and wall times\n"
+    yield (
+        "Fork columns show **pveierland/cargo** in each configuration. "
+        "Times are medians. Ratios are median per-round upstream / fork times. "
+        "Above 1× favors the fork. Below 1× favors upstream. "
+        "Choose a physical and virtual pair in the interactive report to compare layouts directly."
+    )
+    for metric, title in (("cpu", "CPU time"), ("wall", "Wall time")):
+        rows = []
+        for job in item["jobs"]:
+            case = job["case"]
+            times = paired_times(job, score_phases(case), metric)
+            rows.append((workload(job), phase_label(case), times))
+        tools = [t for t in suite.CORE if any(t in times for _, _, times in rows)]
+        yield f"\n#### {title}\n"
+        yield "| Workload | Phase | " + " | ".join(labels[t] for t in tools) + " |"
+        yield "|---|---|" + "---:|" * len(tools)
+        for name, label, times in rows:
+            values = []
+            for tool in tools:
+                if tool not in times:
+                    values.append("—")
+                    continue
+                seconds = median(times[tool].values())
+                value = f"{seconds:.5f} s" if seconds < 0.1 else f"{seconds:.3f} s"
+                if tool != "cargo" and "cargo" in times:
+                    value += f" ({ratio(times, 'cargo', tool):.2f}×)"
+                values.append(value)
+            yield f"| {name} | {label} | " + " | ".join(values) + " |"
+        for _, _, times in rows:
+            if "replay" in times and "receipt" in times:
+                yield (
+                    "\nOn the exported graph, **pveierland/cargo** used "
+                    f"{median(times['replay'].values()):.3f} s per check for replay and "
+                    f"{median(times['receipt'].values()):.3f} s for verified replay "
+                    f"({ratio(times, 'replay', 'receipt'):.2f}× replay / verified)."
+                )
+
+
+def overview(item):
+    """Use the same paired CPU times as the default sidebar comparison."""
     for job in item["jobs"]:
-        case = job["case"]
-        if case in suite.REUSE:
-            phases, label = ("cold", "switch"), case.capitalize().replace("-", " → ")
-            if case == "build-test":
-                label += " --no-run"
-        elif case == "repeat":
-            phases, label = ("noop",), "Repeated check"
-        elif case in ("check", "release"):
-            phases, label = ("cold",), f"Cold {case}"
-        else:
-            phases, label = ("fresh", "first"), "New worktree + first edit"
-        name = f"Stress, {case} workers" if case.isdigit() else job["project"]
-        times = paired_times(job, phases)
-        values = " | ".join(f"{median(times[t].values()):.3f} s" for t in suite.CORE)
-        yield (
-            f"| {name} | {label} | {values} | {ratio(times, 'cargo', 'casita'):.2f}× "
-            f"| {ratio(times, 'casita', 'virtual'):.2f}× |"
-        )
-    for job in item["jobs"]:
-        if job["case"] == "repeat":
-            times = paired_times(job, ("noop",))
+        if job["project"] not in suite.HEADLINE or job["case"] not in ("worktree", "4"):
+            continue
+        times = paired_times(job, score_phases(job["case"]), "cpu")
+        if "cargo" in times and "casita" in times:
             yield (
-                f"\nLocal graph replay took {median(times['replay'].values()):.3f} s per check. "
-                f"Verified replay took {median(times['receipt'].values()):.3f} s "
-                f"({ratio(times, 'replay', 'receipt'):.2f}× paired speedup)."
+                workload(job),
+                median(times["cargo"].values()),
+                median(times["casita"].values()),
+                ratio(times, "cargo", "casita"),
             )
 
 
-def time_axis(maximum):
-    """Use the same zero-based, evenly spaced ticks as the Explorer."""
-    target = maximum / 5
-    power = 10 ** math.floor(math.log10(target))
-    step = next(n * power for n in (1, 2, 2.5, 5, 10) if n * power >= target)
-    return step, math.ceil(maximum / step)
-
-
 def summary_svg(item):
-    # Keep the same three workloads when Weekly supplies the first report.
-    rows = list(overview(item, projects=suite.HEADLINE))
-    step, intervals = time_axis(max(max(base, fork) for _, base, fork, _ in rows))
-    left, width = 172, 244
-    top, row_height = 60, 31
+    rows = list(overview(item))
+    top, row_height = 111, 40
     bottom = top + row_height * len(rows)
-    height = bottom + 31
-    scale = width / (intervals * step)
-    cargo, casita = "#8a919c", "#d4500c"
+    height = bottom + 6 if rows else 74
+    cargo, fork = "#23588a", "#b43a0b"
     stamp = f"{item['tier'].upper()} · {item['date'][:10]} · {item['sha'][:8]}"
+    description = (
+        "Median CPU seconds for upstream Cargo and pveierland/cargo with the Casita provider "
+        "and physical paths. Circles show upstream CPU, squares show fork CPU. "
+        "Ratios are medians of per-round upstream / fork CPU times."
+        if rows else "No paired headline workloads in this run."
+    )
     parts = [
-        f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 {height}"
-  width="760" height="{height}" role="img" aria-labelledby="title description"
-  font-family="IBM Plex Sans, system-ui, sans-serif" font-size="15" fill="#1a1c20"
+        f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 {height}"
+  width="900" height="{height}" role="img" aria-labelledby="title description"
+  font-family="system-ui, sans-serif" font-size="15" fill="#172737"
   style="font-variant-numeric:tabular-nums">
   <title id="title">New worktree + first edit</title>
-  <desc id="description">Median wall times in seconds. The upper bar shows Cargo and the lower bar shows Cargo + Casita. Speedup is the median of the per-round ratios.</desc>
-  <rect width="760" height="{height}" fill="white"/>
-  <text x="16" y="25" font-size="18" font-weight="600">New worktree + first edit</text>
-  <g fill="#5b616b" font-size="13">
-    <text x="744" y="24" text-anchor="end">{escape(stamp)}</text>
-    <text x="16" y="51">Workload</text>
-    <rect x="455" y="43" width="13" height="7" fill="{cargo}"/>
-    <rect x="532" y="43" width="13" height="7" fill="{casita}"/>
-    <g text-anchor="end">
-      <text x="514" y="51">Cargo</text>
-      <text x="648" y="51">Cargo + Casita</text>
-      <text x="744" y="51">Speedup</text>
-    </g>"""
+  <desc id="description">{description}</desc>
+  <rect width="900" height="{height}" rx="10" fill="white"/>
+  <text x="18" y="27" font-size="20" font-weight="600">New worktree + first edit</text>
+  <text x="882" y="26" font-size="13" fill="#495e70" text-anchor="end">{escape(stamp)}</text>
+"""
     ]
-    for i in range(intervals + 1):
-        x = left + width * i / intervals
-        line = "#9aa1ab" if i == 0 else "#e1e4e8"
-        parts.append(f"""    <text x="{x:g}" y="51" text-anchor="middle">{i * step:g}</text>
-    <path d="M{x:g} {top}V{bottom}" stroke="{line}"/>""")
-    parts.append(f"""  </g>
-  <path d="M16 {top}H744" stroke="#9aa1ab"/>""")
-    for i, (label, base, fork, ratio) in enumerate(rows):
-        y = top + i * row_height
-        parts.append(f"""  <g transform="translate(0 {y})">
-    <text x="16" y="21">{escape(label)}</text>
-    <rect x="{left}" y="7" width="{base * scale:.3f}" height="8" fill="{cargo}"/>
-    <rect x="{left}" y="17" width="{fork * scale:.3f}" height="8" fill="{casita}"/>
+    if not rows:
+        parts.append(f'  <text x="18" y="54">{description}</text>')
+        return "\n".join([*parts, "</svg>"])
+
+    parts.append(f"""  <circle cx="24" cy="50" r="5" fill="{cargo}"/>
+  <text x="37" y="55">Upstream Cargo</text>
+  <rect x="201" y="45" width="10" height="10" fill="{fork}"/>
+  <text x="219" y="55">pveierland/cargo · Casita provider · physical paths</text>""")
+
+    # One positive log scale across workloads, with 1–2–5 ticks for short ranges.
+    seconds = [value for _, a, b, _ in rows for value in (a, b)]
+    low = math.floor(math.log10(min(seconds)))
+    high = max(low + 1, math.ceil(math.log10(max(seconds))))
+    step = math.ceil((high - low) / 5)
+    ticks = [
+        n * 10**i
+        for i in range(low, high, step)
+        for n in ((1, 2, 5) if high - low <= 2 else (1,))
+    ] + [10**high]
+
+    def x(value):
+        return 180 + 365 * (math.log10(value) - low) / (high - low)
+
+    parts.append(f"""  <rect x="586" y="65" width="296" height="{bottom - 65}" fill="#eff6fb"/>
+  <g fill="#43596d" font-size="13">
+    <text x="18" y="102">Workload</text>
+    <text x="362" y="81" text-anchor="middle" font-weight="600">Median CPU seconds · log scale</text>
+    <g text-anchor="end" font-weight="600">
+      <text x="680" y="102" fill="{cargo}">Upstream</text>
+      <text x="769" y="102" fill="{fork}">Fork</text>
+      <text x="870" y="102">CPU ratio</text>
+    </g>""")
+    for tick in ticks:
+        parts.append(f'    <text x="{x(tick):g}" y="102" text-anchor="middle">{tick:g}</text>')
+    parts.append("  </g>")
+    for i, (label, upstream, candidate, paired) in enumerate(rows):
+        a, b = x(upstream), x(candidate)
+        # Keep both marks visible even when the measurements coincide.
+        offset = 6 if abs(a - b) < 12 else 0
+        parts.append(f"""  <g transform="translate(0 {top + i * row_height})">
+    <text x="18" y="25">{escape(label)}</text>
+    <circle cx="{a:g}" cy="{20 - offset}" r="5" fill="{cargo}"/>
+    <rect x="{b - 5:g}" y="{15 + offset}" width="10" height="10" fill="{fork}"/>
     <g text-anchor="end">
-      <text x="514" y="21">{base:.3f}</text>
-      <text x="648" y="21">{fork:.3f}</text>
-      <text x="744" y="21" font-weight="600">{ratio:.2f}×</text>
+      <text x="680" y="25">{upstream:.3f}</text>
+      <text x="769" y="25">{candidate:.3f}</text>
+      <text x="870" y="25" font-weight="600">{paired:.2f}×</text>
     </g>
-    <path d="M16 {row_height}H744" stroke="#e1e4e8"/>
   </g>""")
-    parts.append(f"""  <text x="16" y="{bottom + 21}" font-size="13" fill="#5b616b">Median wall time in seconds. Paired speedups above 1× favor Cargo + Casita.</text>
-</svg>""")
+    parts.append("</svg>")
     return "\n".join(parts)
+
+
+def readme_run(history):
+    """Match the README's weekly link, falling back to the first available run."""
+    return next((run for run in history if run["tier"] == "weekly"), history[0])
 
 
 def render(site, history):
     site.mkdir(parents=True, exist_ok=True)
     data = json.dumps(history, allow_nan=False, separators=(",", ":"))
     (site / "history.json").write_text(data)
-    (site / "summary.svg").write_text(summary_svg(history[0]))
+    (site / "summary.svg").write_text(summary_svg(readme_run(history)))
     # Serve a fully functional local preview even under file://.
     payload = json.dumps(
         {"history": history, "tools": suite.TOOLS},

@@ -516,8 +516,18 @@ class MatrixTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report.validate(job, "weekly", "local", "1")
 
-    def test_reuse_launcher_matches_worker(self):
-        for tool in suite.tools("weekly", "ripgrep", "build-test"):
+    def test_shared_target_uses_the_upstream_binary_across_worktrees(self):
+        self.assertEqual(suite.launcher("shared"), "/tools/upstream/cargo")
+        self.assertEqual(suite.launcher("shared"), suite.launcher("cargo"))
+        trial = worker.Trial.__new__(worker.Trial)
+        a, b = Path("a"), Path("b")
+        trial.tool = "cargo"
+        self.assertNotEqual(trial.target(a), trial.target(b))
+        trial.tool = "shared"
+        self.assertEqual(trial.target(a), trial.target(b))
+
+    def test_launcher_matches_worker(self):
+        for tool in suite.tools("weekly", "ripgrep", "worktree"):
             with (
                 self.subTest(tool=tool),
                 patch("worker.os", environ={"PATH": ""}),
@@ -1084,18 +1094,37 @@ class MatrixTests(unittest.TestCase):
 class ReportTests(unittest.TestCase):
     def test_action_summary_is_paired_and_handles_old_runs(self):
         job = job_for()
-        for row in job["rows"]:
-            i = row["round"] - 1
-            if row["tool"] == "casita":
-                row["samples"]["fresh"]["wall"] = [9, 19, 89][i]
-            if row["tool"] == "virtual":
-                row["samples"]["fresh"]["wall"] = [9, 39, 29][i]
-        item = {"jobs": [job, job_for("repeat-check", "repeat")]}
+        repeat = job_for("repeat-check", "repeat")
+        for sample in (job, repeat):
+            sample["rows"] = [
+                r
+                for r in sample["rows"]
+                if r["tool"] in ("cargo", "casita", "virtual", "replay", "receipt")
+            ]
+        for row in repeat["rows"]:
+            if row["tool"] == "receipt":
+                row["samples"]["noop"].update(cpu=0.25, wall=2)
+        item = {"jobs": [job, repeat]}
         table = "\n".join(report.comparison_table(item))
-        self.assertIn("20.000 s | 30.000 s | 0.10× | 1.00×", table)
-        self.assertIn("Verified replay took", table)
-        job["rows"] = [r for r in job["rows"] if r["tool"] != "virtual"]
-        self.assertEqual(list(report.overview(item)), [("ripgrep", 2, 20, 0.1)])
+        self.assertIn("Upstream Cargo | Casita · physical | Casita · virtual", table)
+        self.assertNotIn("Built-in CAS", table)
+        self.assertIn("0.250 s for verified replay (4.00×", table)
+        self.assertIn("2.000 s for verified replay (0.50×", table)
+        repeat["rows"] = [r for r in repeat["rows"] if r["tool"] != "receipt"]
+        self.assertNotIn("verified replay", "\n".join(report.comparison_table(item)))
+
+    def test_action_summary_uses_available_configurations(self):
+        job = job_for()
+        upstream = [r for r in job["rows"] if r["tool"] == "cargo"]
+        core = ("cargo", "bare", "local", "local-virtual", "casita", "virtual")
+        job["rows"] = [dict(r, tool=t) for r in upstream for t in core]
+        job["rows"][-1]["status"] = "invalid"
+        with patch.object(suite, "CORE", core):
+            table = "\n".join(report.comparison_table({"jobs": [job]}))
+        self.assertIn("pveierland/cargo", table)
+        self.assertIn("Upstream Cargo | Default | Built-in CAS · physical", table)
+        self.assertIn("Built-in CAS · virtual | Casita · physical", table)
+        self.assertNotIn("Casita · virtual", table)
 
     def test_pairs_before_aggregation(self):
         job = job_for()
@@ -1105,25 +1134,52 @@ class ReportTests(unittest.TestCase):
         for row in job["rows"]:
             if row["tool"] in times:
                 fresh, first = times[row["tool"]][row["round"] - 1]
-                row["samples"]["fresh"]["wall"] = fresh
-                row["samples"]["first"]["wall"] = first
+                row["samples"]["fresh"]["cpu"] = fresh
+                row["samples"]["first"]["cpu"] = first
+                if row["tool"] == "casita":
+                    row["samples"]["fresh"]["wall"] = 3
         job["rows"].append(job["rows"].pop(1))
+        item = {"jobs": [job], "tier": "quick", "date": "2026-12-28", "sha": "local"}
         self.assertEqual(
-            list(report.overview({"jobs": [job]})), [("ripgrep", 20, 30, 1)]
+            list(report.overview(item)), [("ripgrep", 20, 30, 1)]
         )
-        svg = ET.fromstring(
-            report.summary_svg(
-                {"jobs": [job], "tier": "quick", "date": "2026-12-28", "sha": "local"}
-            )
+        table = "\n".join(report.comparison_table(item))
+        cpu, wall = table.split("#### Wall time")
+        self.assertIn("#### CPU time", cpu)
+        self.assertIn("30.000 s (1.00×)", cpu)
+        self.assertIn("4.000 s (0.50×)", wall)
+        svg = ET.fromstring(report.summary_svg(item))
+        row = svg.find("{*}g[@transform]")
+        self.assertEqual(
+            [t.text for t in row.findall(".//{*}text")],
+            ["ripgrep", "20.000", "30.000", "1.00×"],
         )
-        self.assertIn("1.00×", "".join(svg.itertext()))
 
-    def test_readme_uses_a_shared_time_scale_and_the_same_workloads_in_both_tiers(self):
-        for tier in report.TIERS:
+    def test_score_phases(self):
+        for case in suite.REUSE:
+            self.assertEqual(report.score_phases(case), ("cold", "switch"))
+        for case in ("check", "release"):
+            self.assertEqual(report.score_phases(case), ("cold",))
+        for case in ("worktree", "2", "4", "8"):
+            self.assertEqual(report.score_phases(case), ("fresh", "first"))
+        self.assertEqual(report.score_phases("repeat"), ("noop",))
+
+    def test_summary_uses_cpu_for_command_pairs(self):
+        job = job_for("ripgrep", "build-test", "weekly")
+        for row in job["rows"]:
+            i = row["round"] - 1
+            row["samples"]["cold"]["cpu"] = [2, 1, 9][i]
+            row["samples"]["switch"]["cpu"] = [5, 8, 1][i]
+        table = "\n".join(report.comparison_table({"jobs": [job]}))
+        self.assertIn("| ripgrep | Build → test --no-run | 9.000 s |", table)
+        self.assertIn("| ripgrep | Build → test --no-run | 2.000 s |", table)
+
+    def test_readme_uses_a_shared_log_scale_and_the_same_workloads_in_both_tiers(self):
+        for tier in ("quick", "weekly"):
             with self.subTest(tier=tier):
                 jobs = [job_for(**entry, tier=tier) for entry in suite.matrix(tier)]
                 for row in jobs[0]["rows"]:
-                    row["samples"]["fresh"]["wall"] = 7 if row["tool"] == "cargo" else 3
+                    row["samples"]["fresh"]["cpu"] = 7 if row["tool"] == "cargo" else 3
                 item = {
                     "jobs": jobs,
                     "tier": tier,
@@ -1136,18 +1192,36 @@ class ReportTests(unittest.TestCase):
                     [row.findtext("{*}text") for row in rows],
                     ["ripgrep", "omp-diff", "Stress, 4 workers"],
                 )
-                bars = [bar for row in rows for bar in row.findall("{*}rect")]
-                widths = [float(bar.get("width")) for bar in bars]
-                # Median totals are 8 and 4 seconds for ripgrep, 2 elsewhere.
-                self.assertGreater(widths[0], 0)
-                self.assertEqual(
-                    [w / widths[0] for w in widths], [1, 0.5, 0.25, 0.25, 0.25, 0.25]
-                )
-                self.assertEqual(len({bar.get("x") for bar in bars}), 1)
-                self.assertEqual(
-                    [bar.get("fill") for bar in bars], ["#8a919c", "#d4500c"] * 3
-                )
+                # Equal spacing between 8, 4 and 2 CPU seconds.
+                upstream = [float(row.find("{*}circle").get("cx")) for row in rows]
+                fork = [float(row.find("{*}rect").get("x")) + 5 for row in rows]
+                self.assertGreater(upstream[0], fork[0])
+                self.assertAlmostEqual(upstream[0] - fork[0], fork[0] - upstream[1], places=2)
+                self.assertEqual(upstream[1:], fork[1:])
+                self.assertFalse(svg.findall(".//{*}path"))
+                self.assertFalse(svg.findall(".//{*}line"))
+                # Separated points share a baseline. Ties keep both marks visible.
+                for i, row in enumerate(rows):
+                    circle = float(row.find("{*}circle").get("cy"))
+                    square = float(row.find("{*}rect").get("y")) + 5
+                    if i == 0:
+                        self.assertEqual(circle, square)
+                    else:
+                        self.assertGreater(abs(circle - square), 10)
+                self.assertIn("log scale", "".join(svg.itertext()))
+                self.assertIn("CPU ratio", "".join(svg.itertext()))
+                self.assertIn("Casita provider", svg.findtext("{*}desc"))
                 self.assertNotIn("fonts.googleapis.com", report.summary_svg(item))
+
+    def test_readme_omits_unpaired_or_missing_headlines(self):
+        job = job_for()
+        job["rows"] = [r for r in job["rows"] if r["tool"] != "casita"]
+        item = {"jobs": [job], "tier": "candidate", "date": "2026-12-28", "sha": "local"}
+        for jobs in ([job], [], [job_for("ripgrep", "check", "weekly")]):
+            svg = ET.fromstring(report.summary_svg(dict(item, jobs=jobs)))
+            self.assertIn("No paired headline workloads", svg.findtext("{*}desc"))
+            self.assertFalse(svg.findall("{*}circle"))
+            self.assertFalse(svg.findall("{*}g[@transform]"))
 
     def test_reruns_replace_and_tiers_survive_independently(self):
         previous = [{"tier": "quick", "run": str(i), "sha": "local"} for i in range(12)]
@@ -1157,6 +1231,24 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(len(history), 11)
         self.assertEqual(history[0], rerun)
         self.assertEqual(history[-1], weekly)
+
+    def test_readme_keeps_the_latest_weekly_after_a_quick_run(self):
+        def item(tier, run):
+            return {
+                "tier": tier, "run": run, "date": "2026-12-29", "sha": "local",
+                "jobs": [job_for(tier=tier)],
+            }
+
+        latest = item("weekly", "20")
+        quick = item("quick", "21")
+        archive = report.merge([item("weekly", "9"), latest], quick)
+        self.assertIs(report.readme_run(archive), latest)
+        self.assertIs(report.readme_run([quick]), quick)
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory)
+            report.render(site, archive)
+            self.assertEqual((site / "summary.svg").read_text(), report.summary_svg(latest))
+            self.assertEqual(json.loads((site / "history.json").read_text()), archive)
 
     def test_report_embeds_and_escapes_run_data(self):
         item = {
