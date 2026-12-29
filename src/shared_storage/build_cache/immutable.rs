@@ -192,14 +192,16 @@ impl ImmutableRoots {
         self.is_protected(&location).then_some(location)
     }
 
-    /// Distinguish an existing path from a literal suffix inferred by missing().
-    fn canonical(&self, path: &Path) -> Option<(PathBuf, bool)> {
+    /// For missing names, also return the byte length of the resolved existing ancestor.
+    fn canonical(&self, path: &Path) -> Option<(PathBuf, Option<usize>)> {
         if self.roots.is_empty() {
             return None;
         }
         match path.canonicalize() {
-            Ok(location) => Some((location, true)),
-            Err(error) if error.kind() == ErrorKind::NotFound => missing(path).map(|p| (p, false)),
+            Ok(location) => Some((location, None)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                missing(path).map(|(location, len)| (location, Some(len)))
+            }
             Err(_) => None,
         }
     }
@@ -207,8 +209,11 @@ impl ImmutableRoots {
     /// Reduce a path to the part that determines its location, so that many
     /// files of an entry have the same evidence.
     pub(super) fn locate(&self, path: &Path) -> Option<ImmutableLocation> {
-        let (resolved, exists) = self.canonical(path)?;
-        let direct = exists && path.as_os_str() == resolved.as_os_str();
+        let (resolved, existing_len) = self.canonical(path)?;
+        let direct = match existing_len {
+            Some(len) => direct_missing(path, &resolved, len),
+            None => path.as_os_str() == resolved.as_os_str(),
+        };
         let location = self.translate(resolved);
         let entry = self.protected_entry(&location)?;
         // A literal Linux path under a single root has exactly one possible
@@ -217,6 +222,8 @@ impl ImmutableRoots {
         // which normalizes separators and dot components.
         if cfg!(target_os = "linux")
             && direct
+            // Only the literal suffix below an existing entry can be missing.
+            && existing_len.is_none_or(|len| entry.as_os_str().len() <= len)
             && self
                 .toolchain
                 .as_ref()
@@ -321,11 +328,12 @@ impl ImmutableRoots {
 }
 
 /// Resolve a path that does not exist, up to the first missing name.
-fn missing(path: &Path) -> Option<PathBuf> {
+fn missing(path: &Path) -> Option<(PathBuf, usize)> {
     let existing = path.ancestors().skip(1).find(|path| path.exists())?;
     let rest = path.strip_prefix(existing).unwrap();
     let mut names = rest.components();
-    let first = existing.canonicalize().ok()?.join(names.next()?);
+    let parent = existing.canonicalize().ok()?;
+    let first = parent.join(names.next()?);
     // The target of a dangling link can appear later.
     let is_absent =
         (first.symlink_metadata()).is_err_and(|error| error.kind() == ErrorKind::NotFound);
@@ -333,7 +341,24 @@ fn missing(path: &Path) -> Option<PathBuf> {
     let is_literal = rest
         .components()
         .all(|part| matches!(part, Component::Normal(_)));
-    (is_absent && is_literal).then(|| first.join(names.as_path()))
+    (is_absent && is_literal).then(|| (first.join(names.as_path()), parent.as_os_str().len()))
+}
+
+/// The synthesized suffix can retain dots and repeated separators. Require
+/// literal components even when its bytes match the original spelling.
+fn direct_missing(path: &Path, resolved: &Path, existing_len: usize) -> bool {
+    let raw = path.as_os_str().as_encoded_bytes();
+    let target = resolved.as_os_str().as_encoded_bytes();
+    // Joining an empty remainder in missing() adds a slash to the target.
+    (raw == target || target.strip_suffix(b"/") == Some(raw))
+        && raw
+            .get(existing_len..)
+            .and_then(|rest| rest.strip_prefix(b"/"))
+            .is_some_and(|names| {
+                names
+                    .split(|&b| b == b'/')
+                    .all(|part| !part.is_empty() && part != b"." && part != b"..")
+            })
 }
 
 /// Unlike `Path::join`, don't add a separator for an empty path.
@@ -495,6 +520,29 @@ mod tests {
     }
 
     #[test]
+    fn direct_missing_spelling() {
+        let parent = Path::new("/store/entry");
+        let direct = |name: &str, target: &str| {
+            direct_missing(
+                &parent.join(name),
+                &parent.join(target),
+                parent.as_os_str().len(),
+            )
+        };
+        assert!(direct("missing", "missing/"));
+        assert!(direct("missing/child", "missing/child"));
+        assert!(!direct("alias/child", "other/child"));
+        for name in [
+            "missing/",
+            "missing//child",
+            "missing/./child",
+            "missing/../child",
+        ] {
+            assert!(!direct(name, name), "{name}");
+        }
+    }
+
+    #[test]
     fn direct_entries_match_the_ancestor_walk() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
@@ -521,10 +569,16 @@ mod tests {
                 entry.clone(),
                 lib.join("file"),
                 lib.join("missing"),
+                lib.join("missing/child"),
+                lib.join("missing/"),
+                lib.join("missing//child"),
+                lib.join("missing/./child"),
                 entry.join("inside/file"),
+                entry.join("inside/missing"),
                 entry.join("lib/../lib/file"),
                 entry.join("./lib//file"),
                 alias.join("lib/file"),
+                alias.join("lib/missing"),
             ] {
                 let location = roots.recorded(&path).unwrap();
                 let expected = roots.reduce(&path, location);
