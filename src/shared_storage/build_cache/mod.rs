@@ -2924,7 +2924,7 @@ impl UnitCache {
             .persistence
             .as_ref()
             .filter(|_| !local_registry)
-            .map(|tier| (tier, tier.announce(key, &candidate)));
+            .map(|tier| (tier, tier.announce_build(key, &candidate)));
         if let Err(error) = self.store.update_index(key, candidate) {
             tracing::debug!(%error, "failed to publish cached compilation");
             return PublicationStatus::IndexError;

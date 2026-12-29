@@ -30,6 +30,20 @@ fn evict() {
     paths::cargo_home().join("storage").rm_rf();
 }
 
+// Exact request counts require the initial lookup to finish before the
+// prefetch deadline, even on a busy test host.
+fn publish_cold(server: &Server, socket: &Path) {
+    server.allow_timeout_ms(5000);
+    build(&app("seed"), socket)
+        .arg("--config")
+        .arg("storage.request-timeout-ms=5000")
+        .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "10000")
+        .arg("--config")
+        .arg("storage.build-cache-wait=10")
+        .run();
+    server.allow_timeout_ms(200);
+}
+
 #[cargo_test]
 fn reuse_after_provider_restart() {
     library();
@@ -245,6 +259,23 @@ fn snapshot_pack_selection_failure_and_resume() {
     let gets = server.count("Get");
     restore("warm").run();
     assert_eq!(server.count("Get"), gets);
+}
+
+#[cargo_test]
+fn lost_create_reply_rereads_the_index_without_rewriting_it() {
+    library();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("shared"));
+    server.fault(Fault::TruncatedReply);
+    publish_cold(&server, &socket);
+    // The first lookup missed. The second sees the committed create.
+    assert_eq!(server.count("Get"), 2);
+    assert_eq!(server.count("PutIf"), 1);
+    evict();
+    build(&app("fresh"), &socket)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name regdep [..]")
+        .run();
 }
 
 #[cargo_test]
@@ -867,7 +898,9 @@ fn failed_transfers_fall_back_to_the_compiler() {
     let socket = temp.path().join("socket");
     let repo = paths::root().join("shared");
     let server = Server::start(&socket, &repo);
-    build(&app("seed"), &socket).run();
+    publish_cold(&server, &socket);
+    // The cold lookup already established that the index was missing.
+    assert_eq!(server.count("Get"), 1);
     assert_eq!(server.count("PutIf"), 1);
     for (name, fault) in [
         ("damaged", Fault::Corrupt),

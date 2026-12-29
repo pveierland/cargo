@@ -367,6 +367,10 @@ impl From<Blob> for Key {
 }
 
 impl Tier for Client {
+    fn supports_optimistic_create(&self) -> bool {
+        true
+    }
+
     fn fork(&self) -> Option<Box<dyn Tier>> {
         let mut client = Self::new(
             self.endpoint.clone(),

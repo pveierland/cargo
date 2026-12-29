@@ -144,6 +144,12 @@ trait Tier: Send {
         None
     }
 
+    /// Whether a previous missing lookup can justify trying a conditional
+    /// create before paying for another round trip to read the root.
+    fn supports_optimistic_create(&self) -> bool {
+        false
+    }
+
     /// Stop before doing local work, including checking a cached member
     /// that may require no request to the provider.
     fn check_read(&self) -> CargoResult<()> {
@@ -511,13 +517,24 @@ fn present(tier: &mut dyn Tier, local: &SharedStorageLayout, blob: Blob) -> Carg
     Ok(true)
 }
 
-/// Transfer the exact closure for one candidate, never the entire local
-/// index. A later update may have added candidates we did not upload.
+#[cfg(test)]
 fn publish(
     tier: &mut dyn Tier,
     local: &SharedStorageLayout,
     key: LookupKey,
     candidate: Candidate,
+) -> CargoResult<()> {
+    publish_with_hint(tier, local, key, candidate, false)
+}
+
+/// Transfer the exact closure for one candidate, never the entire local
+/// index. A later update may have added candidates we did not upload.
+fn publish_with_hint(
+    tier: &mut dyn Tier,
+    local: &SharedStorageLayout,
+    key: LookupKey,
+    candidate: Candidate,
+    try_create: bool,
 ) -> CargoResult<()> {
     ensure!(
         !candidate.is_unconditional(),
@@ -557,7 +574,7 @@ fn publish(
         Blob::Manifest(candidate.entry),
         Payload::Path(&local.manifest_path(candidate.entry)),
     )?;
-    merge(tier, local, key, candidate)
+    merge(tier, local, key, candidate, try_create)
 }
 
 /// Tell the destination which outputs the local index has withdrawn. It can
@@ -583,18 +600,31 @@ fn merge(
     local: &SharedStorageLayout,
     key: LookupKey,
     candidate: Candidate,
+    try_create: bool,
 ) -> CargoResult<()> {
     let bytes = read_manifest(&local.manifest_path(candidate.entry), candidate.entry)?;
     let mut listed = Listed::new(local);
     (listed.outputs).insert(candidate.entry, OutputDigest::of_manifest(&bytes)?);
-    edit_index(tier, key, |tier, current| {
+    let mut edit = |tier: &mut dyn Tier, current: Index| {
         let mut output = |entry| listed.output(tier, entry);
         if current.accounts_for(&candidate, &mut output)? {
             return Ok(None);
         }
         let next = Index::new(vec![candidate.clone()]);
         (current.merge_newer_with_limit(next, MAX_CANDIDATES, &mut output)).map(Some)
-    })
+    };
+    // A miss is only a hint. The provider must still check absence at
+    // commit. On conflict, start the normal read/merge loop from scratch.
+    // A lost reply instead restarts the whole delivery without the hint.
+    if try_create
+        && tier.supports_optimistic_create()
+        && let Some(next) = edit(tier, Index::default())?
+        && let Ok(bytes) = next.encode()
+        && tier.replace(key, None, &bytes)? == Publication::Committed
+    {
+        return Ok(());
+    }
+    edit_index(tier, key, edit)
 }
 
 /// What the manifests at the destination provide.
@@ -672,6 +702,8 @@ fn edit_index(
 /// a local match, a stale alternative and a new variant worth importing.
 #[derive(Default)]
 struct Lookup {
+    /// An explicit missing root, distinct from an empty or filtered index.
+    missing_root: bool,
     index: Index,
     filtered: usize,
     local: usize,
@@ -754,7 +786,10 @@ fn fetch_shared(
     receiving: impl FnOnce(),
 ) -> CargoResult<Lookup> {
     let Some(root) = tier.read(key)? else {
-        return Ok(Lookup::default());
+        return Ok(Lookup {
+            missing_root: true,
+            ..Lookup::default()
+        });
     };
     let local = &store.layout;
     let known = store.read_index(key);

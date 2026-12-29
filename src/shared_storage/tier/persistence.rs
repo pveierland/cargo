@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -26,10 +26,10 @@ use serde::{Deserialize, Serialize};
 use super::{Blob, Fetch, Payload, Publication, Root};
 use super::{
     Candidate, ContentHash, Index, LookupKey, MAX_CANDIDATES, MAX_INDEX, SharedStorageLayout, Tier,
-    decode_index, fetch_shared, publish,
+    decode_index, fetch_shared, publish_with_hint,
 };
 #[cfg(test)]
-use super::{directory::Directory, fetch};
+use super::{directory::Directory, fetch, publish};
 use crate::shared_storage::store::Store;
 use crate::shared_storage::{locking, read_limited};
 use crate::util::flock;
@@ -235,6 +235,8 @@ struct Request {
     place: Place,
     /// Announcements that did not end yet. Each will queue the request.
     announcements: usize,
+    /// A one-shot hint for the first delivery only, never persisted in Intent.
+    try_create: bool,
 }
 
 /// Who wrote the file of an intent. This process keeps an intent that it needs
@@ -257,9 +259,10 @@ enum Place {
 }
 
 impl Request {
-    fn added(intent: Intent) -> Self {
+    fn added(intent: Intent, try_create: bool) -> Self {
         Self {
             origin: Origin::Added(intent),
+            try_create,
             place: Place::Outside,
             announcements: 0,
         }
@@ -268,6 +271,7 @@ impl Request {
     fn recovered() -> Self {
         Self {
             origin: Origin::Recovered,
+            try_create: false,
             place: Place::Queued,
             announcements: 0,
         }
@@ -413,7 +417,7 @@ impl Outbox {
 
     /// Write an intent. The caller then lists the candidate in the local index
     /// and calls [`Outbox::submit`].
-    fn announce(&self, intent: Intent) -> CargoResult<Announced> {
+    fn announce_with_hint(&self, intent: Intent, try_create: bool) -> CargoResult<Announced> {
         let path = self.path(&intent)?;
         let lock = self.try_lock();
         {
@@ -426,7 +430,7 @@ impl Outbox {
                     ensure!(ready.added < MAX_PENDING, "storage outbox full");
                     ready.added += 1;
                     self.pending.fetch_add(1, Ordering::Relaxed);
-                    entry.insert(Request::added(intent))
+                    entry.insert(Request::added(intent, try_create))
                 }
             };
             request.adopt(intent);
@@ -529,7 +533,7 @@ impl Outbox {
     fn acknowledge(&self, store: &Store, path: &Path, met: Demand) -> CargoResult<()> {
         // A worker can wait, because nothing waits for it without a limit.
         let _lock = locking::lock(&self.lock_path(), flock::lock_exclusive)?;
-        if let Some(intent) = self.intent(path)?
+        if let Some((intent, _)) = self.intent(path)?
             && !intent.demand(store)?.is_met_by(&met)
         {
             self.persist(&intent, path)?;
@@ -560,10 +564,14 @@ impl Outbox {
         Ok(())
     }
 
-    fn intent(&self, path: &Path) -> CargoResult<Option<Intent>> {
-        let ready = self.ready.lock().unwrap();
-        if let Some(intent) = ready.owned.get(path).and_then(Request::intent) {
-            return Ok(Some(intent));
+    /// Take a fresh request's hint before any fallible delivery work. Retries
+    /// and acknowledgements only need the intent itself.
+    fn intent(&self, path: &Path) -> CargoResult<Option<(Intent, bool)>> {
+        let mut ready = self.ready.lock().unwrap();
+        if let Some(request) = ready.owned.get_mut(path)
+            && let Some(intent) = request.intent()
+        {
+            return Ok(Some((intent, std::mem::take(&mut request.try_create))));
         }
         drop(ready);
         let bytes = match read_limited(path, 512) {
@@ -582,13 +590,15 @@ impl Outbox {
         if path.file_stem() != Some(name.as_str().as_ref()) {
             return Ok(None);
         }
-        Ok(serde_json::from_slice(&bytes).ok())
+        Ok(serde_json::from_slice(&bytes)
+            .ok()
+            .map(|intent| (intent, false)))
     }
 
     /// Meet what the local index demands. Returns what the destination knows
     /// now, for [`Outbox::acknowledge`].
     fn replay(&self, tier: &mut dyn Tier, store: &Store, path: &Path) -> CargoResult<Demand> {
-        let Some(intent) = self.intent(path)? else {
+        let Some((intent, try_create)) = self.intent(path)? else {
             return Ok(Demand::Nothing);
         };
         // A newer root may no longer contain this precise request. Never
@@ -606,7 +616,13 @@ impl Outbox {
         }
         match &demand {
             Demand::List(candidate) => {
-                if let Err(error) = publish(tier, &store.layout, intent.key, candidate.clone()) {
+                if let Err(error) = publish_with_hint(
+                    tier,
+                    &store.layout,
+                    intent.key,
+                    candidate.clone(),
+                    try_create,
+                ) {
                     // Provider errors can be transient too. Only discard when
                     // the local closure has actually been evicted.
                     return match intent.demand(store)? {
@@ -767,22 +783,36 @@ impl Schedule {
 /// A lookup may serve multiple commands. Retire it only once every
 /// consumer has obtained its outputs, including from a concurrent build.
 #[derive(Default)]
+struct LookupState {
+    users: AtomicUsize,
+    /// A one-use hint for the same repository. The conditional write
+    /// checks absence again even if the hint is stale.
+    missing: AtomicBool,
+}
+
+#[derive(Default)]
 struct Consumers {
-    counts: BTreeMap<LookupKey, AtomicUsize>,
+    lookups: BTreeMap<LookupKey, LookupState>,
     /// A partial import must never appear in the durable local index.
     metadata: BTreeMap<LookupKey, OnceLock<Vec<u8>>>,
     metadata_bytes: AtomicUsize,
 }
 
 impl Consumers {
+    fn take_missing(&self, key: LookupKey) -> bool {
+        self.lookups
+            .get(&key)
+            .is_some_and(|state| state.missing.swap(false, Ordering::Relaxed))
+    }
+
     fn register(&mut self, key: LookupKey) -> bool {
-        let count = self.counts.entry(key).or_default().get_mut();
+        let count = self.lookups.entry(key).or_default().users.get_mut();
         *count += 1;
         *count == 1
     }
 
     fn finished(&self, key: LookupKey) {
-        if let Some(users) = self.counts.get(&key) {
+        if let Some(LookupState { users, .. }) = self.lookups.get(&key) {
             let _ = users.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
         }
     }
@@ -1009,7 +1039,7 @@ enum Budget<'a> {
 impl<'a> Budget<'a> {
     fn for_lookup(mut self, consumers: &'a Consumers, key: LookupKey) -> Self {
         if let Self::Fetch { users, .. } = &mut self {
-            *users = consumers.counts.get(&key);
+            *users = consumers.lookups.get(&key).map(|state| &state.users);
         }
         self
     }
@@ -1084,6 +1114,10 @@ impl Transfer<'_> {
 }
 
 impl Tier for Transfer<'_> {
+    fn supports_optimistic_create(&self) -> bool {
+        self.tier.supports_optimistic_create()
+    }
+
     fn check_read(&self) -> CargoResult<()> {
         if self.budget.expired(Instant::now()) {
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
@@ -1470,6 +1504,29 @@ impl Persistence {
         key: LookupKey,
         candidate: &Candidate,
     ) -> CargoResult<Submission<'_>> {
+        self.announce_with_hint(key, candidate, false)
+    }
+
+    /// Only new build outputs can use a missing-root hint. Snapshots use
+    /// their own presence checks and recovered requests must reread the root.
+    pub(crate) fn announce_build(
+        &self,
+        key: LookupKey,
+        candidate: &Candidate,
+    ) -> CargoResult<Submission<'_>> {
+        let try_create = self
+            .consumers
+            .get()
+            .is_some_and(|consumers| consumers.take_missing(key));
+        self.announce_with_hint(key, candidate, try_create)
+    }
+
+    fn announce_with_hint(
+        &self,
+        key: LookupKey,
+        candidate: &Candidate,
+        try_create: bool,
+    ) -> CargoResult<Submission<'_>> {
         let outbox = (self.outbox.get())
             .ok_or_else(|| anyhow::anyhow!("storage destination unavailable or read-only"));
         outbox
@@ -1478,7 +1535,9 @@ impl Persistence {
                     persistence: self,
                     outbox,
                     key,
-                    upload: Some(outbox.announce(Intent::new(key, candidate)?)?),
+                    upload: Some(
+                        outbox.announce_with_hint(Intent::new(key, candidate)?, try_create)?,
+                    ),
                 })
             })
             .inspect_err(|_| {
@@ -1686,6 +1745,12 @@ impl Lookups<'_> {
                     break;
                 }
                 Ok(result) => {
+                    if result.missing_root
+                        && transfer.supports_optimistic_create()
+                        && let Some(state) = self.consumers.lookups.get(&key)
+                    {
+                        state.missing.store(true, Ordering::Relaxed);
+                    }
                     totals.filtered += result.filtered;
                     totals.already_local += result.local;
                     totals.incomplete += result.incomplete;
@@ -2295,7 +2360,13 @@ mod tests {
             users: None,
         }
         .for_lookup(&consumers, key);
+        assert!(!consumers.take_missing(key));
+        consumers.lookups[&key]
+            .missing
+            .store(true, Ordering::Relaxed);
         consumers.finished(key);
+        assert!(consumers.take_missing(key));
+        assert!(!consumers.take_missing(key));
         assert!(!budget.expired(Instant::now()));
         consumers.finished(key);
         assert!(budget.retired());
@@ -3400,9 +3471,13 @@ mod tests {
     struct LostReply {
         dir: Directory,
         remaining: usize,
+        edits: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl Tier for LostReply {
+        fn supports_optimistic_create(&self) -> bool {
+            true
+        }
         fn repository(&mut self) -> CargoResult<Option<ContentHash>> {
             self.dir.repository()
         }
@@ -3413,6 +3488,7 @@ mod tests {
             self.dir.put(blob, source)
         }
         fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>> {
+            self.edits.lock().unwrap().push("read");
             self.dir.read(key)
         }
         fn replace(
@@ -3421,6 +3497,11 @@ mod tests {
             expected: Option<&str>,
             bytes: &[u8],
         ) -> CargoResult<Publication> {
+            self.edits.lock().unwrap().push(if expected.is_none() {
+                "create"
+            } else {
+                "replace"
+            });
             let result = self.dir.replace(key, expected, bytes)?;
             if self.remaining > 0 {
                 self.remaining -= 1;
@@ -3597,6 +3678,7 @@ mod tests {
         let tier = LostReply {
             dir: Directory::new(&path),
             remaining: 1,
+            edits: Arc::default(),
         };
         let worker = Persistence::spawn(second.clone(), path.clone(), Box::new(tier), PREFETCH)?;
         worker.discover(Some(Duration::from_secs(10)));
@@ -3638,6 +3720,91 @@ mod tests {
             request: Some(ContentHash::of_bytes(b"conditions")),
             ..Candidate::unconditional(entry)
         })
+    }
+
+    #[test]
+    fn optimistic_create_requires_an_explicit_miss_and_replays_after_conflict() -> CargoResult<()> {
+        let cases: [(&str, &[&str]); 5] = [
+            ("missing", &["read", "create"]),
+            ("empty", &["read", "read", "replace"]),
+            ("filtered", &["read", "read", "replace"]),
+            ("race", &["read", "create", "read", "replace"]),
+            ("lost", &["read", "create", "read"]),
+        ];
+        for (case, expected) in cases {
+            let tmp = tempfile::tempdir()?;
+            let store = Arc::new(Store::open(&tmp.path().join("local"))?);
+            let path = tmp.path().join("remote");
+            let mut remote = Directory::new(&path);
+            let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+            let built = result(&store, "local", "")?;
+            let peer = Candidate {
+                request: Some(ContentHash::of_bytes(b"other conditions")),
+                ..result(&store, "other", "")?
+            };
+            if case == "empty" {
+                assert_eq!(
+                    remote.replace(key, None, &Index::default().encode()?)?,
+                    Publication::Committed
+                );
+            } else if case == "filtered" {
+                publish(&mut remote, &store.layout, key, peer.clone())?;
+            }
+            let edits = Arc::default();
+            let tier = LostReply {
+                dir: Directory::new(&path),
+                remaining: usize::from(case == "lost"),
+                edits: Arc::clone(&edits),
+            };
+            let wait = Duration::from_secs(10);
+            let worker = Persistence::spawn(store.clone(), path, Box::new(tier), wait)?;
+            worker.prefetch_matching(&store, [key].into_iter(), 1, BTreeSet::new(), |_, _| false);
+            if case == "race" {
+                publish(&mut remote, &store.layout, key, peer.clone())?;
+            }
+            let upload = worker.announce_build(key, &built)?;
+            store.update_index(key, built.clone())?;
+            worker.submit(upload);
+            worker.finish(wait)?;
+            assert_eq!(edits.lock().unwrap().as_slice(), expected, "{case}");
+            let index = decode_index(&remote.read(key)?.unwrap().bytes)?;
+            let mut wanted = vec![built];
+            if matches!(case, "race" | "filtered") {
+                wanted.push(peer);
+            }
+            assert_eq!(index.candidates, wanted, "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn optimistic_create_is_not_recovered_or_adopted() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let path = tmp.path().join("remote");
+        let mut tier = LostReply {
+            dir: Directory::new(&path),
+            remaining: 0,
+            edits: Arc::default(),
+        };
+        let id = tier.repository()?.unwrap();
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+        let item = result(&store, "local", "")?;
+        let intent = Intent::new(key, &item)?;
+        let first = Outbox::open(&store, &path, id)?;
+        let upload = first.announce_with_hint(intent, true)?;
+        store.update_index(key, item)?;
+        first.submit(upload);
+        drop(first);
+
+        let later = Outbox::open(&store, &path, id)?;
+        // Announcing the same candidate again must not rearm an existing request.
+        later.submit(later.announce_with_hint(intent, true)?);
+        let file = later.next().unwrap();
+        let met = later.replay(&mut tier, &store, &file)?;
+        later.acknowledge(&store, &file, met)?;
+        assert_eq!(tier.edits.lock().unwrap().as_slice(), ["read", "create"]);
+        Ok(())
     }
 
     #[test]
@@ -3965,6 +4132,10 @@ mod tests {
     }
 
     impl Outbox {
+        fn announce(&self, intent: Intent) -> CargoResult<Announced> {
+            self.announce_with_hint(intent, false)
+        }
+
         /// Request the upload of a candidate that the index lists already.
         /// Returns the path if this process did not own the intent yet.
         fn record(&self, intent: Intent) -> CargoResult<Option<PathBuf>> {

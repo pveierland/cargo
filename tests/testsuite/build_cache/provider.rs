@@ -26,6 +26,8 @@ pub(super) enum Fault {
     Conflict,
     /// Close the connection immediately after committing a root.
     LostReply,
+    /// Commit the root and close the connection partway through the reply.
+    TruncatedReply,
     Delay(Duration),
     Malformed,
     WrongType,
@@ -71,7 +73,9 @@ impl State {
             }
             Fault::RejectIndexes if method == "PutIf" => Some(Fault::Unavailable),
             Fault::RejectWrites if method == "Put" || method == "PutIf" => Some(Fault::Unavailable),
-            Fault::Conflict | Fault::LostReply if method == "PutIf" => self.fault.take(),
+            Fault::Conflict | Fault::LostReply | Fault::TruncatedReply if method == "PutIf" => {
+                self.fault.take()
+            }
             Fault::CorruptObject(hash)
                 if method == "Get"
                     && key.strip_prefix("object/") == Some(hash.to_hex().as_str()) =>
@@ -382,7 +386,20 @@ impl Repository {
                 if matches!(fault, Some(Fault::LostReply)) {
                     return reader.get_mut().shutdown(Shutdown::Both);
                 }
-                reply.encode_to_vec()
+                let reply = reply.encode_to_vec();
+                if matches!(fault, Some(Fault::TruncatedReply)) {
+                    // A completely empty response on a reused connection can
+                    // cause libcurl to resend the POST before Cargo sees it.
+                    let stream = reader.get_mut();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/proto\r\nContent-Length: {}\r\n\r\n",
+                        reply.len()
+                    )?;
+                    stream.write_all(&reply[..1])?;
+                    return stream.shutdown(Shutdown::Both);
+                }
+                reply
             };
             respond(reader.get_mut(), "application/proto", &reply)?;
         }

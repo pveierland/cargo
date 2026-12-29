@@ -46,8 +46,15 @@ operation. The service can enforce a shorter limit. Bound connection establishme
 request and response I/O, and retries by the time remaining. The peer
 must tolerate a client closing the connection and removing the staging
 directory during an operation. A lost write response leaves completion
-unknown. A client can retry an immutable put. Before retrying a conditional
-write after a conflict, fetch the current index and merge again.
+unknown. A client can retry an immutable put.
+
+After a lookup finds a missing index, Cargo can try a conditional create
+without another read. If a connection closes before any response bytes
+arrive, the HTTP transport can resend the same `PutIf` without an intervening
+`Get`. Check the precondition again and return `CONFLICT` if the first write
+committed and the new version is still present. When Cargo receives a
+conflict or detects a lost response, it fetches the current index and merges
+again before retrying the write.
 
 ## Keys and staging
 
