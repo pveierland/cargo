@@ -1006,6 +1006,15 @@
       "description": "The `[net]` table.\n\nExample configuration:\n\n```toml\n[net]\nretry = 2\noffline = false\ngit-fetch-with-cli = true\n```",
       "type": "object",
       "properties": {
+        "extract-workers": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 4
+        },
         "retry": {
           "type": [
             "integer",

@@ -23,6 +23,11 @@ pub fn fetch<'a>(
     ws: &Workspace<'a>,
     options: &FetchOptions<'a>,
 ) -> CargoResult<(Resolve, PackageSet<'a>)> {
+    let extract_workers = ws.gctx().net_config()?.extract_workers.unwrap_or(1);
+    anyhow::ensure!(
+        (1..=4).contains(&extract_workers),
+        "net.extract-workers must be between 1 and 4"
+    );
     let parse_pass_output = crate::diagnostics::passes::emit_parse_diagnostics(
         ws,
         crate::diagnostics::rules::PARSE_PASS_RULES,
@@ -31,11 +36,15 @@ pub fn fetch<'a>(
     let dry_run = false;
     let (mut packages, resolve) = ops::resolve_ws(ws, dry_run)?;
 
-    let jobs = Some(JobsConfig::Integer(1));
+    // Preserve the serial fetch override unless extraction is opted in.
+    // With no override BuildConfig validates and resolves build.jobs,
+    // including "default" and CPU-relative counts, just as for a build.
+    let jobs = (extract_workers == 1).then_some(JobsConfig::Integer(1));
     let keep_going = false;
     let gctx = ws.gctx();
     let build_config =
         BuildConfig::new(gctx, jobs, keep_going, &options.targets, UserIntent::Build)?;
+    let extract_workers = extract_workers.min(build_config.jobs);
     let mut data = RustcTargetData::new(ws, &build_config.requested_kinds)?;
     let mut fetched_packages = HashSet::default();
     let mut deps_to_fetch = ws.members().map(|p| p.package_id()).collect::<Vec<_>>();
@@ -84,7 +93,7 @@ pub fn fetch<'a>(
         packages.add_set(std_package_set);
     }
 
-    packages.get_many(to_download)?;
+    crate::sources::registry::extract::fetch(gctx, &packages, to_download, extract_workers)?;
     crate::workspace::gc::auto_gc(gctx);
 
     if ws.gctx().warning_handling()? == WarningHandling::Deny

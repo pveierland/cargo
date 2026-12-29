@@ -596,6 +596,8 @@ pub struct SslVersionConfigRange {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct CargoNetConfig {
+    #[cfg_attr(feature = "unstable-schema", schemars(extend("minimum" = 1, "maximum" = 4)))]
+    pub extract_workers: Option<u32>,
     pub retry: Option<u32>,
     pub offline: Option<bool>,
     pub git_fetch_with_cli: Option<bool>,

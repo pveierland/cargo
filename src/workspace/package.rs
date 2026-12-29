@@ -370,14 +370,22 @@ impl<'a, 'gctx> Downloads<'a, 'gctx> {
     }
 
     async fn run(&self, ids: impl IntoIterator<Item = PackageId>) -> CargoResult<Vec<&'a Package>> {
-        let mut futures: FuturesUnordered<_> =
-            ids.into_iter().map(|id| self.get_package(id)).collect();
+        // Only offline fetch with parallel extraction has a window. Poll
+        // completed extractions promptly without limiting network downloads.
+        let window = self.set.gctx.extraction.window();
+        let mut pending = ids.into_iter().map(|id| self.get_package(id)).fuse();
+        let mut futures: FuturesUnordered<_> = pending
+            .by_ref()
+            .take(window.unwrap_or(usize::MAX))
+            .collect();
 
         let mut out = Vec::new();
         loop {
             // Poll packages first so cached packages don't start a timer thread.
             let update = async {
-                if self.progress.borrow().is_enabled() {
+                // Offline helpers can suspend this future with no downloads
+                // in flight. The progress counter only knows about downloads.
+                if window.is_none() && self.progress.borrow().is_enabled() {
                     futures_timer::Delay::new(Duration::from_millis(200)).await
                 } else {
                     std::future::pending().await
@@ -386,7 +394,12 @@ impl<'a, 'gctx> Downloads<'a, 'gctx> {
             futures::select_biased! {
                 pkg = futures.try_next() => {
                     match pkg? {
-                        Some(pkg) => out.push(pkg),
+                        Some(pkg) => {
+                            out.push(pkg);
+                            if let Some(next) = pending.next() {
+                                futures.push(next);
+                            }
+                        }
                         None => break,
                     }
                 },

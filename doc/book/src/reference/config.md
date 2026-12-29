@@ -124,6 +124,7 @@ root = "/some/path"         # `cargo install` destination directory
 profile = "release"         # build using the specified profile
 
 [net]
+extract-workers = 1         # simultaneous extractions for offline cargo fetch
 retry = 3                   # network retries
 git-fetch-with-cli = true   # use the `git` executable for git operations
 offline = true              # do not access the network
@@ -996,6 +997,21 @@ lto = true
 ### `[net]`
 
 The `[net]` table controls networking configuration.
+
+#### `net.extract-workers`
+* Type: integer from 1 through 4
+* Default: 1
+* Environment: `CARGO_NET_EXTRACT_WORKERS`
+
+Limits concurrent registry archive extractions during offline `cargo fetch`,
+including `--frozen`. The count includes the calling thread and is further
+limited by available CPUs and `build.jobs`. When Cargo inherits a jobserver,
+it requests extra tokens once, at the first extraction. If no tokens are
+available or the jobserver cannot grant them without waiting, the rest
+of that fetch stays serial.
+Setting this above 1 also makes `cargo fetch` validate [`build.jobs`](#buildjobs),
+including for online fetches. Online fetches and other commands use the
+ordinary serial extraction path.
 
 #### `net.retry`
 * Type: integer

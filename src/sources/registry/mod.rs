@@ -400,6 +400,7 @@ pub enum MaybeLock {
 }
 
 mod download;
+pub(crate) mod extract;
 mod http_remote;
 pub(crate) mod index;
 pub use index::IndexSummary;
@@ -554,7 +555,7 @@ impl<'gctx> RegistrySource<'gctx> {
     /// `.cargo-ok` file is found.
     ///
     /// [CVE-2022-36113]: https://blog.rust-lang.org/2022/09/14/cargo-cves.html#arbitrary-file-corruption-cve-2022-36113
-    fn unpack_package(&self, pkg: PackageId, tarball: &File) -> CargoResult<PathBuf> {
+    async fn unpack_package(&self, pkg: PackageId, tarball: File) -> CargoResult<PathBuf> {
         let package_dir = format!("{}-{}", pkg.name(), pkg.version());
         let dst = self.src_path.join(&package_dir);
         let path = dst.join(PACKAGE_SOURCE_LOCK);
@@ -589,7 +590,12 @@ impl<'gctx> RegistrySource<'gctx> {
         }
         dst.create_dir()?;
 
-        let bytes_written = unpack(self.gctx, tarball, unpack_dir, &|_| true)?;
+        let limit = max_unpack_size(self.gctx, tarball.metadata()?.len());
+        let bytes_written = self
+            .gctx
+            .extraction
+            .unpack(tarball, unpack_dir, limit)
+            .await?;
         update_mtime_for_generated_files(unpack_dir);
 
         // Now that we've finished unpacking, create and write to the lock file to indicate that
@@ -666,7 +672,8 @@ impl<'gctx> RegistrySource<'gctx> {
         } else {
             tarball
         };
-        unpack(self.gctx, &tarball, &dst, include)?;
+        let limit = max_unpack_size(self.gctx, tarball.metadata()?.len());
+        unpack(limit, &tarball, &dst, include)?;
         update_mtime_for_generated_files(&dst);
         Ok(dst)
     }
@@ -677,9 +684,10 @@ impl<'gctx> RegistrySource<'gctx> {
     /// should only be called after doing integrity check. That is to say,
     /// you need to call either [`RegistryData::download`] or
     /// [`RegistryData::finish_download`] before calling this method.
-    async fn get_pkg(&self, package: PackageId, path: &File) -> CargoResult<Package> {
+    async fn get_pkg(&self, package: PackageId, path: File) -> CargoResult<Package> {
         let path = self
             .unpack_package(package, path)
+            .await
             .with_context(|| format!("failed to unpack package `{}`", package))?;
         // Release the path source's copy before mutating the package below.
         let mut pkg = {
@@ -923,10 +931,10 @@ impl<'gctx> Source for RegistrySource<'gctx> {
             && let Ok(Some(file)) =
                 download::from_storage(self.ops.cache_path(), self.gctx, self.name, package, &hash)
         {
-            return self.get_pkg(package, &file).await.map(MaybePackage::Ready);
+            return self.get_pkg(package, file).await.map(MaybePackage::Ready);
         }
         match self.ops.download(package, &hash).await? {
-            MaybeLock::Ready(file) => self.get_pkg(package, &file).await.map(MaybePackage::Ready),
+            MaybeLock::Ready(file) => self.get_pkg(package, file).await.map(MaybePackage::Ready),
             MaybeLock::Download {
                 url,
                 descriptor,
@@ -942,7 +950,7 @@ impl<'gctx> Source for RegistrySource<'gctx> {
     async fn finish_download(&self, package: PackageId, data: Vec<u8>) -> CargoResult<Package> {
         let hash = self.index.hash(package, &*self.ops).await?;
         let file = self.ops.finish_download(package, &hash, &data).await?;
-        self.get_pkg(package, &file).await
+        self.get_pkg(package, file).await
     }
 
     fn fingerprint(&self, pkg: &Package) -> CargoResult<String> {
@@ -1015,13 +1023,12 @@ fn set_mask<R: Read>(tar: &mut Archive<R>) {
 
 /// Unpack a tarball with zip bomb and overwrite protections.
 fn unpack(
-    gctx: &GlobalContext,
+    size_limit: u64,
     tarball: &File,
     unpack_dir: &Path,
     include: &dyn Fn(&Path) -> bool,
 ) -> CargoResult<u64> {
     let mut tar = {
-        let size_limit = max_unpack_size(gctx, tarball.metadata()?.len());
         let gz = GzDecoder::new(tarball);
         let gz = LimitErrorReader::new(gz, size_limit);
         let mut tar = Archive::new(gz);
