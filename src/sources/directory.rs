@@ -252,10 +252,12 @@ impl<'gctx> Source for DirectorySource<'gctx> {
             anyhow::bail!("failed to find entry for `{}` in directory source", id);
         };
 
+        // Avoid clearing a large read buffer for every small vendored file.
+        let mut buffer = [0; 64 * 1024];
         for (file, cksum) in files {
             let file = pkg.root().join(file.as_ref());
             let actual = Sha256::new()
-                .update_path(&file)
+                .update_path_with_buffer(&file, &mut buffer)
                 .with_context(|| format!("failed to calculate checksum of: {}", file.display()))?
                 .finish_hex();
             if actual != cksum.as_ref() {
