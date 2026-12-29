@@ -806,7 +806,9 @@ impl<'a> Known<'a> {
             | Access::CreateDirectory(path) => {
                 (!self.covers(&path)).then_some(UncoveredInput::File(path))
             }
-            Access::Inspect(path) => (!self.covers(&path) && !self.is_ancestor(&path))
+            // An ancestor inspection is covered without resolving the name.
+            // Explicit macro observations are still recorded by review.
+            Access::Inspect(path) => (!self.is_ancestor(&path) && !self.covers(&path))
                 .then_some(UncoveredInput::File(path)),
             Access::Execute(path) => Some(UncoveredInput::Program(path)),
             Access::Socket | Access::MissingSocket(_) => Some(UncoveredInput::Socket),
