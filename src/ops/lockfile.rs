@@ -229,20 +229,25 @@ fn are_equal_lockfiles(orig: &str, current: &str, ws: &Workspace<'_>) -> bool {
 }
 
 fn emit_package(dep: &TomlLockfileDependency, out: &mut String) {
-    emit_value(out, "name = ", &dep.name, "\n");
-    emit_value(out, "version = ", &dep.version, "\n");
+    emit_string(out, "name = ", &dep.name, "\n");
+    emit_string(out, "version = ", &dep.version, "\n");
     if let Some(source) = &dep.source {
-        emit_value(out, "source = ", source.source_str(), "\n");
+        emit_string(out, "source = ", source.source_str(), "\n");
     }
     if let Some(checksum) = &dep.checksum {
-        emit_value(out, "checksum = ", checksum, "\n");
+        emit_string(out, "checksum = ", checksum, "\n");
     }
 
     if let Some(dependencies) = &dep.dependencies {
         if !dependencies.is_empty() {
             out.push_str("dependencies = [\n");
             for child in dependencies {
-                emit_value(out, " ", child, ",\n");
+                if child.version.is_none() && child.source.is_none() {
+                    // Avoid formatting the package ID when it is just the name.
+                    emit_string(out, " ", &child.name, ",\n");
+                } else {
+                    emit_value(out, " ", child, ",\n");
+                }
             }
             out.push_str("]\n");
         }
@@ -252,12 +257,59 @@ fn emit_package(dep: &TomlLockfileDependency, out: &mut String) {
     }
 }
 
+fn emit_string(out: &mut String, prefix: &str, value: &str, suffix: &str) {
+    // TOML writes a basic string verbatim in the common case. Leave escaping
+    // and the choice of alternate delimiters to the serializer.
+    if value
+        .bytes()
+        .any(|b| b.is_ascii_control() || matches!(b, b'"' | b'\\'))
+    {
+        return emit_value(out, prefix, &value, suffix);
+    }
+    out.push_str(prefix);
+    out.push('"');
+    out.push_str(value);
+    out.push('"');
+    out.push_str(suffix);
+}
+
 fn emit_value(out: &mut String, prefix: &str, value: &impl serde::Serialize, suffix: &str) {
     out.push_str(prefix);
     value
         .serialize(toml::ser::ValueSerializer::new(out))
         .unwrap();
     out.push_str(suffix);
+}
+
+#[test]
+fn dependency_strings_match_toml_serializer() {
+    let mut dep: TomlLockfileDependency = toml::from_str(
+        r#"name = "root"
+version = "1.0.0"
+dependencies = ["simple", "same 1.0.0", "same 1.0.0 (registry+https://example.test/index)"]
+"#,
+    )
+    .unwrap();
+    let children = dep.dependencies.as_mut().unwrap();
+    let mut source_only = children[2].clone();
+    source_only.version = None;
+    children.push(source_only);
+    for name in ["", "a'b", "a\\b\"c", "a\r\nb", "café", "😀"] {
+        children.push(name.parse().unwrap());
+    }
+    for byte in 0..=u8::MAX {
+        let mut child = children[0].clone();
+        child.name = format!("a{}b", char::from(byte));
+        children.push(child);
+    }
+    let mut expected = String::from("name = \"root\"\nversion = \"1.0.0\"\ndependencies = [\n");
+    for child in children.iter() {
+        emit_value(&mut expected, " ", child, ",\n");
+    }
+    expected.push_str("]\n\n");
+    let mut actual = String::new();
+    emit_package(&dep, &mut actual);
+    assert_eq!(actual, expected);
 }
 
 #[test]
