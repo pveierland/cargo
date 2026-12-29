@@ -666,13 +666,22 @@ struct Priority {
     key: LookupKey,
 }
 
+/// A claimed key may still turn out to be a miss. Only a payload
+/// transfer can borrow any unused time from foreground prefetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadPhase {
+    Lookup,
+    Payload { deadline: Instant },
+}
+
 #[derive(Default)]
 struct Schedule {
     remaining: std::vec::IntoIter<LookupKey>,
     next_order: usize,
     pending: BTreeMap<LookupKey, Priority>,
     ranked: BTreeSet<Priority>,
-    active: BTreeSet<LookupKey>,
+    active: BTreeMap<LookupKey, ReadPhase>,
+    deadline: Option<Instant>,
 }
 
 impl Schedule {
@@ -712,8 +721,16 @@ impl Schedule {
         let key = self.ranked.pop_last()?.key;
         self.pending.remove(&key);
         self.fill();
-        self.active.insert(key);
+        self.active.insert(key, ReadPhase::Lookup);
         Some(key)
+    }
+
+    fn receiving(&mut self, key: LookupKey) {
+        if let Some(deadline) = self.deadline
+            && let Some(phase) = self.active.get_mut(&key)
+        {
+            *phase = ReadPhase::Payload { deadline };
+        }
     }
 }
 
@@ -1177,8 +1194,11 @@ impl Persistence {
         }
     }
 
-    pub(crate) fn reading(&self, key: LookupKey) -> bool {
-        self.cancelled.get().is_none() && self.reads.lock().unwrap().active.contains(&key)
+    pub(crate) fn reading(&self, key: LookupKey) -> Option<ReadPhase> {
+        if self.cancelled.get().is_some() {
+            return None;
+        }
+        self.reads.lock().unwrap().active.get(&key).copied()
     }
 
     pub(crate) fn prioritize(&self, key: LookupKey, cost: usize) {
@@ -1452,6 +1472,12 @@ struct Lookups<'a> {
     budget: Budget<'a>,
 }
 
+#[derive(Clone, Copy)]
+enum Delivery<'a> {
+    Foreground(&'a SyncSender<Ready>),
+    Background(&'a Mutex<Schedule>),
+}
+
 impl Lookups<'_> {
     fn expired(&self) -> bool {
         self.budget.expired(Instant::now())
@@ -1461,7 +1487,7 @@ impl Lookups<'_> {
         &self,
         tier: &mut dyn Tier,
         mut keys: impl Iterator<Item = LookupKey>,
-        reply: Option<&SyncSender<Ready>>,
+        delivery: Delivery<'_>,
         totals: &mut Totals,
     ) {
         let uploaded = Uploads::default();
@@ -1489,6 +1515,11 @@ impl Lookups<'_> {
                 key,
                 self.consumers.metadata.contains_key(&key),
                 self.interested,
+                || {
+                    if let Delivery::Background(schedule) = delivery {
+                        schedule.lock().unwrap().receiving(key);
+                    }
+                },
             ) {
                 _ if budget.retired() => {
                     totals.retired += 1;
@@ -1518,7 +1549,7 @@ impl Lookups<'_> {
                         key,
                         index: result.index,
                     };
-                    if let Some(reply) = reply {
+                    if let Delivery::Foreground(reply) = delivery {
                         if reply.send(ready).is_err() {
                             totals.cancelled += 1;
                             break;
@@ -1550,7 +1581,12 @@ impl Lookups<'_> {
     ) {
         let n = keys.len().min(INITIAL_LOOKUPS);
         if n <= 1 || readers == 1 {
-            self.read(tier, keys.by_ref().take(n), Some(reply), totals);
+            self.read(
+                tier,
+                keys.by_ref().take(n),
+                Delivery::Foreground(reply),
+                totals,
+            );
             return;
         }
         let first = &keys.as_slice()[..n];
@@ -1558,7 +1594,7 @@ impl Lookups<'_> {
         self.parallel(tier, readers.min(n), totals, |reader, stats| {
             let assigned =
                 std::iter::from_fn(|| first.get(next.fetch_add(1, Ordering::Relaxed)).copied());
-            self.read(reader, assigned, Some(reply), stats);
+            self.read(reader, assigned, Delivery::Foreground(reply), stats);
         });
         let consumed = next.into_inner().min(n);
         if consumed != 0 {
@@ -1585,7 +1621,12 @@ impl Lookups<'_> {
             while !self.expired()
                 && let Some(key) = claim()
             {
-                self.read(reader, std::iter::once(key), None, totals);
+                self.read(
+                    reader,
+                    std::iter::once(key),
+                    Delivery::Background(schedule),
+                    totals,
+                );
                 schedule.lock().unwrap().active.remove(&key);
             }
         };
@@ -1699,7 +1740,9 @@ impl Worker {
                     // the planner has stopped waiting.
                     let count = keys.len();
                     if count != 0 {
-                        *self.reads.lock().unwrap() = Schedule::new(keys);
+                        let mut schedule = Schedule::new(keys);
+                        schedule.deadline = Some(deadline);
+                        *self.reads.lock().unwrap() = schedule;
                     }
                     // Release the planner. No writer or jobserver slot waits on the tail.
                     drop(reply);
@@ -2278,6 +2321,62 @@ mod tests {
     }
 
     #[test]
+    fn only_remote_payloads_can_defer_admission() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = Store::open(&tmp.path().join("producer"))?;
+        let local = Store::open(&tmp.path().join("consumer"))?;
+        let mut tier = Directory::new(&tmp.path().join("provider"));
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+        let item = candidate(&source, b"payload");
+        let downloads = super::super::Downloads::default();
+        let until = Instant::now() + PREFETCH;
+        let mut schedule = Schedule::new(vec![key].into_iter());
+        schedule.deadline = Some(until);
+        assert_eq!(schedule.claim(), Some(key));
+        let mut fetch = |tier: &mut Directory, allow| {
+            fetch_shared(
+                &downloads,
+                tier,
+                &local,
+                key,
+                false,
+                |_, _| allow,
+                || schedule.receiving(key),
+            )
+        };
+        assert!(fetch(&mut tier, true)?.index.candidates.is_empty());
+        publish(&mut tier, &source.layout, key, item.clone())?;
+        assert_eq!(fetch(&mut tier, false)?.filtered, 1);
+        assert_eq!(schedule.active[&key], ReadPhase::Lookup);
+        let result = fetch_shared(
+            &downloads,
+            &mut tier,
+            &local,
+            key,
+            false,
+            |_, _| true,
+            || schedule.receiving(key),
+        )?;
+        assert_eq!(result.index.candidates, [item]);
+        assert_eq!(
+            schedule.active[&key],
+            ReadPhase::Payload { deadline: until }
+        );
+        // The object now exists locally. A second fetch verifies the
+        // bytes without signalling another transfer.
+        fetch_shared(
+            &downloads,
+            &mut tier,
+            &local,
+            key,
+            false,
+            |_, _| true,
+            || panic!("local object"),
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn later_lookups_do_not_block_the_caller() -> CargoResult<()> {
         let tmp = tempfile::tempdir()?;
         let source = Store::open(&tmp.path().join("source"))?;
@@ -2303,8 +2402,12 @@ mod tests {
             true
         });
         waiting.recv_timeout(Duration::from_secs(5))?;
-        assert!(worker.reading(last));
-        assert!(!worker.reading(LookupKey::from_hash(ContentHash::of_bytes(b"other"))));
+        assert_eq!(worker.reading(last), Some(ReadPhase::Lookup));
+        assert!(
+            worker
+                .reading(LookupKey::from_hash(ContentHash::of_bytes(b"other")))
+                .is_none()
+        );
         // A blocked read must not delay an unrelated, complete publication.
         let upload = LookupKey::from_hash(ContentHash::of_bytes(b"publish"));
         let item = candidate(&store, b"new contents");
@@ -2319,7 +2422,7 @@ mod tests {
         // The final transfer is still in progress. Recovery cancels
         // publication even if that transfer subsequently succeeds.
         worker.cancel_prefetch();
-        assert!(!worker.reading(last));
+        assert!(worker.reading(last).is_none());
         resume.send(())?;
         drop(worker);
         assert!(store.current_index(last)?.candidates.is_empty());
@@ -2997,7 +3100,15 @@ mod tests {
         let file = layout.object_path(ContentHash::of_bytes(b"metadata"));
         fs::write(&file, b"corrupted")?;
         let fetch = |remote: &mut Directory| {
-            fetch_shared(&Default::default(), remote, &store, key, true, |_, _| true)
+            fetch_shared(
+                &Default::default(),
+                remote,
+                &store,
+                key,
+                true,
+                |_, _| true,
+                || {},
+            )
         };
         assert!(fetch(&mut remote).is_err());
         fs::remove_file(file)?;

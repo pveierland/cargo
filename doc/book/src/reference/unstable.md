@@ -3586,7 +3586,11 @@ weight. Paths leading to compiled procedural macros break ties between
 prerequisites. These priorities can move a unit ahead of others with
 more consumers. Newly runnable units can
 move ahead of speculative work. A waiting lookup yields its compiler
-slot so that unrelated work can run. Each request is independent.
+slot so that unrelated work can run. If the last ready command builds
+a requested executable or test, an idle scheduler can wait for a
+download already transferring that command's objects. Such waits share
+one 80 ms window per build attempt and end by the prefetch deadline.
+An index lookup alone never triggers this extra wait.
 A prefetch only makes a candidate available for checking.
 The `build cache summary` reports compiler and script hits after installation
 and misses when an eligible request falls back to execution. Locally fresh
@@ -4212,7 +4216,9 @@ prefetch-timeout-ms = 5000
 `request-timeout-ms` accepts 1 to 5,000 milliseconds and defaults to 200.
 It covers connection establishment, startup if needed, and request and
 response I/O. `prefetch-timeout-ms` accepts 1 to 10,000 milliseconds and
-defaults to 250. The latter bounds the caller's initial wait across requests.
+defaults to 250. This deadline bounds the caller's initial wait across
+requests. An idle scheduler may use some of the remaining time to finish
+downloading an executable, as described above.
 An artifact can require several requests. Longer waits can delay a local
 build when a service is unavailable. Neither setting changes the publication
 wait. Cargo accepts these settings only from the user, environment or

@@ -364,13 +364,9 @@ impl UnitCache {
         self.persistence.is_some()
     }
 
-    pub(crate) fn reading(&self, index: UnitIndex) -> bool {
-        self.persistence.as_ref().is_some_and(|tier| {
-            self.lookups
-                .get()
-                .and_then(|keys| keys.get(&index))
-                .is_some_and(|plan| tier.reading(plan.key))
-        })
+    pub(crate) fn reading(&self, index: UnitIndex) -> Option<super::tier::ReadPhase> {
+        let plan = self.lookups.get()?.get(&index)?;
+        self.persistence.as_ref()?.reading(plan.key)
     }
 
     pub(crate) fn runnable(&self, index: UnitIndex) {

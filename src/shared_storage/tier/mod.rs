@@ -17,7 +17,7 @@ pub(crate) use config::{
     Destination, EnvironmentSelection, environment_selection, history_project, history_settings,
     host_link_id, immutable_roots, publication_wait, seed_budget,
 };
-pub(crate) use persistence::Persistence;
+pub(crate) use persistence::{Persistence, ReadPhase};
 #[cfg(test)]
 mod tests;
 
@@ -678,6 +678,7 @@ impl Downloads {
         tier: &mut dyn Tier,
         local: &SharedStorageLayout,
         blob: Blob,
+        receiving: impl FnOnce(),
     ) -> CargoResult<Fetch> {
         let mut active = self.active.lock().unwrap();
         while !active.insert(blob) {
@@ -693,7 +694,10 @@ impl Downloads {
         tier.check_read()?;
         // Recheck the winner's bytes after waiting. A failed transfer is
         // never cached as an acknowledgement.
-        install(blob, &blob.path(local), |out| tier.get(blob, out))
+        install(blob, &blob.path(local), |out| {
+            receiving();
+            tier.get(blob, out)
+        })
     }
 }
 
@@ -704,7 +708,15 @@ fn fetch(
     key: LookupKey,
     interested: impl Fn(LookupKey, &Candidate) -> bool,
 ) -> CargoResult<Lookup> {
-    fetch_shared(&Downloads::default(), tier, store, key, false, interested)
+    fetch_shared(
+        &Downloads::default(),
+        tier,
+        store,
+        key,
+        false,
+        interested,
+        || {},
+    )
 }
 
 /// Make immutable data available first. The caller can then merge the
@@ -716,6 +728,7 @@ fn fetch_shared(
     key: LookupKey,
     metadata_only: bool,
     interested: impl Fn(LookupKey, &Candidate) -> bool,
+    receiving: impl FnOnce(),
 ) -> CargoResult<Lookup> {
     let Some(root) = tier.read(key)? else {
         return Ok(Lookup::default());
@@ -732,6 +745,7 @@ fn fetch_shared(
         index,
         ..Lookup::default()
     };
+    let mut receiving = Some(receiving);
     'candidate: for candidate in candidates {
         tier.check_read()?;
         if candidate.is_unconditional() || !interested(key, &candidate) {
@@ -745,7 +759,7 @@ fn fetch_shared(
             continue;
         }
         let manifest = Blob::Manifest(candidate.entry);
-        if downloads.install(tier, local, manifest)? == Fetch::Missing {
+        if downloads.install(tier, local, manifest, || {})? == Fetch::Missing {
             fetched.incomplete += 1;
             continue;
         }
@@ -766,7 +780,14 @@ fn fetch_shared(
             continue;
         }
         for hash in selected_members(local, candidate.entry, metadata_only)? {
-            if downloads.install(tier, local, Blob::Object(hash))? == Fetch::Missing {
+            // Mark only nonlocal objects of a candidate which passed the
+            // initial filters. The worker must still validate the request.
+            let start = || {
+                if let Some(begin) = receiving.take() {
+                    begin();
+                }
+            };
+            if downloads.install(tier, local, Blob::Object(hash), start)? == Fetch::Missing {
                 fetched.incomplete += 1;
                 continue 'candidate;
             }

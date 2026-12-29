@@ -8,7 +8,7 @@ use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -51,6 +51,13 @@ struct State {
     max_timeout_ms: Option<u64>,
     requests: BTreeMap<String, usize>,
     fault: Option<Fault>,
+    pause: Option<PausedGet>,
+}
+
+struct PausedGet {
+    key: String,
+    staged: PathBuf,
+    resume: mpsc::Receiver<()>,
 }
 
 impl State {
@@ -163,6 +170,18 @@ impl Server {
 
     pub(super) fn fault(&self, fault: Fault) {
         self.repository.state.lock().unwrap().fault = Some(fault);
+    }
+
+    /// Signal the dependent build when the bytes are staged. Withhold only
+    /// the response, without holding the repository lock across the wait.
+    pub(super) fn pause_object(&self, hash: blake3::Hash, staged: PathBuf) -> mpsc::Sender<()> {
+        let (send, resume) = mpsc::channel();
+        self.repository.state.lock().unwrap().pause = Some(PausedGet {
+            key: format!("object/{hash}"),
+            staged,
+            resume,
+        });
+        send
     }
 
     pub(super) fn count(&self, method: &str) -> usize {
@@ -386,7 +405,7 @@ impl Repository {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let staged = dir.join("data");
-        let _guard = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if method == "Get" {
             let Some(mut item) = self.item(key)? else {
                 return Ok(status(Status::Missing));
@@ -397,6 +416,14 @@ impl Repository {
                 _ => {}
             }
             fs::File::create_new(staged)?.write_all(&item.bytes)?;
+            if let Some(pause) = state.pause.take_if(|pause| pause.key == *key) {
+                drop(state);
+                fs::write(pause.staged, b"")?;
+                pause
+                    .resume
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| io::ErrorKind::TimedOut)?;
+            }
             return Ok(TransferResult {
                 status: Status::Present.into(),
                 size: Some(item.bytes.len() as u64),

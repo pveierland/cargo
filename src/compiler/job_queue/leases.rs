@@ -37,15 +37,63 @@ impl Wait {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Wake {
     at: Instant,
     index: UnitIndex,
+    payload: Option<PayloadWait>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PayloadWait {
+    started: Instant,
+    until: Instant,
+}
+
+impl Wake {
+    fn reader(now: Instant, index: UnitIndex, payload_until: Option<Instant>) -> Self {
+        let tick = now + Duration::from_millis(5);
+        Self {
+            at: payload_until.map_or(tick, |end| end.min(tick)),
+            index,
+            payload: payload_until.map(|until| PayloadWait {
+                started: now,
+                until,
+            }),
+        }
+    }
+
+    /// Poll only queued jobs. Keep the original deadline across polls
+    /// and leave other ready jobs eligible during the same turn.
+    fn due<T>(
+        waiting: &mut BTreeMap<Self, T>,
+        now: Instant,
+        receiving: impl Fn(UnitIndex) -> bool,
+    ) -> Option<T> {
+        while waiting.first_key_value()?.0.at <= now {
+            let (mut wake, job) = waiting.pop_first()?;
+            if let Some(PayloadWait { started, until }) = wake.payload {
+                let expired = now >= until;
+                if !expired && receiving(wake.index) {
+                    wake.at = (now + Duration::from_millis(5)).min(until);
+                    assert!(waiting.insert(wake, job).is_none());
+                    continue;
+                }
+                tracing::trace!(index = ?wake.index, elapsed = ?now.duration_since(started),
+                    expired, "finished yielding to a storage transfer");
+            }
+            return Some(job);
+        }
+        None
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Leases {
     waiting: BTreeMap<Wake, Pending>,
+    // Use at most one backoff interval across the whole attempt. A long
+    // dependency chain must not accumulate a fresh delay at every link.
+    payload_until: Option<Instant>,
     pub(super) owners: HashMap<JobId, StorageLock>,
     pub(super) deferred: usize,
 }
@@ -103,14 +151,24 @@ impl Leases {
         self.waiting.first_key_value().map(|(key, _)| key.at)
     }
 
-    /// A single short deferral before ordinary admission. A retry can
-    /// still contend for a lease, with an independent deadline.
-    pub(super) fn yield_to_reader(&mut self, mut job: Pending, index: UnitIndex) {
-        tracing::trace!(?index, "yielding to an active storage lookup");
-        let wake = Wake {
-            at: Instant::now() + Duration::from_millis(5),
-            index,
-        };
+    pub(super) fn payload_window(&mut self, now: Instant, deadline: Instant) -> Option<Instant> {
+        if deadline <= now {
+            return None;
+        }
+        let end = deadline.min(*self.payload_until.get_or_insert(now + MAX_DELAY));
+        (now < end).then_some(end)
+    }
+
+    /// Give another job one turn or let an incoming link finish. A retry
+    /// can still contend for a lease with an independent deadline.
+    pub(super) fn yield_to_reader(
+        &mut self,
+        mut job: Pending,
+        index: UnitIndex,
+        until: Option<Instant>,
+    ) {
+        tracing::trace!(?index, ?until, "yielding to an active storage lookup");
+        let wake = Wake::reader(Instant::now(), index, until);
         job.probe = AdmissionProbe::Retry;
         assert!(self.waiting.insert(wake, job).is_none());
     }
@@ -129,22 +187,74 @@ impl Leases {
         let wake = Wake {
             at: wait.next(now),
             index,
+            payload: None,
         };
         job.probe = AdmissionProbe::Retry;
         assert!(self.waiting.insert(wake, job).is_none());
     }
 
-    pub(super) fn due(&mut self, now: Instant) -> Option<Pending> {
-        if self.deadline()? > now {
-            return None;
-        }
-        self.waiting.pop_first().map(|(_, job)| job)
+    pub(super) fn due(
+        &mut self,
+        now: Instant,
+        receiving: impl Fn(UnitIndex) -> bool,
+    ) -> Option<Pending> {
+        Wake::due(&mut self.waiting, now, receiving)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payloads_share_the_unused_prefetch_window() {
+        let mut leases = Leases::default();
+        let now = Instant::now();
+        assert_eq!(leases.payload_window(now, now), None);
+        let deadline = now + Duration::from_secs(5);
+        let end = now + MAX_DELAY;
+        assert_eq!(leases.payload_window(now, deadline), Some(end));
+        assert_eq!(
+            leases.payload_window(now + MAX_DELAY / 2, deadline),
+            Some(end)
+        );
+        assert_eq!(leases.payload_window(end, deadline), None);
+        let shorter = now + Duration::from_millis(2);
+        assert_eq!(
+            Leases::default().payload_window(now, shorter),
+            Some(shorter)
+        );
+        assert_eq!(Wake::reader(now, UnitIndex(1), Some(shorter)).at, shorter);
+    }
+
+    #[test]
+    fn waiting_for_a_payload_preserves_other_deadlines() {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let payload = Wake::reader(now, UnitIndex(1), Some(at(12)));
+        let ordinary = Wake::reader(now, UnitIndex(2), None);
+        let mut waiting = BTreeMap::from([(payload, "link"), (ordinary, "sibling")]);
+        assert!(Wake::due(&mut waiting, at(4), |_| panic!()).is_none());
+        assert_eq!(
+            Wake::due(&mut waiting, at(5), |i| i == UnitIndex(1)),
+            Some("sibling")
+        );
+        assert!(Wake::due(&mut waiting, at(10), |_| true).is_none());
+        assert_eq!(waiting.first_key_value().unwrap().0.at, at(12));
+        assert_eq!(Wake::due(&mut waiting, at(12), |_| panic!()), Some("link"));
+        assert!(waiting.is_empty());
+    }
+
+    #[test]
+    fn completed_or_cancelled_transfer_releases_the_waiter() {
+        let now = Instant::now();
+        let wake = Wake::reader(now, UnitIndex(7), Some(now + MAX_DELAY));
+        let mut waiting = BTreeMap::from([(wake, 'a')]);
+        assert!(Wake::due(&mut waiting, wake.at, |_| true).is_none());
+        let next = waiting.first_key_value().unwrap().0.at;
+        assert_eq!(Wake::due(&mut waiting, next, |_| false), Some('a'));
+        assert!(waiting.is_empty());
+    }
 
     #[test]
     fn retries_respect_original_deadline() {

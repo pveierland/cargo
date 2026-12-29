@@ -267,6 +267,127 @@ fn transient_upload_failure_recovers_in_one_command() {
 }
 
 #[cargo_test]
+fn terminal_link_waits_for_an_incoming_executable() {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    // Four library lookups fill the foreground batch. The executable is
+    // the only background lookup. A private dependency keeps the link
+    // from becoming runnable until the provider has staged that object.
+    let mut manifest = String::from(
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n\
+         [workspace.build-cache.package.gate]\nshare=false\n[dependencies]\n",
+    );
+    let mut project = project();
+    for name in ["a", "b", "c", "d", "gate"] {
+        manifest.push_str(&format!("{name}={{path='{name}'}}\n"));
+        project = project
+            .file(
+                format!("{name}/Cargo.toml"),
+                &cargo_test_support::basic_manifest(name, "1.0.0"),
+            )
+            .file(format!("{name}/src/lib.rs"), "pub fn value() -> i32 { 42 }");
+    }
+    let p = project
+        .file("Cargo.toml", &manifest)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", gate::value()); }"#,
+        )
+        .file(
+            "gate/build.rs",
+            r#"
+            fn main() {
+                let ready = std::env::var_os("STAGED").unwrap();
+                println!("cargo:rerun-if-changed={}", std::path::Path::new(&ready).display());
+                let start = std::time::Instant::now();
+                while !std::path::Path::new(&ready).exists() {
+                    assert!(start.elapsed().as_secs() < 10, "executable was never staged");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        "#,
+        )
+        .build();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let staged = temp.path().join("staged");
+    let server = Server::start(&socket, &paths::root().join("shared"));
+    server.allow_timeout_ms(5000);
+    let command = || {
+        let mut cmd = build(&p, &socket);
+        cmd.arg("-j1")
+            .arg("--config")
+            .arg("profile.dev.incremental=false")
+            .arg("--config")
+            .arg("profile.dev.debug=0")
+            .arg("--config")
+            .arg("storage.build-cache-wait=10")
+            .arg("--config")
+            .arg("storage.request-timeout-ms=5000")
+            .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "10000")
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .env(
+                "CARGO_LOG",
+                "cargo::compiler::job_queue::leases=trace,cargo::build_cache_report=debug",
+            )
+            .env("STAGED", &staged);
+        cmd
+    };
+    fs::write(&staged, b"").unwrap();
+    command().run();
+    let hash = blake3::hash(&fs::read(p.bin("app")).unwrap());
+    for attempt in 1..=3 {
+        // Keep the gate script compiled. Removing its watched marker
+        // reruns it without spending the transfer deadline linking it.
+        p.cargo("clean -p app -p a -p b -p c -p d").run();
+        fs::remove_file(&staged).unwrap();
+        evict();
+
+        let mut resume = Some(server.pause_object(hash, staged.clone()));
+        let mut child = command()
+            .build_command()
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = String::new();
+        for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if line.contains("yielding to an active storage lookup")
+                && line.contains("until=Some")
+                && let Some(send) = resume.take()
+            {
+                let _ = send.send(());
+            }
+            log.push_str(&line);
+            log.push('\n');
+        }
+        assert!(child.wait().unwrap().success(), "{log}");
+        assert!(resume.is_none(), "{log}");
+        assert!(!log.contains("--crate-name build_script_build "), "{log}");
+        p.process(p.bin("app")).with_stdout_data("42\n").run();
+        let release = log
+            .lines()
+            .find(|line| line.contains("finished yielding to a storage transfer"))
+            .unwrap_or_else(|| panic!("missing transfer release: {log}"));
+        // The host can deschedule the test after Cargo starts its clock.
+        // A compiler fallback is legitimate only on confirmed expiry.
+        if release.contains("expired=true") && attempt < 3 {
+            continue;
+        }
+        assert!(release.contains("expired=false"), "{log}");
+        assert!(!log.contains("--crate-name app "), "{log}");
+        assert!(
+            log.lines().any(|line| line.contains(r#""target":"app""#)
+                && line.contains(r#""outcome":"installed""#)),
+            "{log}"
+        );
+        break;
+    }
+}
+
+#[cargo_test]
 fn unavailable_conditional_writes_preserve_the_transport_retry_limit() {
     library();
     let temp = tempfile::tempdir().unwrap();

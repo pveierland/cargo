@@ -141,6 +141,7 @@ use crate::diagnostics::GlobalDiagnosticStats;
 use crate::diagnostics::rules::unused_dependencies;
 use crate::resolver::ResolveBehavior;
 use crate::shared_storage::build_cache::lease;
+use crate::shared_storage::tier::ReadPhase;
 use crate::util::CargoResult;
 use crate::util::diagnostic_server::{self, DiagnosticPrinter};
 use crate::util::errors::AlreadyPrintedError;
@@ -834,6 +835,15 @@ impl<'gctx> DrainState<'gctx> {
         self.workers.len() < self.tokens.len() + 1 && self.has_descriptor_capacity(runner)
     }
 
+    // An idle queue can resume the job with the implicit token. The
+    // absence of retained writers alone says nothing about active workers.
+    fn idle_for_payload(&self, runner: &BuildRunner<'_, '_>) -> bool {
+        self.workers.is_empty()
+            && self.pending_queue.is_empty()
+            && self.external.is_empty()
+            && !runner.locks.holds_writer()
+    }
+
     /// A collision warning can describe distinct unit locks. Serialize a
     /// replacement with the other writer and any live consumers of its files.
     fn conflicting_job(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<JobId> {
@@ -893,7 +903,20 @@ impl<'gctx> DrainState<'gctx> {
         if self.leases.deadline().is_some() {
             let now = Instant::now();
             for _ in 0..PROBES_PER_TURN {
-                let Some(job) = self.leases.due(now) else {
+                let idle = self.idle_for_payload(runner);
+                let Some(job) = self.leases.due(now, |index| {
+                    if !idle || runner.locks.holds_guard(index) || runner.locks.must_rebuild(index)
+                    {
+                        return false;
+                    }
+                    matches!(
+                        runner
+                            .unit_cache
+                            .as_ref()
+                            .and_then(|cache| cache.reading(index)),
+                        Some(ReadPhase::Payload { .. })
+                    )
+                }) else {
                     break;
                 };
                 self.enqueue_ready(runner, job);
@@ -952,21 +975,36 @@ impl<'gctx> DrainState<'gctx> {
                     Ok(SharedProbe::Ready(None) | SharedProbe::Unavailable)
                         if self.capacity(runner) =>
                     {
-                        // Give another ready command the slot while an actual transfer
-                        // is in progress. Never hold a reservation or park a retried job.
+                        // Give another ready command the slot. When a link
+                        // is the last ready job, wait only for an actual
+                        // payload within the original prefetch deadline.
+                        // Never hold a reservation or park a retried job.
                         if pending.probe == AdmissionProbe::Initial
                             && pending.wait_role == WaitRole::Independent
-                            && !self.pending_queue.is_empty()
                             && !runner.locks.holds_guard(index)
                             && !runner.locks.must_rebuild(index)
-                            && runner
+                            && let Some(read) = runner
                                 .unit_cache
                                 .as_ref()
-                                .is_some_and(|cache| cache.reading(index))
+                                .and_then(|cache| cache.reading(index))
                         {
-                            self.leases.yield_to_reader(pending, index);
-                            misses += 1;
-                            continue;
+                            let until = match read {
+                                ReadPhase::Payload { deadline }
+                                    if self.idle_for_payload(runner)
+                                        && unit.mode.generates_executable()
+                                        && (unit.target.is_executable()
+                                            || unit.mode.is_any_test())
+                                        && runner.bcx.roots.contains(unit) =>
+                                {
+                                    self.leases.payload_window(Instant::now(), deadline)
+                                }
+                                _ => None,
+                            };
+                            if until.is_some() || !self.pending_queue.is_empty() {
+                                self.leases.yield_to_reader(pending, index, until);
+                                misses += 1;
+                                continue;
+                            }
                         }
                         match self
                             .leases
