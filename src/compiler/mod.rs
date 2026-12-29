@@ -227,7 +227,7 @@ fn compile_work(
     };
     Ok(BuildWork {
         command: work,
-        link_targets: Some(link_targets(runner, unit, false)?),
+        link_targets: link_targets(runner, unit, false)?,
     })
 }
 
@@ -448,7 +448,10 @@ fn replay(
         message_cache_path,
         output_options,
     );
-    Ok(work.then(link_targets(build_runner, unit, true)?))
+    Ok(match link_targets(build_runner, unit, true)? {
+        Some(links) => work.then(links),
+        None => work,
+    })
 }
 
 /// Coordinate publication when several targets share one storage reference.
@@ -1112,22 +1115,27 @@ fn verbose_if_simple_exit_code(err: Error) -> Error {
     }
 }
 
-/// Link the compiled target (often of form `foo-{metadata_hash}`) to the
-/// final target. This must happen during both "Fresh" and "Compile".
+/// Link the compiled target to its final path and report artifacts in JSON
+/// mode. Both steps apply to fresh units as well as newly compiled ones.
 fn link_targets(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
     fresh: bool,
-) -> CargoResult<Work> {
+) -> CargoResult<Option<Work>> {
     let bcx = build_runner.bcx;
     let outputs = build_runner.outputs(unit)?;
+    let json_messages = bcx.build_config.emit_json();
+    // Most dependencies stay in deps/. Only JSON messages need a list of
+    // existing files when there is nothing to link or export.
+    if !json_messages && outputs.iter().all(|output| output.hardlink.is_none()) {
+        return Ok(None);
+    }
     let export_dir = build_runner.files().export_dir();
     let package_id = unit.pkg.package_id();
     let manifest_path = PathBuf::from(unit.pkg.manifest_path());
     let profile = unit.profile.clone();
     let unit_mode = unit.mode;
     let features = unit.features.iter().map(|s| s.to_string()).collect();
-    let json_messages = bcx.build_config.emit_json();
     let executable = build_runner.get_executable(unit)?;
     let mut target = Target::clone(&unit.target);
     if let TargetSourcePath::Metabuild = target.src_path() {
@@ -1139,7 +1147,7 @@ fn link_targets(
         target.set_src_path(TargetSourcePath::Path(path));
     }
 
-    Ok(Work::new(move |state| {
+    Ok(Some(Work::new(move |state| {
         // If we're a "root crate", e.g., the target of this compilation, then we
         // hard link selected outputs from the unit's `out` directory into the artifact
         // directory. This means that `cargo build` will produce binaries in
@@ -1227,7 +1235,7 @@ fn link_targets(
             state.stdout(msg)?;
         }
         Ok(())
-    }))
+    })))
 }
 
 // For all plugin dependencies, add their -L paths (now calculated and present
