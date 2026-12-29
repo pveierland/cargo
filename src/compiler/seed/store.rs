@@ -383,11 +383,7 @@ impl Plan {
         if !duplicate && let Some(record) = pending {
             entries.push((record, record.value(history)));
         }
-        entries.sort_unstable_by(|(a, a_value), (b, b_value)| {
-            (u128::from(*b_value) * u128::from(a.bytes))
-                .cmp(&(u128::from(*a_value) * u128::from(b.bytes)))
-                .then_with(|| a.key.cmp(&b.key))
-        });
+        rank(&mut entries, remaining, slots);
         // Also enforce a newly reduced budget if this candidate cannot fit.
         let mut admitted = pending.is_none();
         for (record, value) in entries {
@@ -410,6 +406,50 @@ impl Plan {
         ensure!(!duplicate, "seed already present");
         ensure!(admitted, "seed exceeds retention or transfer budget");
         Ok(())
+    }
+}
+
+/// A small seed with high savings per byte can leave too little room
+/// for one much more valuable edit. Compare both orders before evicting
+/// anything, using only the capacity left after accounting for pins.
+fn rank(entries: &mut [(Record, u64)], bytes: u64, slots: usize) {
+    if entries.len() <= slots
+        && entries
+            .iter()
+            .try_fold(bytes, |left, (r, _)| left.checked_sub(r.bytes))
+            .is_some()
+    {
+        return;
+    }
+    let density = |(a, av): &(Record, u64), (b, bv): &(Record, u64)| {
+        (u128::from(*bv) * u128::from(a.bytes))
+            .cmp(&(u128::from(*av) * u128::from(b.bytes)))
+            .then_with(|| a.key.cmp(&b.key))
+    };
+    entries.sort_unstable_by(density);
+    // Bound the extra work to an ordinary inventory plus one candidate.
+    if slots == 0 || entries.len() < 2 || entries.len() > MAX_ENTRIES + 1 {
+        return;
+    }
+    // Both orders put zero-value records last. Skipping a zero-value
+    // candidate in collect therefore cannot change the estimated total.
+    let savings = |entries: &[(Record, u64)]| {
+        let mut left = bytes;
+        let mut total = 0u128;
+        let mut available = slots;
+        for (record, value) in entries {
+            if record.bytes <= left && available > 0 {
+                left -= record.bytes;
+                available -= 1;
+                total += u128::from(*value);
+            }
+        }
+        total
+    };
+    let original = savings(entries);
+    entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| density(a, b)));
+    if savings(entries) <= original {
+        entries.sort_unstable_by(density);
     }
 }
 
@@ -477,5 +517,42 @@ impl Snapshot {
         }
         // Removed entries can only increase available capacity.
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(bytes: u64, value: u64) -> (Record, u64) {
+        let key = ContentHash::of_bytes(&bytes.to_le_bytes());
+        let record = Record::new(key, bytes - RECORD_BYTES, Duration::ZERO).unwrap();
+        (record, value)
+    }
+
+    #[test]
+    fn retain_density_order_on_equal_or_better_total_savings() {
+        // The two smaller seeds together save 11. The larger
+        // alternative must beat that total, not just each individual.
+        for value in [10, 11, 12] {
+            let mut entries = [entry(5000, value), entry(2000, 5), entry(3000, 6)];
+            rank(&mut entries, 5000, 3);
+            assert_eq!(entries[0].0.bytes, if value > 11 { 5000 } else { 2000 });
+        }
+    }
+
+    #[test]
+    fn rank_accounts_for_slots_and_wide_totals() {
+        let mut entries = [
+            entry(u64::MAX, u64::MAX),
+            entry(1024, u64::MAX - 2),
+            entry(2048, u64::MAX - 1),
+        ];
+        // Both small entries fit. Their combined value exceeds u64::MAX.
+        rank(&mut entries, u64::MAX, 3);
+        assert_eq!(entries[0].0.bytes, 1024);
+        // With a single available slot the largest entry wins outright.
+        rank(&mut entries, u64::MAX, 1);
+        assert_eq!(entries[0].0.bytes, u64::MAX);
     }
 }

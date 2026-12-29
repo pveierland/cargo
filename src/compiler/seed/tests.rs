@@ -193,6 +193,34 @@ mod store {
     }
 
     #[test]
+    fn prefer_larger_savings_within_the_unpinned_budget() {
+        let root = tempfile::tempdir().unwrap();
+        if !locking_supported(root.path()) {
+            return;
+        }
+        let plan = plan(root.path(), 8192);
+        let a = ContentHash::of_bytes(b"a");
+        let b = ContentHash::of_bytes(b"b");
+        let c = ContentHash::of_bytes(b"c");
+        for key in [a, b] {
+            let record = Record::new(key, 2560, Duration::from_millis(200)).unwrap();
+            plan.reserve(record)
+                .unwrap()
+                .publish(&plan, key, Duration::from_millis(1))
+                .unwrap();
+        }
+        let pinned = plan.pin(a).unwrap();
+        // Each record costs another 512 bytes. Only 5120 bytes are free
+        // after the pin, so c competes with b and cannot displace a.
+        let larger = Record::new(c, 4608, Duration::from_millis(300)).unwrap();
+        let pending = plan.reserve(larger).unwrap();
+        assert!(pinned.path.exists());
+        assert!(!plan.store.join(b.to_string()).exists());
+        assert!(pending.path().exists());
+        assert!(plan.reserve(larger).is_err());
+    }
+
+    #[test]
     fn evict_expensive_generations_before_promising_new_families() {
         let root = tempfile::tempdir().unwrap();
         if !locking_supported(root.path()) {
