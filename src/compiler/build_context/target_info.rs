@@ -1001,13 +1001,25 @@ pub struct RustcTargetData<'gctx> {
 }
 
 impl<'gctx> RustcTargetData<'gctx> {
-    #[tracing::instrument(skip_all)]
     pub fn new(
         ws: &Workspace<'gctx>,
         requested_kinds: &[CompileKind],
     ) -> CargoResult<RustcTargetData<'gctx>> {
+        Self::new_with_rustc(ws, requested_kinds, None)
+    }
+
+    /// Reuse a compiler already queried for this workspace and invocation.
+    #[tracing::instrument(name = "new", skip_all)]
+    pub(crate) fn new_with_rustc(
+        ws: &Workspace<'gctx>,
+        requested_kinds: &[CompileKind],
+        rustc: Option<Rustc>,
+    ) -> CargoResult<RustcTargetData<'gctx>> {
         let gctx = ws.gctx();
-        let rustc = gctx.load_global_rustc(Some(ws))?;
+        let rustc = match rustc {
+            Some(rustc) => rustc,
+            None => gctx.load_global_rustc(Some(ws))?,
+        };
         let mut target_config = HashMap::default();
         let mut target_info = HashMap::default();
         let target_applies_to_host = gctx.target_applies_to_host()?;

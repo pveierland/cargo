@@ -62,7 +62,7 @@ use crate::util::interning::InternedString;
 use crate::util::log_message::LogMessage;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
-use crate::util::{CargoResult, StableHasher};
+use crate::util::{CargoResult, Rustc, StableHasher};
 use crate::workspace::profiles::Profiles;
 use crate::workspace::{PackageId, PackageSet, SourceId, TargetKind, Workspace};
 
@@ -200,7 +200,9 @@ fn compile_ws<'a>(
     let interner = UnitInterner::new();
     let logger = BuildLogger::maybe_new(ws, &options.build_config)?;
 
-    if let Some(ref logger) = logger {
+    // The logger needs the version before pre-flight validation. Keep the
+    // compiler for target discovery, which must still run after validation.
+    let rustc = if let Some(ref logger) = logger {
         let rustc = ws.gctx().load_global_rustc(Some(ws))?;
         let num_cpus = std::thread::available_parallelism()
             .ok()
@@ -228,9 +230,12 @@ fn compile_ws<'a>(
             let msg = machine_message::BuildStarted { run_id: &run_id }.to_json_string();
             writeln!(ws.gctx().shell().out(), "{msg}")?;
         }
-    }
+        Some(rustc)
+    } else {
+        None
+    };
 
-    let bcx = create_bcx(ws, options, &interner, logger.as_ref())?;
+    let bcx = create_bcx_with_rustc(ws, options, &interner, logger.as_ref(), rustc)?;
 
     if options.build_config.unit_graph {
         unit_graph::emit_serialized_unit_graph(&bcx.roots, &bcx.unit_graph, ws.gctx())?;
@@ -284,12 +289,22 @@ pub fn print<'a>(
 ///
 /// For how it works and what data it collects,
 /// please see the [module-level documentation](self).
-#[tracing::instrument(skip_all)]
 pub fn create_bcx<'a, 'gctx>(
     ws: &'a Workspace<'gctx>,
     options: &'a CompileOptions,
     interner: &'a UnitInterner,
     logger: Option<&'a BuildLogger>,
+) -> CargoResult<BuildContext<'a, 'gctx>> {
+    create_bcx_with_rustc(ws, options, interner, logger, None)
+}
+
+#[tracing::instrument(name = "create_bcx", skip_all)]
+fn create_bcx_with_rustc<'a, 'gctx>(
+    ws: &'a Workspace<'gctx>,
+    options: &'a CompileOptions,
+    interner: &'a UnitInterner,
+    logger: Option<&'a BuildLogger>,
+    rustc: Option<Rustc>,
 ) -> CargoResult<BuildContext<'a, 'gctx>> {
     let CompileOptions {
         ref build_config,
@@ -331,7 +346,8 @@ pub fn create_bcx<'a, 'gctx>(
     }
     gctx.validate_term_config()?;
 
-    let mut target_data = RustcTargetData::new(ws, &build_config.requested_kinds)?;
+    let mut target_data =
+        RustcTargetData::new_with_rustc(ws, &build_config.requested_kinds, rustc)?;
 
     let mut urls = Vec::new();
     let mut specs = spec.specs_with_urls(ws, &mut urls)?;

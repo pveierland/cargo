@@ -8,6 +8,50 @@ use cargo_test_support::str;
 use crate::prelude::*;
 
 #[cargo_test]
+fn build_logger_reuses_compiler_for_target_discovery() {
+    let p = project().file("src/lib.rs", "").build();
+    for analysis in [false, true] {
+        let mut cmd = p.cargo("check");
+        if analysis {
+            cmd.env("CARGO_BUILD_ANALYSIS_ENABLED", "true")
+                .arg("-Zbuild-analysis")
+                .masquerade_as_nightly_cargo(&["build-analysis"]);
+        } else {
+            cmd.arg("--timings");
+        }
+        let output = cmd
+            .env("CARGO_LOG", "cargo::util::rustc=debug")
+            .env("CARGO_CACHE_RUSTC_INFO", "0")
+            .run();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.matches(" -vV`").count(), 1, "{stderr}");
+        assert!(stderr.contains("--print=cfg"), "{stderr}");
+    }
+}
+
+#[cargo_test]
+fn timings_start_after_compiler_version_before_target_discovery() {
+    let p = project().file("src/lib.rs", "").build();
+    let command = "check --timings --message-format=json";
+    p.cargo(command)
+        .env("RUSTC", "missing-rustc-for-timings")
+        .with_status(101)
+        .with_stderr_contains("[..]missing-rustc-for-timings -vV[..]")
+        .with_stdout_data("")
+        .run();
+
+    let started = p
+        .cargo(command)
+        .env("RUSTFLAGS", "--invalid-flag-for-timings")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]failed to run `rustc` to learn about target-specific information",
+        )
+        .run_json();
+    assert_eq!(started["reason"], "build-started");
+}
+
+#[cargo_test]
 fn timings_works() {
     Package::new("dep", "0.1.0").publish();
 
