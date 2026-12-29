@@ -136,6 +136,7 @@ impl Request {
         metadata_only: bool,
     ) -> CargoResult<String> {
         let mut inputs = Vec::new();
+        let mut checksums = String::new();
         for file in &manifest.inputs {
             if matches!(file.path, RootedPath::Program(_) | RootedPath::SearchPath) {
                 // Only the linker used it, which the compiler does not report.
@@ -193,12 +194,20 @@ impl Request {
                 | RootedPath::Program(_)
                 | RootedPath::SearchPath => continue,
             };
-            inputs.push(
-                input
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("invalid input path"))?
-                    .replace(' ', "\\ "),
-            );
+            let escaped = input
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid input path"))?
+                .replace(' ', "\\ ");
+            if self.recipe.cache.checksum_freshness {
+                // Record the digest verified against this artifact. Rehashing
+                // here could bless a concurrent edit as a compiler input.
+                let len = fs::metadata(self.recipe.cwd.join(&input))?.len();
+                writeln!(
+                    checksums,
+                    "# checksum:blake3={digest} file_len:{len} {escaped}"
+                )?;
+            }
+            inputs.push(escaped);
         }
         anyhow::ensure!(!inputs.is_empty(), "missing dep-info");
         let prerequisites = inputs.join(" ");
@@ -217,6 +226,7 @@ impl Request {
         for input in inputs {
             writeln!(text, "{input}:")?;
         }
+        text.push_str(&checksums);
         for var in &manifest.env {
             let name = &var.name;
             anyhow::ensure!(valid_env_name(name), "invalid variable");

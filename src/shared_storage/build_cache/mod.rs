@@ -112,6 +112,7 @@ pub(crate) struct UnitCache {
     scripts: Outcomes,
     persistence: Option<Persistence>,
     local_archives: bool,
+    checksum_freshness: bool,
     /// Non-root units for which all local consumers use separate metadata.
     metadata_only: BTreeSet<UnitIndex>,
     publication_wait: Option<std::time::Duration>,
@@ -174,6 +175,9 @@ impl UnitCache {
             publication_wait,
             persistence,
             local_archives,
+            checksum_freshness: gctx.cli_unstable().checksum_freshness
+                && gctx.build_config()?.fingerprint
+                    == Some(crate::context::FingerprintMethod::Content),
             metadata_only: Self::metadata_only_dependencies(runner)?,
             store,
             toolchains: toolchain::Toolchains::default(),
@@ -491,7 +495,7 @@ fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
     if unit.profile.codegen_backend.is_some() || bcx.extra_args_for(unit).is_some() {
         return Err(Bypass::CompilerOptions);
     }
-    if bcx.gctx.cli_unstable().binary_dep_depinfo || bcx.gctx.cli_unstable().checksum_freshness {
+    if bcx.gctx.cli_unstable().binary_dep_depinfo {
         return Err(Bypass::Fingerprinting);
     }
     let mut excluded = Vec::new();
@@ -1778,9 +1782,23 @@ impl Request {
             return Ok(Capture::Rejected(PublicationStatus::Diagnostics));
         };
         let dep = fingerprint::parse_rustc_dep_info(dep_info)?;
+        if recipe.cache.checksum_freshness && dep.conflicting_checksums {
+            return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
+        }
         let mut inputs = Vec::new();
         let mut external = BTreeSet::new();
-        for reported in dep.files.keys() {
+        let mut external_checksums = BTreeMap::new();
+        for (reported, checksum) in &dep.files {
+            // A source may have changed during compilation, even if an editor
+            // restored its mtime. Never attach a snapshot to different bytes.
+            let expected = if recipe.cache.checksum_freshness {
+                let Some(hash) = checksum.and_then(|(_, sum)| sum.blake3()) else {
+                    return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
+                };
+                Some(ContentHash::from(hash))
+            } else {
+                None
+            };
             let path = recipe.cwd.join(reported);
             if paths::mtime(&path)? >= started {
                 return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
@@ -1803,11 +1821,23 @@ impl Request {
                     digest,
                 )
             } else if let Some(path) = recipe.external_file(reported) {
+                // Distinct compiler spellings can collapse to the same path.
+                // Never let a later read hide a different earlier checksum.
+                if let Some(expected) = expected
+                    && external_checksums
+                        .insert(path.clone(), expected)
+                        .is_some_and(|previous| previous != expected)
+                {
+                    return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
+                }
                 external.insert(path);
                 continue;
             } else {
                 return Ok(Capture::Rejected(PublicationStatus::UnverifiedInput));
             };
+            if expected.is_some_and(|expected| expected != *digest) {
+                return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
+            }
             inputs.push(CandidateFile {
                 path,
                 digest: InputDigest::Blake3(*digest),
@@ -1848,6 +1878,12 @@ impl Request {
             else {
                 return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
             };
+            if external_checksums
+                .get(&path)
+                .is_some_and(|expected| *expected != digest)
+            {
+                return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
+            }
             inputs.push(CandidateFile {
                 path,
                 digest: InputDigest::Blake3(digest),

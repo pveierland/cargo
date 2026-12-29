@@ -612,3 +612,47 @@ fn cache_history_times_documentation_commands() {
     assert!(unit["command_us"].as_u64().unwrap() > 0);
     assert_eq!(unit["decision"]["outcome"], "bypass");
 }
+
+#[cargo_test(nightly, reason = "requires -Zchecksum-hash-algorithm")]
+fn restored_checksums_track_content() {
+    let library = |dir: &str| {
+        project()
+            .at(dir)
+            .file("src/lib.rs", r#"#[path = "a b.rs"] pub mod value;"#)
+            .file("src/a b.rs", "pub const N: u8 = 1;")
+            .build()
+    };
+    let check = |p: &Project| {
+        let mut cmd = p.cargo("check -v -Zbuild-cache -Zchecksum-freshness");
+        cmd.masquerade_as_nightly_cargo(&[
+            "build-cache",
+            "checksum-freshness",
+            "fine-grain-locking",
+            "shared-object-storage",
+        ])
+        .env("CARGO_BUILD_FINGERPRINT", "content")
+        .arg("--config")
+        .arg(r#"profile.dev.trim-paths="all""#)
+        .env("CARGO_LOG", "cargo::shared_storage::build_cache=debug");
+        cmd
+    };
+    check(&library("seed")).run();
+    let shared = library("shared");
+    check(&shared)
+        .args(&["-Zfine-grain-locking", "-Zshared-object-storage"])
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+    let p = library("private build");
+    check(&p)
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+    let file = p.root().join("src/a b.rs");
+    let original = filetime::FileTime::from_last_modification_time(&file.metadata().unwrap());
+    p.change_file("src/a b.rs", "pub const N: u8 = 1;");
+    check(&p).with_stderr_contains("[FRESH] foo [..]").run();
+    p.change_file("src/a b.rs", "pub const N: u8 = 2;");
+    filetime::set_file_mtime(file, original).unwrap();
+    check(&p)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name foo [..]")
+        .run();
+}

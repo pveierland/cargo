@@ -34,6 +34,8 @@ pub struct RustcDepInfo {
     ///
     /// The optional checksums are parsed from the special `# checksum:...` comments.
     pub files: HashMap<PathBuf, Option<(u64, Checksum)>>,
+    /// Repeated checksum records disagree about at least one compiler input.
+    pub(crate) conflicting_checksums: bool,
     /// The list of environment variables we found that the rustc compilation
     /// depends on.
     ///
@@ -499,11 +501,23 @@ pub fn parse_rustc_dep_info(rustc_dep_info: &Path) -> CargoResult<RustcDepInfo> 
             else {
                 continue;
             };
-            let Some(path) = parts.next().map(PathBuf::from) else {
+            // rustc escapes spaces in checksum paths just as it does in prerequisites.
+            let Some(path) = parts.next().map(|s| PathBuf::from(s.replace("\\ ", " "))) else {
                 continue;
             };
 
-            ret.files.insert(path, Some((file_len, checksum)));
+            let current = (file_len, checksum);
+            if let Some(Some(previous)) = ret.files.insert(path, Some(current))
+                && previous != current
+            {
+                ret.conflicting_checksums = true;
+            }
+        }
+    }
+    if ret.conflicting_checksums {
+        // No choice of a duplicate record can establish local freshness.
+        for checksum in ret.files.values_mut() {
+            *checksum = None;
         }
     }
     return Ok(ret);
@@ -689,6 +703,10 @@ impl Checksum {
         Ok(ret)
     }
 
+    pub(crate) fn blake3(&self) -> Option<blake3::Hash> {
+        (self.algo == ChecksumAlgo::Blake3).then(|| self.value.into())
+    }
+
     pub fn algo(&self) -> ChecksumAlgo {
         self.algo
     }
@@ -764,6 +782,30 @@ pub enum InvalidChecksum {
 #[cfg(test)]
 mod encoded_dep_info {
     use super::*;
+
+    #[test]
+    fn conflicting_rustc_checksums_are_not_reusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.d");
+        let line = |data| {
+            format!(
+                "# checksum:blake3={} file_len:1 input.rs\n",
+                blake3::hash(data)
+            )
+        };
+        let original = line(b"a");
+        let edited = line(b"b");
+        for (middle, conflict) in [(&original, false), (&edited, true)] {
+            std::fs::write(
+                &path,
+                format!("out: input.rs\n{original}{middle}{original}"),
+            )
+            .unwrap();
+            let dep = parse_rustc_dep_info(&path).unwrap();
+            assert_eq!(dep.conflicting_checksums, conflict);
+            assert_eq!(dep.files[Path::new("input.rs")].is_none(), conflict);
+        }
+    }
 
     #[track_caller]
     fn gen_test(checksum: bool) {

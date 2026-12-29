@@ -850,3 +850,31 @@ fn implementation_pin_keeps_registry_dependency_scripts() {
         cmd.run();
     }
 }
+
+#[cargo_test(nightly, reason = "requires -Zchecksum-hash-algorithm")]
+fn restored_generated_checksum() {
+    const GENERATOR: &str = "[RUNNING] [..]rustc --crate-name generator [..]";
+    let check = |p: &Project| {
+        let mut cmd = p.cargo("check -p generator -v -Zbuild-cache -Zbuild-cache-script=generator -Zchecksum-freshness");
+        cmd.masquerade_as_nightly_cargo(&[
+            "build-cache",
+            "build-cache-script",
+            "checksum-freshness",
+        ])
+        .env("CARGO_BUILD_FINGERPRINT", "content");
+        cmd
+    };
+    // OUT_DIR is a literal env! input. Restore into the same location.
+    let p = fixture("generated", SCRIPT);
+    check(&p).with_stderr_contains(GENERATOR).run();
+    p.cargo("clean").run();
+    check(&p).with_stderr_does_not_contain(GENERATOR).run();
+    check(&p)
+        .with_stderr_contains("[FRESH] generator [..]")
+        .run();
+    let file = run_files(&p).generated.join("gen/text");
+    let old = filetime::FileTime::from_last_modification_time(&file.metadata().unwrap());
+    std::fs::write(&file, "two").unwrap();
+    filetime::set_file_mtime(file, old).unwrap();
+    check(&p).with_stderr_contains(GENERATOR).run();
+}

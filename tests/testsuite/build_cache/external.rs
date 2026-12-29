@@ -322,3 +322,72 @@ mod macros {
             .run();
     }
 }
+
+#[cargo_test(nightly, reason = "requires -Zchecksum-hash-algorithm")]
+fn restored_external_binary_checksum() {
+    let make = |root| {
+        let p = workspace(
+            root,
+            r#"pub const DATA: &[u8] = include_bytes!("../../asset");"#,
+        );
+        std::fs::write(p.root().join("asset"), [0xff, 0, 0xfe]).unwrap();
+        p
+    };
+    let check = |p: &Project| {
+        let mut cmd = p.cargo("check -p member -v -Zbuild-cache -Zchecksum-freshness");
+        cmd.masquerade_as_nightly_cargo(&["build-cache", "checksum-freshness"])
+            .env("CARGO_BUILD_FINGERPRINT", "content");
+        cmd
+    };
+    check(&make("seed")).with_stderr_contains(MEMBER).run();
+    let p = make("consumer");
+    check(&p).with_stderr_does_not_contain(MEMBER).run();
+    check(&p).with_stderr_contains("[FRESH] member [..]").run();
+    let file = p.root().join("asset");
+    let old = filetime::FileTime::from_last_modification_time(&file.metadata().unwrap());
+    std::fs::write(&file, [0xff, 1, 0xfe]).unwrap();
+    filetime::set_file_mtime(file, old).unwrap();
+    check(&p).with_stderr_contains(MEMBER).run();
+}
+
+#[cfg(unix)]
+#[cargo_test(nightly, reason = "requires -Zchecksum-hash-algorithm")]
+fn compiler_read_a_transient_input() {
+    // Replace the file for rustc only. Both Cargo snapshots see the same
+    // inode, contents and mtime, so only the compiler's checksum differs.
+    for (dir, input, source) in [
+        ("package", "member/src/data", r#"include_str!("data");"#),
+        ("external", "data", r#"include_str!("../../data");"#),
+    ] {
+        let p = workspace(dir, &format!("pub const DATA: &str = {source}"));
+        p.change_file(input, "original");
+        let driver = project()
+            .at(format!("{dir}-driver"))
+            .executable(
+                "rustc",
+                &format!(
+                    r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" --crate-name member "*)
+        mv {input} {input}.saved
+        trap 'mv {input}.saved {input}' EXIT
+        printf '%s' modified > {input}
+        rustc "$@"
+        ;;
+    *) exec rustc "$@" ;;
+esac
+"#
+                ),
+            )
+            .build();
+        p.cargo("check -p member -Zbuild-cache -Zchecksum-freshness")
+            .masquerade_as_nightly_cargo(&["build-cache", "checksum-freshness"])
+            .env("CARGO_BUILD_FINGERPRINT", "content")
+            .env("RUSTC", driver.root().join("rustc"))
+            .env("CARGO_LOG", "cargo::build_cache_report=debug")
+            .with_stderr_contains(r#"[..]"publication":"changed-inputs"[..]"#)
+            .run();
+        assert_eq!(p.read_file(input), "original");
+    }
+}

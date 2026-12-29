@@ -180,6 +180,7 @@ mod tests {
             scripts: Default::default(),
             persistence: None,
             local_archives: false,
+            checksum_freshness: false,
             metadata_only: Default::default(),
             publication_wait: None,
             lookups: Default::default(),
