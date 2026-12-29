@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use super::effects::{Evidence, Placement, Surroundings, Unshared, Watch};
 use super::environment::SEARCH_PATH;
 use super::lease::Turn;
-use super::macros::Withheld;
+use super::macros::{NativeOutput, Program, UncoveredInput, Withheld};
 use super::relocation::Relocation;
 use super::report::{Measurement, PublicationStatus};
 use super::{
@@ -199,14 +199,14 @@ impl Recipe {
         let directory = if let Some(run) = &mut self.fixed_run
             && run.select(cmd)
         {
-            directory::Destination::capture(
+            Some(directory::Destination::capture(
                 &self.surroundings,
                 cmd,
                 out,
                 run,
                 executable,
                 &mut hash,
-            )
+            ))
         } else {
             self.fixed_run = None;
             None
@@ -275,7 +275,9 @@ pub(crate) struct Request {
     /// The ordinary `OUT_DIR`.
     out: PathBuf,
     previous: PreviousFiles,
-    directory: Option<Box<directory::Destination>>,
+    /// A selected location can be unavailable for this run. Only report
+    /// that reason if the observed output actually needs a private tree.
+    directory: Option<Result<Box<directory::Destination>, NativeOutput>>,
 }
 
 /// How to get the result of a script.
@@ -468,7 +470,23 @@ pub(crate) enum Verdict {
     },
 }
 
+impl Verdict {
+    fn private_output(reason: NativeOutput) -> Self {
+        Self::Withheld {
+            reason: Withheld {
+                program: Program::BuildScript {},
+                input: UncoveredInput::NativeOutput(reason),
+            },
+            output: None,
+        }
+    }
+}
+
 impl Request {
+    fn destination(&self) -> Option<&directory::Destination> {
+        self.directory.as_ref()?.as_deref().ok()
+    }
+
     // Even an occupied run directory can have valid dependency metadata.
     // Keep location checks independent of whether we can install a tree.
     fn dependency_outputs(&self) -> &[PathBuf] {
@@ -476,6 +494,10 @@ impl Request {
             .fixed_run
             .as_deref()
             .map_or(&[], |run| &run.outputs)
+    }
+
+    pub(crate) fn previous_native_output(&self) -> bool {
+        self.recipe.private_native_output() && self.previous == PreviousFiles::Present
     }
 
     pub(crate) fn outcomes(&self) -> Admission<'_> {
@@ -493,7 +515,7 @@ impl Request {
         measurement: Option<&Measurement>,
         notify: impl FnOnce(),
     ) -> Plan<'_> {
-        if self.recipe.private_native_output() && self.previous == PreviousFiles::Present {
+        if self.previous_native_output() {
             return Plan::RunLocally(None);
         }
         if let Some(found) = self.find(cmd) {
@@ -649,7 +671,7 @@ impl Request {
                 continue;
             };
             let request = if matches!(manifest.result, RunResult::BuildDirectory { .. }) {
-                let Some(destination) = &self.directory else {
+                let Some(destination) = self.destination() else {
                     continue;
                 };
                 destination.request_hash(self)
@@ -692,7 +714,7 @@ impl Request {
             } => (stdout, stderr, tree),
             RunResult::BuildDirectory { .. } => {
                 ensure!(
-                    self.directory.is_some()
+                    self.destination().is_some()
                         && manifest.folder.is_none()
                         && manifest.evidence.initial.is_none(),
                     "unexpected build directory"
@@ -975,7 +997,7 @@ impl Request {
     pub(crate) fn finish(
         &self,
         initial: Option<&mut Initial<'_>>,
-        watch: Watch<'_>,
+        watch: Option<Watch<'_>>,
         cmd: &ProcessBuilder,
         output: &std::process::Output,
         parsed: &BuildOutput,
@@ -983,14 +1005,23 @@ impl Request {
         measurement: Option<&Measurement>,
     ) -> CargoResult<Verdict> {
         if self.previous == PreviousFiles::Present {
-            watch.abandon();
-            return Ok(Verdict::Local);
+            if let Some(watch) = watch {
+                watch.abandon();
+            }
+            return Ok(if self.previous_native_output() {
+                Verdict::private_output(NativeOutput::Destination)
+            } else {
+                Verdict::Local
+            });
         }
+        let Some(watch) = watch else {
+            return Ok(Verdict::Local);
+        };
         let written = initial
             .as_deref()
             .map_or(self.out.as_path(), Initial::path)
             .to_owned();
-        let fixed_temporary = self.directory.is_some() && watch.fixed_temporary();
+        let fixed_temporary = self.recipe.fixed_run.is_some() && watch.fixed_temporary();
         let evidence = match watch.finish(started, self.dependency_outputs()) {
             Ok(evidence) => evidence,
             Err(Unshared { reason, placement }) => {
@@ -1072,12 +1103,14 @@ impl Request {
         }
         if placement != Placement::Anywhere {
             if placement == Placement::Dependency || self.recipe.private_native_output() {
-                let Some(destination) = &self.directory else {
-                    return Ok(Verdict::Local);
-                };
                 if !fixed_temporary {
-                    return Ok(Verdict::Local);
+                    return Ok(Verdict::private_output(NativeOutput::Temporary));
                 }
+                let destination = match &self.directory {
+                    Some(Ok(destination)) => destination,
+                    Some(Err(reason)) => return Ok(Verdict::private_output(*reason)),
+                    None => return Ok(Verdict::Local),
+                };
                 return self.record_directory(
                     destination,
                     conditions,

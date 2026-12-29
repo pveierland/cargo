@@ -1189,8 +1189,28 @@ fn virtual_native_output_in_build_directory() {
     std::fs::write(pc(&existing), "private").unwrap();
     virtual_native(&existing, "one")
         .with_stderr_contains(VIRTUAL_RUN)
+        .with_stderr_contains(
+            "[..]was not shared because it did not start with verified empty output and run directories",
+        )
         .run();
     assert_eq!(std::fs::read_to_string(pc(&existing)).unwrap(), "private");
+
+    // Empty directories with different modes also prevent installation.
+    // Removing their contents cannot fix a permissions mismatch.
+    use std::os::unix::fs::PermissionsExt as _;
+    let mismatch = native_worktree("different-permissions");
+    let out = mismatch.build_dir().join(relative);
+    for (dir, mode) in [(out.with_file_name("run"), 0o750), (out, 0o700)] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    virtual_native(&mismatch, "one")
+        .with_stderr_contains(VIRTUAL_RUN)
+        .with_stderr_contains(
+            "[..]was not shared because it had incompatible output or run directory permissions",
+        )
+        .run();
+    assert_eq!(std::fs::read_to_string(pc(&mismatch)).unwrap(), expected);
 }
 
 #[cargo_test]
@@ -1265,6 +1285,61 @@ fn virtual_native_output_retains_stderr_bytes() {
 }
 
 #[cargo_test]
+fn virtual_native_output_explains_unrepresentable_names() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(
+        r#"
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = std::ffi::OsStr::from_bytes(b"header-\xff.h");
+        std::fs::write(out.join(name), b"header").unwrap();
+    "#,
+    );
+    virtual_native(&native_worktree("first"), "one")
+        .with_stderr_contains(
+            "[..]was not shared because it produced an unsupported native output tree [..]",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn virtual_native_output_explains_unusable_streams() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(r#"eprintln!("private diagnostic\0");"#);
+    let p = native_worktree("private");
+    virtual_native(&p, "one")
+        .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache", "build-analysis"])
+        .args(&["-Zbuild-analysis", "--config", "storage.history=true"])
+        .with_stderr_contains(
+            "[..]was not shared because it wrote stdout or stderr that cannot be replayed safely",
+        )
+        .with_stderr_does_not_contain("[..]private diagnostic[..]")
+        .with_stdout_contains("/cargo/build/debug/[..]/out")
+        .run();
+    p.cargo("report cache -Zbuild-analysis --all-projects")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .with_stdout_contains("Results kept local")
+        .with_stdout_does_not_contain("Not shared because of a macro")
+        .run();
+    let output = p
+        .cargo("report cache -Zbuild-analysis --format json --redact --all-projects")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .run();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["withheld"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["input"]["native-output"] == "streams" && row["jobs"] == 1 })
+    );
+    assert!(!report.to_string().contains("private diagnostic"));
+}
+
+#[cargo_test]
 fn virtual_native_output_preserves_modes_and_internal_links() {
     use std::os::unix::fs::MetadataExt;
 
@@ -1302,6 +1377,11 @@ fn virtual_native_output_preserves_modes_and_internal_links() {
         for i in 0..2 {
             let p = native_worktree(&format!("{kind}-{i}"));
             let mut cargo = virtual_native(&p, kind);
+            if kind == "special" {
+                cargo.with_stderr_contains(
+                    "[..]was not shared because it produced an unsupported native output tree [..]",
+                );
+            }
             if i == 0 || matches!(kind, "cycle" | "special") {
                 cargo.with_stderr_contains(VIRTUAL_RUN);
             } else {
@@ -1435,12 +1515,10 @@ fn virtual_native_output_rejects_large_manifest_before_storing_files() {
         .join(&digest[2..]);
     for name in ["first", "second"] {
         virtual_native(&native_worktree(name), "one")
-            .env(
-                "CARGO_LOG",
-                "cargo::shared_storage::build_cache::runs=debug",
-            )
             .with_stderr_contains(VIRTUAL_RUN)
-            .with_stderr_contains("[..]native script output exceeds the manifest limit[..]")
+            .with_stderr_contains(
+                "[..]was not shared because it exceeded the native output manifest size limit",
+            )
             .run();
         assert!(!object.exists());
     }
@@ -2699,6 +2777,34 @@ fn virtual_consumer_folder(advertise: bool) {
     // The first worktree still has the original, nonempty OUT_DIR.
     first.change_file("trigger", "rerun");
     reuse(&first);
+}
+
+#[cargo_test]
+fn virtual_native_output_explains_occupied_consumer_run() {
+    if !crate::virtual_paths::supported() {
+        return;
+    }
+    native_package(r#"println!("cargo::metadata=root={}", out.display());"#);
+    let p = native_worktree("consumer");
+    p.change_file(
+        "build.rs",
+        r#"fn main() {
+        println!("cargo::rerun-if-env-changed=NATIVE_INPUT");
+        if std::env::var("NATIVE_INPUT").unwrap() == "write" {
+            let out = std::env::var("OUT_DIR").unwrap();
+            let root = std::env::var("DEP_NATIVE_ROOT").unwrap();
+            std::fs::write(format!("{out}/root"), root).unwrap();
+        }
+    }"#,
+    );
+    // Only the run record remains after the first invocation.
+    virtual_native(&p, "empty").run();
+    virtual_native(&p, "write")
+        .with_stderr_contains(
+            "[..]build script of `member [..]was not shared because it did not start with verified empty output and run directories",
+        )
+        .with_stderr_does_not_contain("[..]wrote the location `/cargo/build`[..]")
+        .run();
 }
 
 #[cargo_test]

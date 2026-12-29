@@ -45,7 +45,22 @@ impl Macros {
     }
 }
 
-/// An input of an expansion that the request does not cover.
+/// Why a native build directory could not be shared. Keep script output
+/// and paths out of both diagnostics and the build history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum NativeOutput {
+    Destination,
+    Location,
+    Permissions,
+    Temporary,
+    Streams,
+    Changed,
+    Tree,
+    Size,
+}
+
+/// An input or output that the request does not cover.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum UncoveredInput {
@@ -59,6 +74,7 @@ pub(crate) enum UncoveredInput {
     Search(PathBuf),
     /// The output contains this directory, which is only valid locally.
     Location(PathBuf),
+    NativeOutput(NativeOutput),
     /// Too many inputs to compare.
     Excessive,
     /// Nothing is known about the inputs.
@@ -76,6 +92,24 @@ impl fmt::Display for UncoveredInput {
                 write!(f, "searched above the worktree for `{}`", path.display())
             }
             Self::Location(path) => write!(f, "wrote the location `{}`", path.display()),
+            Self::NativeOutput(reason) => f.write_str(match reason {
+                NativeOutput::Destination => {
+                    "did not start with verified empty output and run directories"
+                }
+                NativeOutput::Location => {
+                    "could not verify the location of its output and run directories"
+                }
+                NativeOutput::Permissions => "had incompatible output or run directory permissions",
+                NativeOutput::Temporary => "could not use the fixed temporary directory",
+                NativeOutput::Streams => "wrote stdout or stderr that cannot be replayed safely",
+                NativeOutput::Changed => {
+                    "ran with a changed or unverifiable program or output directory"
+                }
+                NativeOutput::Tree => {
+                    "produced an unsupported native output tree (check permissions, links and size)"
+                }
+                NativeOutput::Size => "exceeded the native output manifest size limit",
+            }),
             Self::Excessive => write!(f, "used too many files"),
             Self::Unobserved => write!(f, "could not be observed"),
         }
@@ -111,6 +145,12 @@ pub(crate) struct Withheld {
     #[serde(flatten)]
     pub(crate) program: Program,
     pub(crate) input: UncoveredInput,
+}
+
+impl Withheld {
+    pub(crate) fn is_native_output(&self) -> bool {
+        matches!(self.input, UncoveredInput::NativeOutput(_))
+    }
 }
 
 impl fmt::Display for Withheld {

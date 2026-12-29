@@ -152,10 +152,12 @@ impl Destination {
         layout: &Layout,
         executable: ContentHash,
         hash: &mut KeyHasher,
-    ) -> Option<Box<Self>> {
-        let parent = out.parent()?;
-        let temporary = surroundings.logical_temporary(out)?;
-        let permissions = directory_mode(out)?;
+    ) -> Result<Box<Self>, NativeOutput> {
+        let parent = out.parent().ok_or(NativeOutput::Location)?;
+        let temporary = surroundings
+            .logical_temporary(out)
+            .ok_or(NativeOutput::Temporary)?;
+        let permissions = directory_mode(out).ok_or(NativeOutput::Location)?;
         let run = layout.path.as_path();
         // Keep the native producer's request stable even when this
         // checkout already has a run record. A consumer may ignore the
@@ -166,20 +168,27 @@ impl Destination {
         if cmd.get_env("OUT_DIR").as_deref() != Some(out.as_os_str())
             || parent.join("out") != out
             || parent.join("run") != run
-            || !script::empty_directory(out)
-            || !script::empty_directory(run)
-            || parent.canonicalize().ok()?.as_os_str() != parent.as_os_str()
-            || permissions > 0o777
-            || permissions & 0o700 != 0o700
-            || directory_mode(run)? != permissions
-            || !absent(&temporary)
+            || !parent
+                .canonicalize()
+                .is_ok_and(|p| p.as_os_str() == parent.as_os_str())
         {
-            return None;
+            return Err(NativeOutput::Location);
         }
-        Some(Box::new(Self {
-            parent: Handle::from_path(parent).ok()?,
-            out: Handle::from_path(out).ok()?,
-            run: Handle::from_path(run).ok()?,
+        let run_mode = directory_mode(run).ok_or(NativeOutput::Location)?;
+        if permissions > 0o777 || permissions & 0o700 != 0o700 || run_mode != permissions {
+            return Err(NativeOutput::Permissions);
+        }
+        if !script::empty_directory(out) || !script::empty_directory(run) {
+            return Err(NativeOutput::Destination);
+        }
+        if !absent(&temporary) {
+            return Err(NativeOutput::Temporary);
+        }
+        let pin = |path: &Path| Handle::from_path(path).map_err(|_| NativeOutput::Location);
+        Ok(Box::new(Self {
+            parent: pin(parent)?,
+            out: pin(out)?,
+            run: pin(run)?,
             temporary,
             mode: permissions,
             executable,
@@ -219,16 +228,20 @@ impl Destination {
         hash.finish_hash()
     }
 
-    fn unchanged(&self, request: &Request) -> bool {
+    fn recheck(&self, request: &Request) -> Result<(), NativeOutput> {
+        if !absent(&self.temporary) {
+            return Err(NativeOutput::Temporary);
+        }
         let out = &request.out;
-        let Some(Layout { path: run, .. }) = request.recipe.fixed_run.as_deref() else {
-            return false;
-        };
-        let Some(parent) = out.parent() else {
-            return false;
-        };
+        let run = &request
+            .recipe
+            .fixed_run
+            .as_ref()
+            .ok_or(NativeOutput::Changed)?
+            .path;
+        let parent = out.parent().ok_or(NativeOutput::Changed)?;
         let same = |path: &Path, old: &Handle| Handle::from_path(path).is_ok_and(|new| &new == old);
-        same(parent, &self.parent)
+        (same(parent, &self.parent)
             && same(out, &self.out)
             && same(run, &self.run)
             && parent
@@ -236,8 +249,9 @@ impl Destination {
                 .is_ok_and(|p| p.as_os_str() == parent.as_os_str())
             && directory_mode(out) == Some(self.mode)
             && directory_mode(run) == Some(self.mode)
-            && absent(&self.temporary)
-            && request.recipe.digest(&request.program) == Some(self.executable)
+            && request.recipe.digest(&request.program) == Some(self.executable))
+        .then_some(())
+        .ok_or(NativeOutput::Changed)
     }
 
     fn accepts(&self, permissions: Option<u32>) -> bool {
@@ -255,6 +269,8 @@ impl Destination {
         for entry in walkdir::WalkDir::new(root).min_depth(1) {
             let entry = entry.ok()?;
             let name = entry.path().strip_prefix(root).ok()?;
+            // The manifest represents output names as UTF-8.
+            let spelling = name.to_str()?;
             budget = remaining_budget(budget, name)?;
             let meta = entry.metadata().ok()?;
             let mode = meta.mode() & 0o7777;
@@ -264,7 +280,7 @@ impl Destination {
                         return None;
                     }
                     budget = remaining_budget(budget, name)?;
-                    modes.insert(name.to_str()?.to_owned(), mode);
+                    modes.insert(spelling.to_owned(), mode);
                 }
             } else if meta.is_file() {
                 if !self.accepts(Some(mode)) {
@@ -291,6 +307,8 @@ impl Destination {
                 return None;
             }
             let first = names.pop_first()?;
+            // Each alias repeats the source name in the manifest.
+            budget = budget.checked_sub(names.len().checked_mul(first.as_os_str().len())?)?;
             links.extend(names.into_iter().map(|name| (name, first.clone())));
         }
         Some(Inventory {
@@ -445,12 +463,17 @@ impl Request {
         started: FileTime,
         measurement: Option<&Measurement>,
     ) -> CargoResult<Verdict> {
-        let stdout = std::str::from_utf8(&output.stdout)?;
-        if !self.usable_streams(stdout, &output.stderr) || !destination.unchanged(self) {
-            return Ok(Verdict::Local);
+        let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
+            return Ok(Verdict::private_output(NativeOutput::Streams));
+        };
+        if !self.usable_streams(stdout, &output.stderr) {
+            return Ok(Verdict::private_output(NativeOutput::Streams));
+        }
+        if let Err(reason) = destination.recheck(self) {
+            return Ok(Verdict::private_output(reason));
         }
         let Some(Inventory { hard_links, modes }) = destination.inventory(&self.out) else {
-            return Ok(Verdict::Local);
+            return Ok(Verdict::private_output(NativeOutput::Tree));
         };
         let (tree, mut files) = Self::collect_files(&self.out, |path, digest| {
             let meta = path.symlink_metadata()?;
@@ -469,7 +492,7 @@ impl Request {
             );
         }
         if !destination.valid_tree(&tree, &files, &hard_links, &modes) {
-            return Ok(Verdict::Local);
+            return Ok(Verdict::private_output(NativeOutput::Tree));
         }
         conditions.request = destination.request_hash(self);
         let manifest = Manifest {
@@ -502,7 +525,7 @@ impl Request {
         // A tree too large to publish must not populate the object store.
         if encode_manifest(&manifest)?.len() as u64 > MAX_MANIFEST {
             tracing::debug!("native script output exceeds the manifest limit");
-            return Ok(Verdict::Local);
+            return Ok(Verdict::private_output(NativeOutput::Size));
         }
         let store = &self.recipe.surroundings.cache.store;
         for (name, file) in &manifest.files {
@@ -521,7 +544,7 @@ impl Request {
         cmd: &ProcessBuilder,
         parse: impl FnOnce(&[u8]) -> CargoResult<BuildOutput>,
     ) -> CargoResult<(script::Staged, BTreeSet<String>)> {
-        let destination = self.directory.as_ref().context("missing build directory")?;
+        let destination = self.destination().context("missing build directory")?;
         let Saved { entry, manifest } = saved;
         let RunResult::BuildDirectory {
             stdout,
@@ -605,7 +628,7 @@ impl Request {
         }
         times.install(&out, directories.iter().chain(files.keys()))?;
         ensure!(
-            destination.unchanged(self) && self.is_met(&manifest.evidence, cmd, Some(&root)),
+            destination.recheck(self).is_ok() && self.is_met(&manifest.evidence, cmd, Some(&root)),
             "native script inputs or output changed during restore"
         );
         let staged = script::Staged {

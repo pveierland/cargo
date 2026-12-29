@@ -1197,8 +1197,10 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             parsed_output.shared_out_dir = Some(initial.path().to_owned());
         }
 
+        // With previous native files, Cargo can decline sharing without
+        // observing the run. Still explain that decision after success.
         if let Some(shared) = &shared
-            && let Some(watch) = watch
+            && (watch.is_some() || shared.previous_native_output())
         {
             let _record = state
                 .measurement
@@ -1249,8 +1251,13 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 }) => {
                     if verbosity == Verbosity::Verbose {
                         let input = &reason.input;
+                        let action = if reason.is_native_output() {
+                            "was not shared"
+                        } else {
+                            "runs in every worktree"
+                        };
                         state.stderr(format!(
-                            "note: the build script of `{id}` runs in every worktree because it {input}"
+                            "note: the build script of `{id}` {action} because it {input}"
                         ))?;
                     }
                     if let Some(report) = &state.measurement {

@@ -346,6 +346,7 @@ impl Aggregate {
             UncoveredInput::Change(file) => UncoveredInput::Change(path(file)),
             UncoveredInput::Search(file) => UncoveredInput::Search(path(file)),
             UncoveredInput::Location(directory) => UncoveredInput::Location(path(directory)),
+            UncoveredInput::NativeOutput(reason) => UncoveredInput::NativeOutput(*reason),
             UncoveredInput::Socket => UncoveredInput::Socket,
             UncoveredInput::Excessive => UncoveredInput::Excessive,
             UncoveredInput::Unobserved => UncoveredInput::Unobserved,
