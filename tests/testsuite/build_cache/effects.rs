@@ -277,7 +277,7 @@ fn dependence_on_the_worktree() {
 
 #[cargo_test]
 fn incomplete_observation() {
-    withholds(
+    let p = package(
         "background",
         r#"
         use std::process::Stdio;
@@ -285,8 +285,10 @@ fn incomplete_observation() {
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn().unwrap();
         "#,
-        "could not be observed",
     );
+    cargo(&p)
+        .with_stderr_contains("[..]was not shared because it could not be observed")
+        .run();
 }
 
 /// The checksum already identifies the files of the package.

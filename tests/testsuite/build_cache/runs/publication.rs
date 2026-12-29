@@ -57,6 +57,38 @@ fn unrepresentable_trial_output_is_not_retried() {
 }
 
 #[cargo_test]
+fn unreadable_output_does_not_disable_later_turns() {
+    // Removing an empty OUT_DIR makes the post-run scan fail even when
+    // running as root. The script itself and the observer both succeed.
+    let script = r#"
+        if Path::new("remove").exists() {
+            std::fs::remove_dir(&out).unwrap();
+        }
+    "#;
+    let p = worktree("missing", script, "");
+    p.change_file("remove", "");
+    let output = cargo(&p, "check")
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stderr_contains("[..]produced output that Cargo could not read[..]")
+        .with_stderr_contains(RUN)
+        .run();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        member_script_record(&stderr)["publication"],
+        "record-error",
+        "{stderr}"
+    );
+    assert!(
+        p.glob(paths::cargo_home().join("storage/v2/.locks/leases/*/*.lock"))
+            .all(|lock| lock.unwrap().metadata().unwrap().len() == 0)
+    );
+    cargo(&worktree("present", script, ""), "check")
+        .with_stderr_contains(RUN)
+        .run();
+    reuses(&worktree("restored", script, ""));
+}
+
+#[cargo_test]
 fn unrepresentable_symlink_target_suppresses_future_turns() {
     let script = r#"
         use std::os::unix::ffi::OsStrExt;
@@ -94,6 +126,46 @@ fn permanent_trial_refusal(body: &str) {
         .with_stderr_does_not_contain(trial)
         .with_stderr_contains(RUN)
         .run();
+}
+
+#[cargo_test]
+fn interrupted_and_unobserved_trials_are_retried() {
+    let trial = r#"
+        if !out.ends_with("out") {
+            match std::fs::read_to_string("action").as_deref() {
+                Ok("interrupt") => std::process::abort(),
+                Ok(action) => {
+                    // A path longer than PATH_MAX cannot be observed.
+                    assert!(std::fs::metadata("x".repeat(8192)).is_err());
+                    if action == "fail" {
+                        std::process::exit(1);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    "#;
+    let script = format!("{EMBED} {trial}");
+    let project = |name| worktree(name, &script, EMBEDDED);
+    executes(&project("initial"));
+    for action in ["interrupt", "incomplete", "fail"] {
+        let p = project(action);
+        p.change_file("action", action);
+        cargo(&p, "check")
+            .env(
+                "CARGO_LOG",
+                "cargo::shared_storage::build_cache::runs=debug",
+            )
+            .with_stderr_contains("[..]starting a build script trial[..]")
+            .with_stderr_contains(RUN)
+            .run();
+        assert!(folders().is_empty());
+    }
+    cargo(&project("retry"), "check")
+        .with_stderr_contains(RUN)
+        .run();
+    assert_eq!(folders().len(), 1);
+    reuses(&project("restored"));
 }
 
 #[cargo_test]
@@ -140,7 +212,16 @@ fn changed_input_allows_another_attempt_in_a_permanent_folder() {
     let first = project("ordinary");
     change(&first);
     let transient = "[..]was not shared because it observed an input[..]/input[..]";
-    check(&first).with_stderr_contains(transient).run();
+    let output = check(&first)
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stderr_contains(transient)
+        .run();
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        member_script_record(&log)["publication"],
+        "changed-inputs",
+        "{log}"
+    );
     // A race must not disable coordination on the next attempt.
     assert!(
         first
@@ -226,6 +307,8 @@ fn waiters_fall_back_after_a_trial_input_changes() {
     let spawn = |p: &Project| {
         let log = p.root().with_extension("log");
         let child = cargo(p, "check")
+            .masquerade_as_nightly_cargo(&["build-analysis", "build-cache"])
+            .args(&["-Zbuild-analysis", "--config", "storage.history=true"])
             .env(
                 "CARGO_LOG",
                 "cargo::shared_storage::build_cache::runs=debug",
@@ -294,6 +377,24 @@ fn waiters_fall_back_after_a_trial_input_changes() {
         let log = std::fs::read_to_string(log).unwrap();
         assert!(status.success(), "{log}");
         attempts += log.matches("starting a build script trial").count();
+        let waited = p.root() != owner.root();
+        assert_eq!(log.matches(WAITS).count(), usize::from(waited), "{log}");
+        let output = p
+            .cargo("report cache -Zbuild-analysis --format json --group-by mode")
+            .masquerade_as_nightly_cargo(&["build-analysis"])
+            .run();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let script = report["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == "run-custom-build")
+            .unwrap();
+        assert_eq!(
+            script["totals"]["lease_wait_us"].as_u64().unwrap() > 0,
+            waited,
+            "{report}"
+        );
         assert_eq!(
             log.contains("was not shared because it observed an input"),
             p.root() == owner.root(),

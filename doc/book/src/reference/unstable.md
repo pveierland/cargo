@@ -4091,8 +4091,17 @@ or disable [sharing](#keeping-the-results-of-a-package-local) for the package.
 If another build is running the script with the same inputs, Cargo waits for its
 result. The builds have to agree on everything that Cargo knows before the
 script runs, including
-[`storage.build-cache-host-link-id`](#reusing-host-programs) if it is set. Cargo
-does not wait again for a script whose result was not shared.
+[`storage.build-cache-host-link-id`](#reusing-host-programs) if it is set.
+If Cargo cannot share an ordinary run, later builds with the same known
+inputs skip the wait. They still check for a shared result. For example,
+Cargo skips the wait after an incomplete observation or a write outside
+the output directory. If an input changed during the run or an I/O
+error prevented Cargo from recording the result, later builds can wait
+again.
+
+If a trial in a [permanent folder](#permanent-folders) is interrupted or
+cannot be observed, Cargo falls back to the ordinary `OUT_DIR`. Another
+worktree can still try the permanent folder.
 
 When a build script starts Cargo, the parent may be waiting for the child.
 Cargo recognizes these calls by an inherited `OUT_DIR` or the virtual

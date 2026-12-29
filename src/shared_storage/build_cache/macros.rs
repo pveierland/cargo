@@ -81,6 +81,8 @@ pub(crate) enum UncoveredInput {
     NativeOutput(NativeOutput),
     /// Too many inputs to compare.
     Excessive,
+    /// Observation completed, but reading the output failed.
+    UnreadableOutput,
     /// Nothing is known about the inputs.
     Unobserved,
 }
@@ -124,6 +126,7 @@ impl fmt::Display for UncoveredInput {
                 NativeOutput::Size => "exceeded the native output manifest size limit",
             }),
             Self::Excessive => write!(f, "used too many files"),
+            Self::UnreadableOutput => write!(f, "produced output that Cargo could not read"),
             Self::Unobserved => write!(f, "could not be observed"),
         }
     }
@@ -161,8 +164,15 @@ pub(crate) struct Withheld {
 }
 
 impl Withheld {
-    pub(crate) fn input_changed(&self) -> bool {
-        matches!(self.input, UncoveredInput::InputChanged(_))
+    pub(crate) fn retryable(&self) -> bool {
+        matches!(
+            self.input,
+            UncoveredInput::InputChanged(_) | UncoveredInput::UnreadableOutput
+        )
+    }
+
+    pub(crate) fn unobserved(&self) -> bool {
+        matches!(self.input, UncoveredInput::Unobserved)
     }
 
     pub(crate) fn is_native_output(&self) -> bool {

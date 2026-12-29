@@ -491,11 +491,12 @@ enum UnsupportedOutput {
 }
 
 impl Verdict {
-    /// A temporary failure cannot establish that the script must always
-    /// run locally. Only remember known limits of the stored representation.
+    /// Input races and storage failures can clear on the next attempt.
+    /// Incomplete observation can recur on every ordinary run, so other
+    /// builds should stop waiting for that result.
     pub(crate) fn retryable(result: &CargoResult<Self>) -> bool {
         match result {
-            Ok(Self::Withheld { reason, .. }) => reason.input_changed(),
+            Ok(Self::Withheld { reason, .. }) => reason.retryable(),
             Err(error) => !error.is::<UnsupportedOutput>() && !error.is::<OversizedManifest>(),
             _ => false,
         }
@@ -548,31 +549,36 @@ impl Request {
         if self.previous_native_output() {
             return Plan::RunLocally(None, Miss::NoMatch);
         }
-        if let Ok(found) = self.find(cmd) {
-            return self.follow(found, cmd);
-        }
-        let started = Instant::now();
-        let turn = self.wait_for_turn(cmd, notify);
-        if let Some(measurement) = measurement {
-            measurement.waited(started.elapsed());
-        }
-        // Another build can have shared its result in the meantime.
-        match self.find(cmd) {
-            Ok(found) => {
-                drop(turn);
-                self.follow(found, cmd)
+        // A turn and then a folder can both be busy. Report once, but
+        // account for each actual wait separately from the lookups.
+        let mut notify = Some(notify);
+        let mut begin_wait = || {
+            if let Some(notify) = notify.take() {
+                notify();
             }
-            Err(reason) => Plan::RunLocally(turn, reason),
-        }
-    }
-
-    fn follow(&self, found: Match, cmd: &ProcessBuilder) -> Plan<'_> {
+            measurement.map(|m| {
+                std::mem::DropGuard::new(Instant::now(), move |start| m.waited(start.elapsed()))
+            })
+        };
+        let found = match self.find(cmd) {
+            Ok(found) => found,
+            Err(_) => {
+                let mut wait = None;
+                let turn = self.wait_for_turn(cmd, || wait = begin_wait());
+                drop(wait);
+                // Another build can have shared its result in the meantime.
+                match self.find(cmd) {
+                    Ok(found) => found,
+                    Err(reason) => return Plan::RunLocally(turn, reason),
+                }
+            }
+        };
         match found {
             Match::Finished(run) => Plan::Restore(run),
             Match::Directory(saved) => Plan::RestoreDirectory(saved),
             Match::RequiresFolder(conditions) => {
                 let claim = (self.fixed_folder(&conditions))
-                    .and_then(|name| self.claim_for_run(name))
+                    .and_then(|name| self.claim_for_run(name, begin_wait))
                     .unwrap_or_else(|error| {
                         tracing::debug!(%error, "no permanent folder for a build script");
                         None
@@ -933,10 +939,15 @@ impl Request {
 
     /// Wait for a concurrent trial's result, but never queue a second
     /// speculative execution behind it if it could not publish.
-    fn claim_for_run(&self, name: FolderName) -> CargoResult<Option<Claim<'_>>> {
+    fn claim_for_run<W>(
+        &self,
+        name: FolderName,
+        begin_wait: impl FnOnce() -> W,
+    ) -> CargoResult<Option<Claim<'_>>> {
         let folders = &self.recipe.folders;
         let Some(lock) = folders.try_lock(&name)? else {
             ensure!(self.recipe.may_wait, "script output folder is busy");
+            let _wait = begin_wait();
             tracing::debug!("waiting for a concurrent build script trial");
             drop(folders.lock(&name)?);
             return Ok(None);

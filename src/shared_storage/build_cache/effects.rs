@@ -840,6 +840,12 @@ impl Watch<'_> {
                 == Some(self.temporary.path())
     }
 
+    /// A failed trial can only reject its folder if observation completed.
+    /// Leave missing-program diagnostics to the ordinary run.
+    pub(crate) fn observed(self) -> bool {
+        matches!(self.recorder.finish(), Observation::Complete(_))
+    }
+
     /// Only find out which hidden programs the script looked for. Cargo cannot
     /// share the result, or the script failed, possibly for lack of a program.
     pub(crate) fn abandon(self) {
@@ -903,7 +909,7 @@ impl Watch<'_> {
         }
         let placement = self.placement(dependencies).unwrap_or_else(|error| {
             tracing::debug!(%error, "script output unreadable");
-            Err(UncoveredInput::Unobserved)
+            Err(UncoveredInput::UnreadableOutput)
         });
         match (inputs, placement) {
             (Ok((inputs, programs)), Ok(placement)) => Ok(Evidence {

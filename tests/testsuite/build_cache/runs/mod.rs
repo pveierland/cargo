@@ -987,6 +987,37 @@ fn nobody_waits_again_for_a_script_with_a_local_result() {
 }
 
 #[cargo_test]
+fn nobody_waits_again_for_an_unobserved_script() {
+    // A failed lookup beyond PATH_MAX makes observation incomplete.
+    let script = format!(
+        r#"{SLEEP} {GENERATE}
+        assert!(std::fs::metadata("x".repeat(8192)).is_err());
+    "#
+    );
+    let worktrees = [0, 1].map(|n| worktree(&format!("build-{n}"), &script, INCLUDE));
+    for round in 0..2 {
+        let messages = check_at_once(&worktrees, |_, _| {});
+        assert_eq!(count(&messages, "build_script_build`"), 2, "{messages:#?}");
+        assert_eq!(
+            count(&messages, "could not be observed"),
+            2,
+            "{messages:#?}"
+        );
+        if round == 0 {
+            // Verify the marker even if the first two processes happened
+            // to run sequentially on a busy host.
+            assert!(
+                worktrees[0]
+                    .glob(paths::cargo_home().join("storage/v2/.locks/leases/*/*.lock"))
+                    .any(|lock| lock.unwrap().metadata().unwrap().len() != 0)
+            );
+        } else {
+            assert_eq!(count(&messages, WAITS), 0, "{messages:#?}");
+        }
+    }
+}
+
+#[cargo_test]
 fn sharing_policy() {
     let policy = "[workspace.build-cache.package.member]\nshare = false";
     for root in ["first", "second"] {

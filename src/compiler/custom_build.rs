@@ -1063,6 +1063,15 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 capture_rusage || state.measurement.is_some(),
             );
             state.record_stats(stats);
+            // A failed spawn or signal is not a verdict on the folder.
+            // A normal exit (including malformed output) can be, provided
+            // that observation completed and the known inputs still match.
+            let exited = match &output {
+                Ok(_) => true,
+                Err(error) => error
+                    .downcast_ref::<cargo_util::ProcessError>()
+                    .is_some_and(|process| process.code.is_some()),
+            };
             let execution = output.and_then(|output| {
                 let parsed = parse_in(&output.stdout, rerun.path())?;
                 Ok((output, parsed))
@@ -1079,9 +1088,12 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     measurement,
                 ),
                 Err(error) => {
-                    drop(watch);
-                    tracing::debug!(%error, "a build script failed in its permanent folder");
-                    Ok(Verdict::Local)
+                    if exited && watch.observed() {
+                        tracing::debug!(%error, "a build script failed in its permanent folder");
+                        Ok(Verdict::Local)
+                    } else {
+                        Err(error)
+                    }
                 }
             };
             match verdict {
@@ -1094,6 +1106,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     show(&run.output.stdout, run.output.stderr.as_bytes())?;
                     return finish(parsed);
                 }
+                // Incomplete observation can end a wait, but cannot
+                // establish that this permanent folder is unsuitable.
+                Ok(Verdict::Withheld { reason, .. }) if reason.unobserved() => {}
                 failed => {
                     if let Err(error) = &failed {
                         tracing::debug!(%error, "failed to share a build script trial");
@@ -1240,7 +1255,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 started,
                 measurement,
             );
-            // Remember permanent refusals, including unsupported outputs.
+            // Stop waiting for unobservable runs and unsupported outputs.
             // Input races and I/O failures allow another attempt.
             if let Some(turn) = turn
                 && !matches!(verdict, Ok(Verdict::Shared(..) | Verdict::Recorded(..)))
@@ -1277,7 +1292,10 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 }) => {
                     if verbosity == Verbosity::Verbose {
                         let input = &reason.input;
-                        let action = if reason.is_native_output() || reason.input_changed() {
+                        let action = if reason.is_native_output()
+                            || reason.retryable()
+                            || reason.unobserved()
+                        {
                             "was not shared"
                         } else {
                             "runs in every worktree"

@@ -350,6 +350,7 @@ impl Aggregate {
             UncoveredInput::NativeOutput(reason) => UncoveredInput::NativeOutput(*reason),
             UncoveredInput::Socket => UncoveredInput::Socket,
             UncoveredInput::Excessive => UncoveredInput::Excessive,
+            UncoveredInput::UnreadableOutput => UncoveredInput::UnreadableOutput,
             UncoveredInput::Unobserved => UncoveredInput::Unobserved,
         };
         Withheld {
