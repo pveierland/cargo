@@ -96,6 +96,30 @@ fn metadata_only_test_harness_keeps_ordinary_identity() {
 }
 
 #[cargo_test]
+fn excluded_primary_check_keeps_the_ordinary_incremental_directory() {
+    if !supported() {
+        return;
+    }
+    let p = checkout("excluded");
+    check(&p, BUDGET)
+        .arg("--lib")
+        .env("CARGO_BUILD_CACHE_CHECK_SCOPE", "dependencies")
+        .with_stderr_contains(COMPILED)
+        .with_stderr_does_not_contain(PRODUCED)
+        .run();
+    assert!(
+        !graph(&p.target_debug_dir().join("incremental"))
+            .to_string_lossy()
+            .contains("leaf-leaf-")
+    );
+    check(&p, 0)
+        .arg("--lib")
+        .env("CARGO_BUILD_CACHE_CHECK_SCOPE", "dependencies")
+        .with_stderr_does_not_contain(COMPILED)
+        .run();
+}
+
+#[cargo_test]
 fn first_edit_and_following_session_stay_private() {
     if !supported() {
         return;

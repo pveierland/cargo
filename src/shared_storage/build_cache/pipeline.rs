@@ -169,6 +169,7 @@ mod tests {
             .write_manifest(&serde_json::json!({"files":{}}))
             .unwrap();
         let cache = Arc::new(UnitCache {
+            check: Default::default(),
             report: None,
             host_link_id: None,
             immutable: Default::default(),

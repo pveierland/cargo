@@ -30,9 +30,10 @@ pub(super) fn priorities<'a>(
     if !critical || units.len() < 2 {
         return costs;
     }
-    // The scheduler assigns a positive cost to each unit. A scheduled
-    // producer therefore has strictly greater total cost than any of its
-    // consumers. Visit consumers first and disregard unscheduled edges.
+    // Visit consumers before producers and disregard unscheduled edges.
+    // Each producer adds at least one unit cost. The check scheduler keeps
+    // the leaf bonus below that cost and propagates the larger integration
+    // bonus to every prerequisite, preserving strict priority along edges.
     let mut order = units.iter().collect::<Vec<_>>();
     order.sort_unstable_by_key(|u| costs[*u]);
     let stride = costs[order.last().unwrap()].saturating_add(1);

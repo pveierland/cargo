@@ -601,7 +601,13 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
     };
     let recipe = crate::shared_storage::build_cache::script::Recipe::prepare(build_runner, unit)
         .ok_or_else(|| {
-            if bcx.gctx.cli_unstable().build_cache {
+            if build_runner
+                .unit_cache
+                .as_ref()
+                .is_some_and(|cache| !cache.includes_check_unit(build_runner, unit))
+            {
+                Bypass::CheckScriptRuns
+            } else if bcx.gctx.cli_unstable().build_cache {
                 Bypass::ScriptPolicy
             } else {
                 Bypass::CacheDisabled

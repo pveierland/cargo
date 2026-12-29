@@ -99,6 +99,12 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
     /// All nodes have been added, calculate some internal metadata and prepare
     /// for `dequeue`.
     pub fn queue_finished(&mut self) {
+        self.queue_finished_with(|_, _| 0);
+    }
+
+    /// Add a bounded priority adjustment for a node and its complete set
+    /// of transitive consumers. The set includes the node itself.
+    pub(crate) fn queue_finished_with(&mut self, bonus: impl Fn(&N, &HashSet<N>) -> usize) {
         let mut out = HashMap::default();
         for key in self.dep_map.keys() {
             depth(key, &self.reverse_dep_map, &mut out);
@@ -108,7 +114,8 @@ impl<N: Hash + Eq + Clone, E: Eq + Hash + Clone, V> DependencyQueue<N, E, V> {
             .map(|(n, set)| {
                 let total_cost =
                     self.cost[&n] + set.iter().map(|key| self.cost[key]).sum::<usize>();
-                (n, total_cost)
+                let priority = total_cost + bonus(&n, &set);
+                (n, priority)
             })
             .collect();
 

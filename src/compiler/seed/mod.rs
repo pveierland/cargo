@@ -90,7 +90,7 @@ pub(super) fn leaves(runner: &BuildRunner<'_, '_>, physical: Option<&Physical>) 
     let mut leaves: HashSet<_> = bcx
         .roots
         .iter()
-        .filter(|unit| eligible(runner, unit))
+        .filter(|unit| eligible(runner, unit) && cache.includes_check_unit(runner, unit))
         .cloned()
         .collect();
     // A requested workspace root can also be another root's dependency.

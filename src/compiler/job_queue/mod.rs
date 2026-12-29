@@ -56,18 +56,11 @@
 //!
 //! ## Scheduling
 //!
-//! The current scheduling algorithm is not really polished. It is simply based
-//! on a dependency graph [`DependencyQueue`]. We continue adding nodes onto
-//! the graph until we finalize it. When the graph gets finalized, it finds the
-//! sum of the cost of each dependencies of each node, including transitively.
-//! The sum of dependency cost turns out to be the cost of each given node.
-//!
-//! At the time being, the cost is just passed as a fixed placeholder in
-//! [`JobQueue::enqueue`]. In the future, we could explore more possibilities
-//! around it. For instance, we start persisting timing information for each
-//! build somewhere. For a subsequent build, we can look into the historical
-//! data and perform a PGO-like optimization to prioritize jobs, making a build
-//! fully pipelined.
+//! [`DependencyQueue`] ranks ready work by the estimated cost of a
+//! unit and its transitive consumers. During checks, prefer primary tests,
+//! benches and examples to break ties. Give integration prerequisites
+//! a bounded head start proportional to the width of their dirty suites.
+//! Starting these terminal units too late can leave other workers idle.
 //!
 //! ## Message queue
 //!
@@ -170,6 +163,7 @@ pub use self::job_state::JobState;
 pub struct JobQueue<'gctx> {
     has_build_jobs: bool,
     queue: DependencyQueue<Unit, Artifact, Job>,
+    suites: CheckSuites<Unit>,
     counts: HashMap<PackageId, usize>,
     timings: Timings<'gctx>,
 }
@@ -510,6 +504,78 @@ enum Message {
     UnusedExterns(JobId, std::collections::BTreeSet<InternedString>),
 }
 
+const UNIT_COST: usize = 100;
+
+/// Direct dependency count estimates the scope of a primary integration
+/// check. Ignore locally fresh suites, which already have their outputs.
+struct CheckSuites<N> {
+    widths: HashMap<N, usize>,
+    maximum: usize,
+    leader: Option<N>,
+}
+
+impl<N: Clone + Eq + std::hash::Hash> CheckSuites<N> {
+    fn new() -> Self {
+        Self {
+            widths: HashMap::default(),
+            maximum: 0,
+            leader: None,
+        }
+    }
+
+    fn record(&mut self, unit: &N, dirty: bool, width: usize) {
+        if !dirty {
+            return;
+        }
+        if self.widths.is_empty() || width > self.maximum {
+            self.maximum = width;
+            self.leader = Some(unit.clone());
+        } else if width == self.maximum {
+            // Keep the full prerequisite bonus on both paths but do not
+            // select a leaf based on root enumeration order.
+            self.leader = None;
+        }
+        self.widths.insert(unit.clone(), width);
+    }
+}
+
+/// Priorities guide both dispatch and speculative cache reads. For a chain
+/// leading to a widest suite, add one unit cost per distinct consumer up to
+/// seven. Other paths receive a fraction based on their widest dirty suite.
+/// Prefetch requires every producer to outrank its consumers. Both width
+/// and consumer count can only grow toward the producers, and the leaf
+/// bonus stays below one unit cost.
+fn check_bonus<N: Eq + std::hash::Hash>(
+    unit: &N,
+    consumers: &HashSet<N>,
+    suites: &CheckSuites<N>,
+    terminal: impl Fn(&N) -> bool,
+    compiled_macro: impl Fn(&N) -> bool,
+) -> usize {
+    if consumers.len() > 1 {
+        let width = consumers
+            .iter()
+            .filter_map(|u| suites.widths.get(u))
+            .max()
+            .copied()
+            .unwrap_or(0);
+        let bonus = (consumers.len() - 1).min(7) * UNIT_COST;
+        // Break ties in favor of compiled procedural macros. A check
+        // needs their linked library to start expanding macros.
+        bonus * width / suites.maximum.max(1) + usize::from(consumers.iter().any(compiled_macro))
+    } else if suites.widths.contains_key(unit) {
+        if suites.leader.as_ref() == Some(unit) {
+            UNIT_COST / 2 + 1
+        } else {
+            UNIT_COST / 2 - 1
+        }
+    } else if terminal(unit) {
+        UNIT_COST / 2
+    } else {
+        0
+    }
+}
+
 impl<'gctx> JobQueue<'gctx> {
     pub fn new(bcx: &BuildContext<'_, 'gctx>, skipped: usize) -> JobQueue<'gctx> {
         if let Some(sink) = bcx.gctx.cache_observer() {
@@ -523,6 +589,7 @@ impl<'gctx> JobQueue<'gctx> {
         JobQueue {
             has_build_jobs: false,
             queue: DependencyQueue::new(),
+            suites: CheckSuites::new(),
             counts: HashMap::default(),
             timings: Timings::new(bcx),
         }
@@ -616,19 +683,42 @@ impl<'gctx> JobQueue<'gctx> {
                     .collect(),
             });
         }
-        // For now we use a fixed placeholder value for the cost of each unit, but
-        // in the future this could be used to allow users to provide hints about
-        // relative expected costs of units, or this could be automatically set in
-        // a smarter way using timing data from a previous compilation.
-        self.queue.queue(unit.clone(), job, queue_deps, 100);
+        if unit.mode.is_check() && unit.target.is_test() && build_runner.is_primary_package(unit) {
+            self.suites.record(unit, job.is_dirty(), dependencies.len());
+        }
+        self.queue.queue(unit.clone(), job, queue_deps, UNIT_COST);
         *self.counts.entry(unit.pkg.package_id()).or_insert(0) += 1;
         Ok(())
     }
 
     /// Finalize the graph once so speculative reads can use the same
     /// priorities as the scheduler, including transitive consumers.
-    pub(super) fn finish_planning(&mut self) -> impl Fn(&Unit) -> usize + '_ {
-        self.queue.queue_finished();
+    pub(super) fn finish_planning(
+        &mut self,
+        runner: &BuildRunner<'_, 'gctx>,
+    ) -> impl Fn(&Unit) -> usize + '_ {
+        if matches!(
+            runner.bcx.build_config.intent,
+            super::UserIntent::Check { .. }
+        ) {
+            self.queue.queue_finished_with(|unit, consumers| {
+                check_bonus(
+                    unit,
+                    consumers,
+                    &self.suites,
+                    |u| {
+                        u.mode.is_check()
+                            && (u.mode.is_rustc_test()
+                                || u.target.is_example()
+                                || u.target.is_bench())
+                            && runner.is_primary_package(u)
+                    },
+                    |u| u.mode == CompileMode::Build && u.target.proc_macro(),
+                )
+            });
+        } else {
+            self.queue.queue_finished();
+        }
         |unit| self.queue.priority(unit)
     }
 
@@ -2075,6 +2165,122 @@ mod tests {
     use super::*;
     use crate::compiler::fingerprint::{TestUnit, TestUnitOutputs};
     use crate::compiler::shared_storage::SharedStorage;
+
+    #[test]
+    fn prefer_only_a_unique_widest_dirty_integration_check() {
+        let mut suites = CheckSuites::new();
+        suites.record(&1, false, 12);
+        suites.record(&2, true, 4);
+        assert_eq!(suites.leader, Some(2));
+        let score = |suites: &CheckSuites<i32>, id| {
+            check_bonus(
+                &0,
+                &HashSet::from_iter([0, id]),
+                suites,
+                |_| false,
+                |_| false,
+            )
+        };
+        assert_eq!(score(&suites, 1), 0);
+        assert_eq!(score(&suites, 2), UNIT_COST);
+        suites.record(&3, true, 2);
+        suites.record(&4, true, 4);
+        assert_eq!(suites.leader, None);
+        assert_eq!(score(&suites, 2), UNIT_COST);
+        assert_eq!(score(&suites, 4), UNIT_COST);
+        assert_eq!(score(&suites, 3), UNIT_COST / 2);
+        suites.record(&5, true, 5);
+        assert_eq!(suites.leader, Some(5));
+        assert_eq!(score(&suites, 4), 4 * UNIT_COST / 5);
+    }
+
+    #[test]
+    fn check_breaks_prerequisite_ties_for_compiled_macros() {
+        // The two sides of the diamond have the same primary consumer.
+        // The prerequisite that builds the macro and its own input both
+        // receive one point. Neither can displace a larger graph.
+        let mut queue = DependencyQueue::new();
+        for (input, producer) in [(0, 2), (1, 3)] {
+            queue.queue(input, (), [], UNIT_COST);
+            queue.queue(producer, (), [(input, ())], UNIT_COST);
+        }
+        queue.queue(4, (), [(2, ()), (3, ())], UNIT_COST);
+        let mut suites = CheckSuites::new();
+        suites.record(&4, true, 2);
+        queue.queue_finished_with(|unit, consumers| {
+            check_bonus(unit, consumers, &suites, |_| false, |id| *id == 2)
+        });
+        assert_eq!(queue.priority(&0), queue.priority(&1) + 1);
+        assert_eq!(queue.priority(&2), queue.priority(&3) + 1);
+        assert!(queue.priority(&1) > queue.priority(&2));
+        assert!(queue.priority(&3) > queue.priority(&4));
+        assert_eq!(queue.dequeue().unwrap().0, 0);
+    }
+
+    #[test]
+    fn check_prioritizes_integration_test_prerequisites() {
+        let mut queue = DependencyQueue::new();
+        queue.queue(0, (), [], UNIT_COST);
+        queue.queue(1, (), [], UNIT_COST);
+        // One package has thirty tests. Another has forty ordinary consumers.
+        for id in 2..32 {
+            queue.queue(id, (), [(0, ())], UNIT_COST);
+        }
+        for id in 32..72 {
+            queue.queue(id, (), [(1, ())], UNIT_COST);
+        }
+        // Equal three-node paths with and without an integration check.
+        queue.queue(87, (), [], UNIT_COST);
+        queue.queue(88, (), [], UNIT_COST);
+        queue.queue(72, (), [(87, ())], UNIT_COST);
+        queue.queue(73, (), [(72, ())], UNIT_COST);
+        queue.queue(74, (), [(88, ())], UNIT_COST);
+        queue.queue(75, (), [(74, ())], UNIT_COST);
+        queue.queue(76, (), [], UNIT_COST);
+        queue.queue(77, (), [], UNIT_COST);
+        queue.queue(78, (), [], UNIT_COST);
+        queue.queue(89, (), [], UNIT_COST);
+        queue.queue(79, (), [], UNIT_COST);
+        for id in 80..87 {
+            queue.queue(id, (), [(id - 1, ())], UNIT_COST);
+        }
+        let mut suites = CheckSuites::new();
+        for id in 2..32 {
+            suites.record(&id, true, 2);
+        }
+        let capped = HashSet::from_iter(std::iter::once(0).chain(2..32));
+        assert_eq!(
+            check_bonus(&0, &capped, &suites, |_| false, |_| false),
+            7 * UNIT_COST
+        );
+        suites.record(&73, true, 3);
+        suites.record(&76, true, 0);
+        suites.record(&89, true, 0);
+        queue.queue_finished_with(|unit, consumers| {
+            check_bonus(unit, consumers, &suites, |id| *id == 77, |_| false)
+        });
+        // Widely shared units still precede a package's many tests.
+        // Integration prerequisites break a tie against another chain.
+        // Even a short chain precedes both terminal checks.
+        assert!(queue.priority(&2) < queue.priority(&77));
+        assert!(queue.priority(&76) < queue.priority(&77));
+        assert!(queue.priority(&77) > queue.priority(&78));
+        assert!(queue.priority(&87) > queue.priority(&88));
+        assert!(queue.priority(&87) > queue.priority(&72));
+        assert!(queue.priority(&72) > queue.priority(&73));
+        for expected in [1, 0, 79, 87, 88] {
+            assert_eq!(queue.dequeue().unwrap().0, expected);
+        }
+        queue.finish(&87, &());
+        queue.finish(&88, &());
+        for expected in [72, 74] {
+            assert_eq!(queue.dequeue().unwrap().0, expected);
+        }
+        queue.finish(&72, &());
+        assert_eq!(queue.dequeue().unwrap().0, 73);
+        assert_eq!(queue.dequeue().unwrap().0, 77);
+        assert!(matches!(queue.dequeue().unwrap().0, 76 | 89));
+    }
 
     #[track_caller]
     fn assert_failed_without_storage_output(messages: &[Message], expected_error: &str) {

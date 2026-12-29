@@ -1,5 +1,6 @@
 //! Reuse across private build directories.
 
+mod check_policy;
 mod coverage;
 mod crate_types;
 mod diagnostics;

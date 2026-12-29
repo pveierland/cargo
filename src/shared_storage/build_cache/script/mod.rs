@@ -58,7 +58,9 @@ pub(crate) struct Recipe {
 impl Recipe {
     pub(crate) fn prepare(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let cache = runner.unit_cache.clone()?;
-        if sharing::policy(runner, unit) == BuildCacheSharing::Local {
+        if !cache.check.includes(runner, unit)
+            || sharing::policy(runner, unit) == BuildCacheSharing::Local
+        {
             return None;
         }
         let bcx = runner.bcx;

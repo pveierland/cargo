@@ -426,7 +426,7 @@ fn plan<'gctx>(
             }
         }
     }
-    let priority = jobs.finish_planning();
+    let priority = jobs.finish_planning(build_runner);
     if let Some(cache) = prefetch {
         cache.prefetch(build_runner, &dirty, priority);
     }
@@ -916,7 +916,11 @@ fn rustc(
             .measurement
             .as_ref()
             .map(|r| timer(&r.timings.command_us));
-        let started = (seed.is_some() || downstream.is_some()).then(std::time::Instant::now);
+        let minimum = request
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |r| r.minimum_duration());
+        let started = (seed.is_some() || downstream.is_some() || !minimum.is_zero())
+            .then(std::time::Instant::now);
         let (stats, result) = exec.exec(
             &command_line,
             package_id,
@@ -1011,6 +1015,14 @@ fn rustc(
                     .measurement
                     .as_ref()
                     .map(|r| timer(&r.timings.record_us));
+                if elapsed.is_some_and(|elapsed| elapsed < minimum) {
+                    if let Some(report) = &state.measurement {
+                        report
+                            .publication
+                            .set(Some(PublicationStatus::BelowThreshold));
+                    }
+                    return Ok(());
+                }
                 let observation = observer
                     .map_or(Observation::Unavailable(Unavailable::NotRun), |observer| {
                         observer.finish()

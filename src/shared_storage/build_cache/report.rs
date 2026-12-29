@@ -52,6 +52,7 @@ pub(crate) enum Miss {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum PublicationStatus {
+    BelowThreshold,
     Diagnostics,
     ChangedInputs,
     UnverifiedInput,

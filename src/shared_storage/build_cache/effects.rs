@@ -115,7 +115,9 @@ enum Aspect {
 impl Surroundings {
     pub(super) fn new(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let cache = runner.unit_cache.clone()?;
-        if sharing::policy(runner, unit) == BuildCacheSharing::Local {
+        if !cache.check.includes(runner, unit)
+            || sharing::policy(runner, unit) == BuildCacheSharing::Local
+        {
             return None;
         }
         let source = unit.pkg.package_id().source_id();

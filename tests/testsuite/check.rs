@@ -11,6 +11,118 @@ use cargo_test_support::{basic_bin_manifest, basic_manifest, git, project};
 use crate::prelude::*;
 use crate::utils::tools;
 
+/// With one job the compiler commands expose the dispatch order. The two
+/// wide dependencies have the same consumer, but only one is a host macro.
+#[cargo_test]
+fn schedules_dirty_integration_paths() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers=['wide','narrow','slim','idle']\nresolver='2'",
+        )
+        .file(
+            "wide/Cargo.toml",
+            r#"
+            [package]
+            name = "wide"
+            version = "0.1.0"
+            [dev-dependencies]
+            ordinary = { path = "../ordinary" }
+            probe = { path = "../probe" }
+        "#,
+        )
+        .file("wide/tests/wide_it.rs", "")
+        .file(
+            "narrow/Cargo.toml",
+            r#"
+            [package]
+            name = "narrow"
+            version = "0.1.0"
+            [dev-dependencies]
+            small = { path = "../small" }
+        "#,
+        )
+        .file("narrow/tests/narrow_it.rs", "")
+        .file("slim/Cargo.toml", &basic_manifest("slim", "0.1.0"))
+        .file("slim/tests/slim_it.rs", "")
+        .file("idle/Cargo.toml", &basic_manifest("idle", "0.1.0"))
+        .file("idle/src/lib.rs", "")
+        .file(
+            "probe/Cargo.toml",
+            "[package]\nname='probe'\nversion='0.1.0'\n[lib]\nproc-macro=true",
+        )
+        .file("probe/src/lib.rs", "")
+        .file("ordinary/Cargo.toml", &basic_manifest("ordinary", "0.1.0"))
+        .file("ordinary/src/lib.rs", "")
+        .file("small/Cargo.toml", &basic_manifest("small", "0.1.0"))
+        .file("small/src/lib.rs", "")
+        .build();
+    let check = "check --tests -p narrow -p wide -p slim -p idle -j1 -v";
+    let output = p.cargo(check).run();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let position = |name| {
+        stderr
+            .find(&format!("--crate-name {name} "))
+            .unwrap_or_else(|| panic!("{stderr}"))
+    };
+    assert!(position("probe") < position("ordinary"), "{stderr}");
+    assert!(position("ordinary") < position("small"), "{stderr}");
+    assert!(position("wide_it") < position("narrow_it"), "{stderr}");
+
+    // Keep the widest suite fresh. The next widest dirty suite now wins
+    // the tie over a unit test, and the narrower suite yields to it.
+    p.change_file("small/src/lib.rs", "pub fn changed() {}");
+    p.change_file("narrow/tests/narrow_it.rs", "#[test] fn changed() {}");
+    p.change_file("slim/tests/slim_it.rs", "#[test] fn changed() {}");
+    p.change_file("idle/src/lib.rs", "#[test] fn changed() {}");
+    let output = p.cargo(check).run();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let position = |name| {
+        stderr
+            .find(&format!("--crate-name {name} "))
+            .unwrap_or_else(|| panic!("{stderr}"))
+    };
+    assert!(!stderr.contains("--crate-name wide_it "), "{stderr}");
+    assert!(position("small") < position("narrow_it"), "{stderr}");
+    assert!(position("narrow_it") < position("idle"), "{stderr}");
+    assert!(position("idle") < position("slim_it"), "{stderr}");
+}
+
+/// The library is built before its integration tests. At one job, an
+/// existing unit-test check and the newly released suites then compete.
+#[cargo_test]
+fn schedules_primary_test_checks() {
+    for multiple in [false, true] {
+        let mut builder = project()
+            .at(if multiple { "several" } else { "single" })
+            .file("Cargo.toml", &basic_manifest("primary", "0.1.0"))
+            .file("src/lib.rs", "pub fn f() {}")
+            .file("tests/first_it.rs", "");
+        if multiple {
+            builder = builder.file("tests/second_it.rs", "");
+        }
+        let output = builder.build().cargo("check --tests -j1 -v").run();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let position = |name: &str| {
+            stderr
+                .lines()
+                .position(|line| {
+                    line.contains("--test ") && line.contains(&format!("--crate-name {name} "))
+                })
+                .unwrap_or_else(|| panic!("{stderr}"))
+        };
+        let unit = position("primary");
+        if multiple {
+            assert!(
+                unit < position("first_it") && unit < position("second_it"),
+                "{stderr}"
+            );
+        } else {
+            assert!(position("first_it") < unit, "{stderr}");
+        }
+    }
+}
+
 #[cargo_test]
 fn check_success() {
     let foo = project()

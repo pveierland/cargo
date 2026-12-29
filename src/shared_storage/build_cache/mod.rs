@@ -101,7 +101,66 @@ impl Admission<'_> {
     }
 }
 
+/// Policy for work spent sharing the results of `cargo check`.
+/// This never changes what rustc is asked to compile.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CheckScope {
+    #[default]
+    All,
+    Metadata,
+    Dependencies,
+}
+
+#[derive(Default)]
+struct CheckPolicy {
+    scope: CheckScope,
+    skip_runs: bool,
+    minimum: std::time::Duration,
+}
+
+impl CheckPolicy {
+    fn for_build(runner: &BuildRunner<'_, '_>) -> CargoResult<Self> {
+        let bcx = runner.bcx;
+        if !matches!(
+            bcx.build_config.intent,
+            crate::compiler::UserIntent::Check { .. }
+        ) {
+            return Ok(Self::default());
+        }
+        let scope = bcx
+            .gctx
+            .get::<Option<CheckScope>>(["build-cache", "check-scope"])?;
+        let runs = bcx
+            .gctx
+            .get::<Option<bool>>(["build-cache", "check-script-runs"])?;
+        let ms = bcx
+            .gctx
+            .get::<Option<u64>>(["build-cache", "check-min-ms"])?;
+        Ok(Self {
+            scope: scope.unwrap_or_default(),
+            skip_runs: runs == Some(false),
+            minimum: std::time::Duration::from_millis(ms.unwrap_or_default()),
+        })
+    }
+
+    fn includes(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+        // Script runs and compilations have different costs. Preserving
+        // reusable runs also keeps generated OUT_DIR inputs at their
+        // recorded locations for consumers of metadata.
+        if unit.mode.is_run_custom_build() {
+            return !self.skip_runs;
+        }
+        match self.scope {
+            CheckScope::All => true,
+            CheckScope::Metadata => unit.mode.is_check(),
+            CheckScope::Dependencies => unit.mode.is_check() && !runner.is_primary_package(unit),
+        }
+    }
+}
+
 pub(crate) struct UnitCache {
+    check: CheckPolicy,
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
     immutable: immutable::ImmutableRoots,
@@ -145,6 +204,10 @@ impl Drop for UnitCache {
 }
 
 impl UnitCache {
+    pub(crate) fn includes_check_unit(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+        self.check.includes(runner, unit)
+    }
+
     pub(crate) fn new(runner: &BuildRunner<'_, '_>) -> CargoResult<Option<Self>> {
         let gctx = runner.bcx.gctx;
         let publication_wait = super::tier::publication_wait(gctx)?;
@@ -155,6 +218,7 @@ impl UnitCache {
             );
             return Ok(None);
         };
+        let check = CheckPolicy::for_build(runner)?;
         let folders = Folders::of_user(gctx);
         let persistence = Persistence::start(gctx, store.clone())?;
         let local_archives = persistence.is_none()
@@ -163,6 +227,7 @@ impl UnitCache {
                 .get::<Option<bool>>(["build-cache", "local-archives"])?
                 .unwrap_or(false);
         Ok(Some(Self {
+            check,
             report: report::Report::enabled(),
             host_link_id: super::tier::host_link_id(gctx)?,
             immutable: immutable::ImmutableRoots::configured(gctx, &folders)?,
@@ -430,6 +495,8 @@ impl UnitCache {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Bypass {
     CacheDisabled,
+    CheckScope,
+    CheckScriptRuns,
     AuxiliaryOutput,
     ScriptPolicy,
     RequestRejected,
@@ -468,6 +535,13 @@ struct Lookup {
 
 /// A coarse lookup needs no source reads or dependency observations.
 fn lookup(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Result<Lookup, Bypass> {
+    if runner
+        .unit_cache
+        .as_ref()
+        .is_some_and(|cache| !cache.check.includes(runner, unit))
+    {
+        return Err(Bypass::CheckScope);
+    }
     if sharing::policy(runner, unit) == BuildCacheSharing::Local {
         return Err(Bypass::SharingPolicy);
     }
@@ -1927,6 +2001,14 @@ impl Request {
             key.field("arg", arg.as_encoded_bytes());
         }
         key.finish_hash()
+    }
+
+    pub(crate) fn minimum_duration(&self) -> std::time::Duration {
+        if self.recipe.product == Product::Metadata {
+            self.recipe.cache.check.minimum
+        } else {
+            std::time::Duration::ZERO
+        }
     }
 
     pub(crate) fn outcomes(&self) -> Admission<'_> {

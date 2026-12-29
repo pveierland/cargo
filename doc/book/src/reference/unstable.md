@@ -3492,6 +3492,39 @@ also contain paths or values read from the environment.
 To force a local rebuild, clean the workspace and build with the cache disabled.
 If you enabled it in Cargo configuration, set `unstable.build-cache = false`.
 
+### Sharing selected check results
+
+With `-Zbuild-cache`, use these settings to limit cache work for
+`cargo check` and commands using the same check mode, such as Clippy
+and `cargo fix`. They do not limit which targets Cargo checks.
+
+```toml
+[build-cache]
+check-scope = "dependencies"
+check-min-ms = 300
+check-script-runs = true
+```
+
+The default scope `"all"` includes every eligible compilation. The
+`"metadata"` scope limits compiler sharing to checks, excluding host
+compilations such as build scripts and procedural macros.
+`"dependencies"` also excludes packages selected on the command line.
+Eligible script runs stay shared by default under all three scopes, so
+a consumer of generated files can reuse the same `OUT_DIR`.
+Setting `check-script-runs = false` avoids capturing script runs. The
+scripts still run when needed. Consumers that use the generated paths
+may have to compile again in another worktree.
+
+The minimum duration defaults to zero. With a positive threshold Cargo
+still looks up existing metadata and validates hits. On a miss, it skips
+publishing new metadata if the compiler took less than the requested
+number of milliseconds. The duration is unknown before compilation.
+Consequently a positive threshold disables lease coordination for *all*
+metadata checks. Concurrent worktrees can duplicate even expensive checks.
+Cache reports distinguish the `check-scope` and `check-script-runs`
+bypasses from a `below-threshold` publication decision.
+Regular builds keep their usual cache policy.
+
 ### Concurrent builds
 
 Two builds with a shared Cargo home and separate build directories can
@@ -3537,8 +3570,14 @@ By default Cargo waits up to 250 ms for the first four lookups. It can continue
 prefetching in groups of 128 while compilation runs. Cargo ranks up to
 4,096 pending keys at a time and admits another key as each read starts.
 The first reads favor ready units with more transitive consumers,
-then code generation and linking. Newly runnable units can move ahead
-of speculative work. A waiting lookup yields its compiler
+then code generation and linking. During `cargo check`, Cargo gives
+additional priority to prerequisites of integration tests that need
+rebuilding. The bonus scales with the number of direct dependencies
+relative to the widest such suite. Equally wide suites receive equal
+weight. Paths leading to compiled procedural macros break ties between
+prerequisites. These priorities can move a unit ahead of others with
+more consumers. Newly runnable units can
+move ahead of speculative work. A waiting lookup yields its compiler
 slot so that unrelated work can run. Each request is independent.
 A prefetch only makes a candidate available for checking.
 The `build cache summary` reports compiler and script hits after installation

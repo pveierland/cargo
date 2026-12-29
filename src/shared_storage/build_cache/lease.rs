@@ -89,6 +89,11 @@ fn source_evidence(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
 fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> {
     // Coordination probes must not report another compiler eligibility decision.
     let cache = runner.unit_cache.clone()?;
+    // A cheap metadata result may never be published. Queuing worktrees
+    // behind each such check could serialize them without a possible hit.
+    if unit.mode.is_check() && !cache.check.minimum.is_zero() {
+        return None;
+    }
     let recipe = Recipe::from_lookup(runner, unit, cache, super::lookup(runner, unit).ok()?)?;
     // Predict what prepare_out_dir will preserve. The worker still checks
     // the entire directory after cleanup, including unexpected new files.

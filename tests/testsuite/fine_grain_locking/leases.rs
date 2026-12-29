@@ -30,9 +30,13 @@ fn app(dir: &str) -> Project {
 }
 
 fn build(p: &Project, controls: &WrapperControls, value: &str) -> Execs {
+    command(p, controls, value, "build")
+}
+
+fn command(p: &Project, controls: &WrapperControls, value: &str, action: &str) -> Execs {
     // Use a recording driver so the compiler identity is the same for
     // both peers and the wrapper exclusion is still exercised elsewhere.
-    let mut command = p.cargo("build -v -Zbuild-cache");
+    let mut command = p.cargo(&format!("{action} -v -Zbuild-cache"));
     command
         .masquerade_as_nightly_cargo(&["build-cache", "fine-grain-locking"])
         .env("RUSTC", recording_wrapper())
@@ -46,6 +50,35 @@ fn build(p: &Project, controls: &WrapperControls, value: &str) -> Execs {
         .arg("--config")
         .arg(r#"profile.dev.trim-paths="all""#);
     command
+}
+
+#[cargo_test]
+fn threshold_checks_do_not_serialize_across_worktrees() {
+    if !locking_supported() {
+        return;
+    }
+    library();
+    let first = app("leader");
+    let second = app("follower");
+    let leader = WrapperControls::new();
+    let follower = WrapperControls::new();
+    let check = |p, controls| {
+        let mut cmd = command(p, controls, "same", "check");
+        cmd.arg("-Zfine-grain-locking")
+            .arg("-j1")
+            .env("CARGO_BUILD_CACHE_CHECK_MIN_MS", "600000")
+            .env("WRAPPER_PAUSE", "bar");
+        cmd
+    };
+    let mut owner = CargoProcess::spawn(check(&first, &leader), &leader);
+    owner.wait_entered("bar");
+    let mut other = CargoProcess::spawn(check(&second, &follower), &follower);
+    other.wait_entered("bar");
+    assert!(!other.stderr().contains("waiting for build cache lease"));
+    follower.resume("bar");
+    leader.resume("bar");
+    other.wait_success();
+    owner.wait_success();
 }
 
 #[cargo_test]
