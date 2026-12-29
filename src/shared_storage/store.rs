@@ -329,6 +329,38 @@ impl Index {
         }
     }
 
+    /// Bound each published index after merging and separating private entries.
+    /// The wire format places withdrawal records first, then newest candidates.
+    /// Never replace a valid index if even the newest candidate cannot fit.
+    pub(super) fn encode(self) -> CargoResult<Vec<u8>> {
+        self.encode_with_limit(MAX_INDEX)
+    }
+
+    fn encode_with_limit(mut self, limit: u64) -> CargoResult<Vec<u8>> {
+        let records = usize::from(self.has_records());
+        self.candidates.truncate(MAX_CANDIDATES - records);
+        let required = records + usize::from(!self.candidates.is_empty());
+        let mut wire = WireIndex::from(self);
+        let mut bytes = serde_json::to_vec(&wire)?;
+        let mut size = bytes.len() as u64;
+        if size > limit {
+            // Measure only the discarded suffix, including each preceding
+            // comma. Reuse the buffer and encode the retained prefix once.
+            // This visits each candidate at most twice, even for a full index.
+            let WireIndex::Current { candidates } = &mut wire;
+            while size > limit {
+                ensure!(candidates.len() > required, "oversized index");
+                bytes.clear();
+                serde_json::to_writer(&mut bytes, &candidates.pop().unwrap())?;
+                size -= bytes.len() as u64 + 1;
+            }
+            bytes.clear();
+            serde_json::to_writer(&mut bytes, &wire)?;
+            ensure!(bytes.len() as u64 <= limit, "oversized index");
+        }
+        Ok(bytes)
+    }
+
     /// The listed candidate that applies whenever `candidate` does.
     pub(super) fn equivalent(&self, candidate: &Candidate) -> Option<&Candidate> {
         (self.candidates.iter()).find(|listed| listed.has_same_conditions(candidate))
@@ -966,6 +998,16 @@ impl Store {
         key: LookupKey,
         edit: impl FnOnce(Index) -> CargoResult<Index>,
     ) -> CargoResult<()> {
+        self.edit_index_and_read(key, edit).map(drop)
+    }
+
+    /// Return the validated contents of this write, even if another writer
+    /// updates the index before the caller can observe it on disk.
+    pub(super) fn edit_index_and_read(
+        &self,
+        key: LookupKey,
+        edit: impl FnOnce(Index) -> CargoResult<Index>,
+    ) -> CargoResult<Index> {
         self.write_index(key, edit)
             .inspect_err(|_| self.health.record(|h| h.write_failures += 1))
     }
@@ -974,17 +1016,17 @@ impl Store {
         &self,
         key: LookupKey,
         edit: impl FnOnce(Index) -> CargoResult<Index>,
-    ) -> CargoResult<()> {
+    ) -> CargoResult<Index> {
         let _lock = self.lock_index(key)?;
         let index = edit(self.current_index(key)?)?;
-        let bytes = serde_json::to_vec(&index)?;
-        decode_index(&bytes)?;
+        let bytes = index.encode()?;
+        let committed = decode_index(&bytes)?;
         let path = self.layout.index_entry(key);
         create_partition(&path)?;
         let mut staged = self.stage()?;
         staged.write_all(&bytes)?;
         staged.persist(&path)?;
-        Ok(())
+        Ok(committed)
     }
 
     pub(crate) fn update_index_with_limit(
@@ -1717,6 +1759,36 @@ mod tests {
 
     fn add(index: Index, candidate: Candidate) -> Index {
         add_with(index, candidate, &mut provides_entry)
+    }
+
+    #[test]
+    fn index_byte_limit_includes_withdrawals_and_encoded_paths() -> CargoResult<()> {
+        let mut old = add(add(Index::default(), candidate(1, 1)), candidate(1, 2));
+        assert!(old.has_records());
+        old.candidates = vec![candidate(3, 3), candidate(4, 4)];
+        let mut newest = candidate(2, 2);
+        newest.files.push(CandidateFile {
+            path: RootedPath::Cwd(vec![255; 128]),
+            digest: InputDigest::Absent,
+        });
+        let merged = old.merge_newer_with_limit(
+            Index::new(vec![newest]),
+            MAX_CANDIDATES,
+            &mut provides_entry,
+        )?;
+        let mut expected = merged.clone();
+        expected.candidates.truncate(2);
+        let limit = serde_json::to_vec(&expected)?.len() as u64;
+        assert_eq!(
+            decode_index(&merged.clone().encode_with_limit(limit)?)?,
+            expected
+        );
+        expected.candidates.pop();
+        assert_eq!(
+            decode_index(&merged.encode_with_limit(limit - 1)?)?,
+            expected
+        );
+        Ok(())
     }
 
     #[test]

@@ -810,67 +810,85 @@ impl Ready {
     /// Partial candidates can satisfy this build. Only complete entries
     /// and conflict withdrawals are visible to another command.
     fn import(self, store: &Store, consumers: &Consumers) {
+        let observer = store.observer.as_ref().map(|sink| {
+            move |entry| sink.send(crate::shared_storage::analysis::Event::Imported { entry })
+        });
+        self.import_with(store, consumers, observer);
+    }
+
+    fn import_with(
+        self,
+        store: &Store,
+        consumers: &Consumers,
+        mut observer: Option<impl FnMut(ContentHash)>,
+    ) {
         let partial = consumers.metadata.get(&self.key);
         let mut transient = None;
-        let entries = store.observer.as_ref().map(|_| {
-            self.index
-                .candidates
-                .iter()
-                .map(|c| c.entry)
-                .collect::<Vec<_>>()
+        // One manifest can appear under multiple conditions. Compare the
+        // full candidate with what was actually committed under the lock.
+        let offered = (partial.is_none()
+            && (observer.is_some() || tracing::enabled!(tracing::Level::TRACE)))
+        .then(|| self.index.candidates.clone());
+        let result = store.edit_index_and_read(self.key, |mut local| {
+            local.add_records(&self.index);
+            let found = Index::new(self.index.candidates);
+            let mut output = |entry| store.output(entry);
+            if partial.is_none() {
+                return found.merge_newer_with_limit(local, MAX_CANDIDATES, &mut output);
+            }
+            // Compare the *full* output identities and persist conflict
+            // withdrawals as usual. Keep new, incomplete entries private.
+            let mut merged =
+                found.merge_newer_with_limit(local.clone(), MAX_CANDIDATES, &mut output)?;
+            let mut imports = Vec::new();
+            merged.candidates.retain(|candidate| {
+                if local.candidates.contains(candidate) {
+                    return true;
+                }
+                imports.push(candidate.clone());
+                false
+            });
+            if !imports.is_empty() {
+                transient = Some(Index::new(imports).encode()?);
+            }
+            Ok(merged)
         });
-        if store
-            .edit_index(self.key, |mut local| {
-                local.add_records(&self.index);
-                let found = Index::new(self.index.candidates);
-                let mut output = |entry| store.output(entry);
-                if partial.is_none() {
-                    return found.merge_newer_with_limit(local, MAX_CANDIDATES, &mut output);
-                }
-                // Compare the *full* output identities and persist conflict
-                // withdrawals as usual. Keep new, incomplete entries private.
-                let mut merged =
-                    found.merge_newer_with_limit(local.clone(), MAX_CANDIDATES, &mut output)?;
-                let mut imports = Vec::new();
-                merged.candidates.retain(|candidate| {
-                    if local.candidates.contains(candidate) {
-                        return true;
-                    }
-                    imports.push(candidate.clone());
-                    false
-                });
-                if !imports.is_empty() {
-                    transient = Some(serde_json::to_vec(&Index::new(imports))?);
-                }
-                Ok(merged)
-            })
-            .is_err()
-        {
+        let Ok(committed) = result else {
             tracing::debug!(key = %self.key, "could not import shared storage index");
-        } else {
-            if let Some(slot) = partial {
-                // Bound retained index bytes independently of graph size.
-                // The shared store already pins the manifest and objects.
-                if let Some(bytes) = transient
-                    && consumers
-                        .metadata_bytes
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                            used.checked_add(bytes.len())
-                                .filter(|&n| n <= MAX_PRIVATE_INDEX_BYTES)
-                        })
-                        .is_ok()
-                {
-                    let _ = slot.set(bytes);
-                    tracing::trace!(key = %self.key, "private metadata index imported");
-                }
-                return;
+            return;
+        };
+        if let Some(slot) = partial {
+            // Bound retained index bytes independently of graph size.
+            // The shared store already pins the manifest and objects.
+            if let Some(bytes) = transient
+                && consumers
+                    .metadata_bytes
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                        used.checked_add(bytes.len())
+                            .filter(|&n| n <= MAX_PRIVATE_INDEX_BYTES)
+                    })
+                    .is_ok()
+            {
+                let _ = slot.set(bytes);
+                tracing::trace!(key = %self.key, "private metadata index imported");
             }
-            if let (Some(sink), Some(entries)) = (&store.observer, entries) {
-                for entry in entries {
-                    sink.send(crate::shared_storage::analysis::Event::Imported { entry });
+            return;
+        }
+        if let Some(offered) = offered {
+            let mut imported = 0;
+            for candidate in offered {
+                if committed.candidates.contains(&candidate) {
+                    imported += 1;
+                    if let Some(report) = &mut observer {
+                        report(candidate.entry);
+                    }
+                } else {
+                    tracing::trace!(key = %self.key, entry = %candidate.entry, "storage candidate not retained");
                 }
             }
-            tracing::trace!(key = %self.key, "storage index imported");
+            if imported != 0 {
+                tracing::trace!(key = %self.key, imported, "storage index imported");
+            }
         }
     }
 }
@@ -3427,6 +3445,56 @@ mod tests {
             request: Some(ContentHash::of_bytes(b"conditions")),
             ..Candidate::unconditional(entry)
         })
+    }
+
+    #[test]
+    fn imports_report_only_committed_candidates() -> CargoResult<()> {
+        use crate::shared_storage::store::CandidateEnv;
+
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(tmp.path())?;
+        let local = candidate(&store, b"local");
+        let first = candidate(&store, b"first");
+        // A manifest can be listed multiple times under different conditions.
+        let second = Candidate {
+            entry: local.entry,
+            ..candidate(&store, b"second")
+        };
+        for by_bytes in [false, true] {
+            let key = LookupKey::from_hash(if by_bytes { first.entry } else { second.entry });
+            let mut current = Index::new(vec![local.clone()]);
+            if by_bytes {
+                current.candidates[0].env.push(CandidateEnv {
+                    name: "x".repeat(MAX_INDEX as usize - 1024),
+                    value_hash: None,
+                });
+            } else {
+                for i in 1..MAX_CANDIDATES - 1 {
+                    current.candidates.push(Candidate {
+                        request: Some(ContentHash::of_bytes(&i.to_le_bytes())),
+                        ..local.clone()
+                    });
+                }
+            }
+            store.edit_index(key, |_| Ok(current))?;
+            let mut dropped = second.clone();
+            if by_bytes {
+                dropped.env.push(CandidateEnv {
+                    name: "y".repeat(1024),
+                    value_hash: None,
+                });
+            }
+            let index = Index::new(vec![first.clone(), dropped]);
+            let mut reported = Vec::new();
+            Ready { key, index }.import_with(
+                &store,
+                &Consumers::default(),
+                Some(|entry| reported.push(entry)),
+            );
+            assert_eq!(reported, [first.entry]);
+            assert_eq!(store.current_index(key)?.candidates.last(), Some(&first));
+        }
+        Ok(())
     }
 
     #[test]

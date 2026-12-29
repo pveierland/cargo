@@ -659,8 +659,7 @@ fn edit_index(
         let Some(next) = edit(tier, current)? else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec(&next)?;
-        ensure!(bytes.len() as u64 <= MAX_INDEX, "oversized storage index");
+        let bytes = next.encode()?;
         let expected = root.as_ref().map(|root| root.token.as_str());
         if tier.replace(key, expected, &bytes)? == Publication::Committed {
             return Ok(());

@@ -52,6 +52,48 @@ fn competing_writers_merge_and_replay_after_unknown_completion() {
 }
 
 #[test]
+fn local_and_remote_indexes_keep_the_newest_prefix_that_fits() -> CargoResult<()> {
+    use crate::shared_storage::store::CandidateEnv;
+
+    let tmp = tempfile::tempdir()?;
+    let store = Store::open(&tmp.path().join("local"))?;
+    let mut tier = Directory::new(&tmp.path().join("remote"));
+    let key = LookupKey::from_hash(ContentHash::of_bytes(b"shared"));
+    let recent = candidate(&store, b"recent");
+    let mut large = candidate(&store, b"large");
+    large.env.push(CandidateEnv {
+        name: String::new(),
+        value_hash: None,
+    });
+    let pair = Index::new(vec![large.clone(), recent.clone()]);
+    let padding = MAX_INDEX as usize - serde_json::to_vec(&pair)?.len();
+    large.env[0].name = "x".repeat(padding);
+    for item in [
+        candidate(&store, b"first"),
+        candidate(&store, b"second"),
+        recent.clone(),
+        large.clone(),
+    ] {
+        store.update_index(key, item.clone())?;
+        publish(&mut tier, &store.layout, key, item)?;
+    }
+    let path = store.layout.index_entry(key);
+    let before = fs::read(&path)?;
+    assert_eq!(before.len() as u64, MAX_INDEX);
+    assert_eq!(decode_index(&before)?.candidates, [large.clone(), recent]);
+    assert_eq!(tier.read(key)?.unwrap().bytes, before);
+
+    // The next update cannot fit even on its own. Reject it before
+    // committing an empty index or disturbing the existing candidates.
+    large.env[0].name = "x".repeat(MAX_INDEX as usize);
+    assert!(store.update_index(key, large.clone()).is_err());
+    assert!(publish(&mut tier, &store.layout, key, large).is_err());
+    assert_eq!(fs::read(path)?, before);
+    assert_eq!(tier.read(key)?.unwrap().bytes, before);
+    Ok(())
+}
+
+#[test]
 fn missing_or_corrupt_data_never_publishes_a_local_root() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(&tmp.path().join("local")).unwrap();
