@@ -166,6 +166,74 @@ fn check_edits_respect_publication_policy_and_library_roots() {
 }
 
 #[cargo_test]
+fn registry_check_defers_monomorphization_errors_until_build() {
+    // Keep the assertion generic so it is evaluated only when codegen
+    // instantiates the function inside the registry crate.
+    Package::new("regdep", "0.1.0")
+        .edition("2021")
+        .file(
+            "src/lib.rs",
+            r#"
+            pub fn value() -> u32 {
+                instantiate::<u8>();
+                42
+            }
+            fn instantiate<T>() {
+                const {
+                    assert!(
+                        std::mem::size_of::<T>() > 0 && option_env!("LATE_ERROR").is_none(),
+                        "intentional monomorphization error"
+                    );
+                }
+            }
+            "#,
+        )
+        .publish();
+    let cargo = |p: &Project, command: &str| {
+        let mut cmd = p.cargo(command);
+        cmd.args(&["-v", "-Zbuild-cache"])
+            .masquerade_as_nightly_cargo(&["build-cache"])
+            .env("CARGO_LOG", "cargo::build_cache_report=debug")
+            .env_remove("LATE_ERROR");
+        cmd
+    };
+    let fail_build = |p: &Project| {
+        cargo(p, "build")
+            .env("LATE_ERROR", "1")
+            .with_status(101)
+            .with_stderr_contains(LIBRARY)
+            .with_stderr_contains("error[E0080]: [..]intentional monomorphization error")
+            .with_stderr_contains("[ERROR] could not compile `regdep` (lib) [..]")
+            .run();
+    };
+
+    let seed = app("seed");
+    cargo(&seed, "check")
+        .env("LATE_ERROR", "1")
+        .with_stderr_contains(
+            "[RUNNING] [..]rustc --crate-name regdep [..]--emit=dep-info,metadata [..]",
+        )
+        .run();
+    fail_build(&seed);
+    cargo(&seed, "build").run();
+
+    // Restore a valid build, then check with the changed environment.
+    // Neither the old rlib nor the new metadata can satisfy the next build.
+    let peer = app("peer");
+    let restored = |cmd: &mut Execs| {
+        let installed = [r#""package":"regdep""#, r#""outcome":"installed""#];
+        cmd.with_stderr_does_not_contain(LIBRARY)
+            .with_stderr_line_without(&installed, &[])
+            .run();
+    };
+    restored(&mut cargo(&peer, "build"));
+    restored(cargo(&peer, "check").env("LATE_ERROR", "1"));
+    fail_build(&peer);
+    cargo(&peer, "build").run();
+    peer.process(peer.bin("app")).with_stdout_data("42\n").run();
+}
+
+#[cargo_test]
 fn dependencies_scope_runs_tools_and_checks_all_targets() {
     Package::new("regdep", "0.1.0")
         .file(
