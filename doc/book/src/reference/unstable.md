@@ -4021,6 +4021,12 @@ script runs, including
 [`storage.build-cache-host-link-id`](#reusing-host-programs) if it is set. Cargo
 does not wait again for a script whose result was not shared.
 
+When a build script starts Cargo, the parent may be waiting for the child.
+Cargo treats an inherited `OUT_DIR` as a sign of such a call. In that case,
+if the script or its output folder is busy, Cargo runs the script locally.
+When a restricted layout filters `OUT_DIR` out of the environment,
+it forwards a scheduling hint without revealing the path.
+
 Pass `-v` or run `cargo report cache` to learn why a script is not shared.
 
 #### Permanent folders

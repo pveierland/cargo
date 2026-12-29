@@ -38,6 +38,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::{CargoResult, GlobalContext};
 use serde::{Deserialize, Serialize};
 
+pub(crate) const NESTED_SCRIPT: &str = "__CARGO_VIRTUAL_NESTED_SCRIPT";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Role {
@@ -474,6 +476,12 @@ impl VirtualPaths {
 }
 
 impl GlobalContext {
+    /// A build script can hold the lease or output folder its child
+    /// needs. A false positive only skips waiting for a busy resource.
+    pub(crate) fn avoid_script_wait(&self) -> bool {
+        self.get_env_os("OUT_DIR").is_some() || self.get_env_os(NESTED_SCRIPT).is_some()
+    }
+
     pub(crate) fn workspace_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
         self.virtual_paths
             .as_ref()

@@ -615,6 +615,11 @@ fn script_command(
     let to_exec = to_exec.into_os_string();
     let mut cmd = build_runner.compilation.host_process(to_exec, &unit.pkg)?;
     let debug = unit.profile.debuginfo.is_turned_on();
+    // The scheduling hint belongs to Cargo. The script gets its own
+    // OUT_DIR, which identifies any further recursive invocations.
+    if cmd.get_env(crate::context::NESTED_SCRIPT).is_some() {
+        cmd.env_remove(crate::context::NESTED_SCRIPT);
+    }
     cmd.env("OUT_DIR", &script_out_dir)
         .env("CARGO_MANIFEST_DIR", unit.pkg.root())
         .env("CARGO_MANIFEST_PATH", unit.pkg.manifest_path())
@@ -906,30 +911,32 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             return Err(GeneratorChanged.into());
         }
         // Use the permanent folder of a shared result.
-        let install =
-            |shared: &runs::Request, run: &runs::ScriptOutput| -> CargoResult<BuildOutput> {
-                let parsed = BuildOutput {
-                    shared_out_dir: Some(run.out.clone()),
-                    ..parse_in(run.stdout.as_bytes(), &run.out)?
-                };
-                let bytes = shared.install(run, &run_files.root_output, |run| {
-                    run_files.write(
-                        run.stdout.as_bytes(),
-                        run.stderr.as_bytes(),
-                        &run.out,
-                        timestamp,
-                    )
-                })?;
-                // Files of a local run would stay behind unused.
-                if let Err(error) = paths::remove_dir_all(&script_out_dir) {
-                    tracing::debug!(%error, "failed to remove unused script output");
-                }
-                paths::create_dir_all(&script_out_dir)?;
-                if let Some(report) = &state.measurement {
-                    report.restored_bytes.set(bytes);
-                }
-                Ok(parsed)
+        let install = |shared: &runs::Request,
+                       run: &runs::ScriptOutput,
+                       sealed: Option<runs::Rerun<'_>>|
+         -> CargoResult<BuildOutput> {
+            let parsed = BuildOutput {
+                shared_out_dir: Some(run.out.clone()),
+                ..parse_in(run.stdout.as_bytes(), &run.out)?
             };
+            let bytes = shared.install(run, sealed, &run_files.root_output, |run| {
+                run_files.write(
+                    run.stdout.as_bytes(),
+                    run.stderr.as_bytes(),
+                    &run.out,
+                    timestamp,
+                )
+            })?;
+            // Files of a local run would stay behind unused.
+            if let Err(error) = paths::remove_dir_all(&script_out_dir) {
+                tracing::debug!(%error, "failed to remove unused script output");
+            }
+            paths::create_dir_all(&script_out_dir)?;
+            if let Some(report) = &state.measurement {
+                report.restored_bytes.set(bytes);
+            }
+            Ok(parsed)
+        };
         let show = |stdout: &str, stderr: &str| -> CargoResult<()> {
             if extra_verbose {
                 for line in stdout.lines() {
@@ -961,7 +968,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 Plan::Restore(mut run) => {
                     let mut failed = BTreeSet::new();
                     loop {
-                        match install(shared, &run.output) {
+                        match install(shared, &run.output, None) {
                             Ok(parsed) => {
                                 if let Some(report) = &state.measurement {
                                     report.entry.set(Some(run.entry));
@@ -1037,9 +1044,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                         report.entry.set(Some(run.entry));
                         report.publication.set(Some(status));
                     }
-                    // Installation locks the folder again.
-                    drop(rerun);
-                    let parsed = install(shared, &run.output)?;
+                    let parsed = install(shared, &run.output, Some(rerun))?;
                     show(&run.output.stdout, &run.output.stderr)?;
                     return finish(parsed);
                 }
@@ -1228,7 +1233,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     .as_ref()
                     .is_none_or(|folder| folder.path() != placed.out)
             {
-                match install(shared, &placed) {
+                match install(shared, &placed, None) {
                     Ok(parsed) => parsed_output = parsed,
                     Err(error) => {
                         tracing::debug!(%error, "keeping the local files of a script");

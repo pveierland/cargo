@@ -341,6 +341,7 @@ fn location_specific(name: &str) -> bool {
     matches!(
         name,
         "OUT_DIR"
+            | crate::context::NESTED_SCRIPT
             | "CARGO_MANIFEST_DIR"
             | "CARGO_MANIFEST_PATH"
             | "CARGO_TRIM_PATHS_REMAP"

@@ -2066,6 +2066,14 @@ fn virtual_session_preserves_the_selected_generation_and_host_maps() {
         .run();
 }
 
+fn overlay_supported() -> bool {
+    let help = Command::new(option_env!("CFG_BWRAP").unwrap_or("bwrap"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&help.stdout).contains("--tmp-overlay")
+}
+
 #[cargo_test]
 fn writable_source_is_private_to_the_requested_process() {
     if !supported() {
@@ -2080,11 +2088,7 @@ fn writable_source_is_private_to_the_requested_process() {
         .with_status(101)
         .with_stderr_contains("[..]requires virtual-paths.snapshot=true[..]")
         .run();
-    let help = Command::new(option_env!("CFG_BWRAP").unwrap_or("bwrap"))
-        .arg("--help")
-        .output()
-        .unwrap();
-    if !String::from_utf8_lossy(&help.stdout).contains("--tmp-overlay") {
+    if !overlay_supported() {
         return;
     }
     virtual_cargo(&p, "vfs --writable --config virtual-paths.snapshot=true")
@@ -2641,6 +2645,96 @@ fn launch_by_artifact_map_after_removing_the_exporting_checkout() {
         .run();
 }
 
+// A failed script leaves no reusable result. Lock its turn while
+// repeating the identical command from a simulated parent script.
+#[cfg(target_arch = "x86_64")]
+#[cargo_test]
+fn restricted_recursive_script_skips_busy_turn() {
+    if !supported() {
+        return;
+    }
+    let p = project()
+        .at("source")
+        .file("src/lib.rs", "")
+        .file("build.rs", r#"fn main() { panic!("script reached"); }"#)
+        .build();
+    p.cargo("generate-lockfile").run();
+    let roots = ["/nix/store", "/usr", "/bin", "/lib", "/lib64"]
+        .into_iter()
+        .filter(|s| Path::new(s).exists())
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    for (dir, args) in [
+        ("adopted", "check --frozen -Zbuild-cache"),
+        ("plain", "vfs --frozen"),
+        (
+            "overlay",
+            "vfs --frozen --writable --config virtual-paths.snapshot=true",
+        ),
+    ] {
+        if dir == "overlay" && !overlay_supported() {
+            continue;
+        }
+        let command = || {
+            let mut cmd = virtual_cargo(&p, args);
+            cmd.env("CARGO_TARGET_DIR", p.root().parent().unwrap().join(dir))
+                .env("CARGO_LOG", "cargo::shared_storage::build_cache::lease=debug")
+                .env_remove("OUT_DIR")
+                .args(&["--config", "virtual-paths.restricted=true", "--config",
+                    "virtual-paths.pass-env=['CARGO_LOG','__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS']",
+                    "--config"])
+                .arg(format!("virtual-paths.host-inputs=[{roots}]"));
+            if dir != "adopted" {
+                cmd.arg("--").arg(crate::utils::cargo_exe()).args(&[
+                    "check",
+                    "--frozen",
+                    "-Zbuild-cache",
+                ]);
+            }
+            cmd.with_status(101)
+                .with_stderr_contains("[..]script reached[..]");
+            cmd
+        };
+        command().run();
+        let home = cargo_test_support::paths::cargo_home();
+        let held = walkdir::WalkDir::new(home.join("storage"))
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|e| {
+                e.file_type().is_file()
+                    && e.path()
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .ends_with("leases")
+            })
+            .map(|entry| {
+                let file = std::fs::File::open(entry.path()).unwrap();
+                file.try_lock().unwrap();
+                file
+            })
+            .collect::<Vec<_>>();
+        assert!(!held.is_empty());
+        // Cap a regression's wait. Releasing early cannot make the test
+        // pass, as each case requires observing contention.
+        let (done, release) = std::sync::mpsc::channel();
+        let unlock = std::thread::spawn(move || {
+            let _ = release.recv_timeout(std::time::Duration::from_secs(60));
+            drop(held);
+        });
+        command()
+            .env("OUT_DIR", p.root().join("parent-output"))
+            .with_stderr_contains(
+                "[..]running recursive build script without waiting for a busy turn[..]",
+            )
+            .run();
+        let _ = done.send(());
+        unlock.join().unwrap();
+    }
+}
+
 #[cargo_test]
 fn restricted_host_inputs_are_explicit_and_read_only() {
     if !supported() {
@@ -2687,6 +2781,7 @@ fn restricted_host_inputs_are_explicit_and_read_only() {
             r#"
         test "$INPUT" = expected
         test -z "$HIDDEN_TOKEN"
+        test -z "${__CARGO_VIRTUAL_NESTED_SCRIPT+x}"
         test -f "$1" && test ! -e "$2"
         if (echo modified > "$1") 2>/dev/null; then exit 1; fi
         test ! -e /sys/kernel
@@ -2698,6 +2793,19 @@ fn restricted_host_inputs_are_explicit_and_read_only() {
         .arg(&hidden)
         .with_stdout_data("isolated\n")
         .run();
+    // A recursive invocation can lose OUT_DIR at the environment
+    // boundary. Convey the scheduling hint without disclosing the path.
+    let mut nested = command();
+    nested.env("OUT_DIR", &hidden).args(&[
+        "--",
+        "/bin/sh",
+        "-ec",
+        r#"
+        test -z "${OUT_DIR+x}"
+        test "$__CARGO_VIRTUAL_NESTED_SCRIPT" = 1
+    "#,
+    ]);
+    nested.run();
     virtual_cargo(&p, "vfs --config virtual-paths.host-inputs=[]")
         .with_status(101)
         .with_stderr_contains("[..]requires restricted=true[..]")

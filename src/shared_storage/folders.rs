@@ -294,11 +294,37 @@ impl Folders {
         Some(Path::new(label).join(components))
     }
 
+    fn lock_path(&self, name: &FolderName) -> CargoResult<PathBuf> {
+        paths::create_dir_all(&self.locks)?;
+        Ok(self.locks.join(format!("{}.lock", name.0)))
+    }
+
     /// Wait until no other build creates this folder.
     pub(crate) fn lock(&self, name: &FolderName) -> CargoResult<locking::StorageLock> {
-        paths::create_dir_all(&self.locks)?;
-        let path = self.locks.join(format!("{}.lock", name.0));
-        Ok(locking::lock(&path, flock::lock_exclusive)?)
+        Ok(locking::lock(
+            &self.lock_path(name)?,
+            flock::lock_exclusive,
+        )?)
+    }
+
+    /// A recursive invocation must not wait on its own ancestor.
+    pub(crate) fn try_lock(&self, name: &FolderName) -> CargoResult<Option<locking::StorageLock>> {
+        Ok(locking::try_lock_exclusive(&self.lock_path(name)?)?)
+    }
+
+    /// Finished folders are immutable until exclusive storage collection.
+    /// An active script can mark its directory read-only before it finishes,
+    /// so check permissions only after excluding writers. Other readers can
+    /// install the same folder concurrently.
+    pub(crate) fn installed(&self, name: &FolderName) -> CargoResult<bool> {
+        let path = self.path(name);
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let Some(_reader) = locking::try_lock_shared(&self.lock_path(name)?)? else {
+            return Ok(false);
+        };
+        Ok(is_sealed(&path))
     }
 
     /// Create an empty folder at its final location. Return `None` if there is
@@ -576,6 +602,22 @@ mod tests {
 
     fn name(text: &str) -> FolderName {
         FolderName::new(ContentHash::of_bytes(text.as_bytes()), text, "1.0.0+a")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nested_claim_cannot_take_a_busy_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = Folders::new(&SharedStorageLayout::new(dir.path()));
+        let output = name("busy");
+        let lock = folders.lock(&output).unwrap();
+        assert!(folders.try_lock(&output).unwrap().is_none());
+        folders.create(&output).unwrap().unwrap();
+        folders.seal(&output).unwrap();
+        assert!(!folders.installed(&output).unwrap());
+        drop(lock);
+        assert!(folders.installed(&output).unwrap());
+        assert!(folders.try_lock(&output).unwrap().is_some());
     }
 
     #[test]

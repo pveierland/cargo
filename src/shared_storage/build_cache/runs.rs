@@ -50,7 +50,12 @@ const SCRIPT_TURN_DOMAIN: &str = "script-turn-v1";
 
 /// Variables that Cargo sets for a single run. None of them changes the
 /// result, or observation covers what the script does with it.
-const VOLATILE: [&str; 3] = ["CARGO_MAKEFLAGS", "NUM_JOBS", "OUT_DIR"];
+const VOLATILE: [&str; 4] = [
+    "CARGO_MAKEFLAGS",
+    "NUM_JOBS",
+    "OUT_DIR",
+    crate::context::NESTED_SCRIPT, // Always removed by script_command.
+];
 
 /// Everything about the run of a script that is known before it starts.
 pub(crate) struct Recipe {
@@ -59,6 +64,7 @@ pub(crate) struct Recipe {
     package: String,
     version: String,
     folders: Folders,
+    may_wait: bool,
     native_folder: bool,
 }
 
@@ -122,6 +128,7 @@ impl Recipe {
             package: id.name().to_string(),
             version: id.version().to_string(),
             folders,
+            may_wait: !bcx.gctx.avoid_script_wait(),
         })
     }
 
@@ -424,10 +431,11 @@ impl Request {
 
     fn wait_for_turn(&self, cmd: &ProcessBuilder, notify: impl FnOnce()) -> Option<Turn> {
         let leases = &self.recipe.surroundings.cache.store.layout.leases;
-        let turn = Turn::wait(leases, self.turn_key(cmd)?, notify).unwrap_or_else(|error| {
-            tracing::debug!(%error, "running a build script without coordination");
-            None
-        });
+        let turn = Turn::acquire(leases, self.turn_key(cmd)?, self.recipe.may_wait, notify)
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, "running a build script without coordination");
+                None
+            });
         match self.previous {
             PreviousFiles::Absent => turn,
             // Cargo does not share the result of this run.
@@ -694,7 +702,15 @@ impl Request {
     /// Return `None` if the folder already exists.
     fn claim(&self, name: FolderName) -> CargoResult<Option<Claim<'_>>> {
         let folders = &self.recipe.folders;
-        let lock = folders.lock(&name)?;
+        // The parent can be running a script while holding the claim.
+        // A busy folder is unavailable, not a completed installation.
+        let lock = if self.recipe.may_wait {
+            folders.lock(&name)?
+        } else {
+            folders
+                .try_lock(&name)?
+                .context("script output folder is busy")?
+        };
         let Some(path) = folders.create(&name)? else {
             return Ok(None);
         };
@@ -766,12 +782,22 @@ impl Request {
     pub(crate) fn install(
         &self,
         run: &ScriptOutput,
+        sealed: Option<Rerun<'_>>,
         record: &Path,
         write: impl FnOnce(&ScriptOutput) -> CargoResult<()>,
     ) -> CargoResult<u64> {
         let mut bytes = 0;
         let folders = &self.recipe.folders;
-        if let Some(mut claim) = self.claim(run.folder.clone())? {
+        if let Some(rerun) = sealed {
+            // Release our exclusive claim after publication, before
+            // recording this worktree's use. The result is immutable.
+            ensure!(
+                rerun.claim.state == ClaimState::Complete && rerun.claim.name == run.folder,
+                "unexpected script output folder"
+            );
+        } else if !folders.installed(&run.folder)?
+            && let Some(mut claim) = self.claim(run.folder.clone())?
+        {
             let store = &self.recipe.surroundings.cache.store;
             for name in &run.tree.directories {
                 fs::create_dir(claim.path.join(name))?;

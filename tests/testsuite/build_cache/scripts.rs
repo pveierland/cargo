@@ -72,6 +72,18 @@ fn build(p: &Project) -> Execs {
 }
 
 #[cargo_test]
+fn trusted_script_ignores_cargos_private_scheduling_hint() {
+    build(&fixture("nested", SCRIPT))
+        .env("__CARGO_VIRTUAL_NESTED_SCRIPT", "1")
+        .with_stderr_contains(RECORDED)
+        .run();
+    build(&fixture("normal", SCRIPT))
+        .env_remove("__CARGO_VIRTUAL_NESTED_SCRIPT")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+}
+
+#[cargo_test]
 fn trusted_scripts() {
     let seed = fixture("seed", SCRIPT);
     build(&seed)

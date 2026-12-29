@@ -51,7 +51,7 @@ pub(crate) fn lock(
 ///
 /// Revalidates [`is_current`] after acquiring so an unlinked lock file is
 /// transparently retried.
-pub(crate) fn try_lock(
+fn try_lock(
     path: &Path,
     mut acquire: impl FnMut(&File) -> io::Result<bool>,
 ) -> io::Result<Option<StorageLock>> {
@@ -85,15 +85,26 @@ pub(crate) fn try_lock(
     }
 }
 
-/// Attempts to acquire an exclusive lock at `path` without blocking.
-///
-/// Returns `Ok(None)` when another process currently holds the lock.
-pub(crate) fn try_lock_exclusive(path: &Path) -> io::Result<Option<StorageLock>> {
-    try_lock(path, |file| match flock::try_lock_exclusive(file) {
+/// Try to lock the current file without waiting for another owner.
+fn nonblocking(
+    path: &Path,
+    acquire: fn(&File) -> Result<(), std::fs::TryLockError>,
+) -> io::Result<Option<StorageLock>> {
+    try_lock(path, |file| match acquire(file) {
         Ok(()) => Ok(true),
         Err(std::fs::TryLockError::WouldBlock) => Ok(false),
         Err(std::fs::TryLockError::Error(err)) => Err(err),
     })
+}
+
+/// Return `None` if a reader or writer already holds the lock.
+pub(crate) fn try_lock_exclusive(path: &Path) -> io::Result<Option<StorageLock>> {
+    nonblocking(path, flock::try_lock_exclusive)
+}
+
+/// Return `None` if a writer already holds the lock.
+pub(crate) fn try_lock_shared(path: &Path) -> io::Result<Option<StorageLock>> {
+    nonblocking(path, flock::try_lock_shared)
 }
 
 /// Returns whether `file` is still the inode currently linked at `path`.

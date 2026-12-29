@@ -240,13 +240,22 @@ pub(crate) fn probe(runner: &BuildRunner<'_, '_>, unit: &Unit, hint: Option<Hint
     }
     let registry =
         !unit.mode.is_run_custom_build() && unit.pkg.package_id().source_id().is_registry();
-    probe_key(leases, hint, Instant::now(), registry, || {
+    let probe = probe_key(leases, hint, Instant::now(), registry, || {
         if unit.mode.is_run_custom_build() {
             script_key(runner, unit)
         } else {
             rustc_miss(runner, unit)
         }
-    })
+    });
+    match probe {
+        Probe::Busy(_)
+            if unit.mode.is_run_custom_build() && runner.bcx.gctx.avoid_script_wait() =>
+        {
+            tracing::debug!("skipping a busy build script lease");
+            Probe::Proceed
+        }
+        other => other,
+    }
 }
 
 fn probe_key(
@@ -328,15 +337,17 @@ fn prepare(leases: &Path, key: ContentHash) -> io::Result<PathBuf> {
 ///
 /// The worker waits, unlike for a compilation. Only the worker knows all inputs,
 /// and the script would occupy it for as long. A script can take many minutes,
-/// so there is no limit. The lease ends with the process of its owner.
+/// so a top-level worker waits without a timeout. Nested workers never
+/// wait for a contended script. The lease ends with its owner process.
 pub(crate) struct Turn(locking::StorageLock);
 
 impl Turn {
-    /// Wait until no other build runs the script. This calls `notify` if there is
-    /// one. Return `None` if the builds should not wait for each other.
-    pub(super) fn wait(
+    /// Take a turn, calling `notify` before a blocking wait. Return
+    /// `None` for a nested build if another build holds this turn.
+    pub(super) fn acquire(
         leases: &Path,
         key: ContentHash,
+        may_wait: bool,
         notify: impl FnOnce(),
     ) -> io::Result<Option<Self>> {
         if !is_supported(leases) {
@@ -345,11 +356,16 @@ impl Turn {
         let path = prepare(leases, key)?;
         let lock = match locking::try_lock_exclusive(&path)? {
             Some(lock) => lock,
+            None if !may_wait => {
+                tracing::debug!("running recursive build script without waiting for a busy turn");
+                return Ok(None);
+            }
             None => {
                 notify();
                 locking::lock(&path, flock::lock_exclusive)?
             }
         };
+        tracing::debug!("acquired a build script turn");
         let was_futile = lock.file().metadata()?.len() != 0;
         Ok((!was_futile).then_some(Self(lock)))
     }
@@ -461,9 +477,11 @@ mod tests {
             let notify = || {
                 waiting.fetch_add(1, Ordering::SeqCst);
             };
-            Turn::wait(leases, key, notify).unwrap()
+            Turn::acquire(leases, key, true, notify).unwrap()
         };
         let first = take().unwrap();
+        let nested = || Turn::acquire(leases, key, false, || panic!("nested wait")).unwrap();
+        assert!(nested().is_none());
         std::thread::scope(|scope| {
             let others = [0, 1].map(|_| scope.spawn(take));
             while waiting.load(Ordering::SeqCst) != 2 {
@@ -478,7 +496,7 @@ mod tests {
         assert!(take().is_none());
         assert_eq!(waiting.load(Ordering::SeqCst), 2);
         let other = ContentHash::of_bytes(b"other");
-        let turn = || Turn::wait(leases, other, || panic!("unexpected wait")).unwrap();
+        let turn = || Turn::acquire(leases, other, true, || panic!("unexpected wait")).unwrap();
         // A shared result ends the turn without a trace.
         drop(turn().unwrap());
         assert!(turn().is_some());

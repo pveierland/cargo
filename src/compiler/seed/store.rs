@@ -326,14 +326,8 @@ impl Plan {
             path.symlink_metadata().is_ok_and(|m| m.is_dir()),
             "no compatible incremental seed"
         );
-        let reader = locking::try_lock(&path.join(RECORD), |file| {
-            match flock::try_lock_shared(file) {
-                Ok(()) => Ok(true),
-                Err(fs::TryLockError::WouldBlock) => Ok(false),
-                Err(fs::TryLockError::Error(e)) => Err(e),
-            }
-        })?
-        .ok_or_else(|| anyhow::anyhow!("incremental seed busy"))?;
+        let reader = locking::try_lock_shared(&path.join(RECORD))?
+            .ok_or_else(|| anyhow::anyhow!("incremental seed busy"))?;
         let record = Record::read(reader.file())?;
         ensure!(record.key == key && record.logical_charge() <= self.budget);
         Ok(Pin {

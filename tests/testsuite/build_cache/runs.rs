@@ -500,6 +500,174 @@ const SLEEP: &str = "std::thread::sleep(std::time::Duration::from_secs(2));";
 const WAITS: &str = "note: waiting for another build that runs the build script of `member";
 
 #[cargo_test]
+fn nested_restore_shares_a_completed_folder_with_another_reader() {
+    executes(&worktree("first", GENERATE, INCLUDE));
+    let folder = folders().pop().unwrap();
+    let lock = folder
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(".locks/out")
+        .join(format!(
+            "{}.lock",
+            folder.file_name().unwrap().to_str().unwrap()
+        ));
+    let reader = std::fs::File::open(&lock).unwrap();
+    reader.try_lock_shared().unwrap();
+    let (done, release) = std::sync::mpsc::channel();
+    let unlock = std::thread::spawn(move || {
+        let _ = release.recv_timeout(std::time::Duration::from_secs(60));
+        drop(reader);
+    });
+    let other = worktree("second", GENERATE, INCLUDE);
+    cargo(&other, "check")
+        .env("OUT_DIR", paths::root().join("parent"))
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain(COMPILE)
+        .run();
+    done.send(()).unwrap();
+    unlock.join().unwrap();
+}
+
+#[cargo_test]
+fn nested_scheduling_hint_stays_private_to_cargo() {
+    let body = format!(
+        r#"
+        assert!(std::env::var_os("__CARGO_VIRTUAL_NESTED_SCRIPT").is_none());
+        {GENERATE}
+    "#
+    );
+    let first = worktree("first", &body, INCLUDE);
+    cargo(&first, "check")
+        .env("__CARGO_VIRTUAL_NESTED_SCRIPT", "1")
+        .with_stderr_contains(RUN)
+        .run();
+    reuses(&worktree("second", &body, INCLUDE));
+}
+
+// Cargo must not wait for a build script that's waiting for Cargo.
+// Exercise both the scheduler's trusted lease and the observed worker turn.
+fn recursive_script(trusted: bool, fixed: bool) {
+    let script = r#"
+        use std::time::{Duration, Instant};
+        fn main() {
+            let out = std::env::var("OUT_DIR").unwrap();
+            if out.contains("/nested-check-dir/") {
+                return;
+            }
+            if FIXED {
+                // On the second build the parent writes directly into a
+                // permanent folder. Its child must use a local fallback.
+                std::fs::write(std::path::Path::new(&out).join("path"), &out).unwrap();
+                if out.ends_with("/out") {
+                    return;
+                }
+            }
+            let mut cmd = std::process::Command::new(std::env::var_os("CARGO").unwrap());
+            let cwd = std::env::current_dir().unwrap();
+            cmd.args(["check", "-Zbuild-cache", "--target-dir"])
+                .arg(cwd.parent().unwrap().join("nested-check-dir"));
+            if TRUSTED {
+                cmd.arg("-Zbuild-cache-script=member");
+            }
+            let mut child = cmd.env_remove("CARGO_MANIFEST_DIR")
+                .stderr(std::process::Stdio::piped()).spawn().unwrap();
+            let err = child.stderr.take().unwrap();
+            let log = std::thread::spawn(|| std::io::read_to_string(err).unwrap());
+            let start = Instant::now();
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    let text = log.join().unwrap();
+                    assert!(status.success(), "{text}");
+                    assert!(!text.contains("waiting for build cache lease"), "{text}");
+                    if FIXED {
+                        assert!(text.contains("script output folder is busy"), "{text}");
+                    } else if TRUSTED {
+                        assert!(text.contains("skipping a busy build script lease"), "{text}");
+                    } else {
+                        assert!(text.contains("without waiting for a busy turn"), "{text}");
+                    }
+                    break;
+                }
+                if start.elapsed() >= Duration::from_secs(20) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("nested Cargo is waiting for a build script in its parent");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if FIXED {
+                std::fs::write("finished", "yes").unwrap();
+            }
+        }
+    "#
+    .replace("FIXED", &fixed.to_string())
+    .replace("TRUSTED", &trusted.to_string());
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nresolver='2'\nmembers=['member']",
+        )
+        .file(
+            "member/Cargo.toml",
+            "[package]\nname='member'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file("member/src/lib.rs", "")
+        .file("member/build.rs", &script)
+        .build();
+    let check = |target| {
+        let mut check = p.cargo("check -Zbuild-cache");
+        if trusted {
+            check.arg("-Zbuild-cache-script=member");
+        }
+        check
+            .args(&["--target-dir", target])
+            .masquerade_as_nightly_cargo(&["build-cache", "build-cache-script"])
+            .env(
+                "CARGO_LOG",
+                "cargo::compiler::job_queue::leases=debug,cargo::shared_storage::build_cache=debug",
+            )
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .run();
+    };
+    check("target");
+    if fixed {
+        assert!(!p.root().join("member/finished").exists());
+        check("another-target");
+        assert_eq!(p.read_file("member/finished"), "yes");
+    }
+}
+
+#[cargo_test]
+fn observed_recursive_script() {
+    recursive_script(false, false);
+}
+
+#[cargo_test]
+fn trusted_recursive_script() {
+    recursive_script(true, false);
+}
+
+#[cargo_test]
+fn fixed_folder_recursive_script() {
+    recursive_script(false, true);
+}
+
+#[cargo_test]
+fn nested_build_publishes_an_uncontended_permanent_folder() {
+    let first = worktree("first", EMBED, EMBEDDED);
+    executes(&first);
+    let second = worktree("second", EMBED, EMBEDDED);
+    cargo(&second, "check")
+        .env("OUT_DIR", paths::root().join("parent"))
+        .with_stderr_contains(RUN)
+        .run();
+    assert_eq!(folders().len(), 1);
+    reuses(&worktree("third", EMBED, EMBEDDED));
+}
+
+#[cargo_test]
 fn concurrent_builds_run_a_script_once() {
     let script = format!("{SLEEP} {GENERATE}");
     let worktrees = [0, 1, 2, 3].map(|n| worktree(&format!("build-{n}"), &script, INCLUDE));

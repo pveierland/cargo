@@ -113,6 +113,12 @@ impl HostPolicy {
             "/tmp",
         ]);
         cmd.env_clear();
+        // Keep the scheduling hint without exposing the parent's output
+        // path. Plain Cargo under `vfs --writable` cannot read the hint
+        // from a layout descriptor, as it must not adopt the overlay.
+        if gctx.avoid_script_wait() {
+            cmd.env(super::NESTED_SCRIPT, "1");
+        }
         for name in ["PATH", "HOME", "USER", "LANG", "TERM"]
             .into_iter()
             .chain(self.pass_env.iter().map(String::as_str))
