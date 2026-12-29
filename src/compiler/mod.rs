@@ -2365,7 +2365,7 @@ fn dep_paths_for_args(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> Vec<Pa
         .map(|d| &d.unit)
         .collect();
     while let Some(u) = stack.pop() {
-        if !visited.insert(u.clone()) {
+        if !visited.insert(u) {
             continue;
         }
         if is_proc_macro(u) {
@@ -2376,7 +2376,7 @@ fn dep_paths_for_args(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> Vec<Pa
             if v.target.is_custom_build() {
                 continue;
             }
-            indirect.insert(v.clone());
+            indirect.insert(v);
             if is_proc_macro(v) {
                 continue;
             }
@@ -2388,26 +2388,67 @@ fn dep_paths_for_args(unit: &Unit, build_runner: &BuildRunner<'_, '_>) -> Vec<Pa
 
     let mut paths: Vec<PathBuf> = indirect
         .into_iter()
-        .map(|u| build_runner.files().out_dir(&u))
+        .map(|u| build_runner.files().out_dir(u))
         .collect();
 
-    // We are in the hot path that needs to always run (even for rebuilds)
-    // There could be a potentially large amount of paths for large workspaces.
-    // We want to sort and dedup the paths but doing so is a bit expsensive when comparing PathBufs
-    // directly. So instead we only sort valid Utf8 paths as &str's which is a bit faster.
-    // We do not allow non utf8 paths when building, so we take advantage of that by treating them
-    // as a single value when sorting/deduplicating.
-    //
-    // For reference this saves about ~30ms on Zed
-    paths.sort_unstable_by(|a, b| match (a.to_str(), b.to_str()) {
+    sort_search_paths(&mut paths);
+    paths
+}
+
+fn sort_search_paths(paths: &mut Vec<PathBuf>) {
+    if paths.len() < 2 {
+        return;
+    }
+    // Keep the exact string order of rustc's -L arguments. Comparing
+    // Path components would conflate distinct spellings like a/b and a//b.
+    // For UTF-8 paths, validate once instead of at every comparison.
+    if paths.iter().all(|path| path.to_str().is_some()) {
+        paths.sort_unstable_by(|a, b| {
+            a.as_os_str()
+                .as_encoded_bytes()
+                .cmp(b.as_os_str().as_encoded_bytes())
+        });
+        paths.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
+        return;
+    }
+
+    // Keep every non-UTF-8 argument after the valid paths, in input order.
+    paths.sort_by(|a, b| match (a.to_str(), b.to_str()) {
         (Some(a), Some(b)) => a.cmp(b),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Less,
+        (None, None) => std::cmp::Ordering::Equal,
     });
     paths.dedup_by(|a, b| matches!((a.to_str(), b.to_str()), (Some(x), Some(y)) if x == y));
+}
 
-    paths
+#[test]
+fn search_paths_preserve_argument_spelling() {
+    let mut paths = ["z", "α", "a/b", "a//b", "a/b", "p.q", "p/q", "p", "p/"]
+        .map(PathBuf::from)
+        .to_vec();
+    sort_search_paths(&mut paths);
+    let actual: Vec<_> = paths.iter().map(|path| path.to_str().unwrap()).collect();
+    assert_eq!(actual, ["a//b", "a/b", "p", "p.q", "p/", "p/q", "z", "α"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn search_paths_retain_non_utf8_arguments() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let a = PathBuf::from(OsString::from_vec(vec![0xff]));
+    let b = PathBuf::from(OsString::from_vec(vec![0xfe]));
+    let mut paths = vec![
+        a.clone(),
+        "z".into(),
+        b.clone(),
+        "a".into(),
+        a.clone(),
+        "z".into(),
+    ];
+    sort_search_paths(&mut paths);
+    assert_eq!(paths, [PathBuf::from("a"), "z".into(), a.clone(), b, a]);
 }
 
 fn is_public_dependency_enabled(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
