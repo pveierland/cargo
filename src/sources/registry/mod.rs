@@ -182,6 +182,7 @@
 //! ```
 //!
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fs;
 use std::fs::{File, OpenOptions};
@@ -712,7 +713,7 @@ impl<'gctx> Source for RegistrySource<'gctx> {
         kind: QueryKind,
         f: &mut dyn FnMut(IndexSummary),
     ) -> CargoResult<()> {
-        let mut req = dep.version_req().clone();
+        let mut req = Cow::Borrowed(dep.version_req());
 
         // Handle `cargo update --precise` here.
         if let Some((_, requested)) = self
@@ -733,7 +734,7 @@ impl<'gctx> Source for RegistrySource<'gctx> {
                 req.matches(c, mode)
             })
         {
-            req.precise_to(&requested);
+            req.to_mut().precise_to(&requested);
         }
 
         let mut called = false;

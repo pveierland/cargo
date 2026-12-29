@@ -103,7 +103,7 @@ impl OptVersionReq {
         let version = version.clone();
         *self = match self {
             Any => Locked(version, VersionReq::STAR),
-            Req(req) | Locked(_, req) | Precise(_, req) => Locked(version, req.clone()),
+            Req(req) | Locked(_, req) | Precise(_, req) => Locked(version, std::mem::take(req)),
         };
     }
 
@@ -115,7 +115,7 @@ impl OptVersionReq {
         let version = version.clone();
         *self = match self {
             Any => Precise(version, VersionReq::STAR),
-            Req(req) | Locked(_, req) | Precise(_, req) => Precise(version, req.clone()),
+            Req(req) | Locked(_, req) | Precise(_, req) => Precise(version, std::mem::take(req)),
         };
     }
 
@@ -198,6 +198,29 @@ impl Display for OptVersionReq {
 impl From<VersionReq> for OptVersionReq {
     fn from(req: VersionReq) -> Self {
         OptVersionReq::Req(req)
+    }
+}
+
+#[test]
+fn retain_original_requirement_when_pinning() {
+    let range = VersionReq::parse(">=1.0, <2").unwrap();
+    let first = Version::parse("1.2.3+one").unwrap();
+    let second = Version::parse("1.2.3+two").unwrap();
+    let mode = VersionReqMatchMode::Default;
+    for (mut req, original) in [
+        (OptVersionReq::Any, VersionReq::STAR),
+        (OptVersionReq::Req(range.clone()), range),
+    ] {
+        req.lock_to(&first, mode);
+        assert_eq!(req, OptVersionReq::Locked(first.clone(), original.clone()));
+        assert!(!req.matches(&second, mode));
+        req.precise_to(&second);
+        assert_eq!(
+            req,
+            OptVersionReq::Precise(second.clone(), original.clone())
+        );
+        req.lock_to(&second, mode);
+        assert_eq!(req, OptVersionReq::Locked(second.clone(), original));
     }
 }
 
