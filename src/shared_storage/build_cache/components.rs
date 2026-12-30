@@ -4,6 +4,7 @@
 //! missing record merely loses the more specific explanation.
 
 use super::*;
+use std::io::Write as _;
 
 const COMPONENTS_FILE: &str = ".rustc-components-v1";
 
@@ -38,13 +39,11 @@ impl Components {
         fs::create_dir_all(parent)?;
         super::super::check_directory(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(
-            &mut file,
-            &Record {
-                request,
-                components: *self,
-            },
-        )?;
+        let record = Record {
+            request,
+            components: *self,
+        };
+        file.write_all(&serde_json::to_vec(&record)?)?;
         file.persist(path)?;
         Ok(())
     }

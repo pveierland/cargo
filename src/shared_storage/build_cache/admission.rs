@@ -181,7 +181,7 @@ impl EditHint {
             stamp: EditRecord::stamp(&self.dep_info)?,
         };
         let mut temp = tempfile::NamedTempFile::new_in(self.dep_info.parent().unwrap())?;
-        serde_json::to_writer(&mut temp, &record)?;
+        temp.write_all(&serde_json::to_vec(&record)?)?;
         temp.persist(self.dep_info.with_added_extension(EDIT_EXTENSION))?;
         if self.outcome == EditOutcome::Private
             && let EditPolicy::OnRepeat(directory) = &self.policy
