@@ -3285,10 +3285,12 @@ With `trim-paths = "object"`, Cargo can reuse workspace
 libraries across output directories at the same source location, including
 with an explicit target triple. Metadata can retain absolute paths, so
 moving the workspace still requires compilation in this profile.
-This also applies to builds with debug information. A configured linker does
-not affect metadata or an rlib, which rustc writes without it. These results
-are shared between configurations with different linkers, including when
-compiling for another target.
+This also applies to builds with debug information. Rustc writes metadata
+and rlibs without invoking the linker. Cargo can share these results across
+different linker configurations, including when compiling for another
+target. When the compiler can load a procedural macro, even through a
+re-export, Cargo also compares the exact `-C linker=` argument. Macro code
+can read that argument even if the linker never runs.
 
 Cargo accepts `--cfg` rustflags such as `--cfg foo`, `--cfg=foo`, and
 `--cfg key="value"`. Cargo also accepts the following codegen settings
@@ -3621,7 +3623,10 @@ first input that was not covered.
 Observation prevents mistakes. It does not contain a malicious macro. Cargo
 cannot detect a macro that reads a variable with a name it computes, lists
 the whole environment, or depends on the clock, a random number or the
-location of the package. [Select the variables](#selecting-the-environment-of-a-build) that macros see to
+location of the package. Macros that depend on the full compiler argument
+list can also produce stale results. For example, Cargo allows worktree
+paths and diagnostic width to differ across builds.
+[Select the variables](#selecting-the-environment-of-a-build) that macros see to
 rule out the first two. [Compare the expansions](#verifying-macro-expansions)
 to find the others, and disable
 [sharing](#keeping-the-results-of-a-package-local) for such a macro.

@@ -1503,6 +1503,12 @@ fn identity_arguments<'a>(
 
 fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -> Option<()> {
     let mut args = identity_arguments(cmd, recipe).peekable();
+    let macro_linker = !recipe.product.is_linked() && !recipe.dependencies.macros().is_empty();
+    if macro_linker {
+        // Older requests omitted the linker even when present. Separate
+        // those entries from today's requests without a configured linker.
+        hash.field("macro-linker-argument-v1", b"");
+    }
     // The names that replace the locations of the package in the outputs.
     let mut mapped = BTreeSet::new();
     let mut aliases = BTreeSet::new();
@@ -1520,10 +1526,13 @@ fn hash_arguments(hash: &mut KeyHasher, cmd: &ProcessBuilder, recipe: &Recipe) -
             hash.str_field("arg", cfg);
         } else if value == "-C"
             && !recipe.product.is_linked()
-            && args.next_if(|option| selects_linker(option)).is_some()
+            && let Some(option) = args.next_if(|option| selects_linker(option))
         {
-            // rustc archives a library and writes metadata by itself. The
-            // selection can name a program that only exists in one worktree.
+            // rustc writes metadata and archives without invoking a linker,
+            // but a procedural macro can read its exact argument from argv.
+            if macro_linker {
+                hash.field("linker-argument", option.as_encoded_bytes());
+            }
         } else if let Some(dir) = value.strip_prefix("incremental=") {
             // Only the exact directory chosen by Cargo may vary. The
             // compiler will validate its own session on the next local edit.

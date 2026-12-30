@@ -127,6 +127,64 @@ fn pure_macro() {
 }
 
 #[cargo_test]
+fn reexported_macro_reads_linker_argument() {
+    const BODY: &str = r#"
+        match std::env::args().find(|a| a.starts_with("linker=")) {
+            Some(arg) if arg.ends_with("/one/driver") => 1,
+            Some(arg) if arg.ends_with("/two/driver") => 2,
+            _ => 0,
+        }
+    "#;
+    let script = "#!/bin/sh\nexec cc \"$@\"\n";
+    let tools = project()
+        .at("tools")
+        .executable("one/driver", script)
+        .executable("two/driver", script)
+        .build();
+    let host = cargo_test_support::rustc_host();
+    let mut binaries = std::collections::BTreeSet::new();
+    for (name, dir, reuse, value) in [
+        ("producer", "one", Reuse::Local, 1),
+        ("same", "one", Reuse::Shared, 1),
+        ("changed", "two", Reuse::Local, 2),
+    ] {
+        let p = worktree(name, BODY);
+        // Only the facade directly depends on the macro. The consumer
+        // expands it while rustc is writing an ordinary rlib.
+        p.change_file(
+            "facade/Cargo.toml",
+            &p.read_file("consumer/Cargo.toml")
+                .replace("consumer", "facade"),
+        );
+        p.change_file("facade/src/lib.rs", "pub use probe::value;");
+        p.change_file(
+            "consumer/Cargo.toml",
+            &p.read_file("consumer/Cargo.toml").replace(
+                r#"probe = { path = "../probe" }"#,
+                r#"facade = { path = "../facade" }"#,
+            ),
+        );
+        p.change_file(
+            "consumer/src/lib.rs",
+            "pub fn value() -> u32 { facade::value!() }",
+        );
+        let linker = tools.root().join(dir).join("driver");
+        let mut cmd = cargo(&p, "build");
+        cmd.arg("--target")
+            .arg(host)
+            .arg("--config")
+            .arg(format!("target.{host}.linker={linker:?}"));
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        binaries.insert(probe_digest(&p));
+        p.process(p.root().join("target").join(host).join("debug/app"))
+            .with_stdout_data(&format!("{value}\n"))
+            .run();
+    }
+    assert_eq!(binaries.len(), 1);
+}
+
+#[cargo_test]
 fn file_inside_the_package() {
     const BODY: &str = r#"
         let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
