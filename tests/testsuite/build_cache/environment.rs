@@ -39,6 +39,299 @@ fn closed(p: &Project, command: &str, pass: &str) -> Execs {
     cmd
 }
 
+const PROGRAM_ONLY: &str = "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_PROGRAM_ONLY";
+const TEST_ONLY: &str = "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_TEST_ONLY";
+
+#[cargo_test]
+fn scoped_config_keeps_inherited_macro_inputs() {
+    for (tree, inherited, expected, reuse) in [
+        ("first", None, 0, false),
+        ("second", None, 0, true),
+        ("caller", Some("31"), 31, false),
+        ("same", Some("31"), 31, true),
+        ("different", Some("43"), 43, false),
+    ] {
+        let p = macro_worktree(tree, COMPUTED);
+        p.change_file(
+            ".cargo/config.toml",
+            "[env]\nPROBE_LIMIT = { value = '', relative = true, force = true }\n",
+        );
+        p.change_file(
+            "src/main.rs",
+            r#"fn main() {
+                let dir = std::env::var_os("PROBE_LIMIT").unwrap();
+                assert_eq!(std::path::Path::new(&dir), std::env::current_dir().unwrap());
+                println!("{}", consumer::value());
+            }"#,
+        );
+        let mut cmd = cached(&p, "run");
+        cmd.env(PROGRAM_ONLY, "PROBE_LIMIT");
+        if let Some(value) = inherited {
+            cmd.env("PROBE_LIMIT", value);
+        } else {
+            cmd.env_remove("PROBE_LIMIT");
+        }
+        if reuse {
+            cmd.with_stderr_does_not_contain(CONSUMER);
+        } else {
+            cmd.with_stderr_contains(CONSUMER);
+        }
+        cmd.with_stdout_data(&format!("{expected}\n")).run();
+    }
+}
+
+#[cargo_test]
+fn scoped_config_selects_test_compilers_and_programs() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'foo'\nversion = '0.1.0'\nedition = '2021'\n",
+        )
+        .file(
+            ".cargo/config.toml",
+            r#"
+            [env]
+            EXAMPLE_RUNTIME = { value = "", relative = true }
+            EXAMPLE_TEST = { value = ".", relative = true }
+            EXAMPLE_ALL = "always"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                assert_eq!(env!("EXAMPLE_ALL"), "always");
+                assert!(option_env!("EXAMPLE_RUNTIME").is_none());
+                assert!(option_env!("EXAMPLE_TEST").is_none());
+                assert!(std::env::var_os("EXAMPLE_RUNTIME").is_none());
+                assert!(std::env::var_os("EXAMPLE_TEST").is_none());
+            }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+            /// ```
+            /// assert_eq!(std::path::Path::new(env!("EXAMPLE_TEST")), std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+            /// assert_eq!(std::env::var("EXAMPLE_RUNTIME").unwrap(), env!("EXAMPLE_RUNTIME"));
+            /// ```
+            pub fn normal() -> Option<&'static str> { option_env!("EXAMPLE_TEST") }
+
+            #[test]
+            fn test_config() {
+                assert_eq!(std::path::Path::new(normal().unwrap()), std::env::current_dir().unwrap());
+                assert!(option_env!("EXAMPLE_RUNTIME").is_none());
+                assert!(std::env::var_os("EXAMPLE_TEST").is_none());
+                let root = std::env::var_os("EXAMPLE_RUNTIME").unwrap();
+                assert_eq!(std::path::Path::new(&root), std::env::current_dir().unwrap());
+            }
+            "#,
+        )
+        .file(
+            "tests/integration.rs",
+            r#"
+            #[test]
+            fn normal_dependency() {
+                assert!(foo::normal().is_none());
+                assert_eq!(std::path::Path::new(env!("EXAMPLE_TEST")), std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+            }
+        "#,
+        )
+        .build();
+    let test = || {
+        let mut cmd = cached(&p, "test");
+        cmd.env(PROGRAM_ONLY, "EXAMPLE_RUNTIME")
+            .env(TEST_ONLY, "EXAMPLE_TEST");
+        cmd
+    };
+    test().run();
+    test()
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name foo [..]")
+        .run();
+}
+
+#[cargo_test]
+fn scoped_config_preserves_non_forced_and_unconfigured_values() {
+    let p = project()
+        .file(
+            ".cargo/config.toml",
+            "[env]\nMY_ROOT = {value='',relative=true}",
+        )
+        .file(
+            "src/main.rs",
+            r#"
+            fn main() {
+                assert_eq!(env!("MY_ROOT"), "caller");
+                assert_eq!(env!("OTHER_ROOT"), "other");
+                assert_eq!(std::env::var("MY_ROOT").unwrap(), "caller");
+                assert_eq!(std::env::var("OTHER_ROOT").unwrap(), "other");
+            }
+        "#,
+        )
+        .build();
+    cached(&p, "run")
+        .env(PROGRAM_ONLY, "MY_ROOT OTHER_ROOT")
+        .env("MY_ROOT", "caller")
+        .env("OTHER_ROOT", "other")
+        .run();
+}
+
+#[cargo_test]
+fn scoped_config_rejects_non_root_settings() {
+    let p = project().file("src/lib.rs", "").build();
+    for value in [
+        "'literal'",
+        "{value='', relative=false}",
+        "{value='subdir', relative=true}",
+        "{value='subdir/..', relative=true}",
+        "{value='/absolute', relative=true}",
+    ] {
+        p.change_file(".cargo/config.toml", &format!("[env]\nMY_ROOT = {value}"));
+        cached(&p, "check")
+            .env(PROGRAM_ONLY, "MY_ROOT")
+            .with_status(101)
+            .with_stderr_contains("[ERROR] scoping `MY_ROOT` requires a relative `[env]` setting for the configuration root")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn scoped_config_cannot_change_tool_selection() {
+    let p = project().file("src/lib.rs", "").build();
+    for name in [
+        "PATH",
+        "LD_PRELOAD",
+        "RUSTC_BOOTSTRAP",
+        "CLIPPY_CONF_DIR",
+        "CARGO_TARGET_DIR",
+        "OUT_DIR",
+        "PWD",
+    ] {
+        p.change_file(
+            ".cargo/config.toml",
+            &format!("[env]\n{name} = {{ value = '', relative = true, force = true }}"),
+        );
+        cached(&p, "check")
+            .env(TEST_ONLY, name)
+            .with_status(101)
+            .with_stderr_contains(&format!(
+                "[ERROR] cannot scope tool or build environment variable `{name}`"
+            ))
+            .run();
+    }
+}
+
+#[cargo_test]
+fn scoped_config_separates_test_linker_leases() {
+    // Fail before publication so each attempt has to acquire a lease,
+    // without any env-dep or macro evidence from a previous candidate.
+    if cargo::util::flock::is_on_nfs_mount(&paths::root()) {
+        return;
+    }
+    let leases = paths::cargo_home().join("storage/v2/.locks/leases/*/*.lock");
+    for (tree, value, count) in [("first", "a", 1), ("same", "a", 1), ("different", "b", 2)] {
+        let p = project()
+            .at(tree)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+                [profile.dev]
+                debug = false
+                incremental = false
+                trim-paths = "all"
+                "#,
+            )
+            .file("src/lib.rs", r#"compile_error!("unpublished");"#)
+            .build();
+        let config = paths::root().join(value).join(".cargo/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "[env]\nEXAMPLE_PATH = {value='',relative=true}").unwrap();
+        cached(&p, "test --lib --no-run")
+            .env(TEST_ONLY, "EXAMPLE_PATH")
+            .arg("--config")
+            .arg(config)
+            .with_status(101)
+            .with_stderr_contains("[ERROR] unpublished")
+            .run();
+        assert_eq!(p.glob(&leases).count(), count);
+    }
+}
+
+#[cargo_test]
+fn scoped_config_invalidates_documentation_without_dep_info() {
+    let p = project()
+        .file(
+            ".cargo/config.toml",
+            "[env]\nEXAMPLE_TITLE = {value='',relative=true}\n",
+        )
+        .file(
+            "src/lib.rs",
+            r#"#[doc = env!("EXAMPLE_TITLE")] pub struct Example;"#,
+        )
+        .build();
+    cached(&p, "doc --no-deps").run();
+    cached(&p, "doc --no-deps")
+        .env(PROGRAM_ONLY, "EXAMPLE_TITLE")
+        .env_remove("EXAMPLE_TITLE")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] environment variable `EXAMPLE_TITLE` not defined at compile time",
+        )
+        .run();
+}
+
+#[cargo_test]
+fn scoped_config_changes_invalidate_local_macro_consumers() {
+    let p = macro_worktree(
+        "project",
+        r#"u32::from(std::env::var_os(["PROBE","LIMIT"].join("_")).is_some())"#,
+    );
+    p.change_file(
+        ".cargo/config.toml",
+        "[env]\nPROBE_LIMIT = {value='',relative=true}\n",
+    );
+    for scoped in [false, true, false] {
+        let mut cmd = cached(&p, "build");
+        if scoped {
+            cmd.env(TEST_ONLY, "PROBE_LIMIT");
+        }
+        cmd.run();
+        assert_value(&p, if scoped { 0 } else { 1 });
+    }
+}
+
+#[cargo_test]
+fn scoped_config_rejects_conflicts_and_untrusted_settings() {
+    let p = macro_worktree("project", "42");
+    cached(&p, "build")
+        .env(PROGRAM_ONLY, "PROBE_LIMIT")
+        .env(TEST_ONLY, "PROBE_LIMIT")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] `PROBE_LIMIT` cannot be both program-only and test-only in storage.build-cache-environment")
+        .run();
+    closed(&p, "build", "")
+        .env(TEST_ONLY, "PROBE_LIMIT")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] storage.build-cache-environment.program-only and test-only cannot be combined with `path`")
+        .run();
+    for key in ["program-only", "test-only"] {
+        p.change_file(
+            ".cargo/config.toml",
+            &format!("[storage.build-cache-environment]\n{key} = ['PROBE_LIMIT']"),
+        );
+        cached(&p, "build")
+            .with_status(101)
+            .with_stderr_contains(&format!(
+                "[ERROR] storage.build-cache-environment.{key} must be configured by the user"
+            ))
+            .run();
+    }
+}
+
 #[cargo_test]
 fn track_computed_macro_input() {
     exercise_tracking(macro_worktree, CONSUMER, assert_value);

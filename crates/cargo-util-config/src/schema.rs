@@ -1085,6 +1085,15 @@ impl EnvConfigValue {
         )
     }
 
+    /// Whether this entry explicitly names the configuration root.
+    /// Compare the original spelling before resolution. An absolute path
+    /// or a traversal that ends at the same directory is not equivalent.
+    pub fn is_config_root(&self) -> bool {
+        matches!(&self.inner, EnvConfigValueInner::WithOptions {
+            value, relative: true, ..
+        } if matches!(value.as_str(), "" | "."))
+    }
+
     /// Resolves the environment variable value.
     ///
     /// If `relative = true`,

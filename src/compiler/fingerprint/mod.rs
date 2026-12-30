@@ -1041,12 +1041,13 @@ impl LocalFingerprint {
         &self,
         mtime_cache: &mut HashMap<(PathBuf, bool), FileTime>,
         checksum_cache: &mut HashMap<PathBuf, Checksum>,
-        pkg: &Package,
+        unit: &Unit,
         build_root: &Path,
         ws_root: &Path,
         cargo_exe: &Path,
         compilation: &super::Compilation<'_>,
     ) -> CargoResult<Option<StaleItem>> {
+        let pkg = &unit.pkg;
         let pkg_root = pkg.root();
         match self {
             // We need to parse `dep_info`, learn about the crate's dependencies.
@@ -1082,7 +1083,7 @@ impl LocalFingerprint {
                 let configured = if info.env.is_empty() {
                     None
                 } else {
-                    Some(compilation.compiler_env_config()?)
+                    Some(compilation.compiler_env_config(unit.mode.is_rustc_test())?)
                 };
                 for (key, previous) in info.env.iter() {
                     if let Some(value) = pkg.manifest().metadata().env_var(key.as_str()) {
@@ -1422,14 +1423,14 @@ impl Fingerprint {
         dependency_status: impl Fn(&'a Fingerprint) -> &'a FsStatus,
         mtime_cache: &mut HashMap<(PathBuf, bool), FileTime>,
         checksum_cache: &mut HashMap<PathBuf, Checksum>,
-        pkg: &Package,
+        unit: &Unit,
         build_root: &Path,
         ws_root: &Path,
         cargo_exe: &Path,
         compilation: &super::Compilation<'_>,
         timestamp_file: &Path,
     ) -> CargoResult<FsStatus> {
-        let pkg_root = pkg.root();
+        let pkg_root = unit.pkg.root();
 
         for output in self.outputs.iter() {
             if std::fs::metadata(output).is_err() {
@@ -1502,7 +1503,7 @@ impl Fingerprint {
             if let Some(item) = local.find_stale_item(
                 mtime_cache,
                 checksum_cache,
-                pkg,
+                unit,
                 build_root,
                 ws_root,
                 cargo_exe,
@@ -1736,7 +1737,7 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
             |dep| &dep.fs_status,
             &mut build_runner.mtime_cache,
             &mut build_runner.checksum_cache,
-            &unit.pkg,
+            unit,
             &build_root,
             ws_root,
             cargo_exe,
@@ -1906,8 +1907,17 @@ fn calculate_normal(
         .not()
         .hash(&mut config);
     let is_linked = !unit.mode.is_check() && !is_any_doc_gen && unit.requires_upstream_objects();
-    if (is_linked || macros == Macros::Reachable)
-        && let Some(environment) = identify_environment(build_runner, Recipient::Compiler)?
+    // Without dep-info an ordinary rustdoc unit cannot tell us which
+    // configured values it read. Cover changes in visibility here too.
+    let scoped_docs = is_any_doc_gen
+        && !rustdoc_depinfo_enabled
+        && build_runner
+            .bcx
+            .gctx
+            .build_environment()?
+            .has_scoped_settings();
+    if (is_linked || macros == Macros::Reachable || scoped_docs)
+        && let Some(environment) = identify_environment(build_runner, Recipient::Compiler, unit)?
     {
         environment.hash(&mut config);
     }
@@ -2011,10 +2021,12 @@ fn calculate_normal(
 fn identify_environment(
     build_runner: &BuildRunner<'_, '_>,
     recipient: Recipient,
+    unit: &Unit,
 ) -> CargoResult<Option<u64>> {
     let gctx = build_runner.bcx.gctx;
     let environment = gctx.build_environment()?;
-    let selected = environment.identify(recipient, gctx.env_config()?);
+    let selected =
+        environment.identify(recipient, gctx.compiler_config(unit.mode.is_rustc_test())?);
     if (recipient == Recipient::BuildScript || environment.is_closed())
         && let Some(active) = &build_runner.compilation.active_outputs
     {
@@ -2180,7 +2192,7 @@ fn calculate_run_custom_build(
     let environment = if overridden {
         None
     } else {
-        identify_environment(build_runner, Recipient::BuildScript)?
+        identify_environment(build_runner, Recipient::BuildScript, unit)?
     };
 
     Ok(Fingerprint {
@@ -2238,7 +2250,9 @@ fn build_script_local_fingerprints(
     let pkg_root = unit.pkg.root().to_path_buf();
     let build_dir = build_root(build_runner);
     // Watch the actual command values for rerun-if-env-changed.
-    let env_config = build_runner.compilation.compiler_env_config()?;
+    let env_config = build_runner
+        .compilation
+        .compiler_env_config(unit.mode.is_rustc_test())?;
     let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
     let calculate =
         move |deps: &BuildDeps, pkg_fingerprint: Option<&dyn Fn() -> CargoResult<String>>| {

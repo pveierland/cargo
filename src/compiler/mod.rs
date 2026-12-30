@@ -700,7 +700,9 @@ fn rustc(
         rustc.env("PWD", &cwd);
     }
     let downstream = seed::Downstream::new(build_runner, unit);
-    let mut env_config = build_runner.compilation.compiler_env_config()?;
+    let mut env_config = build_runner
+        .compilation
+        .compiler_env_config(unit.mode.is_rustc_test())?;
     let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
     let maps_outputs = build_runner.bcx.gctx.maps_output_env() && !environment.is_closed();
     let package_name = unit.pkg.name();
@@ -1800,7 +1802,9 @@ fn rustdoc(
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let is_local = unit.is_local();
     let track_links = fingerprint::track_source_changes(build_runner.bcx.gctx, &unit.pkg)?;
-    let mut env_config = build_runner.compilation.compiler_env_config()?;
+    let mut env_config = build_runner
+        .compilation
+        .compiler_env_config(unit.mode.is_rustc_test())?;
     let environment = Arc::clone(build_runner.bcx.gctx.build_environment()?);
     let maps_outputs = build_runner.bcx.gctx.maps_output_env() && !environment.is_closed();
     let package_name = unit.pkg.name();
@@ -3518,14 +3522,18 @@ pub(crate) fn apply_env_config(
     gctx: &crate::GlobalContext,
     cmd: &mut ProcessBuilder,
 ) -> CargoResult<()> {
-    for (key, value) in gctx.env_config()?.iter() {
+    apply_configured_values(gctx.env_config()?, cmd);
+    Ok(())
+}
+
+fn apply_configured_values(configured: &HashMap<String, OsString>, cmd: &mut ProcessBuilder) {
+    for (key, value) in configured {
         // never override a value that has already been set by cargo
         if cmd.get_envs().contains_key(key) {
             continue;
         }
         cmd.env(key, value);
     }
-    Ok(())
 }
 
 /// Checks if there are some scrape units waiting to be processed.

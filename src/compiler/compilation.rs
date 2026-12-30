@@ -13,7 +13,7 @@ use cargo_util::{ProcessBuilder, paths};
 use crate::compiler::BuildContext;
 use crate::compiler::CompileTarget;
 use crate::compiler::RustdocFingerprint;
-use crate::compiler::apply_env_config;
+use crate::compiler::apply_configured_values;
 use crate::compiler::build_environment::Recipient;
 use crate::compiler::{CompileKind, Unit, UnitHash};
 use crate::util::{CargoResult, GlobalContext};
@@ -23,9 +23,9 @@ use crate::workspace::Package;
 #[derive(Debug)]
 enum ToolKind {
     /// See [`Compilation::rustc_process`].
-    Rustc,
+    Rustc { test: bool },
     /// See [`Compilation::rustdoc_process`].
-    Rustdoc,
+    Rustdoc { doctest: bool },
     /// See [`Compilation::host_process`].
     HostProcess,
     /// See [`Compilation::target_process`].
@@ -34,7 +34,7 @@ enum ToolKind {
 
 impl ToolKind {
     fn is_rustc_tool(&self) -> bool {
-        matches!(self, ToolKind::Rustc | ToolKind::Rustdoc)
+        matches!(self, ToolKind::Rustc { .. } | ToolKind::Rustdoc { .. })
     }
 }
 
@@ -256,7 +256,15 @@ impl<'gctx> Compilation<'gctx> {
         }
         self.mark_active_outputs(&mut rustc);
         let cmd = fill_rustc_tool_env(rustc, unit);
-        self.fill_env(cmd, &unit.pkg, None, unit.kind, ToolKind::Rustc)
+        self.fill_env(
+            cmd,
+            &unit.pkg,
+            None,
+            unit.kind,
+            ToolKind::Rustc {
+                test: unit.mode.is_rustc_test(),
+            },
+        )
     }
 
     /// Returns a [`ProcessBuilder`] for running `rustdoc`.
@@ -270,7 +278,15 @@ impl<'gctx> Compilation<'gctx> {
             rustdoc.display_env_vars();
         }
         let cmd = fill_rustc_tool_env(rustdoc, unit);
-        let mut cmd = self.fill_env(cmd, &unit.pkg, script_metas, unit.kind, ToolKind::Rustdoc)?;
+        let mut cmd = self.fill_env(
+            cmd,
+            &unit.pkg,
+            script_metas,
+            unit.kind,
+            ToolKind::Rustdoc {
+                doctest: unit.mode.is_doc_test(),
+            },
+        )?;
         cmd.retry_with_argfile(true);
         unit.target.edition().cmd_edition_arg(&mut cmd);
 
@@ -438,7 +454,7 @@ impl<'gctx> Compilation<'gctx> {
     ) -> CargoResult<ProcessBuilder> {
         let mut search_path = Vec::new();
         if tool_kind.is_rustc_tool() {
-            if matches!(tool_kind, ToolKind::Rustdoc) {
+            if matches!(tool_kind, ToolKind::Rustdoc { .. }) {
                 // HACK: `rustdoc --test` not only compiles but executes doctests.
                 // Ideally only execution phase should have search paths appended,
                 // so the executions can find native libs just like other tests.
@@ -471,11 +487,13 @@ impl<'gctx> Compilation<'gctx> {
         }
 
         let dylib_path = match tool_kind {
-            ToolKind::Rustc => (self.gctx.build_environment()?).dylib_path(Recipient::Compiler),
+            ToolKind::Rustc { .. } => {
+                (self.gctx.build_environment()?).dylib_path(Recipient::Compiler)
+            }
             ToolKind::HostProcess => {
                 (self.gctx.build_environment()?).dylib_path(Recipient::BuildScript)
             }
-            ToolKind::Rustdoc | ToolKind::TargetProcess => paths::dylib_path(),
+            ToolKind::Rustdoc { .. } | ToolKind::TargetProcess => paths::dylib_path(),
         };
         let dylib_path_is_empty = dylib_path.is_empty();
         if dylib_path.starts_with(&search_path) {
@@ -544,7 +562,16 @@ impl<'gctx> Compilation<'gctx> {
                 }
             }
         }
-        apply_env_config(self.gctx, &mut cmd)?;
+        let configured = match tool_kind {
+            ToolKind::Rustc { test } => self.gctx.compiler_config(test)?,
+            ToolKind::Rustdoc { doctest: false } | ToolKind::HostProcess => {
+                self.gctx.env_config()?
+            }
+            // rustdoc --test compiles and executes examples in one command.
+            ToolKind::Rustdoc { doctest: true } => self.gctx.program_config(true)?,
+            ToolKind::TargetProcess => self.gctx.program_config(false)?,
+        };
+        apply_configured_values(configured, &mut cmd);
 
         Ok(cmd)
     }

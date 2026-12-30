@@ -256,7 +256,7 @@ mod tests {
             mentions: Default::default(),
             environment: Arc::new(BuildEnvironment::Open {
                 user: Arc::default(),
-                tracked: Vec::new(),
+                selection: Default::default(),
             }),
             configured: Arc::default(),
             macro_environment: BTreeSet::new(),

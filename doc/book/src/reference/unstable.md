@@ -4176,6 +4176,62 @@ Use this for caller inputs. Cargo still supplies its own settings such as
 usual and can still miss computed reads. The cache key includes a digest of
 these inputs. Avoid secrets since a program can embed them in its outputs.
 
+Some projects use the root directory of a checkout for snapshot tests.
+For example, the project's `.cargo/config.toml` can contain these settings.
+
+```toml
+[env]
+EXAMPLE_SNAPSHOT_ROOT = { value = "", relative = true }
+EXAMPLE_TEST_SOURCE = { value = ".", relative = true }
+```
+
+On Unix with `-Zbuild-cache`, you can limit which commands receive these
+paths. Specify exact names in your Cargo home configuration or use
+`--config`.
+
+```toml
+[storage.build-cache-environment]
+program-only = ["EXAMPLE_SNAPSHOT_ROOT"]
+test-only = ["EXAMPLE_TEST_SOURCE"]
+```
+
+- `program-only` applies the setting to programs launched by `cargo run`,
+  `cargo test` and `cargo bench`, including any configured runner.
+- `test-only` applies it when compiling or checking test and benchmark units.
+  Ordinary dependencies, including the library used by an integration test,
+  still compile without the setting.
+- `rustdoc --test` compiles and runs examples in one invocation, so it
+  receives both sets of settings. Ordinary documentation, compiler probes
+  and build scripts receive neither.
+
+Only settings with `relative = true` and a value of `""` or `"."` qualify.
+The root is determined by the file defining the value. Missing settings
+have no effect. Cargo rejects other values for selected names, as well as
+known compiler, wrapper, loader and output controls such as `PATH`,
+`CLIPPY_CONF_DIR` and `CARGO_TARGET_DIR`.
+
+This changes the build environment. For example, a macro in an ordinary
+library will no longer see the configured path. Check the project's
+requirements first. Never select variables that control the compiler or a
+wrapper. Cargo cannot identify the private inputs of custom tools.
+
+Scoping leaves inherited values in place. Even `force = true` applies only
+to the selected commands. A name cannot occur in both lists, and neither
+list can be combined with `path`. Without `-Zbuild-cache`, the usual `[env]`
+rules apply to every command.
+
+Cargo tracks each scoped name as described for `track` above. This can let
+ordinary dependencies share results while preventing reuse of test and
+benchmark executables. For example, if `EXAMPLE_TEST_SOURCE` gives the test
+compiler a different absolute path in each worktree, Cargo cannot reuse the
+executable across those worktrees, even if the test never reads the variable
+and uses no procedural macros. Choose `program-only` if the path is needed
+only when the test runs.
+
+With `-Zvirtual-paths`, a relative setting can resolve to the same virtual
+path in both worktrees. Cargo still compares paths byte for byte. Inherited
+values are not remapped and can independently prevent reuse.
+
 To restrict what programs inherit instead, replace `track` with the following
 selection. Compilers and build scripts
 then see nothing else, and Cargo compares everything that they inherit, except

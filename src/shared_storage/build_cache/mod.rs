@@ -264,7 +264,7 @@ impl UnitCache {
                 .unwrap_or(false)
             // A configured provider can be offline. It expects whole objects.
             && super::tier::Destination::configured(gctx)?.is_none();
-        let configured = runner.compilation.guarded_env_config()?;
+        let configured = runner.compilation.guarded_env_config(false)?;
         let mut relative_environment = BTreeSet::new();
         // guarded_env_config includes the active output guard but omits
         // non-forced settings when an inherited value takes precedence.
@@ -536,17 +536,19 @@ impl UnitCache {
             // script could supply its own values, so leave those graphs to
             // the final command check. Windows names are case insensitive.
             let inherited = self.environment.variables(Recipient::Compiler).clone();
+            // A single prefetch filter cannot represent two different
+            // configurations. Let the actual command validate these jobs.
+            let distinct_tests = self.environment.test_only().is_some();
             let overrides = runner
                 .compilation
-                .compiler_env_config()
+                .compiler_env_config(false)
                 .ok()
                 .filter(|values| {
                     (!cfg!(windows) || values.is_empty())
-                        && !runner
-                            .bcx
-                            .unit_graph
-                            .keys()
-                            .any(|unit| unit.mode.is_run_custom_build())
+                        && !runner.bcx.unit_graph.keys().any(|unit| {
+                            unit.mode.is_run_custom_build()
+                                || distinct_tests && unit.mode.is_rustc_test()
+                        })
                 });
             // If a lookup key has several consumers, one full consumer
             // takes precedence over all the metadata-only ones.

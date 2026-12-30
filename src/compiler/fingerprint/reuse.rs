@@ -407,7 +407,7 @@ impl Reuse {
             },
             &mut HashMap::default(),
             &mut HashMap::default(),
-            &unit.pkg,
+            unit,
             &build_root(runner),
             bcx.ws.root(),
             bcx.gctx.cargo_exe()?,

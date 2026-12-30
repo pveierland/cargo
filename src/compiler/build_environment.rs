@@ -23,7 +23,9 @@ use crate::shared_storage::build_cache::environment::{
     COMPILER_ENVIRONMENT, SEARCH_PATH, STANDARD_LIBRARY, TEMPORARY_DIRECTORY,
 };
 use crate::shared_storage::build_cache::valid_env_name;
-use crate::shared_storage::tier::{ClosedSelection, EnvironmentSelection, environment_selection};
+use crate::shared_storage::tier::{
+    ClosedSelection, EnvironmentSelection, OpenSelection, environment_selection,
+};
 use crate::{CargoResult, GlobalContext};
 
 /// Variables that locate the tools of the user or control their messages.
@@ -47,7 +49,7 @@ pub(crate) enum BuildEnvironment {
     /// Processes see every variable of the user.
     Open {
         user: Arc<Env>,
-        tracked: Vec<String>,
+        selection: OpenSelection,
     },
     Closed(Closed),
 }
@@ -160,8 +162,11 @@ impl Compilation<'_> {
 
     /// A closed compiler can enumerate all the names Cargo supplies, even
     /// the lock guard. Keep the guard in shared and local comparisons.
-    pub(crate) fn guarded_env_config(&self) -> CargoResult<Arc<HashMap<String, OsString>>> {
-        let mut configured = Arc::clone(self.gctx.env_config()?);
+    pub(crate) fn guarded_env_config(
+        &self,
+        test: bool,
+    ) -> CargoResult<Arc<HashMap<String, OsString>>> {
+        let mut configured = Arc::clone(self.gctx.compiler_config(test)?);
         if let Some(paths) = &self.active_outputs {
             Arc::make_mut(&mut configured).insert(ACTIVE_OUTPUTS.into(), paths.clone());
         }
@@ -170,12 +175,45 @@ impl Compilation<'_> {
 
     /// Keep the selected compiler variables in dep-info and compare the same
     /// values during local freshness checks and speculative cache lookup.
-    pub(crate) fn compiler_env_config(&self) -> CargoResult<Arc<HashMap<String, OsString>>> {
-        let mut configured = self.guarded_env_config()?;
+    pub(crate) fn compiler_env_config(
+        &self,
+        test: bool,
+    ) -> CargoResult<Arc<HashMap<String, OsString>>> {
+        let mut configured = self.guarded_env_config(test)?;
         for (key, path) in self.gctx.build_environment()?.output_mounts(self.gctx)? {
             Arc::make_mut(&mut configured).insert(key.to_owned(), path.into());
         }
         Ok(configured)
+    }
+}
+
+impl OpenSelection {
+    /// A user can opt in from Cargo home. Leave unrelated projects alone.
+    /// Read the setting before force and inheritance decide its final value.
+    fn select_roots(&mut self, gctx: &GlobalContext) -> CargoResult<()> {
+        if self.program_only.is_empty() && self.test_only.is_empty() {
+            return Ok(());
+        }
+        let env = gctx.get::<crate::context::EnvConfig>(["env"])?;
+        for names in [&mut self.program_only, &mut self.test_only] {
+            names.retain(|name| env.contains_key(name));
+            for name in names.iter() {
+                anyhow::ensure!(
+                    !reserved_setting(name),
+                    "cannot scope tool or build environment variable `{name}`"
+                );
+                anyhow::ensure!(
+                    env[name].is_config_root(),
+                    "scoping `{name}` requires a relative `[env]` setting for the configuration root"
+                );
+            }
+            // Excluding a forced setting can reveal an inherited value.
+            // Track that value, including absence, for computed macro reads.
+            self.tracked.extend(names.iter().cloned());
+        }
+        self.tracked.sort_unstable();
+        self.tracked.dedup();
+        Ok(())
     }
 }
 
@@ -230,11 +268,14 @@ impl BuildEnvironment {
         let selection = if gctx.cli_unstable().build_cache {
             environment_selection(gctx)?
         } else {
-            EnvironmentSelection::Open(Vec::new())
+            EnvironmentSelection::Open(Default::default())
         };
         Ok(match selection {
             EnvironmentSelection::Closed(selection) => Self::Closed(Closed::new(user, &selection)),
-            EnvironmentSelection::Open(tracked) => Self::Open { user, tracked },
+            EnvironmentSelection::Open(mut selection) => {
+                selection.select_roots(gctx)?;
+                Self::Open { user, selection }
+            }
         })
     }
 
@@ -286,6 +327,21 @@ impl BuildEnvironment {
             .then_some(logical)
     }
 
+    pub(crate) fn has_scoped_settings(&self) -> bool {
+        matches!(self, Self::Open { selection, .. }
+            if !selection.program_only.is_empty() || !selection.test_only.is_empty())
+    }
+
+    /// Names whose configured values may differ for a test compilation.
+    pub(crate) fn test_only(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Open { selection, .. } if !selection.test_only.is_empty() => {
+                Some(&selection.test_only)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         matches!(self, Self::Closed(_))
     }
@@ -293,7 +349,7 @@ impl BuildEnvironment {
     /// Extra caller inputs declared for the open environment, in name order.
     pub(crate) fn tracked(&self) -> &[String] {
         match self {
-            Self::Open { tracked, .. } => tracked,
+            Self::Open { selection, .. } => &selection.tracked,
             Self::Closed(_) => &[],
         }
     }

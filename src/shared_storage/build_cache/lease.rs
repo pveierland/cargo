@@ -55,10 +55,9 @@ fn hash_environment(
     }
 }
 
-/// A macro can compute a variable name without leaving any dep-info.
-/// Use the same exact inputs even on the first miss. Other environment
+/// Use exact command inputs even on the first miss. Other environment
 /// values may relocate between worktrees and must not split this lease.
-fn hash_macro_inputs(
+fn hash_command_inputs(
     key: &mut KeyHasher,
     names: &BTreeSet<String>,
     cmd: &ProcessBuilder,
@@ -156,14 +155,23 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
         }
         sources
     };
-    let macro_inputs =
-        !recipe.dependencies.macros().is_empty() && !recipe.cache.macro_environment.is_empty();
+    // A macro can compute a name without leaving dep-info. Even without
+    // macros, a test linker can see test-only settings that the ordinary
+    // caller map in hash_tracked_for_lease does not contain.
+    let exact_inputs = if !recipe.dependencies.macros().is_empty() {
+        let names = &recipe.cache.macro_environment;
+        (!names.is_empty()).then_some(names)
+    } else if unit.mode.is_rustc_test() && recipe.runs_programs() {
+        recipe.cache.environment.test_only()
+    } else {
+        None
+    };
     if !index.candidates.is_empty() {
         // Resolve the same script output locations as the full request
         // before checking evidence from the previous compilation.
         recipe.dependencies.resolve_private(&recipe.cache);
     }
-    if macro_inputs || !index.candidates.is_empty() {
+    if exact_inputs.is_some() || !index.candidates.is_empty() {
         let mut cmd = runner
             .compilation
             .rustc_process(
@@ -172,16 +180,13 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
                 runner.bcx.ws.is_member(&unit.pkg),
             )
             .ok()?;
-        if macro_inputs {
+        if let Some(names) = exact_inputs {
             // A script can replace distinct caller values with the same
             // rustc-env directive, or distinguish otherwise identical inputs.
             crate::compiler::apply_script_outputs_for_lease(&mut cmd, runner, unit).ok()?;
-            hash_macro_inputs(
-                &mut key,
-                &recipe.cache.macro_environment,
-                &cmd,
-                |name, value| recipe.lease_workspace_env(name, value),
-            );
+            hash_command_inputs(&mut key, names, &cmd, |name, value| {
+                recipe.lease_workspace_env(name, value)
+            });
         }
         for candidate in &index.candidates {
             let matches = candidate.files.iter().all(|file| {
@@ -467,7 +472,7 @@ mod tests {
                 cmd.env_remove("DIR");
             }
             let mut key = KeyHasher::new(RUSTC_LEASE_DOMAIN);
-            hash_macro_inputs(&mut key, &names, &cmd, |_, _| None);
+            hash_command_inputs(&mut key, &names, &cmd, |_, _| None);
             key.finish_hash()
         };
         let first = lease(Some("/a/x"), "/a");
@@ -484,7 +489,7 @@ mod tests {
             let mut cmd = ProcessBuilder::new("rustc");
             cmd.env("DIR", format!("{root}{suffix}"));
             let mut key = KeyHasher::new(RUSTC_LEASE_DOMAIN);
-            hash_macro_inputs(&mut key, &names, &cmd, |_, value| {
+            hash_command_inputs(&mut key, &names, &cmd, |_, value| {
                 approved.then_some(&value.as_encoded_bytes()[root.len()..])
             });
             key.finish_hash()

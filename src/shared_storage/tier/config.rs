@@ -3,6 +3,7 @@
 //! Cargo merges config lists across files. Check the origin of every
 //! argument, even when the executable and provider name are trusted.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
@@ -195,8 +196,15 @@ pub(crate) fn seed_budget(gctx: &GlobalContext) -> CargoResult<Option<u64>> {
 /// The variables that compilers and build scripts can see.
 pub(crate) enum EnvironmentSelection {
     /// Inherit the caller's environment and additionally compare these names.
-    Open(Vec<String>),
+    Open(OpenSelection),
     Closed(ClosedSelection),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct OpenSelection {
+    pub(crate) tracked: Vec<String>,
+    pub(crate) program_only: BTreeSet<String>,
+    pub(crate) test_only: BTreeSet<String>,
 }
 
 pub(crate) struct ClosedSelection {
@@ -263,17 +271,30 @@ pub(crate) fn environment_selection(gctx: &GlobalContext) -> CargoResult<Environ
             .map(|names| names.into_iter().map(parse).collect())
             .transpose()
     };
-    let mut tracked = Vec::new();
-    for pattern in pass("track")?.unwrap_or_default() {
-        match pattern {
-            EnvironmentPattern::Name(name) => tracked.push(name),
-            EnvironmentPattern::Prefix(prefix) => {
-                anyhow::bail!("invalid name `{prefix}*` in storage.{TABLE}.track")
+    let exact = |key| -> CargoResult<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
+        for pattern in pass(key)?.unwrap_or_default() {
+            match pattern {
+                EnvironmentPattern::Name(name) => {
+                    names.insert(name);
+                }
+                EnvironmentPattern::Prefix(prefix) => {
+                    anyhow::bail!("invalid name `{prefix}*` in storage.{TABLE}.{key}")
+                }
             }
         }
+        ensure!(
+            names.is_empty() || cfg!(unix),
+            "storage.{TABLE}.{key} is not supported on this platform"
+        );
+        Ok(names)
+    };
+    let tracked = exact("track")?;
+    let program_only = exact("program-only")?;
+    let test_only = exact("test-only")?;
+    if let Some(name) = program_only.intersection(&test_only).next() {
+        bail!("`{name}` cannot be both program-only and test-only in storage.{TABLE}");
     }
-    tracked.sort_unstable();
-    tracked.dedup();
     let programs = path("path")?;
     let script_programs = path("script-path")?;
     let variables = pass("pass")?;
@@ -299,12 +320,16 @@ pub(crate) fn environment_selection(gctx: &GlobalContext) -> CargoResult<Environ
         ] {
             ensure!(!is_set, "storage.{TABLE}.{key} needs a `path` for programs");
         }
-        ensure!(
-            tracked.is_empty() || cfg!(unix),
-            "storage.{TABLE}.track is not supported on this platform"
-        );
-        return Ok(EnvironmentSelection::Open(tracked));
+        return Ok(EnvironmentSelection::Open(OpenSelection {
+            tracked: tracked.into_iter().collect(),
+            program_only,
+            test_only,
+        }));
     };
+    ensure!(
+        program_only.is_empty() && test_only.is_empty(),
+        "storage.{TABLE}.program-only and test-only cannot be combined with `path`"
+    );
     ensure!(
         tracked.is_empty(),
         "storage.{TABLE}.track cannot be combined with `path`"

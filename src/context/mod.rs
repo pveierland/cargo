@@ -149,6 +149,16 @@ pub struct CredentialCacheValue {
     pub operation_independent: bool,
 }
 
+/// Resolve force, inheritance and relative paths once. Most builds share
+/// one map across all recipients. Only scoped settings require copies.
+#[derive(Debug)]
+struct ConfiguredEnv {
+    build: Arc<HashMap<String, OsString>>,
+    test: Arc<HashMap<String, OsString>>,
+    program: Arc<HashMap<String, OsString>>,
+    doctest: Arc<HashMap<String, OsString>>,
+}
+
 /// Configuration information for cargo. This is not specific to a build, it is information
 /// relating to cargo itself.
 #[derive(Debug)]
@@ -227,7 +237,7 @@ pub struct GlobalContext {
     target_cfgs: OnceLock<Vec<(String, TargetCfgConfig)>>,
     doc_extern_map: OnceLock<RustdocExternMap>,
     progress_config: ProgressConfig,
-    env_config: OnceLock<Arc<HashMap<String, OsString>>>,
+    env_config: OnceLock<ConfiguredEnv>,
     build_environment: OnceLock<Arc<BuildEnvironment>>,
     /// This should be false if:
     /// - this is an artifact of the rustc distribution process for "stable" or for "beta"
@@ -1404,8 +1414,28 @@ impl GlobalContext {
     /// Get the env vars from the config `[env]` table which
     /// are `force = true` or don't exist in the env snapshot [`GlobalContext::get_env`].
     pub fn env_config(&self) -> CargoResult<&Arc<HashMap<String, OsString>>> {
-        let env_config = self.env_config.try_borrow_with(|| {
-            CargoResult::Ok(Arc::new({
+        self.compiler_config(false)
+    }
+
+    pub(crate) fn compiler_config(
+        &self,
+        test: bool,
+    ) -> CargoResult<&Arc<HashMap<String, OsString>>> {
+        let env = self.configured_env()?;
+        Ok(if test { &env.test } else { &env.build })
+    }
+
+    pub(crate) fn program_config(
+        &self,
+        doctest: bool,
+    ) -> CargoResult<&Arc<HashMap<String, OsString>>> {
+        let env = self.configured_env()?;
+        Ok(if doctest { &env.doctest } else { &env.program })
+    }
+
+    fn configured_env(&self) -> CargoResult<&ConfiguredEnv> {
+        self.env_config.try_borrow_with(|| {
+            let all = Arc::new({
                 let env_config = self.get::<EnvConfig>(["env"])?;
                 // A variable that the user hides from compilers does not count.
                 let inherited = self.build_environment()?.variables(Recipient::BuildScript);
@@ -1451,11 +1481,26 @@ impl GlobalContext {
                             None
                         }
                     })
-                    .collect()
-            }))
-        })?;
-
-        Ok(env_config)
+                    .collect::<HashMap<_, _>>()
+            });
+            let mut env = ConfiguredEnv {
+                build: Arc::clone(&all),
+                test: Arc::clone(&all),
+                program: Arc::clone(&all),
+                doctest: all,
+            };
+            if let BuildEnvironment::Open { selection, .. } = self.build_environment()?.as_ref() {
+                for name in &selection.program_only {
+                    Arc::make_mut(&mut env.build).remove(name);
+                    Arc::make_mut(&mut env.test).remove(name);
+                }
+                for name in &selection.test_only {
+                    Arc::make_mut(&mut env.build).remove(name);
+                    Arc::make_mut(&mut env.program).remove(name);
+                }
+            }
+            Ok(env)
+        })
     }
 
     /// The variables that compilers and build scripts inherit.
