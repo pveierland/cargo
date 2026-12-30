@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use cargo_util::collections::HashMap;
 use cargo_util::{Access, Observation, ProcessBuilder, paths};
 
 use super::{CandidateFile, InputDigest, Product, Recipe, RootedPath, find_program};
@@ -80,7 +81,7 @@ impl Recipe {
             Some(PathBuf::from(value))
         })
         .collect();
-        let mut seen = BTreeSet::new();
+        let mut seen = HashMap::default();
         let mut inputs = BTreeMap::new();
         for event in events.iter() {
             let access = match event {
@@ -128,6 +129,13 @@ impl Recipe {
                     return None;
                 }
             };
+            // Writes, program searches and socket checks above must run even
+            // for repeated paths. Below this point the exemptions can only
+            // skip recording. Remember a path only after those checks, so an
+            // exempt inspection cannot hide a later open of the same name.
+            let std::collections::hash_map::Entry::Vacant(entry) = seen.entry(path) else {
+                continue;
+            };
             if matches!(access, Access::Inspect(_))
                 && (self.link_output(path)
                     || build_alias.is_some_and(|alias| alias.starts_with(path))
@@ -159,9 +167,9 @@ impl Recipe {
                     || transient.contains(path)
                     || self.dependencies.contains(path)
                     || (matches!(access, Access::Open(_))
-                        && path.is_dir()
                         && (self.output == *path
-                            || self.dependencies.is_artifact_or_ancestor(path)))
+                            || self.dependencies.is_artifact_or_ancestor(path))
+                        && path.is_dir())
                     || self
                         .dependencies
                         .generated_trees()
@@ -172,9 +180,7 @@ impl Recipe {
                     continue;
                 }
             }
-            if !seen.insert(path) {
-                continue;
-            }
+            entry.insert(());
             if relocated_outputs.iter().any(|root| path.starts_with(root)) {
                 tracing::trace!(?path, "linker read a relocated host output");
                 return None;
