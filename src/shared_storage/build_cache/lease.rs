@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use cargo_util::{ProcessBuilder, paths};
 
 use super::{
-    Candidate, ContentHash, InputDigest, KeyHasher, Recipe, RootedPath, env_digest, valid_env_name,
+    Candidate, CandidateFile, ContentHash, InputDigest, KeyHasher, Recipe, RootedPath, env_digest,
+    valid_env_name,
 };
 use crate::compiler::{BuildRunner, Unit};
 use crate::shared_storage::{check_directory, locking, open_regular};
@@ -188,33 +189,51 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
                 recipe.lease_workspace_env(name, value)
             });
         }
-        for candidate in &index.candidates {
-            let matches = candidate.files.iter().all(|file| {
-                if registry && matches!(file.path, RootedPath::Pkg(_)) {
-                    return true;
-                }
-                if !matches!(file.path, RootedPath::Build(_) | RootedPath::Pkg(_)) {
-                    return recipe.matches_recorded_file(file, &cmd);
-                }
-                let (RootedPath::Pkg(path), InputDigest::Blake3(hash)) = (&file.path, &file.digest)
-                else {
-                    return false;
-                };
-                paths::bytes2path(path).is_ok_and(|path| {
-                    super::verified_input(&recipe.package, &path, &sources) == Some(hash)
-                })
-            });
-            if matches
-                && candidate.env.iter().all(|env| {
-                    valid_env_name(&env.name) && env.value_hash == env_digest(&cmd, &env.name)
-                })
-            {
-                return None;
+        let file_matches = |file: &CandidateFile| {
+            if registry && matches!(file.path, RootedPath::Pkg(_)) {
+                return true;
             }
+            if !matches!(file.path, RootedPath::Build(_) | RootedPath::Pkg(_)) {
+                return recipe.matches_recorded_file(file, &cmd);
+            }
+            let (RootedPath::Pkg(path), InputDigest::Blake3(hash)) = (&file.path, &file.digest)
+            else {
+                return false;
+            };
+            paths::bytes2path(path).is_ok_and(|path| {
+                super::verified_input(&recipe.package, &path, &sources) == Some(hash)
+            })
+        };
+        let moved = |request| {
+            super::components::may_move(&recipe)
+                && super::components::Components::previous(&recipe.cache.store, request)
+                    .is_some_and(|previous| previous.moved_for_lease(&recipe, &cmd))
+        };
+        if plausible_hit(&index.candidates, &cmd, file_matches, moved) {
+            return None;
         }
         hash_environment(&mut key, &index.candidates, |name| env_digest(&cmd, name));
     }
     Some(key.finish_hash())
+}
+
+/// A macro can read a configured workspace root without a dep-info
+/// entry. Only consult local hints for otherwise plausible candidates.
+/// The index already bounds their number. Missing evidence keeps the
+/// optimistic fast path, including for records from earlier versions.
+fn plausible_hit(
+    candidates: &[Candidate],
+    cmd: &ProcessBuilder,
+    file_matches: impl Fn(&CandidateFile) -> bool,
+    workspace_moved: impl Fn(ContentHash) -> bool,
+) -> bool {
+    candidates.iter().any(|candidate| {
+        candidate.files.iter().all(&file_matches)
+            && candidate.env.iter().all(|env| {
+                valid_env_name(&env.name) && env.value_hash == env_digest(cmd, &env.name)
+            })
+            && !candidate.request.is_some_and(&workspace_moved)
+    })
 }
 
 fn has_retained_debug_files(output: &Path) -> bool {
@@ -459,6 +478,29 @@ mod tests {
     use std::fs::File;
 
     use super::*;
+
+    #[test]
+    fn any_remaining_workspace_variant_can_avoid_a_lease() {
+        let cmd = ProcessBuilder::new("rustc");
+        let mut variants: Vec<_> = (0..crate::shared_storage::store::MAX_CANDIDATES)
+            .map(|i| {
+                let digest = ContentHash::from(blake3::hash(&i.to_le_bytes()));
+                Candidate {
+                    request: Some(digest),
+                    ..Candidate::unconditional(digest)
+                }
+            })
+            .collect();
+        let last = variants.last_mut().unwrap();
+        let current = last.request.take().unwrap();
+        let possible = |variants: &[Candidate]| {
+            plausible_hit(variants, &cmd, |_| true, |request| request != current)
+        };
+        assert!(possible(&variants)); // one legacy candidate without evidence
+        variants.last_mut().unwrap().request = Some(current);
+        assert!(possible(&variants)); // last entry belongs to this workspace
+        assert!(!plausible_hit(&variants, &cmd, |_| true, |_| true));
+    }
 
     #[test]
     fn macro_lease_uses_only_exact_inputs_before_the_first_publication() {

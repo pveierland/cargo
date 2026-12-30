@@ -425,10 +425,7 @@ fn wrong_macro_pin_coordinates_but_cannot_reuse_a_different_root() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-fn macro_root_lease(approved: bool) {
-    if !locking_supported() {
-        return;
-    }
+fn publish_macro_root_packages(approved: bool) {
     let value = if approved {
         r#""first".to_string()"#
     } else {
@@ -458,15 +455,15 @@ fn macro_root_lease(approved: bool) {
         .dep("probe", "1.0.0")
         .file("src/lib.rs", "pub const VALUE: &str = probe::value!();")
         .publish();
+}
 
-    // Obtain the library bytes in a separate Cargo process without ever
-    // compiling bar. Each scheduler starts with a cold digest cache.
-    let digest = if approved {
-        let audit = project()
-            .at("audit")
-            .file(
-                "Cargo.toml",
-                r#"
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn audit_probe() -> blake3::Hash {
+    let audit = project()
+        .at("audit")
+        .file(
+            "Cargo.toml",
+            r#"
                 [package]
                 name = "audit"
                 version = "1.0.0"
@@ -474,31 +471,144 @@ fn macro_root_lease(approved: bool) {
                 [dependencies]
                 probe = "1"
                 "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    build(&audit, &WrapperControls::new(), "same")
+        .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+        .run();
+    probe_digest(&audit)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn probe_digest(p: &Project) -> blake3::Hash {
+    let file = p
+        .glob("target/debug/**/libprobe-*.so")
+        .next()
+        .unwrap()
+        .unwrap();
+    blake3::hash(&fs::read(file).unwrap())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn macro_root_app(dir: &str) -> Project {
+    let p = app(dir);
+    p.change_file(
+        ".cargo/config.toml",
+        "[env]\nPROJECT_ROOT = { value = '', relative = true }",
+    );
+    p
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn stale_macro_root_does_not_hide_a_cold_lease() {
+    stale_macro_root(false);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn stale_macro_root_still_matters_when_another_root_can_move() {
+    stale_macro_root(true);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn stale_macro_root(allow_other: bool) {
+    if !locking_supported() {
+        return;
+    }
+    publish_macro_root_packages(false);
+    let seed = macro_root_app("seed");
+    let first = macro_root_app("first");
+    let digest = allow_other.then(audit_probe);
+    let pin = digest.map(|digest| {
+        for p in [&seed, &first] {
+            p.change_file(
+                ".cargo/config.toml",
+                "[env]\nPROJECT_ROOT = { value = '', relative = true }\nOTHER_ROOT = { value = '', relative = true }",
+            );
+        }
+        format!("storage.build-cache-macro-contracts=['{digest}:independent-of-env:OTHER_ROOT']")
+    });
+    let run = |p, controls| {
+        let mut cmd = build(p, controls, "same");
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .env(
+                "CARGO_LOG",
+                "cargo::compiler::job_queue=debug,cargo::shared_storage::build_cache=trace",
             )
-            .file("src/main.rs", "fn main() {}")
-            .build();
-        build(&audit, &WrapperControls::new(), "same")
-            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
-            .run();
-        let file = audit
-            .glob("target/debug/**/libprobe-*.so")
-            .next()
-            .unwrap()
-            .unwrap();
-        blake3::hash(&fs::read(file).unwrap())
+            .env_remove("PROJECT_ROOT")
+            .env_remove("OTHER_ROOT")
+            .arg("-j1");
+        if let Some(pin) = &pin {
+            cmd.arg("--config").arg(pin);
+        }
+        cmd
+    };
+
+    // Leave bar's record in its slot even if app hashes to the same slot.
+    let producer = WrapperControls::new();
+    let mut cmd = run(&seed, &producer);
+    cmd.env("WRAPPER_PAUSE", "app");
+    let mut seeded = CargoProcess::spawn(cmd, &producer);
+    seeded.wait_entered("app");
+    if let Some(digest) = digest {
+        assert_eq!(probe_digest(&seed), digest);
+    }
+
+    let leader = WrapperControls::new();
+    let mut cmd = run(&first, &leader);
+    cmd.env("WRAPPER_PAUSE", "bar");
+    let mut owner = CargoProcess::spawn(cmd, &leader);
+    owner.wait_entered("bar");
+    if let Some(digest) = digest {
+        assert_eq!(probe_digest(&first), digest);
+    }
+    let log = owner.stderr();
+    assert!(log.contains("EnvironmentMismatch"), "{log}");
+
+    let alternate = paths::root().join("alternate");
+    let follower = WrapperControls::new();
+    let mut cmd = run(&first, &follower);
+    cmd.arg("--target-dir").arg(&alternate);
+    let mut waiter = CargoProcess::spawn(cmd, &follower);
+    waiter.wait_for_stderr("waiting for build cache lease");
+    assert!(!follower.compiled("bar"));
+    leader.resume("bar");
+    owner.wait_success();
+    waiter.wait_success();
+    producer.resume("app");
+    seeded.wait_success();
+
+    assert!(producer.compiled("bar"));
+    assert!(leader.compiled("bar"));
+    assert!(!follower.compiled("bar"));
+    seed.process(seed.bin("app"))
+        .with_stdout_data("seed\n")
+        .run();
+    for bin in [first.bin("app"), alternate.join("debug/app")] {
+        first.process(bin).with_stdout_data("first\n").run();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn macro_root_lease(approved: bool) {
+    if !locking_supported() {
+        return;
+    }
+    publish_macro_root_packages(approved);
+
+    // Obtain the library bytes in a separate Cargo process without ever
+    // compiling bar. Each scheduler starts with a cold digest cache.
+    let digest = if approved {
+        audit_probe()
     } else {
         blake3::hash(b"unrelated library")
     };
     let pin =
         format!("storage.build-cache-macro-contracts=['{digest}:independent-of-env:PROJECT_ROOT']");
-    let first = app("first");
-    let second = app("second");
-    for p in [&first, &second] {
-        p.change_file(
-            ".cargo/config.toml",
-            "[env]\nPROJECT_ROOT = { value = '', relative = true }",
-        );
-    }
+    let first = macro_root_app("first");
+    let second = macro_root_app("second");
     let run = |p, controls| {
         let mut cmd = build(p, controls, "same");
         cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")

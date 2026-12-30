@@ -3881,8 +3881,10 @@ JSON field `workspace_moves` can show relative `[env]` settings whose
 effective value moved with the workspace root. Cargo compares one
 earlier local result with the current command. Both commands must
 compare the same set of root settings with the same path suffixes.
-Both builds must record history and the local comparison record must
-still be available. The report lists the variable names and the procedural
+The build that missed must record history. A small local record from
+the earlier build must also be available. Cargo uses the same record to
+coordinate concurrent builds at a new path. It contains digests and
+cannot authorize reuse. The report lists the variable names and the procedural
 macro packages visible to the compiler, including indirect dependencies.
 It omits values and paths. Use `--redact` to hide the names too.
 Other inputs may also have changed. The list cannot tell you which macros

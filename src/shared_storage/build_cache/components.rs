@@ -1,7 +1,7 @@
-//! Diagnostic evidence only. These prefix digests never authorize a hit
+//! Diagnostic and scheduling hints only. These prefix digests never authorize a hit
 //! and are never included in a manifest, index, upload or history event.
 //! Direct mapping bounds storage to 4096 small records. A collision or
-//! missing record merely loses the more specific explanation.
+//! missing record can lose a specific explanation or allow duplicate work.
 
 use super::*;
 use std::io::Write as _;
@@ -33,6 +33,14 @@ pub(super) struct Record {
 struct WorkspaceValues {
     settings: ContentHash,
     location: ContentHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relocated: Option<ContentHash>,
+}
+
+pub(super) fn may_move(recipe: &Recipe) -> bool {
+    !recipe.cache.relative_environment.is_empty()
+        && !recipe.dependencies.macros().is_empty()
+        && recipe.cache.virtual_paths.is_none()
 }
 
 impl WorkspaceValues {
@@ -43,17 +51,15 @@ impl WorkspaceValues {
         mut visit: impl FnMut(&str),
     ) -> Option<Self> {
         let cache = &recipe.cache;
-        if cache.relative_environment.is_empty()
-            || recipe.dependencies.macros().is_empty()
-            || cache.virtual_paths.is_some()
-        {
+        if !may_move(recipe) {
             return None;
         }
         let mut hash = KeyHasher::new("cargo-macro-workspace-settings-v1");
-        // Neither digest should identify a path or a set of settings
+        // No digest should identify a path or a set of settings
         // across candidates. Compare using the earlier request for both.
         hash.hash_field("request", b"", request);
         let mut found = false;
+        let mut relocated = None;
         for name in &cache.relative_environment {
             if !valid_env_name(name) || name.len() > 256 {
                 continue;
@@ -64,13 +70,21 @@ impl WorkspaceValues {
             let Some(suffix) = recipe.workspace_suffix(name, &value) else {
                 continue;
             };
-            // A partial or stale declaration leaves this variable exact.
-            // Only omit settings the verified libraries actually relocate.
+            // The scheduler sees all the settings before the worker knows
+            // which libraries match. Include them all in the first digest.
+            hash.field(name, suffix);
+            // Omit relocated variables from the report. Compare that subset
+            // separately so a stale or partial claim cannot hide a move.
             if recipe.approved_workspace_env(name, &value).is_some() {
+                let approved = relocated.get_or_insert_with(|| {
+                    let mut approved = KeyHasher::new("cargo-macro-workspace-relocated-v1");
+                    approved.hash_field("request", b"", request);
+                    approved
+                });
+                approved.field(name, suffix);
                 continue;
             }
             visit(name);
-            hash.field(name, suffix);
             found = true;
         }
         if !found {
@@ -81,6 +95,7 @@ impl WorkspaceValues {
         Some(Self {
             settings,
             location: hash.finish_hash(),
+            relocated: relocated.map(KeyHasher::finish_hash),
         })
     }
 
@@ -90,14 +105,11 @@ impl WorkspaceValues {
 }
 
 impl Record {
-    pub(super) fn workspace_moved(
-        &self,
-        recipe: &Recipe,
-        cmd: &ProcessBuilder,
-        visit: impl FnMut(&str),
-    ) -> bool {
+    /// The earlier result compared at least one root exactly, even when
+    /// other settings were allowed to move. No library reads on the queue.
+    pub(super) fn moved_for_lease(&self, recipe: &Recipe, cmd: &ProcessBuilder) -> bool {
         self.workspace.as_ref().is_some_and(|earlier| {
-            WorkspaceValues::collect(recipe, cmd, self.request, visit)
+            WorkspaceValues::collect(recipe, cmd, self.request, |_| {})
                 .is_some_and(|now| earlier.moved_to(&now))
         })
     }
@@ -107,12 +119,17 @@ impl Record {
         recipe: &Recipe,
         cmd: &ProcessBuilder,
     ) -> Option<super::super::analysis::WorkspaceMove> {
+        let earlier = self.workspace.as_ref()?;
         let mut variables = Vec::new();
-        self.workspace_moved(recipe, cmd, |name| variables.push(name.to_owned()))
-            .then(|| super::super::analysis::WorkspaceMove {
+        let now = WorkspaceValues::collect(recipe, cmd, self.request, |name| {
+            variables.push(name.to_owned());
+        })?;
+        (earlier.moved_to(&now) && earlier.relocated == now.relocated).then(|| {
+            super::super::analysis::WorkspaceMove {
                 variables,
                 macros: recipe.dependencies.macros().names(),
-            })
+            }
+        })
     }
 }
 
@@ -140,11 +157,7 @@ impl Components {
         let record = Record {
             request,
             components: *self,
-            workspace: if store.observer.is_some() {
-                WorkspaceValues::collect(recipe, cmd, request, |_| {})
-            } else {
-                None
-            },
+            workspace: WorkspaceValues::collect(recipe, cmd, request, |_| {}),
         };
         file.write_all(&serde_json::to_vec(&record)?)?;
         file.persist(path)?;
