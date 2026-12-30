@@ -57,15 +57,38 @@ impl Request {
         dep_info: &Path,
         measurement: Option<&report::Measurement>,
     ) -> CargoResult<Restore<Staged>> {
+        let recipe = &self.recipe;
+        // Sample before lookup too. A background import can finish between
+        // opening an empty index and asking whether the reader is active.
+        let incoming = recipe.cache.persistence.as_ref().filter(|_| {
+            recipe.registry
+                && recipe.product == Product::Library
+                && self.local_turn.is_none()
+                && !recipe.metadata_only()
+        });
+        let receiving = incoming.is_some_and(|tier| {
+            matches!(
+                tier.reading(recipe.key),
+                Some(super::super::tier::ReadPhase::Payload { .. })
+            )
+        });
+        let mut found = self.lookup(cmd, measurement);
+        if matches!(found, Err(Miss::EmptyIndex))
+            && let Some(tier) = incoming
+            && tier.wait_for_library(recipe.key, receiving)
+        {
+            // Retry the full local validation once, including any withdrawal
+            // or concurrent replacement. A transfer alone never admits a hit.
+            found = self.lookup(cmd, measurement);
+        }
         let Matched {
             key,
             entry,
             manifest,
-        } = match self.lookup(cmd, measurement) {
+        } = match found {
             Ok(manifest) => manifest,
             Err(reason) => return Ok(Restore::Miss(reason)),
         };
-        let recipe = &self.recipe;
         anyhow::ensure!(
             recipe
                 .outputs

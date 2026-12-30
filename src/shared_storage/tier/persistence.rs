@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::ensure;
@@ -49,9 +49,11 @@ const MAX_PENDING: usize = 4096;
 // The remaining keys stay in discovery order in the planner's allocation.
 const MAX_KEYS: usize = 4096;
 const LOOKUP_BATCH: usize = 128;
-/// Hand the first few results back before starting the scheduler. Later
-/// results are useful only if they arrive before their command starts.
+/// Hand the first few results back before starting the scheduler.
 const INITIAL_LOOKUPS: usize = 4;
+/// Bound the critical-path cost of all late registry imports together.
+/// This budget cannot extend the provider's existing prefetch deadline.
+const LIBRARY_WAIT: Duration = Duration::from_millis(80);
 const MAX_READERS: usize = 4;
 const MAX_WRITERS: usize = 4;
 const MAX_UPLOADED: usize = 4096;
@@ -682,6 +684,9 @@ struct Schedule {
     ranked: BTreeSet<Priority>,
     active: BTreeMap<LookupKey, ReadPhase>,
     deadline: Option<Instant>,
+    library_until: Option<Instant>,
+    worker_until: Option<Instant>,
+    waiting: BTreeMap<LookupKey, Arc<Condvar>>,
 }
 
 impl Schedule {
@@ -730,6 +735,31 @@ impl Schedule {
             && let Some(phase) = self.active.get_mut(&key)
         {
             *phase = ReadPhase::Payload { deadline };
+        }
+    }
+
+    fn library_window(&mut self, now: Instant, deadline: Instant) -> Option<Instant> {
+        if deadline <= now {
+            return None;
+        }
+        let end = self.library_until.get_or_insert(now + LIBRARY_WAIT);
+        (now < *end).then(|| deadline.min(*end))
+    }
+
+    fn complete(&mut self, key: LookupKey) {
+        self.active.remove(&key);
+        self.wake(key);
+    }
+
+    fn wake(&mut self, key: LookupKey) {
+        if let Some(ready) = self.waiting.remove(&key) {
+            ready.notify_all();
+        }
+    }
+
+    fn interrupt_waits(&mut self) {
+        for (_, ready) in std::mem::take(&mut self.waiting) {
+            ready.notify_all();
         }
     }
 }
@@ -1205,8 +1235,73 @@ impl Persistence {
         self.reads.lock().unwrap().prioritize(key, cost);
     }
 
+    /// Wake the workers to observe a tighter bound on waiting for a payload.
+    pub(crate) fn limit_library_waits(&self, until: Option<Instant>) {
+        let mut reads = self.reads.lock().unwrap();
+        reads.worker_until = until;
+        if let Some(until) = until {
+            if until <= Instant::now() {
+                reads.interrupt_waits();
+            } else {
+                for wait in reads.waiting.values() {
+                    wait.notify_all();
+                }
+            }
+        }
+    }
+
+    /// A registry compiler job has already been admitted and found no
+    /// candidates. Give an active transfer part of its remaining budget
+    /// before launching rustc. Keep its existing worker slot. Returning
+    /// a token and then reacquiring it could exceed the deadline.
+    pub(crate) fn wait_for_library(&self, key: LookupKey, was_receiving: bool) -> bool {
+        let mut reads = self.reads.lock().unwrap();
+        if self.cancelled.get().is_some() {
+            return false;
+        }
+        let Some(ReadPhase::Payload { deadline }) = reads.active.get(&key).copied() else {
+            return was_receiving;
+        };
+        let start = Instant::now();
+        if reads.worker_until.is_some_and(|until| until <= start) {
+            drop(reads);
+            tracing::trace!(%key, "incoming library skipped for ready work");
+            return false;
+        }
+        let Some(end) = reads.library_window(start, deadline) else {
+            drop(reads);
+            tracing::trace!(%key, "incoming library wait budget spent");
+            return false;
+        };
+        let ready = reads.waiting.entry(key).or_default().clone();
+        drop(reads);
+        tracing::trace!(%key, "waiting for incoming library");
+        let mut reads = self.reads.lock().unwrap();
+        while reads
+            .waiting
+            .get(&key)
+            .is_some_and(|wait| Arc::ptr_eq(wait, &ready))
+        {
+            let until = reads.worker_until.map_or(end, |limit| limit.min(end));
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // Every waiter for this transfer has the same limits.
+                reads.wake(key);
+                break;
+            }
+            reads = ready.wait_timeout(reads, remaining).unwrap().0;
+        }
+        let active = reads.active.contains_key(&key);
+        let expired = active && Instant::now() >= end;
+        drop(reads);
+        tracing::trace!(%key, expired, elapsed = ?start.elapsed(), active, "incoming library wait finished");
+        self.cancelled.get().is_none()
+    }
+
     pub(crate) fn cancel_prefetch(&self) {
-        let _ = self.cancelled.set(());
+        if self.cancelled.set(()).is_ok() {
+            self.reads.lock().unwrap().interrupt_waits();
+        }
     }
 
     pub(crate) fn prefetch(&self, store: &Store, keys: impl Iterator<Item = LookupKey>) {
@@ -1518,6 +1613,7 @@ impl Lookups<'_> {
                 || {
                     if let Delivery::Background(schedule) = delivery {
                         schedule.lock().unwrap().receiving(key);
+                        tracing::trace!(%key, "storage payload started");
                     }
                 },
             ) {
@@ -1627,7 +1723,7 @@ impl Lookups<'_> {
                     Delivery::Background(schedule),
                     totals,
                 );
-                schedule.lock().unwrap().active.remove(&key);
+                schedule.lock().unwrap().complete(key);
             }
         };
         self.parallel(tier, readers.min(count), totals, run);
@@ -2318,6 +2414,129 @@ mod tests {
             assert_eq!(totals.index_writes, 0);
         }
         Ok(())
+    }
+
+    #[test]
+    fn late_libraries_share_a_window_inside_the_prefetch_deadline() {
+        let now = Instant::now();
+        let mut reads = Schedule::default();
+        let long = now + Duration::from_secs(5);
+        let short = now + Duration::from_millis(2);
+        assert_eq!(reads.library_window(now, now), None);
+        assert!(reads.library_until.is_none());
+        let limit = now + LIBRARY_WAIT;
+        assert_eq!(reads.library_window(now, long), Some(limit));
+        assert_eq!(reads.library_window(now, short), Some(short));
+        assert_eq!(
+            reads.library_window(now + LIBRARY_WAIT / 2, long),
+            Some(limit)
+        );
+        assert_eq!(reads.library_window(limit, long), None);
+    }
+
+    fn incoming_tier() -> Persistence {
+        Persistence {
+            observer: None,
+            prefetch_timeout: PREFETCH,
+            queue: Mutex::new(None),
+            consumers: OnceLock::new(),
+            unqueued: AtomicUsize::new(0),
+            done: Mutex::new(mpsc::sync_channel(0).1),
+            reads: Arc::default(),
+            outbox: Arc::default(),
+            stop: Arc::default(),
+            cancelled: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn late_library_retry_requires_a_transfer_and_respects_cancellation() {
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"library"));
+        let tier = incoming_tier();
+        assert!(!tier.wait_for_library(key, false));
+        let mut schedule = Schedule::new(vec![key].into_iter());
+        schedule.deadline = Some(Instant::now() + PREFETCH);
+        assert_eq!(schedule.claim(), Some(key));
+        *tier.reads.lock().unwrap() = schedule;
+        assert!(!tier.wait_for_library(key, false));
+        {
+            let mut reads = tier.reads.lock().unwrap();
+            assert!(reads.library_until.is_none());
+            reads.receiving(key);
+        }
+        tier.limit_library_waits(Some(Instant::now()));
+        assert!(!tier.wait_for_library(key, true));
+        assert!(tier.reads.lock().unwrap().library_until.is_none());
+        tier.limit_library_waits(None);
+        tier.reads.lock().unwrap().complete(key);
+        // The import completed while the worker read an empty index.
+        assert!(tier.wait_for_library(key, true));
+        assert!(tier.reads.lock().unwrap().library_until.is_none());
+        tier.cancel_prefetch();
+        assert!(!tier.wait_for_library(key, true));
+    }
+
+    #[test]
+    fn incoming_library_wakes_on_completion_cancellation_or_queued_work() {
+        enum Wake {
+            Complete,
+            Cancel,
+            Queued,
+            TokenPending,
+            TokenGranted,
+        }
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"library"));
+        for wake in [
+            Wake::Complete,
+            Wake::Cancel,
+            Wake::Queued,
+            Wake::TokenPending,
+            Wake::TokenGranted,
+        ] {
+            let tier = incoming_tier();
+            // A long, synthetic budget distinguishes a notification from a timeout.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            {
+                let mut reads = tier.reads.lock().unwrap();
+                reads.active.insert(key, ReadPhase::Payload { deadline });
+                reads.library_until = Some(deadline);
+            }
+            std::thread::scope(|scope| {
+                let (done, result) = mpsc::sync_channel(1);
+                let worker = &tier;
+                scope.spawn(move || done.send(worker.wait_for_library(key, false)).unwrap());
+                let guard = Instant::now() + Duration::from_secs(5);
+                while !tier.reads.lock().unwrap().waiting.contains_key(&key) {
+                    assert!(Instant::now() < guard, "worker failed to register");
+                    std::thread::yield_now();
+                }
+                match wake {
+                    Wake::Complete => tier.reads.lock().unwrap().complete(key),
+                    Wake::Cancel => tier.cancel_prefetch(),
+                    Wake::Queued => tier.limit_library_waits(Some(Instant::now())),
+                    Wake::TokenPending => {
+                        let limit = Instant::now() + Duration::from_millis(5);
+                        tier.limit_library_waits(Some(limit));
+                        assert!(result.recv_timeout(Duration::from_secs(5)).unwrap());
+                        assert!(Instant::now() >= limit);
+                        assert!(tier.reads.lock().unwrap().waiting.is_empty());
+                        return;
+                    }
+                    Wake::TokenGranted => {
+                        tier.limit_library_waits(Some(deadline));
+                        tier.limit_library_waits(None);
+                        let mut reads = tier.reads.lock().unwrap();
+                        assert!(reads.waiting.contains_key(&key));
+                        reads.complete(key);
+                    }
+                }
+                assert_eq!(
+                    result.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    !matches!(wake, Wake::Cancel)
+                );
+                assert!(tier.reads.lock().unwrap().waiting.is_empty());
+            });
+        }
     }
 
     #[test]

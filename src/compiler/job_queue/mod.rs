@@ -247,6 +247,41 @@ struct DrainState<'gctx> {
     object_storage_outputs: BTreeSet<String>,
 }
 
+/// Only report transitions. Repeated events must not renew a pending
+/// token's grace period.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerPressure {
+    Spare,
+    Acquiring,
+    Full,
+    ProbeDue(Instant),
+}
+
+impl WorkerPressure {
+    /// Replacing a finished worker with another ready job does not
+    /// satisfy an outstanding request. Count all ready jobs before
+    /// clearing a limit or starting a new grace period.
+    fn tokens(demand: usize, slots: usize, can_acquire: bool) -> Self {
+        if demand <= slots {
+            Self::Spare
+        } else if can_acquire {
+            Self::Acquiring
+        } else {
+            Self::Full
+        }
+    }
+
+    fn deadline(self, now: Instant) -> Option<Instant> {
+        match self {
+            Self::Spare => None,
+            // Give the jobserver helper one short polling interval.
+            Self::Acquiring => Some(now + Duration::from_millis(5)),
+            Self::Full => Some(now),
+            Self::ProbeDue(at) => Some(at),
+        }
+    }
+}
+
 /// Stop asking for tokens after an acquisition error. With `--keep-going`
 /// independent jobs can still use the implicit slot and any tokens in hand.
 enum TokenRequests {
@@ -835,6 +870,30 @@ impl<'gctx> DrainState<'gctx> {
         self.workers.len() < self.tokens.len() + 1 && self.has_descriptor_capacity(runner)
     }
 
+    fn worker_pressure(&self, runner: &BuildRunner<'_, '_>) -> WorkerPressure {
+        if !self.has_descriptor_capacity(runner) {
+            // Even a shared probe needs a descriptor. If none are due yet,
+            // bound the library wait by the next scheduled probe.
+            if !self.pending_queue.is_empty() || self.external.has_writers() {
+                return WorkerPressure::Full;
+            }
+            return self
+                .external
+                .deadline()
+                .into_iter()
+                .chain(self.leases.deadline())
+                .min()
+                .map_or(WorkerPressure::Spare, WorkerPressure::ProbeDue);
+        }
+        let slots = self.tokens.len() + 1;
+        WorkerPressure::tokens(
+            self.worker_demand(),
+            slots,
+            slots < runner.bcx.jobs() as usize
+                && matches!(self.requests, TokenRequests::Active { .. }),
+        )
+    }
+
     // An idle queue can resume the job with the implicit token. The
     // absence of retained writers alone says nothing about active workers.
     fn idle_for_payload(&self, runner: &BuildRunner<'_, '_>) -> bool {
@@ -871,15 +930,9 @@ impl<'gctx> DrainState<'gctx> {
         })
     }
 
-    /// Admit only as much work as we have capacity for. Deferral consumes
-    /// neither a token nor the pending mutation. Settle a failed setup
-    /// before admitting another job on the same key.
-    fn dispatch<'s>(
-        &mut self,
-        runner: &mut BuildRunner<'_, '_>,
-        helper: Option<&HelperThread>,
-        scope: &'s Scope<'s, '_>,
-    ) -> Result<Option<RetryReason>, ErrorToHandle> {
+    /// Collect jobs released by completions and due probes before deciding
+    /// whether a vacant slot satisfies demand.
+    fn collect_ready(&mut self, runner: &BuildRunner<'_, '_>) {
         if std::mem::take(&mut self.queue_changed) {
             while let Some((unit, job, priority)) = self.queue.dequeue() {
                 if job.is_dirty()
@@ -939,6 +992,17 @@ impl<'gctx> DrainState<'gctx> {
                 self.enqueue_ready(runner, pending);
             }
         }
+    }
+
+    /// Admit only as much work as we have capacity for. Deferral consumes
+    /// neither a token nor the pending mutation. Settle a failed setup
+    /// before admitting another job on the same key.
+    fn dispatch<'s>(
+        &mut self,
+        runner: &mut BuildRunner<'_, '_>,
+        helper: Option<&HelperThread>,
+        scope: &'s Scope<'s, '_>,
+    ) -> Result<Option<RetryReason>, ErrorToHandle> {
         let mut misses = 0;
         let mut batch_start = None;
         while misses < PROBES_PER_TURN
@@ -1473,6 +1537,7 @@ impl<'gctx> DrainState<'gctx> {
         let mut events = Vec::new();
         let mut progress_started = false;
         let mut reported_limit = false;
+        let mut pressure = WorkerPressure::Spare;
         // Even on error or retry, drain the running jobs before returning.
         // Their terminal events settle the unit locks held by the scheduler.
         loop {
@@ -1493,6 +1558,17 @@ impl<'gctx> DrainState<'gctx> {
 
             let running = retry.is_none() && (errors.count == 0 || keep_going);
             if running {
+                self.collect_ready(build_runner);
+                // A worker can reach its cache lookup before dispatch
+                // returns. Clear the previous shortage before spawning it.
+                if pressure != WorkerPressure::Spare
+                    && self.capacity(build_runner)
+                    && self.worker_pressure(build_runner) == WorkerPressure::Spare
+                    && let Some(cache) = &cache
+                {
+                    cache.limit_library_waits(None);
+                    pressure = WorkerPressure::Spare;
+                }
                 match self.dispatch(build_runner, helper, scope) {
                     Ok(Some(reason)) => {
                         abandon();
@@ -1507,15 +1583,42 @@ impl<'gctx> DrainState<'gctx> {
                     }
                 }
             }
-            if self.active.len() > self.workers.len() {
+            let workers = self.workers.len();
+            let replayed = self.active.len() > workers;
+            if !replayed {
+                // A slow pass over contended locks can leave the next batch
+                // due immediately. Give other jobserver clients a chance to
+                // use spare tokens before starting another batch. Measure
+                // worker pressure using only the slots we keep.
+                self.tokens.truncate(workers.saturating_sub(1));
+            }
+            let admitting = running && retry.is_none();
+            if !admitting {
+                self.leases.cancel_waits();
+                if let Some(cache) = &cache {
+                    cache.cancel_prefetch();
+                }
+            } else if let Some(cache) = cache.as_ref().filter(|cache| cache.has_provider()) {
+                let next = self.worker_pressure(build_runner);
+                if pressure != next {
+                    if next == WorkerPressure::Acquiring {
+                        // A replay or a batch boundary can skip the request
+                        // below. Ask for available tokens before starting
+                        // the grace period.
+                        self.reserve_tokens(
+                            helper,
+                            self.worker_demand()
+                                .min(build_runner.locks.worker_limit(self.leases.descriptors())),
+                        );
+                    }
+                    cache.limit_library_waits(next.deadline(Instant::now()));
+                    pressure = next;
+                }
+            }
+            if replayed {
                 // Synchronous replay has already queued its terminal event.
                 continue;
             }
-            // A slow pass over contended locks can leave the next batch
-            // due immediately. Give other jobserver clients a chance to
-            // use spare tokens before starting another batch.
-            let workers = self.workers.len();
-            self.tokens.truncate(workers.saturating_sub(1));
             // A short wait or a stream of events can turn the queue over
             // much faster than the terminal needs to be updated.
             self.timings.record_cpu();
@@ -1525,10 +1628,6 @@ impl<'gctx> DrainState<'gctx> {
             {
                 self.tick_progress();
                 progress_started = true;
-            }
-            let admitting = running && retry.is_none();
-            if !admitting {
-                self.leases.cancel_waits();
             }
             if admitting
                 && !self.pending_queue.is_empty()
@@ -2189,13 +2288,19 @@ feature resolver. Try updating to diesel 1.4.8 to fix this error.
     }
 
     fn worker_demand(&self) -> usize {
-        // One token can probe a batch of blocked keys. A busy
-        // key consumes no slot.
-        self.workers.len() + self.pending_queue.len()
-            - self.pending_inline
-            - self.pending_write_retries
-            + usize::from(self.pending_write_retries != 0 || self.external.has_writers())
+        self.workers.len()
+            + pending_workers(
+                self.pending_queue.len() - self.pending_inline,
+                self.pending_write_retries,
+                &self.external,
+            )
     }
+}
+
+fn pending_workers<T>(ready: usize, retries: usize, external: &polling::Waits<T>) -> usize {
+    // One token can probe a batch of blocked keys. A busy key consumes no
+    // slot, but even an empty ready queue can have a deferred writer.
+    ready - retries + usize::from(retries != 0 || external.has_writers())
 }
 
 impl ErrorsDuringDrain {
@@ -2217,6 +2322,40 @@ mod tests {
     use super::*;
     use crate::compiler::fingerprint::{TestUnit, TestUnitOutputs};
     use crate::compiler::shared_storage::SharedStorage;
+
+    #[test]
+    fn a_reused_slot_preserves_the_pending_token_deadline() {
+        use WorkerPressure::{Acquiring, Full, Spare};
+        // Two workers and one queued job. The first worker finishes and
+        // releases a new job, so demand still exceeds the two held slots.
+        let mut queue = DependencyQueue::new();
+        queue.queue(0, (), [], UNIT_COST);
+        queue.queue(1, (), [(0, ())], UNIT_COST);
+        queue.queue_finished_with(|_, _| 0);
+        assert_eq!(queue.dequeue().unwrap().0, 0);
+        assert!(queue.dequeue().is_none());
+        let before = WorkerPressure::tokens(2 + 1, 2, true);
+        assert!(before == Acquiring);
+        queue.finish(&0, &());
+        let released = std::iter::from_fn(|| queue.dequeue()).count();
+        assert_eq!(released, 1);
+        assert!(WorkerPressure::tokens(1 + 1 + released, 2, true) == before);
+        assert!(WorkerPressure::tokens(2 + 1, 2, true) == before);
+        assert!(WorkerPressure::tokens(2 + 1, 3, true) == Spare);
+        assert!(WorkerPressure::tokens(2, 2, true) == Spare);
+        assert!(WorkerPressure::tokens(2 + 1, 2, false) == Full);
+    }
+
+    #[test]
+    fn deferred_writers_need_a_worker_even_with_an_empty_queue() {
+        let mut external = polling::Waits::new();
+        assert_eq!(pending_workers(0, 0, &external), 0);
+        external.defer_writer(LockKey(1), 1, Instant::now());
+        assert_eq!(pending_workers(0, 0, &external), 1);
+        assert_eq!(pending_workers(3, 2, &external), 2);
+        assert_eq!(external.pop_writer(), Some(1));
+        assert_eq!(pending_workers(0, 0, &external), 0);
+    }
 
     #[test]
     fn prefer_only_a_unique_widest_dirty_integration_check() {

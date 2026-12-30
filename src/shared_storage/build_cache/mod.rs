@@ -351,10 +351,14 @@ impl UnitCache {
         }
     }
 
-    pub(crate) fn reset_attempt(&self) {
+    pub(crate) fn cancel_prefetch(&self) {
         if let Some(tier) = &self.persistence {
             tier.cancel_prefetch();
         }
+    }
+
+    pub(crate) fn reset_attempt(&self) {
+        self.cancel_prefetch();
         *self.pipeline.lock().unwrap() = pipeline::Pipeline::default();
         *self.admission.write().unwrap() = pipeline::Attempt::Active;
         self.artifacts.clear();
@@ -369,10 +373,17 @@ impl UnitCache {
         self.persistence.as_ref()?.reading(plan.key)
     }
 
+    pub(crate) fn limit_library_waits(&self, until: Option<std::time::Instant>) {
+        if let Some(tier) = &self.persistence {
+            tier.limit_library_waits(until);
+        }
+    }
+
     pub(crate) fn runnable(&self, index: UnitIndex) {
         if let Some(tier) = &self.persistence
             && let Some(plan) = self.lookups.get().and_then(|keys| keys.get(&index))
         {
+            tracing::trace!(?index, key = %plan.key, "build cache runnable");
             tier.prioritize(plan.key, plan.cost);
         }
     }

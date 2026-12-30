@@ -267,6 +267,144 @@ fn transient_upload_failure_recovers_in_one_command() {
 }
 
 #[cargo_test]
+fn registry_library_waits_for_an_incoming_payload() {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    // Fill the foreground batch with the four leaves. Only regdep can be
+    // fetched in the background. Its private dependency keeps it from
+    // becoming runnable until the provider has the rlib ready to return.
+    let mut dep = Package::new("regdep", "0.1.0");
+    for name in ["a", "b", "c", "d"] {
+        Package::new(name, "0.1.0").file("src/lib.rs", "").publish();
+        dep.dep(name, "0.1.0");
+    }
+    Package::new("gate", "0.1.0")
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let staged = std::path::PathBuf::from(std::env::var_os("STAGED").unwrap());
+                println!("cargo:rerun-if-changed={}", staged.display());
+                let start = std::time::Instant::now();
+                while !staged.exists() {
+                    assert!(start.elapsed().as_secs() < 10, "library was never staged");
+                    std::thread::yield_now();
+                }
+            }
+            "#,
+        )
+        .publish();
+    dep.dep("gate", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> &'static str { env!("LIB_INPUT") }"#,
+        )
+        .publish();
+    let project = |name: &str| {
+        let p = app(name);
+        let manifest = p.read_file("Cargo.toml");
+        p.change_file(
+            "Cargo.toml",
+            &format!(
+                "{manifest}\n[workspace.build-cache.package.gate]\nshare=false\n\
+                [workspace.build-cache.package.app]\nshare=false\n"
+            ),
+        );
+        p
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let staged = temp.path().join("staged");
+    let server = Server::start(&socket, &paths::root().join("shared"));
+    server.allow_timeout_ms(5000);
+    let command = |p: &Project, jobs: &str| {
+        let mut cmd = build(p, &socket);
+        cmd.arg(jobs)
+            .arg("--config")
+            .arg("profile.dev.debug=0")
+            .arg("--config")
+            .arg("storage.build-cache-wait=10")
+            .arg("--config")
+            .arg("storage.request-timeout-ms=5000")
+            .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "10000")
+            .env("STAGED", &staged)
+            .env(
+                "CARGO_LOG",
+                "cargo::shared_storage::tier::persistence=trace,cargo::build_cache_report=debug",
+            );
+        cmd
+    };
+    let rlib = |p: &Project| {
+        let mut files = p.glob("target/debug/build/regdep/*/out/*.rlib");
+        let path = files.next().unwrap().unwrap();
+        assert!(files.next().is_none());
+        blake3::hash(&fs::read(path).unwrap())
+    };
+    let p = project("seed");
+    fs::write(&staged, b"").unwrap();
+    command(&p, "-j1").run();
+    let hash = rlib(&p);
+    for (jobs, expire) in [("-j1", false), ("-j2", false), ("-j1", true)] {
+        for attempt in 1..=3 {
+            // Keep the gate compiled. Its watched marker is removed on
+            // every attempt so the script runs after the provider pauses.
+            p.cargo("clean -p app -p regdep -p a -p b -p c -p d").run();
+            evict();
+            fs::remove_file(&staged).unwrap();
+            let resume = server.pause_object(hash, staged.clone());
+            let mut resumed = None;
+            let mut child = command(&p, jobs)
+                .build_command()
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut log = String::new();
+            let waiting = "waiting for incoming library";
+            let compiling = "--crate-name regdep ";
+            for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+                let line = line.unwrap();
+                // Force expiry by withholding the response until the ordinary
+                // compilation starts, not by guessing how long it will take.
+                if resumed.is_none() && line.contains(if expire { compiling } else { waiting }) {
+                    resumed = Some(resume.send(()));
+                }
+                log.push_str(&line);
+                log.push('\n');
+            }
+            assert!(child.wait().unwrap().success(), "{log}");
+            assert!(matches!(resumed, Some(Ok(()))), "{log}");
+            assert_eq!(log.matches(waiting).count(), 1, "{log}");
+            let finished = "incoming library wait finished";
+            assert_eq!(log.matches(finished).count(), 1, "{log}");
+            let (before, after) = log.split_once(finished).unwrap();
+            assert!(
+                before.contains(waiting) && !before.contains(compiling),
+                "{log}"
+            );
+            let release = log.lines().find(|line| line.contains(finished)).unwrap();
+            p.process(p.bin("app")).with_stdout_data("alpha\n").run();
+            assert_eq!(rlib(&p), hash);
+            // Retry a prompt release only on confirmed budget expiry.
+            if !expire && release.contains("expired=true") && attempt < 3 {
+                continue;
+            }
+            assert!(release.contains(&format!("expired={expire}")), "{log}");
+            assert_eq!(after.contains(compiling), expire, "{log}");
+            let outcome = if expire { "miss" } else { "installed" };
+            assert!(
+                log.lines().any(|line| line.contains(r#""target":"regdep""#)
+                    && line.contains(&format!(r#""outcome":"{outcome}""#))),
+                "{log}"
+            );
+            break;
+        }
+    }
+}
+
+#[cargo_test]
 fn terminal_link_waits_for_an_incoming_executable() {
     use std::fs;
     use std::io::{BufRead, BufReader};

@@ -3590,7 +3590,18 @@ slot so that unrelated work can run. If the last ready command builds
 a requested executable or test, an idle scheduler can wait for a
 download already transferring that command's objects. Such waits share
 one 80 ms window per build attempt and end by the prefetch deadline.
-An index lookup alone never triggers this extra wait.
+
+If a registry library finds an empty local index while a provider is
+already transferring its objects, the worker can wait for that transfer
+and retry the local lookup once. The worker keeps its compiler slot,
+so it skips or interrupts the wait if the scheduler needs another
+worker after dispatching ready jobs. If the jobserver might have an idle
+slot, Cargo gives the token request up to 5 ms within the same window.
+All such library waits share a separate 80 ms window and stop by the
+original prefetch deadline. A failed or incompatible transfer can delay a
+compilation by that much. Index lookups alone trigger neither extra wait.
+Metadata-only downloads use their usual validation path.
+
 A prefetch only makes a candidate available for checking.
 The `build cache summary` reports compiler and script hits after installation
 and misses when an eligible request falls back to execution. Locally fresh
@@ -3760,7 +3771,8 @@ include private information.
 final command preparation and any synchronous lookup and installation.
 It is zero for undecided jobs. Within `timings`, `request_us` covers final
 request verification, `restore_us` covers lookup through staging and
-installation, `command_us` covers compiler or script execution, and
+installation, including any wait in a library worker for an incoming
+transfer. `command_us` covers compiler or script execution, and
 `record_us` covers capturing a result. Skipped phases report zero.
 Background transfers overlap jobs. Use the separate storage summary for
 worker totals because several units can share a transfer.
@@ -4217,8 +4229,9 @@ prefetch-timeout-ms = 5000
 It covers connection establishment, startup if needed, and request and
 response I/O. `prefetch-timeout-ms` accepts 1 to 10,000 milliseconds and
 defaults to 250. This deadline bounds the caller's initial wait across
-requests. An idle scheduler may use some of the remaining time to finish
-downloading an executable, as described above.
+requests. As described above, an idle scheduler can wait for an executable
+and a library worker can wait for an incoming transfer within the remaining
+time.
 An artifact can require several requests. Longer waits can delay a local
 build when a service is unavailable. Neither setting changes the publication
 wait. Cargo accepts these settings only from the user, environment or
