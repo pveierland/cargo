@@ -144,6 +144,24 @@ pub(crate) fn native_folders(gctx: &GlobalContext) -> CargoResult<NativeFolders>
     }
 }
 
+/// A project must not be able to certify its own procedural macros, or
+/// extend a trusted selection with entries from a merged list.
+pub(crate) fn macro_contracts(gctx: &GlobalContext) -> CargoResult<Vec<String>> {
+    let key = "build-cache-macro-contracts";
+    let Some(entries) = gctx.get::<Option<Value<Vec<Value<String>>>>>(["storage", key])? else {
+        return Ok(Vec::new());
+    };
+    ensure!(
+        trusted(gctx, &entries.definition)
+            && entries
+                .val
+                .iter()
+                .all(|entry| trusted(gctx, &entry.definition)),
+        "storage.{key} must be configured by the user"
+    );
+    Ok(entries.val.into_iter().map(|entry| entry.val).collect())
+}
+
 /// Selecting the trust model for native tools is a user decision.
 pub(crate) fn observe_links(gctx: &GlobalContext) -> CargoResult<bool> {
     let key = "build-cache-observe-links";

@@ -157,6 +157,19 @@ impl Request {
         environment: Environment,
     ) -> CargoResult<Comparison> {
         let recipe = &self.recipe;
+        // A declaration covers the macro, not rustc's env! or option_env!.
+        // Exercise the claim only if the consumer did not record the value.
+        let mut roots = BTreeMap::new();
+        if recipe.relocated_workspace && recipe.macro_contract.is_some() {
+            for name in &recipe.cache.macro_environment {
+                if !restored.environment.contains(name)
+                    && let Some(value) = original.get_env(name)
+                    && let Some(suffix) = recipe.approved_workspace_env(name, &value)
+                {
+                    roots.insert(name, std::str::from_utf8(suffix)?.to_owned());
+                }
+            }
+        }
         let exact_inputs = || {
             recipe
                 .cache
@@ -164,6 +177,7 @@ impl Request {
                 .tracked()
                 .iter()
                 .chain(&recipe.cache.macro_environment)
+                .filter(|name| !roots.contains_key(*name))
         };
         let Some(evidence) = Evidence::select(recipe) else {
             return Ok(Comparison::Unavailable);
@@ -205,6 +219,23 @@ impl Request {
                 self.prepare_sources(&copy, restored)?;
             }
             copy.relocate(&mut cmd, recipe, restored.local_registry)?;
+            if !roots.is_empty() {
+                // The invoking workspace may be unrelated to the package
+                // being rebuilt, even with a pinned registry source.
+                let workspace = if recipe.workspace == recipe.cwd {
+                    copy.cwd.clone()
+                } else {
+                    let root = dir.path().join("invocation");
+                    paths::create_dir_all(&root)?;
+                    root
+                };
+                for (&name, suffix) in &roots {
+                    // Joining a path would discard the trailing / or /.
+                    let mut value = workspace.as_os_str().to_owned();
+                    value.push(suffix);
+                    cmd.env(name, value);
+                }
+            }
             match environment {
                 Environment::Actual => {
                     cmd.env("TMPDIR", &copy.temporary);

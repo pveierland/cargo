@@ -179,6 +179,51 @@ impl Compilation<'_> {
     }
 }
 
+/// Compiler discovery and wrapper planning are shared across ordinary and
+/// test units. Keep tool selection, loader inputs and Cargo's output paths
+/// uniform. Only the caller can identify a custom wrapper's private inputs.
+pub(crate) fn reserved_setting(name: &str) -> bool {
+    TOOLS.contains(&name)
+        || OUTPUT_VARIABLES.contains(&name)
+        || COMPILER_ENVIRONMENT.contains(&name)
+        || STANDARD_LIBRARY.contains(&name)
+        || TEMPORARY_DIRECTORY.contains(&name)
+        || name == paths::dylib_path_envvar()
+        || matches!(
+            name,
+            SEARCH_PATH
+                | "CARGO"
+                | "PWD"
+                | "OUT_DIR"
+                | "RUSTC"
+                | "RUSTDOC"
+                | "RUSTFLAGS"
+                | "RUSTDOCFLAGS"
+                | "RUST_TARGET_PATH"
+                | "CARGO_ENCODED_RUSTFLAGS"
+                | "CARGO_ENCODED_RUSTDOCFLAGS"
+                | "COMPILER_PATH"
+                | "LIBRARY_PATH"
+                | "GCC_EXEC_PREFIX"
+                | "MAKEFLAGS"
+                | "MFLAGS"
+                | "CARGO_MAKEFLAGS"
+                | ACTIVE_OUTPUTS
+        )
+        || [
+            CLIPPY,
+            "RUSTC_",
+            "RUSTDOC_",
+            "RUSTUP_",
+            "CARGO_BUILD_",
+            "CARGO_TARGET_",
+            "LD_",
+            "DYLD_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 impl BuildEnvironment {
     pub(crate) fn new(gctx: &GlobalContext) -> CargoResult<Self> {
         let user = gctx.env_snapshot();

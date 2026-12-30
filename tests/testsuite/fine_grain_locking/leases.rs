@@ -412,6 +412,140 @@ fn macro_variants(input: MacroInput) {
         .run();
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn cold_macro_contract_coordinates_exact_and_relocated_roots() {
+    macro_root_lease(true);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn wrong_macro_pin_coordinates_but_cannot_reuse_a_different_root() {
+    macro_root_lease(false);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn macro_root_lease(approved: bool) {
+    if !locking_supported() {
+        return;
+    }
+    let value = if approved {
+        r#""first".to_string()"#
+    } else {
+        r#"
+            let root = std::env::var_os(["PROJECT", "ROOT"].join("_")).unwrap();
+            std::path::Path::new(&root).file_name().unwrap().to_str().unwrap().to_string()
+        "#
+    };
+    Package::new("probe", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            &format!(
+                r#"
+                fn text() -> String {{ {value} }}
+                #[proc_macro]
+                pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
+                    format!("{{:?}}", text()).parse().unwrap()
+                }}
+                "#
+            ),
+        )
+        .publish();
+    Package::new("bar", "1.0.0")
+        .edition("2021")
+        .dep("probe", "1.0.0")
+        .file("src/lib.rs", "pub const VALUE: &str = probe::value!();")
+        .publish();
+
+    // Obtain the library bytes in a separate Cargo process without ever
+    // compiling bar. Each scheduler starts with a cold digest cache.
+    let digest = if approved {
+        let audit = project()
+            .at("audit")
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "audit"
+                version = "1.0.0"
+                edition = "2021"
+                [dependencies]
+                probe = "1"
+                "#,
+            )
+            .file("src/main.rs", "fn main() {}")
+            .build();
+        build(&audit, &WrapperControls::new(), "same")
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .run();
+        let file = audit
+            .glob("target/debug/**/libprobe-*.so")
+            .next()
+            .unwrap()
+            .unwrap();
+        blake3::hash(&fs::read(file).unwrap())
+    } else {
+        blake3::hash(b"unrelated library")
+    };
+    let pin =
+        format!("storage.build-cache-macro-contracts=['{digest}:independent-of-env:PROJECT_ROOT']");
+    let first = app("first");
+    let second = app("second");
+    for p in [&first, &second] {
+        p.change_file(
+            ".cargo/config.toml",
+            "[env]\nPROJECT_ROOT = { value = '', relative = true }",
+        );
+    }
+    let run = |p, controls| {
+        let mut cmd = build(p, controls, "same");
+        cmd.env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .env_remove("PROJECT_ROOT")
+            .arg("-j1")
+            .arg("--config")
+            .arg(&pin);
+        cmd
+    };
+
+    let leader = WrapperControls::new();
+    let exact = WrapperControls::new();
+    let relocated = WrapperControls::new();
+    let mut cmd = run(&first, &leader);
+    cmd.env("WRAPPER_PAUSE", "bar");
+    let mut owner = CargoProcess::spawn(cmd, &leader);
+    owner.wait_entered("bar");
+
+    // The only unfinished dependency is bar. Start each waiter separately
+    // so neither can wait for the other's compilation of probe.
+    let alternate = paths::root().join("alternate");
+    let mut cmd = run(&first, &exact);
+    cmd.arg("--target-dir").arg(&alternate);
+    let mut same = CargoProcess::spawn(cmd, &exact);
+    same.wait_for_stderr("waiting for build cache lease");
+    let mut other = CargoProcess::spawn(run(&second, &relocated), &relocated);
+    other.wait_for_stderr("waiting for build cache lease");
+    assert!(!exact.compiled("bar"));
+    assert!(!relocated.compiled("bar"));
+    leader.resume("bar");
+    owner.wait_success();
+    same.wait_success();
+    other.wait_success();
+
+    assert!(leader.compiled("bar"));
+    assert!(!exact.compiled("bar"));
+    assert_eq!(relocated.compiled("bar"), !approved);
+    for bin in [first.bin("app"), alternate.join("debug/app")] {
+        first.process(bin).with_stdout_data("first\n").run();
+    }
+    let expected = if approved { "first\n" } else { "second\n" };
+    second
+        .process(second.bin("app"))
+        .with_stdout_data(expected)
+        .run();
+}
+
 // The extra edge through middle gives bar priority over other.
 fn app_with_independent_work() -> Project {
     Package::new("middle", "1.0.0")

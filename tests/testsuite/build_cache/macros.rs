@@ -2048,3 +2048,355 @@ fn virtual_macro_rechecks_absent_output_roots() {
         assert_value(&p, value);
     }
 }
+
+/// A claim is about audited executable bytes, not a package name.
+fn audited_probe() -> String {
+    let p = worktree("audit", "42");
+    cargo(&p, "build").run();
+    let file = p
+        .glob("target/debug/**/libprobe-*.so")
+        .next()
+        .unwrap()
+        .unwrap();
+    blake3::hash(&std::fs::read(file).unwrap()).to_string()
+}
+
+fn with_workspace_root(name: &str, body: &str) -> Project {
+    let p = worktree(name, body);
+    p.change_file(
+        ".cargo/config.toml",
+        "[env]\nPROJECT_ROOT = { value = '', relative = true }",
+    );
+    p
+}
+
+#[cargo_test]
+fn macro_contract_requires_exact_library_and_workspace_setting() {
+    let digest = audited_probe();
+    let pin =
+        format!("storage.build-cache-macro-contracts=['{digest}:independent-of-env:PROJECT_ROOT']");
+    for (name, approved, tracked, reuse) in [
+        ("producer", true, false, Reuse::Local),
+        ("recipient", true, false, Reuse::Shared),
+        ("verified", true, false, Reuse::Shared),
+        ("default", false, false, Reuse::Local),
+        ("tracked", true, true, Reuse::Local),
+    ] {
+        let p = with_workspace_root(name, "42");
+        let mut cmd = cargo(&p, "build");
+        cmd.env_remove("PROJECT_ROOT");
+        if approved {
+            cmd.arg("--config").arg(&pin);
+        }
+        if tracked {
+            cmd.env(
+                "CARGO_STORAGE_BUILD_CACHE_ENVIRONMENT_TRACK",
+                "PROJECT_ROOT",
+            );
+        }
+        if name == "verified" {
+            cmd.args(&["--config", "build-cache.verify='macros'"])
+                .with_stderr_contains(
+                    "[..]Verified restored macro expansions: 1 equal, 0 different, 0 not comparable",
+                );
+        }
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, 42);
+    }
+
+    // A changed module now reads the setting through a computed name.
+    for name in ["reader", "other-reader"] {
+        let p = with_workspace_root(
+            name,
+            r#"let name = ["PROJECT", "ROOT"].join("_");
+               let root = std::env::var_os(name).unwrap();
+               std::path::Path::new(&root).file_name().unwrap().len() as u32"#,
+        );
+        cargo(&p, "build")
+            .env_remove("PROJECT_ROOT")
+            .arg("--config")
+            .arg(&pin)
+            .with_stderr_contains(CONSUMER)
+            .run();
+        assert_value(&p, name.len() as u32);
+    }
+}
+
+#[cargo_test]
+fn macro_contract_preserves_rustc_env_dep() {
+    let digest = audited_probe();
+    let pin =
+        format!("storage.build-cache-macro-contracts=['{digest}:independent-of-env:PROJECT_ROOT']");
+    for name in ["new", "different"] {
+        let p = with_workspace_root(name, "42");
+        // Constant-fold the length. Otherwise the rlib embeds the path and
+        // is rejected before we can exercise dep-info or verification.
+        p.change_file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[profile.dev.package.consumer]\nopt-level = 1\n",
+                p.read_file("Cargo.toml")
+            ),
+        );
+        p.change_file(
+            "consumer/src/lib.rs",
+            r#"
+            pub fn value() -> u32 { probe::value!() + env!("PROJECT_ROOT").len() as u32 }
+        "#,
+        );
+        cargo(&p, "build")
+            .env_remove("PROJECT_ROOT")
+            .arg("--config")
+            .arg(&pin)
+            .with_stderr_contains(CONSUMER)
+            .run();
+        assert_value(&p, 42 + p.root().join("").as_os_str().len() as u32);
+        // A private copy must not change a tracked input and then blame
+        // the declaration for the difference.
+        cargo(&p, "build --target-dir alternate")
+            .env_remove("PROJECT_ROOT")
+            .arg("--config")
+            .arg(&pin)
+            .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 0 equal, 0 different, 1 not comparable",
+            )
+            .run();
+    }
+}
+
+#[cargo_test]
+fn macro_contract_verifier_varies_root_for_registry_consumers() {
+    Package::new("probe", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            r#"
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                let root = std::env::var(["PROJECT", "ROOT"].join("_")).unwrap();
+                assert!(root.ends_with('/'));
+                if root.ends_with("/audit/") { "42" } else { "17" }.parse().unwrap()
+            }
+            "#,
+        )
+        .publish();
+    Package::new("consumer", "1.0.0")
+        .edition("2021")
+        .dep("probe", "1.0.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { probe::value!() }")
+        .publish();
+    let p = with_workspace_root("audit", "0");
+    p.change_file(
+        "Cargo.toml",
+        &p.read_file("Cargo.toml").replace(
+            r#"consumer = { path = "consumer" }"#,
+            r#"consumer = "1.0.0""#,
+        ),
+    );
+    cargo(&p, "build").env_remove("PROJECT_ROOT").run();
+    assert_value(&p, 42);
+    let file = p
+        .glob("target/debug/**/libprobe-*.so")
+        .next()
+        .unwrap()
+        .unwrap();
+    let digest = blake3::hash(&std::fs::read(file).unwrap());
+    let pin =
+        format!("storage.build-cache-macro-contracts=['{digest}:independent-of-env:PROJECT_ROOT']");
+    // Keep the original checkout. The verifier must supply its own root
+    // even though the registry package has a different working directory.
+    cargo(&p, "build --target-dir producer")
+        .env_remove("PROJECT_ROOT")
+        .arg("--config")
+        .arg(&pin)
+        .with_stderr_contains(CONSUMER)
+        .run();
+    cargo(&p, "build --target-dir verify")
+        .env_remove("PROJECT_ROOT")
+        .arg("--config")
+        .arg(&pin)
+        .args(&["--config", "build-cache.verify='macros'"])
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 0 equal, 1 different, 0 not comparable",
+        )
+        .with_stderr_contains(CONSUMER)
+        .run();
+}
+
+#[cargo_test]
+fn macro_contract_verifier_detects_an_incorrect_claim() {
+    const BODY: &str = r#"
+        let name = ["PROJECT", "ROOT"].join("_");
+        let root = std::env::var_os(name).unwrap();
+        std::path::Path::new(&root).file_name().unwrap().len() as u32
+    "#;
+    let p = with_workspace_root("audit", BODY);
+    cargo(&p, "build").env_remove("PROJECT_ROOT").run();
+    let file = p
+        .glob("target/debug/**/libprobe-*.so")
+        .next()
+        .unwrap()
+        .unwrap();
+    let digest = blake3::hash(&std::fs::read(file).unwrap());
+    // Deliberately make a false statement about an untracked input.
+    let pin =
+        format!("storage.build-cache-macro-contracts=['{digest}:independent-of-env:PROJECT_ROOT']");
+    for name in ["one", "other"] {
+        let p = with_workspace_root(name, BODY);
+        let mut cmd = cargo(&p, "build");
+        cmd.env_remove("PROJECT_ROOT").arg("--config").arg(&pin);
+        if name == "other" {
+            cmd.args(&["--config", "build-cache.verify='macros'"])
+                .with_stderr_contains(
+                    "[..]Verified restored macro expansions: 0 equal, 1 different, 0 not comparable",
+                );
+        }
+        cmd.with_stderr_contains(CONSUMER).run();
+        assert_value(&p, name.len() as u32);
+    }
+}
+
+#[cargo_test]
+fn macro_contract_cannot_be_approved_by_a_project() {
+    let p = worktree("untrusted", "42");
+    let digest = blake3::hash(b"macro");
+    let selection = format!("build-cache-macro-contracts=['{digest}:independent-of-build-dir']");
+    p.change_file(".cargo/config.toml", &format!("[storage]\n{selection}"));
+    for extend in [false, true] {
+        let mut cmd = cargo(&p, "build");
+        if extend {
+            cmd.arg("--config").arg(format!("storage.{selection}"));
+        }
+        cmd.with_status(101)
+            .with_stderr_contains(
+                "[ERROR] storage.build-cache-macro-contracts must be configured by the user",
+            )
+            .run();
+    }
+}
+
+#[cargo_test]
+fn registry_macro_build_directory_contract_preserves_ancestor_observations() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // A different executable with the same crate name must not authorize this one.
+    let unrelated = audited_probe();
+    Package::new("probe", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            r#"
+            #[proc_macro]
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                use std::os::unix::fs::PermissionsExt;
+                // Make both observations ourselves, regardless of which paths
+                // rustc happens to canonicalize while writing dep-info.
+                let manifest = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+                manifest.join("src/lib.rs").canonicalize().unwrap();
+                let home = std::env::var_os("CARGO_HOME").unwrap();
+                let mode = std::fs::symlink_metadata(home).unwrap().permissions().mode();
+                if mode & 0o1000 == 0 { "42" } else { "17" }.parse().unwrap()
+            }
+            "#,
+        )
+        .publish();
+    Package::new("consumer", "1.0.0")
+        .edition("2021")
+        .dep("probe", "1.0.0")
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("private.rs"), "pub const OFFSET: u32 = 1;").unwrap();
+            }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+            include!(concat!(env!("OUT_DIR"), "/private.rs"));
+            pub fn value() -> u32 { probe::value!() + OFFSET }
+            "#,
+        )
+        .publish();
+
+    // Cargo home is a lexical ancestor of both the package and its
+    // generated input. Only the registry resolves outside that home.
+    // Canonicalization observes the registry's parents. Parallel tests
+    // add sibling directories inside cit/ while this macro runs, which
+    // would correctly prevent publication. Isolate both registry spellings.
+    let _lock = lock_absolute_fixtures();
+    let storage = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let home = storage.path().join("linked");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(
+        paths::cargo_home().join("config.toml"),
+        home.join("config.toml"),
+    )
+    .unwrap();
+    let registry = storage.path().join("registry");
+    fs::create_dir(&registry).unwrap();
+    symlink(&registry, home.join("registry")).unwrap();
+
+    let build = |name: &str, pin: Option<&str>, workspace: bool, reuse: Reuse, value: u32| {
+        let p = if workspace {
+            with_workspace_root(name, "0")
+        } else {
+            worktree(name, "0")
+        };
+        p.change_file(
+            "Cargo.toml",
+            &p.read_file("Cargo.toml").replace(
+                r#"consumer = { path = "consumer" }"#,
+                r#"consumer = "1.0.0""#,
+            ),
+        );
+        let mut cmd = cargo(&p, "build");
+        cmd.env("CARGO_HOME", &home).env_remove("PROJECT_ROOT");
+        if let Some(digest) = pin {
+            let mut contracts = vec![format!("{digest}:independent-of-build-dir")];
+            if workspace {
+                contracts.push(format!("{digest}:independent-of-env:PROJECT_ROOT"));
+            }
+            cmd.arg("--config")
+                .arg(format!("storage.build-cache-macro-contracts={contracts:?}"));
+        }
+        expect(&mut cmd, CONSUMER, reuse);
+        cmd.run();
+        assert_value(&p, value);
+        let file = p
+            .glob("target/debug/**/libprobe-*.so")
+            .next()
+            .unwrap()
+            .unwrap();
+        blake3::hash(&fs::read(file).unwrap()).to_string()
+    };
+
+    let digest = build("discover", None, false, Reuse::Local, 43);
+    assert_ne!(digest, unrelated);
+    for (name, pin, workspace, reuse) in [
+        ("default", None, false, Reuse::Local),
+        ("approved", Some(digest.as_str()), false, Reuse::Local),
+        ("recipient", Some(digest.as_str()), false, Reuse::Shared),
+        ("wrong", Some(unrelated.as_str()), false, Reuse::Local),
+        ("both", Some(digest.as_str()), true, Reuse::Local),
+        ("both-recipient", Some(digest.as_str()), true, Reuse::Shared),
+    ] {
+        assert_eq!(build(name, pin, workspace, reuse, 43), digest, "{name}");
+    }
+
+    // Keep spelling, resolved source, generated bytes and library unchanged.
+    // The declaration cannot waive the observed directory mode.
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o1700)).unwrap();
+    assert_eq!(
+        build("changed", Some(&digest), true, Reuse::Local, 18),
+        digest
+    );
+}

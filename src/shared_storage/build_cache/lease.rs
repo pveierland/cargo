@@ -58,11 +58,20 @@ fn hash_environment(
 /// A macro can compute a variable name without leaving any dep-info.
 /// Use the same exact inputs even on the first miss. Other environment
 /// values may relocate between worktrees and must not split this lease.
-fn hash_macro_inputs(key: &mut KeyHasher, names: &BTreeSet<String>, cmd: &ProcessBuilder) {
+fn hash_macro_inputs(
+    key: &mut KeyHasher,
+    names: &BTreeSet<String>,
+    cmd: &ProcessBuilder,
+    approved: impl for<'a> Fn(&str, &'a std::ffi::OsStr) -> Option<&'a [u8]>,
+) {
     for name in names {
         if let Some(value) = cmd.get_env(name) {
             key.str_field("macro-env", name);
-            key.field("value", value.as_encoded_bytes());
+            if let Some(suffix) = approved(name, &value) {
+                key.field("macro-independent-of-workspace-env-v1", suffix);
+            } else {
+                key.field("value", value.as_encoded_bytes());
+            }
         }
     }
 }
@@ -167,7 +176,12 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
             // A script can replace distinct caller values with the same
             // rustc-env directive, or distinguish otherwise identical inputs.
             crate::compiler::apply_script_outputs_for_lease(&mut cmd, runner, unit).ok()?;
-            hash_macro_inputs(&mut key, &recipe.cache.macro_environment, &cmd);
+            hash_macro_inputs(
+                &mut key,
+                &recipe.cache.macro_environment,
+                &cmd,
+                |name, value| recipe.lease_workspace_env(name, value),
+            );
         }
         for candidate in &index.candidates {
             let matches = candidate.files.iter().all(|file| {
@@ -453,7 +467,7 @@ mod tests {
                 cmd.env_remove("DIR");
             }
             let mut key = KeyHasher::new(RUSTC_LEASE_DOMAIN);
-            hash_macro_inputs(&mut key, &names, &cmd);
+            hash_macro_inputs(&mut key, &names, &cmd, |_, _| None);
             key.finish_hash()
         };
         let first = lease(Some("/a/x"), "/a");
@@ -461,6 +475,24 @@ mod tests {
         assert_ne!(first, lease(Some("/a/x/."), "/a"));
         assert_eq!(first, lease(Some("/a/x"), "/b"));
         assert_ne!(lease(None, "/a"), lease(Some(""), "/a"));
+    }
+
+    #[test]
+    fn macro_lease_retains_spelling_of_an_approved_workspace_setting() {
+        let names = BTreeSet::from(["DIR".to_owned()]);
+        let lease = |root: &str, suffix: &str, approved: bool| {
+            let mut cmd = ProcessBuilder::new("rustc");
+            cmd.env("DIR", format!("{root}{suffix}"));
+            let mut key = KeyHasher::new(RUSTC_LEASE_DOMAIN);
+            hash_macro_inputs(&mut key, &names, &cmd, |_, value| {
+                approved.then_some(&value.as_encoded_bytes()[root.len()..])
+            });
+            key.finish_hash()
+        };
+        let first = lease("/one", "/", true);
+        assert_eq!(first, lease("/second", "/", true));
+        assert_ne!(first, lease("/second", "/.", true));
+        assert_ne!(first, lease("/one", "/", false));
     }
 
     #[test]

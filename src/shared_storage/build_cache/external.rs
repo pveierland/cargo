@@ -152,6 +152,7 @@ impl Recipe {
         inputs: &[CandidateFile],
     ) -> Option<ContentHash> {
         let macros = !self.dependencies.macros().is_empty();
+        let independent = self.independent_of_build_dir();
         let absolute: Vec<_> = inputs
             .iter()
             .filter_map(|input| {
@@ -165,21 +166,33 @@ impl Recipe {
                 let computed = macros
                     && input.digest != InputDigest::Absent
                     && self.cache.immutable.recorded(&path).is_none();
-                Some((path, computed))
+                // rustc canonicalizes registry source names after loading
+                // macros. A declaration can separate these ancestor probes
+                // from the build directory. Keep validating the observation.
+                let source_ancestor = independent
+                    && matches!(
+                        input.digest,
+                        InputDigest::MacroPath {
+                            input: MacroInput::PathOnly,
+                            ..
+                        }
+                    )
+                    // The registry itself can be a symlink. The compiler
+                    // walks both spellings when resolving source paths.
+                    && (self.package.starts_with(&path) || self.resolved_package.starts_with(&path));
+                Some((path, computed, source_ancestor))
             })
             .collect();
         if absolute.is_empty() {
             return None;
         }
-        let depends_on = |location: &Path| {
-            absolute.iter().any(|(path, computed)| {
-                path.starts_with(location) || (*computed && have_ancestor(path, location))
-            })
-        };
+        // Only the build location and a separately approved workspace
+        // variable can move independently of the registry source. The
+        // package and compiler cwd keep all their ancestor bindings.
         let mut locations = [
-            ("package", &self.package),
-            ("workspace", &self.cwd),
-            ("build", &self.build),
+            ("package", &self.package, false),
+            ("workspace", &self.cwd, false),
+            ("build", &self.build, independent),
         ]
         .into_iter()
         // For external dependencies the compiler's cwd is the package.
@@ -187,9 +200,17 @@ impl Recipe {
         // symlink in the invoking workspace to a different immutable input.
         .chain(
             self.relocated_workspace
-                .then_some(("link-workspace", &self.workspace)),
+                .then_some(("link-workspace", &self.workspace, independent)),
         )
-        .filter_map(|(name, location)| {
+        .filter_map(|(name, location, allow_source_ancestor)| {
+            let depends_on = |location: &Path| {
+                absolute.iter().any(|(path, computed, source_ancestor)| {
+                    path.starts_with(location)
+                        || (*computed
+                            && !(allow_source_ancestor && *source_ancestor)
+                            && have_ancestor(path, location))
+                })
+            };
             let real = location.canonicalize().ok();
             (depends_on(location) || real.as_deref().is_some_and(depends_on))
                 .then_some((name, location, real))

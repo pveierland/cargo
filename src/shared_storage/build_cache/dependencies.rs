@@ -126,6 +126,7 @@ pub(super) struct Inputs {
 
 pub(super) struct Snapshot {
     pub(super) digest: ContentHash,
+    pub(super) macro_contract: Option<Box<super::macro_contract::Contract>>,
     /// Compiled artifacts and generator directives for advisory admission.
     pub(super) compiled: Option<ContentHash>,
     /// Only files observed in completed script output trees. Paths are
@@ -547,12 +548,15 @@ impl Inputs {
         for path in &self.trimmed_sources {
             hash.field("trimmed-source-prefix", path.as_os_str().as_encoded_bytes());
         }
+        // Match declarations against the same bytes as the dependency key.
+        // Reopening a library here could see a different version.
+        let mut libraries = Vec::new();
         for (path, relative) in &self.artifacts {
-            hash.hash_field(
-                "artifact",
-                relative.as_os_str().as_encoded_bytes(),
-                cache.artifacts.digest(path, &cache.store.layout.root)?,
-            );
+            let digest = cache.artifacts.digest(path, &cache.store.layout.root)?;
+            hash.hash_field("artifact", relative.as_os_str().as_encoded_bytes(), digest);
+            if !cache.macro_contracts.is_empty() && self.macros.contains(path) {
+                libraries.push(digest);
+            }
         }
         // Keep the ordinary request digest and its field order unchanged.
         let mut compiled = (!self.generated.is_empty()).then(|| {
@@ -621,6 +625,7 @@ impl Inputs {
             .hash_contents(&mut hash, &native_trees, &foreign)?;
         Some(Snapshot {
             digest: hash.finish_hash(),
+            macro_contract: cache.macro_contracts.common(&self.macros, &libraries),
             compiled: compiled.map(KeyHasher::finish_hash),
             generated: files,
             native_trees,

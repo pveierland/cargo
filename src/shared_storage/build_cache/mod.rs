@@ -20,6 +20,7 @@ mod file_identity;
 mod immutable;
 pub(crate) mod lease;
 mod links;
+mod macro_contract;
 pub(crate) mod macros;
 #[cfg(target_os = "linux")]
 mod memo;
@@ -204,6 +205,7 @@ pub(crate) struct UnitCache {
     configured: Arc<HashMap<String, OsString>>,
     /// Exact command inputs for macros, including settings overridden by the caller.
     macro_environment: BTreeSet<String>,
+    macro_contracts: macro_contract::Contracts,
     /// Variables configured as relative paths, excluding literals and inherited overrides.
     relative_environment: BTreeSet<String>,
     verification: Option<verify::Verification>,
@@ -285,6 +287,7 @@ impl UnitCache {
         }
         Ok(Some(Self {
             check,
+            macro_contracts: macro_contract::Contracts::load(gctx)?,
             report: report::Report::enabled(),
             host_link_id,
             observe_links,
@@ -988,6 +991,8 @@ pub(crate) struct Recipe {
     workspace: PathBuf,
     /// Set when hashing the effective environment, after script overrides.
     relocated_workspace: bool,
+    /// Common to every macro in the verified dependency snapshot.
+    macro_contract: Option<Box<macro_contract::Contract>>,
     dependencies: dependencies::Inputs,
     /// Rustc's private incremental state never enters the cached outputs.
     incremental: Option<PathBuf>,
@@ -1156,6 +1161,7 @@ impl Recipe {
             cwd,
             workspace: workspace.to_owned(),
             relocated_workspace: false,
+            macro_contract: None,
             // Retain the virtual layout's existing coverage. On physical
             // paths focus on edited members, where several large archives
             // can share codegen objects between revisions.
@@ -1333,7 +1339,7 @@ impl Recipe {
             }
         }
         self.dependencies.resolve_private(&self.cache);
-        let Some(dependencies) = self.dependencies.snapshot(&self.cache) else {
+        let Some(mut dependencies) = self.dependencies.snapshot(&self.cache) else {
             tracing::trace!("build cache bypass: dependency inputs not ready");
             return Err(rejected);
         };
@@ -1374,6 +1380,9 @@ impl Recipe {
             })?;
         }
         let linker = hash.checkpoint();
+        if self.accepts_contracts() {
+            self.macro_contract = dependencies.macro_contract.take();
+        }
         self.relocated_workspace = self
             .hash_compiler_environment(&mut hash, cmd)
             .ok_or(rejected)?;

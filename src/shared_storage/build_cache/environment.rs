@@ -565,6 +565,10 @@ impl Recipe {
             // was computed. Exclude these even after the setting is removed.
             hash.field(CONFIGURED_MACRO_INPUTS, b"");
         }
+        if self.independent_of_build_dir() {
+            // Keep these candidates separate even in the original worktree.
+            hash.field("macro-independent-of-build-dir-v1", b"");
+        }
         let locations = OnceCell::new();
         for name in self.compared_environment(cmd)? {
             // The name can be set for Cargo and removed for the compiler.
@@ -575,15 +579,13 @@ impl Recipe {
             // rustc's env! reads also have to match byte for byte in dep-info.
             // Only the invoking workspace root can move. A subdirectory, an
             // inherited override or a literal setting retains its spelling.
-            if can_relocate
-                && self.cache.relative_environment.contains(name.to_str()?)
-                && self.cache.configured.get(name.to_str()?) == Some(&value)
-                && let Some(suffix) = value
-                    .as_encoded_bytes()
-                    .strip_prefix(self.workspace.as_os_str().as_encoded_bytes())
-                && matches!(suffix, b"" | b"/" | b"/.")
-            {
+            if can_relocate && let Some(suffix) = self.workspace_suffix(name.to_str()?, &value) {
                 hash.field("relative-link-workspace-v3", suffix);
+                relocated_workspace = true;
+                continue;
+            }
+            if let Some(suffix) = self.approved_workspace_env(name.to_str()?, &value) {
+                hash.field("macro-independent-of-workspace-env-v1", suffix);
                 relocated_workspace = true;
                 continue;
             }

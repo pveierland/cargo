@@ -4077,6 +4077,58 @@ This takes longer than a build without a cache. Use it occasionally, for
 example in a scheduled job or after adding a macro. A macro that depends on
 the clock or a random number can still produce equal results by chance.
 
+### Declaring independent inputs for audited procedural macros
+
+A macro can read a configured variable without spelling its name in the
+binary. It can also choose a file by inspecting the compiler's output
+directory. These possibilities normally prevent sharing between some
+physical worktrees. Keep the default when you do not know what the macros
+read.
+
+With `-Zbuild-cache`, you can declare a particular compiled macro library
+independent of a specific input. The declaration affects shared reuse only.
+The compiler and the macro still receive the original paths and environment.
+
+For example, if you have audited a macro that ignores the checkout root
+`EXAMPLE_ROOT`, compute the BLAKE3 digest of its compiled `.so` with
+`b3sum`. Replace `<digest>` below with all 64 lowercase hexadecimal
+digits. Put the declaration in your personal Cargo configuration or pass
+it with `--config`.
+
+```toml
+[storage]
+build-cache-macro-contracts = ["<digest>:independent-of-env:EXAMPLE_ROOT"]
+```
+
+Two declarations are available. They apply separately.
+
+- `independent-of-env:NAME` allows a relative `[env]` setting that names
+  the workspace root to move with the checkout. Cargo rejects known
+  tool and build control variables. Cargo still distinguishes
+  trailing separators and `/.`. Explicitly tracked variables, inherited
+  overrides, other paths and rustc's `env!` and `option_env!` dependencies
+  retain their usual checks.
+- `independent-of-build-dir` means the macro does not depend on the
+  location of the build directory, including when choosing files to read.
+  For registry consumers, inspecting an ancestor of the registry source
+  alone then need not bind the result to that build directory. Cargo still
+  verifies each recorded observation. Paths under the build directory and
+  generated inputs in that directory keep their usual checks.
+
+These settings apply to library and metadata jobs in physical layouts with
+an open environment. Each declaration must cover **every** procedural macro
+library the job can load, including re-exports. A missing or different
+library falls back to the usual comparison. A project cannot add
+declarations to a user's list.
+
+An incorrect declaration can produce **stale build results**. A digest
+identifies bytes. It cannot establish independence. Include initialization
+code, wrappers, dynamically loaded libraries, helper programs and any indirect
+uses in your review. Revisit it when the tools or their environment change. Use
+[`build-cache.verify`](#verifying-macro-expansions) on a fresh target to
+check individual results. A successful verification cannot prove that a
+declaration holds under every input.
+
 ### Selecting the environment of a build
 
 Compilers and build scripts inherit every variable of the shell that runs

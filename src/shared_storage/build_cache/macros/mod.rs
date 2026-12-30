@@ -37,6 +37,10 @@ impl Macros {
         self.libraries.iter().map(PathBuf::as_path)
     }
 
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        self.libraries.contains(path)
+    }
+
     pub(super) fn insert(&mut self, package: PackageId, library: PathBuf) {
         self.packages.insert(package);
         self.libraries.insert(library);

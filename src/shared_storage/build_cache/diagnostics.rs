@@ -231,6 +231,10 @@ impl Recipe {
                 (Role::Workspace, &self.cwd),
             ],
             (resolved.iter().flatten().map(|path| path.as_path()))
+                .chain(
+                    (self.relocated_workspace && self.workspace != self.cwd)
+                        .then_some(self.workspace.as_path()),
+                )
                 .chain(self.dependencies.mutable_sources())
                 .chain(
                     self.dependencies

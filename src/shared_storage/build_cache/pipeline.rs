@@ -260,6 +260,7 @@ mod tests {
             }),
             configured: Arc::default(),
             macro_environment: BTreeSet::new(),
+            macro_contracts: Default::default(),
             relative_environment: BTreeSet::new(),
             verification: None,
         });
