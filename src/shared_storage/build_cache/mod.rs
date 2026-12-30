@@ -171,6 +171,7 @@ impl CheckPolicy {
 
 pub(crate) struct UnitCache {
     check: CheckPolicy,
+    history: bool,
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
     observe_links: bool,
@@ -288,6 +289,7 @@ impl UnitCache {
         Ok(Some(Self {
             check,
             macro_contracts: macro_contract::Contracts::load(gctx)?,
+            history: gctx.cache_observer().is_some(),
             report: report::Report::enabled(),
             host_link_id,
             observe_links,
@@ -2293,6 +2295,25 @@ fn env_digest(cmd: &ProcessBuilder, name: &str) -> Option<ContentHash> {
         .map(|v| ContentHash::of_bytes(v.as_encoded_bytes()))
 }
 
+/// Dep-info cannot distinguish a literal build path from one derived
+/// from OUT_DIR. Either binds the result independently of macro observations.
+fn bind_generated_inputs(
+    located: external::Located,
+    build: &Path,
+    inputs: &[CandidateFile],
+) -> external::Located {
+    if !(inputs.iter()).any(|input| matches!(input.path, RootedPath::Build(_))) {
+        return located;
+    }
+    let mut hash = KeyHasher::new(RUSTC_GENERATED_INPUTS_DOMAIN);
+    hash.hash_field("request", b"", located.digest);
+    hash.field("build", build.as_os_str().as_encoded_bytes());
+    external::Located {
+        digest: hash.finish_hash(),
+        before_build: None,
+    }
+}
+
 impl Request {
     /// A local edit must preserve the previous loose companions.
     pub(crate) fn has_debug_companions(&self) -> bool {
@@ -2362,18 +2383,9 @@ impl Request {
             .project(cmd, self.recipe.scratch_parent())
     }
 
-    /// Bind the request to the build directory if the compiler read a file of
-    /// it. Dep-info cannot distinguish a literal path from one that the source
-    /// derives from `OUT_DIR`.
-    fn request_digest(&self, inputs: &[CandidateFile]) -> ContentHash {
-        let digest = (self.recipe.hash_locations(self.digest, inputs)).unwrap_or(self.digest);
-        if !(inputs.iter()).any(|input| matches!(input.path, RootedPath::Build(_))) {
-            return digest;
-        }
-        let mut hash = KeyHasher::new(RUSTC_GENERATED_INPUTS_DOMAIN);
-        hash.hash_field("request", b"", digest);
-        hash.field("build", self.recipe.build.as_os_str().as_encoded_bytes());
-        hash.finish_hash()
+    fn request_digest(&self, inputs: &[CandidateFile]) -> external::Located {
+        let located = self.recipe.hash_locations(self.digest, inputs);
+        bind_generated_inputs(located, &self.recipe.build, inputs)
     }
 
     fn unchanged(&self) -> bool {
@@ -2452,11 +2464,17 @@ impl Request {
                     .map(move |item| (Some(key), item))
             });
         for (local_key, candidate) in portable.chain(local) {
-            let digest = registry_request(self.request_digest(&candidate.files), local_key);
+            let located = self.request_digest(&candidate.files);
+            let digest = registry_request(located.digest, local_key);
             if candidate.request != Some(digest) {
                 if matches!(reason, Miss::EmptyIndex) {
                     reason = Miss::RequestMismatch;
-                    compare = candidate.request.map(|request| (request, candidate.entry));
+                    let prefix = located
+                        .before_build
+                        .map(|hash| registry_request(hash, local_key));
+                    compare = candidate
+                        .request
+                        .map(|request| (request, candidate.entry, prefix));
                 }
                 continue;
             }
@@ -2495,7 +2513,7 @@ impl Request {
         }
         // Defer diagnostic I/O until all candidates have been tried.
         if matches!(reason, Miss::RequestMismatch)
-            && let Some((request, entry)) = compare
+            && let Some((request, entry, prefix)) = compare
             && let Some(previous) = components::Components::previous(store, request)
         {
             let detail = self.components.mismatch(&previous);
@@ -2505,10 +2523,12 @@ impl Request {
             {
                 measurement.source_difference(|| self.changed_source(request, entry));
             }
-            if matches!(detail, Miss::EnvironmentMismatch)
-                && let Some(measurement) = measurement
-            {
-                measurement.workspace_difference(|| previous.workspace_move(&self.recipe, cmd));
+            if let Some(measurement) = measurement {
+                measurement.macro_difference(|| match detail {
+                    Miss::EnvironmentMismatch => previous.workspace_move(&self.recipe, cmd),
+                    Miss::GeneratedPathMismatch => previous.build_move(&self.recipe, prefix),
+                    _ => None,
+                });
             }
             reason = detail;
         }
@@ -2696,7 +2716,8 @@ impl Request {
         {
             return Ok(Capture::Rejected(PublicationStatus::ChangedInputs));
         }
-        let request = self.request_digest(&inputs);
+        let located = self.request_digest(&inputs);
+        let request = located.digest;
         let mut env = Vec::new();
         for (name, value) in dep.env {
             if !valid_env_name(&name)
@@ -2781,7 +2802,12 @@ impl Request {
             env,
         };
         let (entry, _pin) = store.write_manifest(&manifest)?;
-        let _ = self.components.remember(recipe, cmd, manifest.request);
+        let prefix = located
+            .before_build
+            .map(|hash| registry_request(hash, local_key));
+        let _ = self
+            .components
+            .remember(recipe, cmd, manifest.request, prefix);
         Ok(Capture::Prepared(Publication {
             local_turn: self.local_turn.take(),
             local_registry: local_key.is_some(),
@@ -3219,6 +3245,34 @@ mod tests {
         if path.metadata().unwrap().uid() != 0 {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o645)).unwrap();
             assert!(!can_execute(&path));
+        }
+    }
+
+    #[test]
+    fn direct_build_input_clears_ancestor_evidence() {
+        let prefix = ContentHash::of_bytes(b"same request before build directory");
+        let locate = |build: &str, inputs: &[CandidateFile]| {
+            let located = external::Located {
+                digest: ContentHash::of_bytes(build.as_bytes()),
+                before_build: Some(prefix),
+            };
+            bind_generated_inputs(located, Path::new(build), inputs)
+        };
+        let mut input = CandidateFile {
+            path: RootedPath::Pkg(b"src/lib.rs".to_vec()),
+            digest: InputDigest::Blake3(ContentHash::of_bytes(b"same contents")),
+        };
+        let first = locate("first", std::slice::from_ref(&input));
+        let second = locate("second", std::slice::from_ref(&input));
+        assert_ne!(first.digest, second.digest);
+        assert_eq!(first.before_build, Some(prefix));
+        assert_eq!(second.before_build, Some(prefix));
+
+        input.path = RootedPath::Build(b"out/private.rs".to_vec());
+        for (path, original) in [("first", first), ("second", second)] {
+            let direct = locate(path, std::slice::from_ref(&input));
+            assert_ne!(direct.digest, original.digest);
+            assert_eq!(direct.before_build, None);
         }
     }
 

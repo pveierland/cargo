@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use self::totals::Totals;
-use crate::shared_storage::analysis::{self, Dependency, Event, UnitRecord, WorkspaceMove};
+use crate::shared_storage::analysis::{self, Dependency, Event, MacroMove, UnitRecord};
 use crate::shared_storage::build_cache::macros::{Program, UncoveredInput, Withheld};
 use crate::shared_storage::build_cache::report::{Decision, Miss, PublicationStatus};
 use crate::shared_storage::keys::ContentHash;
@@ -286,10 +286,10 @@ struct VirtualPathsSummary {
 }
 
 #[derive(Serialize)]
-struct WorkspaceMoveRow {
+struct MacroMoveRow {
     package: String,
     #[serde(flatten)]
-    evidence: WorkspaceMove,
+    evidence: MacroMove,
     jobs: usize,
     command_us: u128,
 }
@@ -314,7 +314,9 @@ struct Report {
     daily: Vec<Row>,
     misses: Vec<Row>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    workspace_moves: Vec<WorkspaceMoveRow>,
+    workspace_moves: Vec<MacroMoveRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    build_directory_moves: Vec<MacroMoveRow>,
     reuse: Vec<Row>,
     withheld: Vec<WithheldRow>,
 }
@@ -330,7 +332,7 @@ struct Aggregate {
     groups: BTreeMap<String, Totals>,
     daily: BTreeMap<String, Totals>,
     misses: BTreeMap<String, Totals>,
-    workspace_moves: BTreeMap<(String, WorkspaceMove), (usize, u128)>,
+    macro_moves: BTreeMap<(String, MacroMove), (usize, u128)>,
     reuse: BTreeMap<String, Totals>,
     withheld: BTreeMap<WithheldPackage, usize>,
     published: BTreeMap<ContentHash, String>,
@@ -378,17 +380,17 @@ impl Aggregate {
         }
     }
 
-    fn workspace_move(
+    fn macro_move(
         &mut self,
         labels: &CacheLabels,
         package: &str,
-        evidence: &WorkspaceMove,
+        evidence: &MacroMove,
         command_us: u64,
     ) {
         // Count the command once, even with several variables and macros.
-        // Reachability does not identify which macro, if any, read a variable.
+        // Reachability does not identify which macro, if any, read an input.
         let package = self.label(labels, "package", package);
-        let evidence = WorkspaceMove {
+        let evidence = MacroMove {
             variables: evidence
                 .variables
                 .iter()
@@ -400,7 +402,7 @@ impl Aggregate {
                 .map(|name| self.label(labels, "package", name))
                 .collect(),
         };
-        let (jobs, time) = self.workspace_moves.entry((package, evidence)).or_default();
+        let (jobs, time) = self.macro_moves.entry((package, evidence)).or_default();
         *jobs += 1;
         *time += u128::from(command_us);
     }
@@ -477,10 +479,15 @@ impl Aggregate {
                 };
                 self.groups.entry(name).or_default().add(&job);
             }
-            if matches!(unit.decision, Decision::Miss(Miss::EnvironmentMismatch))
-                && let Some(evidence) = &unit.workspace_move
+            if let Some(evidence) = &unit.macro_move
+                && !evidence.macros.is_empty()
+                && matches!(
+                    (unit.decision, evidence.variables.is_empty()),
+                    (Decision::Miss(Miss::EnvironmentMismatch), false)
+                        | (Decision::Miss(Miss::GeneratedPathMismatch), true)
+                )
             {
-                self.workspace_move(&opts.labels, &unit.package, evidence, unit.command_us);
+                self.macro_move(&opts.labels, &unit.package, evidence, unit.command_us);
             }
             let reason = match unit.decision {
                 Decision::Miss(reason) => Some(format!("miss/{}", label(reason))),
@@ -586,19 +593,20 @@ impl Aggregate {
         }
         let mut misses = rows(self.misses);
         misses.sort_by_key(|r| std::cmp::Reverse(r.totals.command_us));
-        let mut workspace_moves: Vec<_> = self
-            .workspace_moves
+        let mut macro_moves: Vec<_> = self
+            .macro_moves
             .into_iter()
-            .map(
-                |((package, evidence), (jobs, command_us))| WorkspaceMoveRow {
-                    package,
-                    evidence,
-                    jobs,
-                    command_us,
-                },
-            )
+            .map(|((package, evidence), (jobs, command_us))| MacroMoveRow {
+                package,
+                evidence,
+                jobs,
+                command_us,
+            })
             .collect();
-        workspace_moves.sort_by_key(|row| std::cmp::Reverse(row.command_us));
+        macro_moves.sort_by_key(|row| std::cmp::Reverse(row.command_us));
+        let (build_directory_moves, workspace_moves) = macro_moves
+            .into_iter()
+            .partition(|row| row.evidence.variables.is_empty());
         Report {
             virtual_paths: self.virtual_paths,
             estimates: (opts.estimates == CacheDetail::Include).then_some(self.model.summary),
@@ -614,6 +622,7 @@ impl Aggregate {
             daily: rows(self.daily),
             misses,
             workspace_moves,
+            build_directory_moves,
             reuse: rows(self.reuse),
             withheld: (self.withheld.into_iter())
                 .map(|(withheld, jobs)| WithheldRow { withheld, jobs })
@@ -824,6 +833,30 @@ impl Report {
                 .unwrap();
             }
         }
+        if matches!(format, CacheFormat::Misses) && !self.build_directory_moves.is_empty() {
+            writeln!(
+                out,
+                "\nRegistry source observations bound to a changed build directory"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "{:>8} {:>10}  package  reachable procedural macros",
+                "jobs", "command s"
+            )
+            .unwrap();
+            for row in &self.build_directory_moves {
+                writeln!(
+                    out,
+                    "{:8} {:10.3}  {}  {}",
+                    row.jobs,
+                    seconds(row.command_us),
+                    row.package,
+                    row.evidence.macros.join(", ")
+                )
+                .unwrap();
+            }
+        }
         if !self.withheld.is_empty() {
             if self
                 .withheld
@@ -984,13 +1017,18 @@ mod tests {
     #[test]
     fn workspace_moves_count_jobs_once_and_redact_all_names() {
         let mut aggregate = Aggregate::default();
-        let evidence = WorkspaceMove {
+        let evidence = MacroMove {
             variables: vec!["ROOT".into(), "DATA".into()],
             macros: vec!["derive@1".into(), "helper@2".into()],
         };
         for us in [7000, 9000] {
-            aggregate.workspace_move(&CacheLabels::Redacted, "app@1", &evidence, us);
+            aggregate.macro_move(&CacheLabels::Redacted, "app@1", &evidence, us);
         }
+        let observed = MacroMove {
+            variables: Vec::new(),
+            macros: evidence.macros.clone(),
+        };
+        aggregate.macro_move(&CacheLabels::Redacted, "dependency@2", &observed, 123);
         let report = aggregate.finish(&ReportCacheOptions {
             estimates: CacheDetail::Omit,
             health: CacheDetail::Omit,
@@ -1001,6 +1039,15 @@ mod tests {
             labels: CacheLabels::Redacted,
             format: CacheFormat::Json,
         });
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["build_directory_moves"],
+            serde_json::json!([{
+                "package": "package-6",
+                "macros": ["package-4", "package-5"],
+                "jobs": 1,
+                "command_us": 123,
+            }])
+        );
         assert_eq!(
             serde_json::to_value(&report).unwrap()["workspace_moves"],
             serde_json::json!([{

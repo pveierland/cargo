@@ -2362,6 +2362,26 @@ fn macro_contract_cannot_be_approved_by_a_project() {
 
 #[cargo_test]
 fn registry_macro_build_directory_contract_preserves_ancestor_observations() {
+    registry_macro_build_directory(RegistryCase::Ancestors);
+}
+
+#[cargo_test]
+fn registry_macro_build_directory_ignores_independently_bound_misses() {
+    registry_macro_build_directory(RegistryCase::Sibling);
+}
+
+#[cargo_test]
+fn registry_macro_build_directory_requires_producer_history() {
+    registry_macro_build_directory(RegistryCase::NoProducerHistory);
+}
+
+enum RegistryCase {
+    Ancestors,
+    Sibling,
+    NoProducerHistory,
+}
+
+fn registry_macro_build_directory(case: RegistryCase) {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -2387,6 +2407,23 @@ fn registry_macro_build_directory_contract_preserves_ancestor_observations() {
             "#,
         )
         .publish();
+    let _lock = lock_absolute_fixtures();
+    let storage = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut source = String::from(
+        r#"
+            include!(concat!(env!("OUT_DIR"), "/private.rs"));
+            pub fn value() -> u32 { probe::value!() + OFFSET }
+            "#,
+    );
+    if matches!(case, RegistryCase::Sibling) {
+        // This absolute input shares an ancestor with the target but is
+        // neither a registry source ancestor nor a generated file.
+        let file = storage.path().join("sibling");
+        fs::write(&file, "same bytes").unwrap();
+        source.push_str(&format!(
+            "pub const EXTRA: &[u8] = include_bytes!({file:?});"
+        ));
+    }
     Package::new("consumer", "1.0.0")
         .edition("2021")
         .dep("probe", "1.0.0")
@@ -2399,13 +2436,7 @@ fn registry_macro_build_directory_contract_preserves_ancestor_observations() {
             }
             "#,
         )
-        .file(
-            "src/lib.rs",
-            r#"
-            include!(concat!(env!("OUT_DIR"), "/private.rs"));
-            pub fn value() -> u32 { probe::value!() + OFFSET }
-            "#,
-        )
+        .file("src/lib.rs", &source)
         .publish();
 
     // Cargo home is a lexical ancestor of both the package and its
@@ -2413,8 +2444,6 @@ fn registry_macro_build_directory_contract_preserves_ancestor_observations() {
     // Canonicalization observes the registry's parents. Parallel tests
     // add sibling directories inside cit/ while this macro runs, which
     // would correctly prevent publication. Isolate both registry spellings.
-    let _lock = lock_absolute_fixtures();
-    let storage = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let home = storage.path().join("linked");
     fs::create_dir(&home).unwrap();
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2433,15 +2462,25 @@ fn registry_macro_build_directory_contract_preserves_ancestor_observations() {
         } else {
             worktree(name, "0")
         };
+        // Keep the app for the value check, but don't let its publication
+        // evict the consumer's entry from the bounded local diagnostics.
+        let manifest = p.read_file("Cargo.toml").replace(
+            r#"consumer = { path = "consumer" }"#,
+            r#"consumer = "1.0.0""#,
+        );
         p.change_file(
             "Cargo.toml",
-            &p.read_file("Cargo.toml").replace(
-                r#"consumer = { path = "consumer" }"#,
-                r#"consumer = "1.0.0""#,
-            ),
+            &format!("{manifest}\n[workspace.build-cache.package.app]\nshare = false\n"),
         );
         let mut cmd = cargo(&p, "build");
         cmd.env("CARGO_HOME", &home).env_remove("PROJECT_ROOT");
+        let history = pin.is_none()
+            && !(name == "discover" && matches!(case, RegistryCase::NoProducerHistory));
+        if history {
+            cmd.arg("-Zbuild-analysis")
+                .masquerade_as_nightly_cargo(&["build-analysis", "build-cache"])
+                .args(&["--config", "storage.history=true"]);
+        }
         if let Some(digest) = pin {
             let mut contracts = vec![format!("{digest}:independent-of-build-dir")];
             if workspace {
@@ -2458,10 +2497,66 @@ fn registry_macro_build_directory_contract_preserves_ancestor_observations() {
             .next()
             .unwrap()
             .unwrap();
-        blake3::hash(&fs::read(file).unwrap()).to_string()
+        let digest = blake3::hash(&fs::read(file).unwrap()).to_string();
+        let report = |flags: &str| {
+            let mut cmd = p.cargo(&format!("report cache -Zbuild-analysis {flags}"));
+            cmd.masquerade_as_nightly_cargo(&["build-analysis"])
+                .env("CARGO_HOME", &home);
+            cmd
+        };
+        if history {
+            let data = report("--format json").run();
+            let summary: serde_json::Value = serde_json::from_slice(&data.stdout).unwrap();
+            if name == "discover" {
+                assert!(summary.get("build_directory_moves").is_none());
+            } else if !matches!(case, RegistryCase::Ancestors) {
+                // Require a real candidate comparison. A cold miss would
+                // leave this row absent even with a broken guard.
+                assert!(
+                    summary["misses"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["name"] == "miss/generated-path-mismatch"),
+                    "{summary}"
+                );
+                assert!(summary.get("build_directory_moves").is_none());
+            } else {
+                let rows = summary["build_directory_moves"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["package"], "consumer@1.0.0");
+                assert_eq!(rows[0]["macros"], serde_json::json!(["probe@1.0.0"]));
+                assert_eq!(rows[0]["jobs"], 1);
+                assert!(rows[0].get("variables").is_none());
+                report("--misses")
+                    .with_stdout_contains("[..]consumer@1.0.0  probe@1.0.0")
+                    .run();
+                for flags in [
+                    "--format json --redact",
+                    "--format html --redact",
+                    "--misses --redact",
+                ] {
+                    let output = String::from_utf8(report(flags).run().stdout).unwrap();
+                    for name in [
+                        "consumer@1.0.0",
+                        "probe@1.0.0",
+                        &digest,
+                        home.to_str().unwrap(),
+                    ] {
+                        assert!(!output.contains(name), "{name} in {flags}");
+                    }
+                    assert!(output.contains("package-"));
+                }
+            }
+        }
+        digest
     };
 
     let digest = build("discover", None, false, Reuse::Local, 43);
+    if !matches!(case, RegistryCase::Ancestors) {
+        assert_eq!(build("default", None, false, Reuse::Local, 43), digest);
+        return;
+    }
     assert_ne!(digest, unrelated);
     for (name, pin, workspace, reuse) in [
         ("default", None, false, Reuse::Local),

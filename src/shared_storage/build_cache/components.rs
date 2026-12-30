@@ -7,6 +7,7 @@ use super::*;
 use std::io::Write as _;
 
 const COMPONENTS_FILE: &str = ".rustc-components-v1";
+const RECORD_LIMIT: u64 = 1024;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Components {
@@ -24,6 +25,8 @@ pub(super) struct Record {
     components: Components,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspaceValues>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_build: Option<ContentHash>,
 }
 
 /// Keep the names and path bytes out of the local component file. A
@@ -114,18 +117,33 @@ impl Record {
         })
     }
 
+    /// Both requests ended with the build directory. Their final hashes
+    /// differ, but the entire prefix (including local registry identity)
+    /// is the same. Neither these hints nor macro visibility prove which
+    /// code observed a path.
+    pub(super) fn build_move(
+        &self,
+        recipe: &Recipe,
+        before_build: Option<ContentHash>,
+    ) -> Option<super::super::analysis::MacroMove> {
+        (self.before_build? == before_build?).then(|| super::super::analysis::MacroMove {
+            variables: Vec::new(),
+            macros: recipe.dependencies.macros().names(),
+        })
+    }
+
     pub(super) fn workspace_move(
         &self,
         recipe: &Recipe,
         cmd: &ProcessBuilder,
-    ) -> Option<super::super::analysis::WorkspaceMove> {
+    ) -> Option<super::super::analysis::MacroMove> {
         let earlier = self.workspace.as_ref()?;
         let mut variables = Vec::new();
         let now = WorkspaceValues::collect(recipe, cmd, self.request, |name| {
             variables.push(name.to_owned());
         })?;
         (earlier.moved_to(&now) && earlier.relocated == now.relocated).then(|| {
-            super::super::analysis::WorkspaceMove {
+            super::super::analysis::MacroMove {
                 variables,
                 macros: recipe.dependencies.macros().names(),
             }
@@ -147,6 +165,7 @@ impl Components {
         recipe: &Recipe,
         cmd: &ProcessBuilder,
         request: ContentHash,
+        before_build: Option<ContentHash>,
     ) -> CargoResult<()> {
         let store = &recipe.cache.store;
         let path = slot(store, request);
@@ -158,6 +177,7 @@ impl Components {
             request,
             components: *self,
             workspace: WorkspaceValues::collect(recipe, cmd, request, |_| {}),
+            before_build,
         };
         file.write_all(&serde_json::to_vec(&record)?)?;
         file.persist(path)?;
@@ -165,7 +185,7 @@ impl Components {
     }
 
     pub(super) fn previous(store: &Store, request: ContentHash) -> Option<Record> {
-        let bytes = super::super::read_limited(&slot(store, request), 1024).ok()?;
+        let bytes = super::super::read_limited(&slot(store, request), RECORD_LIMIT).ok()?;
         let record: Record = serde_json::from_slice(&bytes).ok()?;
         (record.request == request).then_some(record)
     }
@@ -186,6 +206,45 @@ impl Components {
             Miss::SourceMismatch
         } else {
             Miss::GeneratedPathMismatch
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn location_evidence_is_bounded_and_optional() {
+        let hash = ContentHash::of_bytes(b"observation");
+        let record = Record {
+            request: hash,
+            components: Components {
+                compiler: hash,
+                dependencies: hash,
+                arguments: hash,
+                linker: hash,
+                environment: hash,
+                sources: hash,
+            },
+            workspace: Some(WorkspaceValues {
+                settings: hash,
+                location: hash,
+                relocated: Some(hash),
+            }),
+            before_build: Some(hash),
+        };
+        let bytes = serde_json::to_vec(&record).unwrap();
+        assert!(bytes.len() as u64 <= RECORD_LIMIT);
+        let decoded: Record = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.before_build, Some(hash));
+
+        let mut legacy = serde_json::to_value(record).unwrap();
+        for name in ["before_build", "workspace"] {
+            legacy.as_object_mut().unwrap().remove(name).unwrap();
+            let old: Record = serde_json::from_value(legacy.clone()).unwrap();
+            assert!(old.before_build.is_none());
+            assert_eq!(old.workspace.is_none(), name == "workspace");
         }
     }
 }

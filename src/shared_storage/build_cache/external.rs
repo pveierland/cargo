@@ -23,6 +23,12 @@ use super::{
 
 const RUSTC_LOCATED_INPUTS_DOMAIN: &str = "rustc-located-inputs-v1";
 
+pub(super) struct Located {
+    pub(super) digest: ContentHash,
+    /// Local diagnostic evidence only. Never used to match a request.
+    pub(super) before_build: Option<ContentHash>,
+}
+
 impl Recipe {
     /// Identify a file by the path that dep-info contains. Return `None` for
     /// an output of this or another compilation, because it can be incomplete.
@@ -145,21 +151,33 @@ impl Recipe {
 
     /// Bind a result to each location that can determine one of its inputs.
     ///
-    /// Return `None` if every input is the same file in another worktree.
-    pub(super) fn hash_locations(
-        &self,
-        request: ContentHash,
-        inputs: &[CandidateFile],
-    ) -> Option<ContentHash> {
+    /// Leave the digest unchanged if no observation binds a location.
+    pub(super) fn hash_locations(&self, request: ContentHash, inputs: &[CandidateFile]) -> Located {
+        let mut result = Located {
+            digest: request,
+            before_build: None,
+        };
         let macros = !self.dependencies.macros().is_empty();
         let independent = self.independent_of_build_dir();
+        // The build field must be last. A relocated workspace may add a
+        // later field, and a direct build input adds another hash outside
+        // this method. Only explain the registry ancestor case.
+        let mut explain = self.cache.history
+            && self.registry
+            && macros
+            && !independent
+            && !self.relocated_workspace
+            && self.accepts_contracts();
         let absolute: Vec<_> = inputs
             .iter()
             .filter_map(|input| {
                 let RootedPath::Absolute(path) = &input.path else {
                     return None;
                 };
-                let path = paths::bytes2path(path).ok()?;
+                let Ok(path) = paths::bytes2path(path) else {
+                    explain = false;
+                    return None;
+                };
                 // Macros can derive paths from a common ancestor. Linker
                 // probes and immutable names have fixed search locations,
                 // but even a missing probe can be relative to a moving cwd.
@@ -169,7 +187,7 @@ impl Recipe {
                 // rustc canonicalizes registry source names after loading
                 // macros. A declaration can separate these ancestor probes
                 // from the build directory. Keep validating the observation.
-                let source_ancestor = independent
+                let source_ancestor = (independent || explain)
                     && matches!(
                         input.digest,
                         InputDigest::MacroPath {
@@ -184,7 +202,7 @@ impl Recipe {
             })
             .collect();
         if absolute.is_empty() {
-            return None;
+            return result;
         }
         // Only the build location and a separately approved workspace
         // variable can move independently of the registry source. The
@@ -203,23 +221,37 @@ impl Recipe {
                 .then_some(("link-workspace", &self.workspace, independent)),
         )
         .filter_map(|(name, location, allow_source_ancestor)| {
-            let depends_on = |location: &Path| {
+            let depends_on = |location: &Path, skip_ancestors: bool| {
                 absolute.iter().any(|(path, computed, source_ancestor)| {
                     path.starts_with(location)
                         || (*computed
-                            && !(allow_source_ancestor && *source_ancestor)
+                            && !(skip_ancestors && *source_ancestor)
                             && have_ancestor(path, location))
                 })
             };
             let real = location.canonicalize().ok();
-            (depends_on(location) || real.as_deref().is_some_and(depends_on))
-                .then_some((name, location, real))
+            let bound = |skip| {
+                depends_on(location, skip)
+                    || real.as_deref().is_some_and(|path| depends_on(path, skip))
+            };
+            if !bound(allow_source_ancestor) {
+                return None;
+            }
+            // Reuse both canonicalizations. Suppress the explanation if
+            // even one other observation independently binds this location.
+            let only_ancestors = explain && name == "build" && real.is_some() && !bound(true);
+            Some((name, location, real, only_ancestors))
         })
         .peekable();
-        locations.peek()?;
+        if locations.peek().is_none() {
+            return result;
+        }
         let mut hash = KeyHasher::new(RUSTC_LOCATED_INPUTS_DOMAIN);
         hash.hash_field("request", b"", request);
-        for (name, location, real) in locations {
+        for (name, location, real, only_ancestors) in locations {
+            if only_ancestors {
+                result.before_build = Some(hash.checkpoint());
+            }
             hash.field(name, location.as_os_str().as_encoded_bytes());
             // Retargeting a symlink can preserve the spelling of a location
             // while changing which absolute names a relative open reaches.
@@ -229,7 +261,8 @@ impl Recipe {
                 hash.field("resolved-location", real.as_os_str().as_encoded_bytes());
             }
         }
-        Some(hash.finish_hash())
+        result.digest = hash.finish_hash();
+        result
     }
 }
 

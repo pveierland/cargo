@@ -283,7 +283,7 @@ mod tests {
             publication: Some(PublicationStatus::Local),
             withheld: None,
             changed_source: None,
-            workspace_move: None,
+            macro_move: None,
             entry: Some(ContentHash::of_bytes(b"entry")),
             restored_bytes: 0,
             success: true,

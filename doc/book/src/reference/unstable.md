@@ -3890,6 +3890,18 @@ It omits values and paths. Use `--redact` to hide the names too.
 Other inputs may also have changed. The list cannot tell you which macros
 read a setting or whether it is safe to ignore the change.
 
+For a generated path miss, `--misses` and the JSON field
+`build_directory_moves` can show registry libraries that were bound to
+a different build directory because the compiler process inspected
+ancestors of the registry source. Both builds must record history.
+Cargo checks that the request matches up to the build directory, including
+the package and compiler working directory bindings. It omits this detail
+for direct build inputs and when either comparison record is unavailable.
+The list of reachable procedural macros includes re-exports. The compiler
+itself may have inspected the paths. An observation cannot establish which
+code inspected them or whether a macro declaration would be safe.
+Use `--redact` to hide package names.
+
 Use `--health` for recorded integrity checks, repairs, transfer failures
 and collection activity. A single damaged file can be encountered several
 times. Missing content, failed reads and verified mismatches are separate
