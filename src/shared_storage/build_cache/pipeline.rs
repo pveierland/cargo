@@ -229,6 +229,7 @@ mod tests {
             .unwrap();
         let cache = Arc::new(UnitCache {
             check: Default::default(),
+            has_local_packages: false,
             history: false,
             report: None,
             host_link_id: None,

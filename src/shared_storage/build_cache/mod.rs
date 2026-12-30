@@ -171,6 +171,7 @@ impl CheckPolicy {
 
 pub(crate) struct UnitCache {
     check: CheckPolicy,
+    has_local_packages: bool,
     history: bool,
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
@@ -288,6 +289,7 @@ impl UnitCache {
         }
         Ok(Some(Self {
             check,
+            has_local_packages: runner.bcx.ws.has_local_build_cache_packages(),
             macro_contracts: macro_contract::Contracts::load(gctx)?,
             history: gctx.cache_observer().is_some(),
             report: report::Report::enabled(),

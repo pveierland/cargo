@@ -605,6 +605,14 @@ impl<'gctx> Workspace<'gctx> {
         self.root_maybe().profiles()
     }
 
+    /// Whether the workspace opts any package out of the shared build cache.
+    pub(crate) fn has_local_build_cache_packages(&self) -> bool {
+        self.root_maybe()
+            .build_cache()
+            .and_then(|cache| cache.package.as_ref())
+            .is_some_and(|packages| packages.values().any(|p| p.share == Some(false)))
+    }
+
     /// Whether other worktrees can use the results of packages named `package`.
     pub fn build_cache_sharing(&self, package: &str) -> BuildCacheSharing {
         let share = self

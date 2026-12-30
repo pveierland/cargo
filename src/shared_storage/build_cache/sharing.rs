@@ -11,6 +11,16 @@ use crate::workspace::BuildCacheSharing;
 /// it, the policy extends to every compilation that can expand the macro.
 /// Other consumers identify the package by the contents of its library.
 pub(super) fn policy(runner: &BuildRunner<'_, '_>, unit: &Unit) -> BuildCacheSharing {
+    // Without a package override, no path through a procedural macro can
+    // change the answer. Avoid walking the same dependencies for every
+    // prefetch, lease probe and compilation.
+    if runner
+        .unit_cache
+        .as_ref()
+        .is_some_and(|cache| !cache.has_local_packages)
+    {
+        return BuildCacheSharing::Shared;
+    }
     let local = |unit: &Unit| {
         let name = unit.pkg.name();
         runner.bcx.ws.build_cache_sharing(name.as_str()) == BuildCacheSharing::Local
