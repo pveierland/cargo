@@ -439,10 +439,37 @@ impl Index {
     /// Of two manifests with the same output, keep the newer one, because the
     /// caller can still have to upload it.
     pub(super) fn merge_newer_with_limit(
+        self,
+        newer: Index,
+        limit: usize,
+        output: &mut FindOutput<'_>,
+    ) -> CargoResult<Index> {
+        self.merge_with_limit(newer, limit, output, |_| false)
+    }
+
+    /// Only full downloads can replace an equivalent local archive. Keep
+    /// local ordering and diagnostics in every other case. Partial downloads
+    /// must never displace a complete entry in the persistent index.
+    pub(super) fn merge_downloaded(self, local: Index, store: &Store) -> CargoResult<Index> {
+        self.merge_with_limit(
+            local,
+            MAX_CANDIDATES,
+            &mut |entry| store.output(entry),
+            |entry| {
+                matches!(
+                    store.load_manifest::<ManifestFiles>(entry),
+                    LoadedManifest::Found(_, files) if !files.local_rlib_v1.is_empty()
+                )
+            },
+        )
+    }
+
+    fn merge_with_limit(
         mut self,
         newer: Index,
         limit: usize,
         output: &mut FindOutput<'_>,
+        replace_equivalent: impl Fn(ContentHash) -> bool,
     ) -> CargoResult<Index> {
         let mut merged = newer;
         self.add_records(&merged);
@@ -468,6 +495,9 @@ impl Index {
                     let records = [listed, other].map(|output| Withdrawn { conditions, output });
                     merged.withdrawn.splice(0..0, records);
                     merged.candidates.remove(position);
+                }
+                (Some(_), Some(_)) if replace_equivalent(listed) => {
+                    merged.candidates[position] = candidate;
                 }
                 _ => {}
             }
@@ -2030,6 +2060,32 @@ mod tests {
         }
         let index = add_with(index, candidate(1, 6), &mut pairs);
         assert_eq!(index.candidates, [candidate(1, 6)]);
+    }
+
+    #[test]
+    fn preferring_a_storage_format_cannot_override_a_conflict() -> CargoResult<()> {
+        let local = Index::new(vec![candidate(1, 1)]);
+        let remote = Index::new(vec![candidate(1, 2)]);
+        let merged = remote.clone().merge_with_limit(
+            local.clone(),
+            MAX_CANDIDATES,
+            &mut provides_entry,
+            |_| panic!("storage preference only applies to equal outputs"),
+        )?;
+        assert!(merged.candidates.is_empty());
+        assert_eq!(merged.withdrawn.len(), 2);
+        for repeated in [local, remote] {
+            assert_eq!(
+                repeated.merge_with_limit(
+                    merged.clone(),
+                    MAX_CANDIDATES,
+                    &mut provides_entry,
+                    |_| true,
+                )?,
+                merged,
+            );
+        }
+        Ok(())
     }
 
     #[test]

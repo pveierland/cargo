@@ -338,6 +338,29 @@ fn metadata_dependencies_allow_local_misses_and_restore_before_linking() {
         .with_stderr_contains("[..]captured local library archive[..]")
         .run();
     let archive = std::fs::read(base_archive(&first).unwrap()).unwrap();
+    // Seed an equivalent whole library from a separate home. A partial
+    // download must leave the complete local recipe available for linking.
+    let provider = cargo_test_support::paths::root().join("provider");
+    build(&archive_chain("whole-writer"))
+        .env("CARGO_STORAGE_DIR", &provider)
+        .env(
+            "CARGO_HOME",
+            cargo_test_support::paths::root().join("writer"),
+        )
+        .env("CARGO_STORAGE_BUILD_CACHE_WAIT", "15")
+        .run();
+    let partial = archive_chain("metadata-reader");
+    build(&partial)
+        .env("CARGO_STORAGE_DIR", &provider)
+        .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "5000")
+        .with_stderr_contains("[..]prefetched: 1,[..]")
+        .with_stderr_contains("[..]compiler_hits=3 compiler_misses=0[..]")
+        .with_stderr_contains("[..]skipped intermediate library archive[..]")
+        .run();
+    assert!(base_archive(&partial).is_none());
+    let hash = blake3::hash(&archive).to_hex();
+    let objects = cargo_test_support::paths::home().join(".cargo/storage/v2/objects");
+    assert!(!objects.join(&hash[..2]).join(&hash[2..]).exists());
     let second = archive_chain("edited");
     second.change_file("src/lib.rs", "pub fn value() -> u8 { middle::value() + 1 }");
     build(&second)
@@ -346,9 +369,10 @@ fn metadata_dependencies_allow_local_misses_and_restore_before_linking() {
         .run();
     assert!(base_archive(&second).is_none());
     second.change_file("src/main.rs", r#"fn main(){println!("{}",leaf::value())}"#);
-    metadata_build(&second, "run")
+    metadata_build(&second, "run -v")
         .with_stdout_data("20\n")
         .with_stderr_does_not_contain("[..]skipped intermediate library archive[..]")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name base [..]")
         .run();
     assert_eq!(
         std::fs::read(base_archive(&second).unwrap()).unwrap(),
@@ -517,6 +541,14 @@ fn check_local_archive(virtual_paths: bool) {
     build(&lib("archive-fourth"))
         .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
         .run();
+    let service = cargo_test_support::paths::root().join("unreachable.sock");
+    let local = lib("archive-offline-reader");
+    build(&local)
+        .arg("--offline")
+        .env("CARGO_STORAGE_ENDPOINT", &service)
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+    assert_eq!(bytes(&local), expected);
     if !virtual_paths {
         // A configured provider needs whole objects even when the same
         // outputs are already available as a local recipe.
@@ -524,10 +556,28 @@ fn check_local_archive(virtual_paths: bool) {
         let fifth = lib("archive-fifth");
         build(&fifth)
             .env("CARGO_STORAGE_DIR", &provider)
+            .env("CARGO_STORAGE_BUILD_CACHE_WAIT", "15")
             .with_stderr_contains("[RUNNING] [..]rustc --crate-name large [..]")
             .with_stderr_does_not_contain("[..]captured local library archive[..]")
             .run();
         assert_eq!(bytes(&fifth), expected);
+        assert!(objects.join(&hash[..2]).join(&hash[2..]).is_file());
+
+        // Recreate a local-only recipe. An already populated provider
+        // can supply the equivalent whole library without invoking rustc.
+        collect("0");
+        build(&lib("archive-local"))
+            .with_stderr_contains("[..]captured local library archive[..]")
+            .run();
+        assert!(!objects.join(&hash[..2]).join(&hash[2..]).exists());
+        let sixth = lib("archive-sixth");
+        build(&sixth)
+            .env("CARGO_STORAGE_DIR", &provider)
+            .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "5000")
+            .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+            .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name large [..]")
+            .run();
+        assert_eq!(bytes(&sixth), expected);
         assert!(objects.join(&hash[..2]).join(&hash[2..]).is_file());
     }
     collect("0");
@@ -535,10 +585,7 @@ fn check_local_archive(virtual_paths: bool) {
     let offline = lib("archive-offline");
     build(&offline)
         .arg("--offline")
-        .env(
-            "CARGO_STORAGE_ENDPOINT",
-            cargo_test_support::paths::root().join("unreachable.sock"),
-        )
+        .env("CARGO_STORAGE_ENDPOINT", &service)
         .with_stderr_contains("[RUNNING] [..]rustc --crate-name large [..]")
         .with_stderr_does_not_contain("[..]captured local library archive[..]")
         .run();

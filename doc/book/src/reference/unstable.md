@@ -2468,8 +2468,10 @@ The experimental writer handles ordinary archives from 8 MiB through
 2 GiB with 2 to 1,024 ASCII member headers. It splits payloads at 8 MiB
 and preserves padding and order. Other files use whole objects. Turning
 this option off stops new captures in this format. Existing local entries
-can still be read without a provider. Builds with a provider use whole
-objects and may need to compile again to populate them.
+remain readable when Cargo works locally, including when `--offline`
+disables the configured service. With an active provider, a metadata-only
+consumer can still use the local metadata. A consumer that needs the
+full library uses an equivalent whole object or compiles again to populate it.
 
 ### Declaring and discovering inputs
 

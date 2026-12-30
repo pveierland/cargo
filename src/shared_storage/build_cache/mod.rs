@@ -2377,7 +2377,11 @@ impl Request {
             reason = Miss::ManifestUnavailable;
             if let LoadedManifest::Found(_pin, manifest) =
                 store.load_manifest::<Manifest>(candidate.entry)
-                && (manifest.local_rlib_v1.is_empty() || self.recipe.cache.persistence.is_none())
+                // Metadata-only consumers skip the archive. A full consumer
+                // with a provider needs a transferable, whole library.
+                && (manifest.local_rlib_v1.is_empty()
+                    || self.recipe.cache.persistence.is_none()
+                    || self.recipe.metadata_only())
                 && manifest.request == digest
                 && manifest.inputs == candidate.files
                 && manifest.env == candidate.env

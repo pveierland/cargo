@@ -862,10 +862,10 @@ impl Ready {
         let result = store.edit_index_and_read(self.key, |mut local| {
             local.add_records(&self.index);
             let found = Index::new(self.index.candidates);
-            let mut output = |entry| store.output(entry);
             if partial.is_none() {
-                return found.merge_newer_with_limit(local, MAX_CANDIDATES, &mut output);
+                return found.merge_downloaded(local, store);
             }
+            let mut output = |entry| store.output(entry);
             // Compare the *full* output identities and persist conflict
             // withdrawals as usual. Keep new, incomplete entries private.
             let mut merged =
