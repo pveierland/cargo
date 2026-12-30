@@ -5,7 +5,7 @@ use std::mem;
 use std::sync::Arc;
 
 use anyhow::bail;
-use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::collections::HashMap;
 use cargo_util_schemas::manifest::FeatureName;
 use cargo_util_schemas::manifest::RustVersion;
 use semver::Version;
@@ -213,19 +213,39 @@ fn build_feature_map(
     dependencies: &[Dependency],
 ) -> CargoResult<FeatureMap> {
     use self::FeatureValue::*;
-    // A map of dependency names to whether there are any that are optional.
-    let mut dep_map: HashMap<InternedString, bool> = HashMap::default();
-    for dep in dependencies.iter() {
-        *dep_map.entry(dep.name_in_toml()).or_insert(false) |= dep.is_optional();
+    if features.is_empty() && !dependencies.iter().any(Dependency::is_optional) {
+        return Ok(FeatureMap::new());
     }
-    let dep_map = dep_map; // We are done mutating this variable
+
+    #[derive(Default)]
+    struct DepInfo {
+        optional: bool,
+        // Only `dep:name` suppresses the implicit feature. Both `dep:name`
+        // and `name/feature` count as uses of the dependency.
+        explicit: bool,
+        used: bool,
+    }
+
+    // A name can refer to both optional and required dependencies.
+    let mut dep_map: HashMap<InternedString, DepInfo> = HashMap::default();
+    for dep in dependencies {
+        dep_map.entry(dep.name_in_toml()).or_default().optional |= dep.is_optional();
+    }
 
     let mut map: FeatureMap = features
         .iter()
         .map(|(feature, list)| {
             let fvs: Vec<_> = list
                 .iter()
-                .map(|feat_value| FeatureValue::new(*feat_value))
+                .map(|feat_value| {
+                    let value = FeatureValue::new(*feat_value);
+                    if let Some(name) = value.explicit_dep_name()
+                        && let Some(dep) = dep_map.get_mut(&name)
+                    {
+                        dep.explicit = true;
+                    }
+                    value
+                })
                 .collect();
             (*feature, fvs)
         })
@@ -233,21 +253,10 @@ fn build_feature_map(
 
     // Add implicit features for optional dependencies if they weren't
     // explicitly listed anywhere.
-    let explicitly_listed: HashSet<_> = map
-        .values()
-        .flatten()
-        .filter_map(|fv| fv.explicit_dep_name())
-        .collect();
-
-    for dep in dependencies {
-        if !dep.is_optional() {
-            continue;
+    for (&dep_name, dep) in &dep_map {
+        if dep.optional && !dep.explicit && !features.contains_key(&dep_name) {
+            map.insert(dep_name, vec![Dep { dep_name }]);
         }
-        let dep_name = dep.name_in_toml();
-        if features.contains_key(&dep_name) || explicitly_listed.contains(&dep_name) {
-            continue;
-        }
-        map.insert(dep_name, vec![Dep { dep_name }]);
     }
     let map = map; // We are done mutating this variable
 
@@ -255,10 +264,14 @@ fn build_feature_map(
     for (feature, fvs) in &map {
         FeatureName::new(feature)?;
         for fv in fvs {
-            // Find data for the referenced dependency...
-            let dep_data = dep_map.get(&fv.feature_or_dep_name());
+            let mut dep_data = dep_map.get_mut(&fv.feature_or_dep_name());
+            if let Some(dep) = &mut dep_data
+                && !matches!(fv, Feature(_))
+            {
+                dep.used = true;
+            }
             let is_any_dep = dep_data.is_some();
-            let is_optional_dep = dep_data.is_some_and(|&o| o);
+            let is_optional_dep = dep_data.is_some_and(|dep| dep.optional);
             match fv {
                 Feature(f) => {
                     if !features.contains_key(f) {
@@ -314,8 +327,9 @@ fn build_feature_map(
 
                     // dep: cannot be combined with /
                     if let Some(stripped_dep) = dep_name.strip_prefix("dep:") {
-                        let has_other_dep = explicitly_listed.contains(stripped_dep);
-                        let is_optional = dep_map.get(stripped_dep).is_some_and(|&o| o);
+                        let dep = dep_map.get(stripped_dep);
+                        let has_other_dep = dep.is_some_and(|dep| dep.explicit);
+                        let is_optional = dep.is_some_and(|dep| dep.optional);
                         let extra_help = if *weak || has_other_dep || !is_optional {
                             // In this case, the user should just remove dep:.
                             // Note that "hiding" an optional dependency
@@ -359,18 +373,7 @@ fn build_feature_map(
     }
 
     // Make sure every optional dep is mentioned at least once.
-    let used: HashSet<_> = map
-        .values()
-        .flatten()
-        .filter_map(|fv| match fv {
-            Dep { dep_name } | DepFeature { dep_name, .. } => Some(dep_name),
-            _ => None,
-        })
-        .collect();
-    if let Some((dep, _)) = dep_map
-        .iter()
-        .find(|&(dep, &is_optional)| is_optional && !used.contains(dep))
-    {
+    if let Some((dep, _)) = dep_map.iter().find(|(_, dep)| dep.optional && !dep.used) {
         bail!(
             "optional dependency `{dep}` is not included in any feature\n\
             Make sure that `dep:{dep}` is included in one of features in the [features] table."
@@ -457,3 +460,34 @@ impl fmt::Display for FeatureValue {
 }
 
 pub type FeatureMap = BTreeMap<InternedString, Vec<FeatureValue>>;
+
+#[test]
+fn optional_dependency_mentions_across_declarations() -> CargoResult<()> {
+    let source = SourceId::from_url("registry+https://example.com/index")?;
+    let required = Dependency::parse("foo", Some("1"), source)?;
+    let mut optional = required.clone();
+    optional.set_optional(true);
+    let deps = [optional, required];
+
+    let implicit = build_feature_map(&BTreeMap::new(), &deps)?;
+    assert_eq!(implicit["foo"], [FeatureValue::new("dep:foo".into())]);
+
+    let mut features = BTreeMap::from([("bar".into(), vec!["foo?/extra".into()])]);
+    assert!(build_feature_map(&features, &deps)?.contains_key("foo"));
+    features.insert("baz".into(), vec!["dep:foo".into()]);
+    assert!(!build_feature_map(&features, &deps)?.contains_key("foo"));
+
+    // A same-named feature hides the implicit one, but the weak reference
+    // still counts as a use. A plain feature reference alone does not.
+    features.remove("baz");
+    features.insert("foo".into(), vec![]);
+    build_feature_map(&features, &deps)?;
+    features.insert("bar".into(), vec!["foo".into()]);
+    let error = build_feature_map(&features, &deps).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("optional dependency `foo` is not included")
+    );
+    Ok(())
+}
