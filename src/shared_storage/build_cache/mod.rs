@@ -234,6 +234,22 @@ impl UnitCache {
         let folders = Folders::of_user(gctx);
         let native_folders = super::tier::native_folders(gctx)?;
         let persistence = Persistence::start(gctx, store.clone())?;
+        let host_link_id = super::tier::host_link_id(gctx)?;
+        let observe_links = super::tier::observe_links(gctx)?;
+        let publish_edits = gctx.get(["build-cache", "publish-edits"])?;
+        // Without a provider, recording a local result is the default even
+        // after an edit. An offline or failed provider can also leave us
+        // without a worker, so check the destination before opting in.
+        let edit_roots = if persistence.is_some()
+            || (publish_edits == Some(false)
+                && observe_links
+                && host_link_id.is_none()
+                && super::tier::Destination::configured(gctx)?.is_none())
+        {
+            Self::edit_roots(runner)
+        } else {
+            BTreeSet::new()
+        };
         let local_archives = persistence.is_none()
             && gctx.virtual_paths.is_some()
             && gctx
@@ -253,8 +269,8 @@ impl UnitCache {
         Ok(Some(Self {
             check,
             report: report::Report::enabled(),
-            host_link_id: super::tier::host_link_id(gctx)?,
-            observe_links: super::tier::observe_links(gctx)?,
+            host_link_id,
+            observe_links,
             immutable: immutable::ImmutableRoots::configured(
                 gctx,
                 &folders,
@@ -269,17 +285,14 @@ impl UnitCache {
             scripts: Outcomes::default(),
             lookups: OnceLock::new(),
             publication_wait,
-            edit_roots: persistence
-                .as_ref()
-                .map(|_| Self::edit_roots(runner))
-                .unwrap_or_default(),
+            edit_roots,
             persistence,
             local_archives,
             checksum_freshness: gctx.cli_unstable().checksum_freshness
                 && gctx.build_config()?.fingerprint
                     == Some(crate::context::FingerprintMethod::Content),
             metadata_only: Self::metadata_only_dependencies(runner)?,
-            publish_edits: gctx.get(["build-cache", "publish-edits"])?,
+            publish_edits,
             store,
             toolchains: toolchain::Toolchains::default(),
             admission: Default::default(),

@@ -3647,8 +3647,15 @@ outside test mode with `check-min-ms` set to zero (the default).
 In all cases the target must be an unoptimized incremental workspace
 root without consumers.
 
-Cargo still looks up each result. After installing a result or submitting
-it for publication, Cargo tracks its request beside the local fingerprint.
+With the built-in cache alone, Cargo normally records edited outputs.
+Set `build-cache.publish-edits = false` from the initial build to keep
+edits to eligible executables and tests private. This requires automatic
+link observation and does not apply to `cargo check` or an unavailable
+provider. Switching between local storage and a provider resets the
+baseline for deciding whether to keep an edit private.
+
+Cargo still looks up each result. After installing, recording or submitting
+an eligible result, Cargo tracks its request beside the local fingerprint.
 If changed sources or dependencies cause a miss, Cargo may skip cache
 observation and publication. The cache report calls this `private-edit`.
 Cargo still compiles or checks the target normally. It can reuse the
@@ -3656,7 +3663,8 @@ result while fresh, but returning to that edit later or building it in
 another checkout may require recompilation. Cleaning the target also
 removes the target's local hint.
 
-By default, if another build needs the same edited inputs within five
+With a writable provider, the default is to retry publication.
+If another build needs the same edited inputs within five
 minutes, Cargo tries to share the result of that new compilation.
 The first private result is never uploaded. Cargo tracks recent requests
 using at most 4,096 digests in the local Cargo home. These digests can

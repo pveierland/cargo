@@ -97,6 +97,37 @@ fn binary_check_edits_keep_lookups_and_local_diagnostics() {
 }
 
 #[cargo_test]
+fn built_in_binary_check_edits_stay_shared() {
+    let check = |p: &Project| {
+        let mut cmd = incremental_check(p);
+        cmd.env_remove("CARGO_STORAGE_DIR")
+            .env("CARGO_STORAGE_BUILD_CACHE_OBSERVE_LINKS", "true")
+            .args(&["--config", "build-cache.publish-edits=false"]);
+        cmd
+    };
+    let app = |name, source| {
+        project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                &cargo_test_support::basic_manifest("app", "0.1.0"),
+            )
+            .file("src/main.rs", source)
+            .build()
+    };
+    let local = r#"[..]"package":"app"[..]"publication":"local"[..]"#;
+    let writer = app("writer", "fn main() {}");
+    check(&writer).with_stderr_contains(local).run();
+    let edit = "fn main() { println!(\"edited\"); }";
+    writer.change_file("src/main.rs", edit);
+    check(&writer).with_stderr_contains(local).run();
+    check(&app("reader", edit))
+        .with_stderr_contains(INSTALLED)
+        .with_stderr_does_not_contain(APP)
+        .run();
+}
+
+#[cargo_test]
 fn repeated_check_edits_compile_before_sharing() {
     Package::new("regdep", "0.1.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 42 }")

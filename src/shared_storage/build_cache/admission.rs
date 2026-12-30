@@ -121,7 +121,7 @@ impl EditRecord {
 /// the user to clean a fresh unit when explicitly requesting publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum EditOutcome {
-    /// Installed or submitted. Submission does not guarantee persistence.
+    /// Installed, stored locally or submitted. Submission does not guarantee persistence.
     Accepted,
     Private,
     Rejected,
@@ -231,18 +231,23 @@ impl Request {
         if recipe.unpacked || !recipe.cache.edit_roots.contains(&recipe.unit) {
             return None;
         }
+        let tier = recipe.cache.persistence.as_ref();
         match recipe.product {
             Product::Executable if recipe.observes_link() => {}
-            // Only ordinary binary checks reach here. Preserve the explicit
-            // duration policy, which needs to time the compiler on a miss.
-            Product::Metadata if self.minimum_duration().is_zero() => {}
+            // Built-in checks have no link observation to save. Provider
+            // checks with a duration threshold must still time the compiler.
+            Product::Metadata if tier.is_some() && self.minimum_duration().is_zero() => {}
             _ => return None,
         }
-        let tier = recipe.cache.persistence.as_ref()?;
         // Compute settings separately from the request's cumulative prefix
         // digests. A changed dependency must not hide a simultaneous change
         // in compiler options, linker or environment.
         let mut hash = KeyHasher::new(EDIT_SETTINGS_DOMAIN);
+        // Switching to a provider can leave all compiler inputs unchanged.
+        // Keep local baselines and repeat demand out of provider decisions.
+        if tier.is_none() {
+            hash.field("built-in", b"");
+        }
         hash.hash_field("index", b"", recipe.key.as_hash());
         hash.hash_field("compiler", b"", self.components.compiler);
         hash_arguments(&mut hash, cmd, recipe)?;
@@ -259,7 +264,7 @@ impl Request {
             had_baseline: false,
             settings: hash.finish_hash(),
             inputs: self.digest,
-            policy: if !tier.writable()
+            policy: if tier.is_some_and(|tier| !tier.writable())
                 || recipe.cache.verifying()
                 || recipe.cache.publication_wait.is_some()
             {

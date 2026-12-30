@@ -25,6 +25,7 @@ use crate::compiler::locking::{Attempt, Identity, WriteReservation};
 use crate::compiler::{BuildRunner, Unit, Work, remove_stale_file};
 #[cfg(test)]
 use crate::compiler::{Job, UnitIndex};
+use crate::shared_storage::build_cache::report::PublicationStatus;
 use crate::util::errors::CargoResult;
 
 /// A unit that needs rebuilding and the state required to replace its files.
@@ -217,9 +218,12 @@ impl InvalidatedUnit {
                 report.entry.set(Some(publication.entry()));
             }
             let status = publication.publish(state.measurement.as_deref());
+            // A successful built-in index update is also a baseline. The
+            // other local-only publications (registry fallbacks and split
+            // DWARF) never carry edit hints.
             if !matches!(
                 status,
-                crate::shared_storage::build_cache::report::PublicationStatus::Submitted
+                PublicationStatus::Submitted | PublicationStatus::Local
             ) {
                 edit = edit.and_then(|hint| hint.rejected().map(Box::new));
             }
