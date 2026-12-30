@@ -337,10 +337,13 @@ impl Index {
     /// The wire format places withdrawal records first, then newest candidates.
     /// Never replace a valid index if even the newest candidate cannot fit.
     pub(super) fn encode(self) -> CargoResult<Vec<u8>> {
-        self.encode_with_limit(MAX_INDEX)
+        let (bytes, _) = self.encode_with_limit(MAX_INDEX)?;
+        Ok(bytes)
     }
 
-    fn encode_with_limit(mut self, limit: u64) -> CargoResult<Vec<u8>> {
+    /// Keep the exact prefix that made it onto the wire. A local publisher
+    /// can validate it without decoding its own bytes under the index lock.
+    fn encode_with_limit(mut self, limit: u64) -> CargoResult<(Vec<u8>, WireIndex)> {
         let records = usize::from(self.has_records());
         self.candidates.truncate(MAX_CANDIDATES - records);
         let required = records + usize::from(!self.candidates.is_empty());
@@ -362,7 +365,7 @@ impl Index {
             serde_json::to_writer(&mut bytes, &wire)?;
             ensure!(bytes.len() as u64 <= limit, "oversized index");
         }
-        Ok(bytes)
+        Ok((bytes, wire))
     }
 
     /// The listed candidate that applies whenever `candidate` does.
@@ -518,7 +521,10 @@ impl Index {
 
 pub(crate) fn decode_index(bytes: &[u8]) -> CargoResult<Index> {
     ensure!(bytes.len() as u64 <= MAX_INDEX, "oversized index");
-    let WireIndex::Current { candidates } = serde_json::from_slice(bytes)?;
+    validate_index(serde_json::from_slice(bytes)?)
+}
+
+fn validate_index(WireIndex::Current { candidates }: WireIndex) -> CargoResult<Index> {
     ensure!(candidates.len() <= MAX_CANDIDATES, "too many candidates");
     for (i, candidate) in candidates.iter().enumerate() {
         ensure!(
@@ -1054,8 +1060,8 @@ impl Store {
     ) -> CargoResult<Index> {
         let _lock = self.lock_index(key)?;
         let index = edit(self.current_index(key)?)?;
-        let bytes = index.encode()?;
-        let committed = decode_index(&bytes)?;
+        let (bytes, wire) = index.encode_with_limit(MAX_INDEX)?;
+        let committed = validate_index(wire)?;
         let path = self.layout.index_entry(key);
         create_partition(&path)?;
         let mut staged = self.stage()?;
@@ -1970,15 +1976,52 @@ mod tests {
         let mut expected = merged.clone();
         expected.candidates.truncate(2);
         let limit = serde_json::to_vec(&expected)?.len() as u64;
-        assert_eq!(
-            decode_index(&merged.clone().encode_with_limit(limit)?)?,
-            expected
-        );
-        expected.candidates.pop();
-        assert_eq!(
-            decode_index(&merged.encode_with_limit(limit - 1)?)?,
-            expected
-        );
+        for limit in [limit, limit - 1] {
+            let (bytes, wire) = merged.clone().encode_with_limit(limit)?;
+            assert_eq!(bytes, serde_json::to_vec(&expected)?);
+            assert_eq!(decode_index(&bytes)?, expected);
+            assert_eq!(validate_index(wire)?, expected);
+            expected.candidates.pop();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn index_write_returns_only_validated_committed_candidates() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let recorder = Recorder::default();
+        recorder.enable();
+        let store = Store::open_with_health(dir.path(), &recorder)?;
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"local"));
+        let path = store.layout.index_entry(key);
+
+        // A duplicate outside the retained prefix has no effect.
+        let mut candidates: Vec<_> = (0..MAX_CANDIDATES).map(|i| candidate(i as u8, 0)).collect();
+        let expected = Index::new(candidates.clone());
+        candidates.push(candidate(0, 1));
+        let committed = store.edit_index_and_read(key, |_| Ok(Index::new(candidates)))?;
+        let bytes = fs::read(&path)?;
+        assert_eq!(committed, expected);
+        assert_eq!(committed, decode_index(&bytes)?);
+
+        // A duplicate inside it must fail before the published index changes.
+        let mut unordered = candidate(1, 1);
+        for name in ["b", "a"] {
+            unordered.env.push(CandidateEnv {
+                name: name.into(),
+                value_hash: None,
+            });
+        }
+        for invalid in [
+            Index::new(vec![candidate(0, 1), candidate(0, 2)]),
+            Index::new(vec![unordered]),
+        ] {
+            let error = decode_index(&invalid.clone().encode()?).unwrap_err();
+            let result = store.edit_index_and_read(key, |_| Ok(invalid));
+            assert_eq!(result.unwrap_err().to_string(), error.to_string());
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+        assert_eq!(recorder.take().write_failures, 2);
         Ok(())
     }
 
