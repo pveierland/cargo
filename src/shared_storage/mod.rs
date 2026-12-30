@@ -475,8 +475,11 @@ fn open_regular_with_len(path: &Path) -> io::Result<(File, u64)> {
 
 fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     check_partition(path)?;
-    let mut bytes = Vec::new();
-    open_regular(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    let (file, len) = open_regular_with_len(path)?;
+    // Take hides the file's size hint. Bound the initial reservation and
+    // keep reading up to one byte past the limit even if the file grows.
+    let mut bytes = Vec::with_capacity(len.min(max).min(64 * 1024) as usize);
+    file.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -511,6 +514,22 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
         hash
+    }
+
+    #[test]
+    fn limited_reads_check_the_actual_size() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("manifest");
+        for size in [0, 1, 65536, 65537, 131072] {
+            let bytes = vec![42; size];
+            fs::write(&path, &bytes)?;
+            assert_eq!(read_limited(&path, size as u64)?, bytes);
+            if size > 0 {
+                let error = read_limited(&path, size as u64 - 1).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+        Ok(())
     }
 
     #[test]
