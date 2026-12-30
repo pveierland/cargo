@@ -788,13 +788,22 @@ fn rustc(
             .as_ref()
             .map(|r| timer(&r.timings.request_us));
         let mut request = cache_recipe
-            .and_then(|recipe| recipe.request(&rustc, diagnostic_width, seed.is_some(), mode))
+            .and_then(|recipe| {
+                recipe.request(
+                    &rustc,
+                    diagnostic_width,
+                    seed.is_some(),
+                    mode,
+                    state.measurement.as_deref(),
+                )
+            })
             .inspect_err(|&reason| {
                 if let Some(report) = &state.measurement {
                     report.decide(Decision::Bypass(reason));
                 }
             })
-            .ok();
+            .ok()
+            .flatten();
         drop(prepare);
         let mut edit = request
             .as_ref()

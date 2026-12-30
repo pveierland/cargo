@@ -490,7 +490,10 @@ fn producer_reverts_with_shared_incremental_companions() {
         cmd.env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "unpacked")
             .env("CARGO_PROFILE_DEV_CODEGEN_UNITS", "16")
             .env("CARGO_INCREMENTAL", "1")
-            .env("CARGO_LOG", "cargo::build_cache_report=trace");
+            .env(
+                "CARGO_LOG",
+                "cargo::build_cache_report=trace,cargo::shared_storage::build_cache=trace",
+            );
         cmd
     };
     let files = || {
@@ -520,7 +523,10 @@ fn producer_reverts_with_shared_incremental_companions() {
     p.change_file("src/lib.rs", &base.replace("original", "changed"));
     run()
         .with_stderr_contains(UNIT_TEST)
-        .with_stderr_contains(r#"[..]"publication":"output-layout"[..]"#)
+        .with_stderr_contains("[..]early retained debug miss[..]")
+        .with_stderr_contains(
+            r#"[..]"reason":"source-mismatch"[..]"publication":"output-layout"[..]"#,
+        )
         .run();
     let edited = files();
     // At least one original object is still linked to another name.
@@ -529,9 +535,91 @@ fn producer_reverts_with_shared_incremental_companions() {
     p.change_file("src/lib.rs", base);
     run()
         .with_stderr_does_not_contain(UNIT_TEST)
+        .with_stderr_does_not_contain("[..]early retained debug miss[..]")
         .with_stdout_contains("test stable::check ... ok")
         .run();
     assert_eq!(files(), edited);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn retained_debug_empty_index_preserves_unverified_linker() {
+    use cargo_test_support::paths;
+
+    // Select the single test target's index by the public trace key.
+    let index = |stderr: &[u8]| {
+        let log = std::str::from_utf8(stderr).unwrap();
+        let key = log
+            .lines()
+            .find_map(|line| line.split_once("build cache eligible key="))
+            .and_then(|(_, fields)| fields.split_whitespace().next())
+            .unwrap();
+        assert_eq!(key.len(), 64);
+        paths::cargo_home()
+            .join("storage/v2/index")
+            .join(&key[..2])
+            .join(format!("{}.json", &key[2..]))
+    };
+    let p = package("producer", PORTABLE);
+    let run = || {
+        let mut cmd = cargo(&p, "test --lib");
+        cmd.arg("--config")
+            .arg("storage.immutable-roots=[]")
+            .env_remove("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID")
+            .env("CARGO_STORAGE_BUILD_CACHE_OBSERVE_LINKS", "true")
+            .env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "unpacked")
+            .env("CARGO_INCREMENTAL", "1")
+            .env(
+                "CARGO_LOG",
+                "cargo::build_cache_report=trace,cargo::shared_storage::build_cache=trace",
+            );
+        cmd
+    };
+    run()
+        .with_stderr_contains("[..]unverified-linker[..]")
+        .run();
+    p.glob("target/debug/build/member/*/out/*.dwo")
+        .next()
+        .expect("incremental test left no debug objects")
+        .unwrap();
+    // The bypass left live companions but no published candidate.
+    p.change_file("src/lib.rs", "#[test] fn edited() {}");
+    let empty = run()
+        .with_stderr_contains(UNIT_TEST)
+        .with_stderr_contains(r#"[..]"outcome":"bypass"[..]"reason":"unverified-linker"[..]"#)
+        .with_stderr_does_not_contain("[..]early retained debug miss[..]")
+        .with_stdout_contains("test edited ... ok")
+        .run();
+
+    // A usable link identity makes this a normal empty-index miss.
+    p.change_file("src/lib.rs", "#[test] fn again() {}");
+    run()
+        .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+        .with_stderr_contains(UNIT_TEST)
+        .with_stderr_contains(r#"[..]"reason":"empty-index"[..]"publication":"output-layout"[..]"#)
+        .with_stderr_does_not_contain("[..]early retained debug miss[..]")
+        .with_stdout_contains("test again ... ok")
+        .run();
+
+    // Seed a known source mismatch without relying on a machine with an
+    // immutable compiler. Both the earlier empty-index path and the early
+    // rejection of a stale candidate must preserve the linker bypass.
+    let producer = cargo(&package("seed", PORTABLE), "test --lib")
+        .env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "unpacked")
+        .env("CARGO_INCREMENTAL", "1")
+        .run();
+    let stale = index(&empty.stderr);
+    assert!(!stale.exists());
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::copy(index(&producer.stderr), stale).unwrap();
+    p.change_file("src/lib.rs", "#[test] fn changed() {}");
+    run()
+        .with_stderr_contains(UNIT_TEST)
+        .with_stderr_contains("[..]verifying linker before rejecting retained debug candidate[..]")
+        .with_stderr_contains(r#"[..]"outcome":"bypass"[..]"reason":"unverified-linker"[..]"#)
+        .with_stderr_does_not_contain("[..]early retained debug miss[..]")
+        .with_stdout_contains("test changed ... ok")
+        .run();
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]

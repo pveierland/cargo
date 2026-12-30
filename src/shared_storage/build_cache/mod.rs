@@ -1148,13 +1148,16 @@ impl Recipe {
         Ok(())
     }
 
+    /// A retained test can commit to a private rebuild before there is
+    /// a complete request. Report this miss here and return `Ok(None)`.
     pub(crate) fn request(
         mut self,
         cmd: &ProcessBuilder,
         width: Option<DiagnosticWidth>,
         has_seed_plan: bool,
         mode: CompileMode,
-    ) -> Result<Request, Bypass> {
+        measurement: Option<&report::Measurement>,
+    ) -> Result<Option<Request>, Bypass> {
         // Reverts may find every original companion still in place. Keep
         // seed validation and virtual layouts on their existing paths.
         let retained_debug = !has_seed_plan && self.occupied_debug_output();
@@ -1167,7 +1170,7 @@ impl Recipe {
         }
         self.diagnostic_width = width;
         let key = self.key;
-        let request = self.prepare_request(cmd, retained_debug);
+        let request = self.prepare_request(cmd, retained_debug, measurement);
         if let Err(reason) = &request {
             tracing::trace!(%key, ?reason, "build cache request rejected");
         }
@@ -1223,7 +1226,8 @@ impl Recipe {
         mut self,
         cmd: &ProcessBuilder,
         retained_debug: bool,
-    ) -> Result<Request, Bypass> {
+        measurement: Option<&report::Measurement>,
+    ) -> Result<Option<Request>, Bypass> {
         let rejected = Bypass::RequestRejected;
         if cmd.get_cwd().ok_or(rejected)? != self.cwd
             || self.output.to_str().ok_or(rejected)?.contains(['\n', '\r'])
@@ -1234,6 +1238,39 @@ impl Recipe {
                 .contains(['\n', '\r', '='])
         {
             return Err(rejected);
+        }
+        // A retained incremental test can only restore from its local
+        // index. Use it to rule out edits, never to admit a hit. A
+        // plausible revert reads the live index again after preparation.
+        let mut snapshot = None;
+        if retained_debug && !self.registry && self.isolated.is_none() {
+            let candidates = self.cache.store.read_index(self.key).candidates;
+            if !candidates.is_empty() {
+                let sources = package_snapshot(&self.package, &self.excluded, self.links.as_ref())
+                    .ok_or(rejected)?;
+                if dwo::sources_changed(&sources, &candidates) {
+                    // A bad observed linker is a configuration bypass even
+                    // when a source edit independently prevents reuse.
+                    if self.observes_link() {
+                        tracing::trace!(key = %self.key, "verifying linker before rejecting retained debug candidate");
+                        hash_linker(&mut KeyHasher::new(RUSTC_REQUEST_DOMAIN), cmd, &self)
+                            .ok_or(Bypass::UnverifiedLinker)?;
+                    }
+                    tracing::trace!(key = %self.key, "early retained debug miss");
+                    Admission {
+                        key: self.key,
+                        outcomes: &self.cache.compilations,
+                    }
+                    .miss(measurement, Miss::SourceMismatch);
+                    if let Some(report) = measurement {
+                        report
+                            .publication
+                            .set(Some(PublicationStatus::OutputLayout));
+                    }
+                    return Ok(None);
+                }
+                snapshot = Some(sources);
+            }
         }
         self.dependencies.resolve_private(&self.cache);
         let Some(dependencies) = self.dependencies.snapshot(&self.cache) else {
@@ -1307,7 +1344,8 @@ impl Recipe {
                 ..Default::default()
             }
         } else {
-            let sources = package_snapshot(&self.package, &self.excluded, self.links.as_ref())
+            let sources = snapshot
+                .or_else(|| package_snapshot(&self.package, &self.excluded, self.links.as_ref()))
                 .ok_or(rejected)?;
             if let Some(observed) = &self.isolated {
                 for (path, digest) in &observed.files {
@@ -1353,7 +1391,7 @@ impl Recipe {
         } else {
             None
         };
-        Ok(Request {
+        Ok(Some(Request {
             retained_debug,
             local_turn,
             build_alias: None,
@@ -1369,7 +1407,7 @@ impl Recipe {
             recipe: self,
             digest,
             sources,
-        })
+        }))
     }
 }
 

@@ -3414,6 +3414,8 @@ of the package.
 
 Local cache history can identify the first differing compiler request
 component, such as a dependency, command argument, source or generated path.
+An incremental test with retained debug files can report a source mismatch
+before Cargo compares the other components.
 Cargo keeps up to 4096 diagnostic records of prefix digests locally. Missing
 records produce a generic request mismatch. Diagnostic records never
 authorize a restore or supply paths or environment values to the report.
@@ -3966,6 +3968,13 @@ publication.
 For example, an incremental test build can retain debug files from earlier
 compilations. Cargo can look up a test executable in this case but cannot
 publish a new executable with a mixture of old and new debug files.
+If every candidate in a nonempty local index has a known change to a
+package input, Cargo can report `source-mismatch` before preparing the
+complete request. This can count a miss even when a later dependency,
+argument or tool check would have produced a `request-rejected` bypass.
+Cargo still checks an observed linker and reports `unverified-linker`
+when that check fails.
+
 A failed lookup counts as a `miss` with the reason for that failure and
 `publication` set to `output-layout`. Earlier versions reported a `bypass`
 with reason `host-output-layout` before any lookup. These additional misses

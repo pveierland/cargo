@@ -16,6 +16,26 @@ pub(super) fn supported(unit: &Unit, product: Product) -> bool {
             .is_some_and(|mode| mode.as_str() == "unpacked")
 }
 
+/// Only a known difference rules out a candidate. A recorded spelling
+/// may be an alias. Never resolve a path from the index on disk here.
+pub(super) fn sources_changed(sources: &PackageSources, candidates: &[Candidate]) -> bool {
+    candidates.iter().all(|candidate| {
+        candidate.files.iter().any(|input| {
+            let (RootedPath::Pkg(bytes), InputDigest::Blake3(expected)) =
+                (&input.path, &input.digest)
+            else {
+                return false;
+            };
+            paths::bytes2path(bytes).is_ok_and(|path| {
+                sources
+                    .files
+                    .get(&path)
+                    .is_some_and(|actual| actual != expected)
+            })
+        })
+    })
+}
+
 pub(super) fn companion(path: &Path) -> bool {
     path.extension() == Some(OsStr::new("dwo"))
 }
@@ -185,6 +205,33 @@ fn check_references(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_test_requires_a_known_difference_for_every_candidate() {
+        let mut sources = PackageSources::default();
+        let current = ContentHash::of_bytes(b"current");
+        let prior = ContentHash::of_bytes(b"prior");
+        sources.files.insert(PathBuf::from("lib.rs"), current);
+        let recorded = |path, digest| Candidate {
+            request: Some(prior),
+            files: vec![CandidateFile {
+                path,
+                digest: InputDigest::Blake3(digest),
+            }],
+            env: Vec::new(),
+            entry: prior,
+        };
+        let lib = RootedPath::Pkg(b"lib.rs".to_vec());
+        let stale = recorded(lib.clone(), prior);
+        assert!(sources_changed(&sources, std::slice::from_ref(&stale)));
+        for possible in [
+            recorded(lib, current),
+            recorded(RootedPath::Pkg(b"alias.rs".to_vec()), prior),
+            recorded(RootedPath::Build(b"lib.rs".to_vec()), prior),
+        ] {
+            assert!(!sources_changed(&sources, &[stale.clone(), possible]));
+        }
+    }
 
     #[test]
     fn requires_relocated_references_to_present_companions() -> CargoResult<()> {
