@@ -66,7 +66,9 @@ pub trait Source {
     }
 
     /// Read local index bytes speculatively under the package cache lock.
-    /// An empty slice discards any unused data before releasing the lock.
+    /// Reads may continue in the background. Callers must pass an empty slice
+    /// on the same source before releasing the lock, including on error or
+    /// unwind. This joins any outstanding reads and discards unused data.
     fn preload_locked(&self, _names: &[&str], _jobs: usize) {}
 
     /// Ensure that the source is fully up-to-date for the current session on the next query.

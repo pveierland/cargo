@@ -5859,15 +5859,15 @@ fn locked_sparse_index_preload() {
             .env("CARGO_LOG", "cargo::sources::registry::index::cache=debug");
         cmd
     };
-    let preloaded = "[..]preloaded 128 registry index entries";
+    let queued = "[..]queued 128 registry index entries for preload";
     run("check -Zbuild-cache --locked -j 4")
-        .with_stderr_contains(preloaded)
+        .with_stderr_contains(queued)
         .run();
     run("check -Zbuild-cache --locked -j 1")
-        .with_stderr_does_not_contain(preloaded)
+        .with_stderr_does_not_contain(queued)
         .run();
     run("check --locked -j 4")
-        .with_stderr_does_not_contain(preloaded)
+        .with_stderr_does_not_contain(queued)
         .run();
     let path = p
         .glob(paths::cargo_home().join("registry/index/*/.cache/**/dep0"))
@@ -5877,7 +5877,7 @@ fn locked_sparse_index_preload() {
     let original = fs::read(&path).unwrap();
     fs::write(&path, b"malformed").unwrap();
     run("check -Zbuild-cache --locked -j 4")
-        .with_stderr_contains(preloaded)
+        .with_stderr_contains(queued)
         .run();
     assert_eq!(fs::read(path).unwrap(), original);
     assert_eq!(p.read_file("Cargo.lock"), lock);

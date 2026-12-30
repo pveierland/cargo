@@ -499,9 +499,11 @@ pub(super) fn resolve_with_previous_inner<'gctx>(
 ) -> CargoResult<Resolve> {
     // We only want one Cargo at a time resolving a crate graph since this can
     // involve a lot of frobbing of the global caches.
-    let _lock = ws
+    let lock = ws
         .gctx()
         .acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;
+    let resolution = registry.for_resolution(lock);
+    let registry = &mut *resolution.registry;
 
     // Some packages are already loaded when setting up a workspace. This
     // makes it so anything that was already loaded will not be loaded again.
@@ -604,7 +606,8 @@ pub(super) fn resolve_with_previous_inner<'gctx>(
         ResolveVersion::with_rust_version(ws.lowest_rust_version()),
         ws.gctx(),
     );
-    // Keep speculative index reads within this DownloadExclusive lock.
+    // Stop speculation as soon as resolution completes. The scope also
+    // covers any early return above, before we reach the resolver.
     registry.finish_preload();
     let mut resolved = result?;
 

@@ -9,7 +9,7 @@
 //! The former is just one kind of source,
 //! while the latter involves operations on the registry Web API.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use anyhow::Context as _;
@@ -26,6 +26,7 @@ use crate::sources::source::Source;
 use crate::sources::source::SourceMap;
 use crate::sources::{IndexSummary, ReplacedSource};
 use crate::util::VersionReqMatchMode;
+use crate::util::cache_lock::CacheLock;
 use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
 use crate::util::{CanonicalUrl, GlobalContext};
@@ -85,7 +86,9 @@ pub struct PackageRegistry<'gctx> {
     gctx: &'gctx GlobalContext,
     /// Budget one sparse registry batch for a full workspace resolution.
     pub(crate) index_jobs: usize,
-    preloading: Cell<Option<SourceId>>,
+    // Hold the exact source even if loading unwinds before insertion or a
+    // later replacement changes the source map.
+    preloading: OnceCell<Rc<dyn Source + 'gctx>>,
     sources: RefCell<SourceMap<'gctx>>,
 
     /// A list of sources which are considered "path-overrides" which take
@@ -248,7 +251,28 @@ pub struct LockedPatchDependency {
     pub alt_package_id: Option<PackageId>,
 }
 
+/// Sources can begin reading the index before the resolver runs. The registry
+/// outlives the package cache lock, so tie cancellation to this shorter scope.
+pub(crate) struct Resolution<'a, 'gctx> {
+    pub(crate) registry: &'a mut PackageRegistry<'gctx>,
+    _lock: CacheLock<'a>,
+}
+
+impl Drop for Resolution<'_, '_> {
+    fn drop(&mut self) {
+        // Runs before the lock field is dropped, including on unwind.
+        self.registry.finish_preload();
+    }
+}
+
 impl<'gctx> PackageRegistry<'gctx> {
+    pub(crate) fn for_resolution<'a>(&'a mut self, lock: CacheLock<'a>) -> Resolution<'a, 'gctx> {
+        Resolution {
+            registry: self,
+            _lock: lock,
+        }
+    }
+
     pub fn new_with_source_config(
         gctx: &'gctx GlobalContext,
         source_config: SourceConfigMap<'gctx>,
@@ -256,7 +280,7 @@ impl<'gctx> PackageRegistry<'gctx> {
         Ok(PackageRegistry {
             gctx,
             index_jobs: 1,
-            preloading: Cell::new(None),
+            preloading: OnceCell::new(),
             sources: RefCell::new(SourceMap::new()),
             overrides: RefCell::new(Vec::new()),
             source_ids: RefCell::new(HashMap::default()),
@@ -616,11 +640,14 @@ impl<'gctx> PackageRegistry<'gctx> {
         &self.patches
     }
 
+    pub(crate) fn preload_source(&self, source: &Rc<dyn Source + 'gctx>, names: &[&str]) {
+        let active = self.preloading.get_or_init(|| Rc::clone(source));
+        active.preload_locked(names, self.index_jobs);
+    }
+
     pub(crate) fn finish_preload(&mut self) {
         self.index_jobs = 1;
-        if let Some(id) = self.preloading.take()
-            && let Some(source) = self.sources.borrow().get(id)
-        {
+        if let Some(source) = self.preloading.take() {
             source.preload_locked(&[], 1);
         }
     }
@@ -660,8 +687,7 @@ impl<'gctx> PackageRegistry<'gctx> {
                 .take(2048)
                 .collect();
             if names.len() >= MIN {
-                self.preloading.set(Some(source_id));
-                source.preload_locked(&names, self.index_jobs);
+                self.preload_source(&source, &names);
             }
         }
 

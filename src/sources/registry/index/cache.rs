@@ -70,6 +70,10 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::str;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
 
 use anyhow::bail;
 use cargo_util::registry::make_dep_path;
@@ -222,6 +226,65 @@ impl<'a> SummariesCache<'a> {
     }
 }
 
+#[cfg(target_os = "linux")]
+enum Slot {
+    Queued,
+    Ready(fs::Metadata, Vec<u8>),
+    Claimed,
+}
+
+#[cfg(target_os = "linux")]
+impl Slot {
+    fn read(&mut self, path: &std::path::Path, budget: &mut usize) -> bool {
+        if matches!(self, Self::Queued)
+            && let Ok((meta, bytes)) = preload_file(path, *budget)
+        {
+            *budget -= bytes.len();
+            *self = Self::Ready(meta, bytes);
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct Batch {
+    slots: super::HashMap<String, Arc<Mutex<Slot>>>,
+    cancel: Arc<AtomicBool>,
+    reader: Option<std::thread::JoinHandle<usize>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Batch {
+    fn claim(&mut self, key: &str) -> Option<(fs::Metadata, Vec<u8>)> {
+        // Wait only for this file. If demand wins, prevent a later read by
+        // the worker before falling back to the ordinary on-demand path.
+        let slot = self.slots.remove(key)?;
+        let mut state = slot.lock().ok()?;
+        match std::mem::replace(&mut *state, Slot::Claimed) {
+            Slot::Ready(meta, bytes) => Some((meta, bytes)),
+            Slot::Queued | Slot::Claimed => None,
+        }
+    }
+
+    fn join(&mut self) {
+        if let Some(reader) = self.reader.take()
+            && let Ok(count) = reader.join()
+            && !std::thread::panicking()
+        {
+            tracing::debug!("preloaded {count} registry index entries");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Batch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.join();
+    }
+}
+
 /// Manages the on-disk index caches.
 pub struct CacheManager<'gctx> {
     /// The root path where caches are located.
@@ -232,7 +295,7 @@ pub struct CacheManager<'gctx> {
     /// The motivation is to avoid warning spam if the cache is not writable.
     has_warned: RefCell<bool>,
     #[cfg(target_os = "linux")]
-    pending: RefCell<super::HashMap<String, (fs::Metadata, Vec<u8>)>>,
+    pending: RefCell<Option<Batch>>,
 }
 
 impl<'gctx> CacheManager<'gctx> {
@@ -254,62 +317,78 @@ impl<'gctx> CacheManager<'gctx> {
 
     #[cfg(target_os = "linux")]
     pub(super) fn preload(&self, names: &[&str], jobs: usize) {
-        let mut pending = self.pending.borrow_mut();
-        pending.clear();
+        self.pending.take();
         if names.is_empty() || jobs < 2 {
             return;
         }
         self.gctx
             .assert_package_cache_locked(CacheLockMode::DownloadExclusive, &self.cache_root);
-        let mut entries: Vec<_> = names
-            .iter()
-            .take(2048)
-            .filter(|name| {
-                (1..=255).contains(&name.len())
-                    && name
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-            })
-            .map(|name| {
-                let key = name.to_ascii_lowercase();
-                (self.cache_path(&key), key, None)
-            })
-            .collect();
+        let mut slots = super::HashMap::default();
+        let mut entries = Vec::new();
+        for name in names.iter().take(2048) {
+            if (1..=255).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                slots
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert_with_key(|key| {
+                        let slot = Arc::new(Mutex::new(Slot::Queued));
+                        entries.push((self.cache_path(key), Arc::clone(&slot)));
+                        slot
+                    });
+            }
+        }
+        // Preserve the existing partition and per-chunk byte limits, but
+        // overlap one reader with resolution instead of waiting for all IO.
         let jobs = jobs.min(4).min(entries.len());
         if jobs < 2 {
             return;
         }
         let chunk_size = entries.len().div_ceil(jobs);
-        let read = |chunk: &mut [(PathBuf, String, Option<(fs::Metadata, Vec<u8>)>)]| {
-            let mut budget = 64 * 1024 * 1024 / jobs;
-            for (path, _, slot) in chunk {
-                if let Ok((meta, bytes)) = preload_file(path, budget) {
-                    budget -= bytes.len();
-                    *slot = Some((meta, bytes));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
+        let reader = std::thread::Builder::new().spawn(move || {
+            let mut count = 0;
+            for chunk in entries.chunks(chunk_size) {
+                let mut budget = 64 * 1024 * 1024 / jobs;
+                for (path, slot) in chunk {
+                    if stop.load(Ordering::Relaxed) {
+                        return count;
+                    }
+                    // Hold just this slot through its bounded IO. No access
+                    // to Cargo state, diagnostics or the package cache lock.
+                    if let Ok(mut state) = slot.lock()
+                        && state.read(path, &mut budget)
+                    {
+                        count += 1;
+                    }
                 }
             }
-        };
-        std::thread::scope(|scope| {
-            let (first, rest) = entries.split_at_mut(chunk_size);
-            for chunk in rest.chunks_mut(chunk_size) {
-                // A failed spawn simply leaves these queries on demand.
-                let _ = std::thread::Builder::new().spawn_scoped(scope, move || read(chunk));
-            }
-            read(first);
+            count
         });
-        pending.extend(
-            entries
-                .into_iter()
-                .filter_map(|(_, name, value)| Some((name, value?))),
-        );
-        tracing::debug!("preloaded {} registry index entries", pending.len());
+        // Spawn failure leaves all queries on demand.
+        if let Ok(reader) = reader {
+            let queued = slots.len();
+            self.pending.replace(Some(Batch {
+                slots,
+                cancel,
+                reader: Some(reader),
+            }));
+            tracing::debug!("queued {queued} registry index entries for preload");
+        }
     }
 
     /// Gets the cache associated with the key.
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let cache_path = &self.cache_path(key);
         #[cfg(target_os = "linux")]
-        if let Some((before, bytes)) = self.pending.borrow_mut().remove(key)
+        if let Some((before, bytes)) = self
+            .pending
+            .borrow_mut()
+            .as_mut()
+            .and_then(|batch| batch.claim(key))
             && cache_path
                 .symlink_metadata()
                 .is_ok_and(|after| unchanged(&before, &after))
@@ -325,10 +404,11 @@ impl<'gctx> CacheManager<'gctx> {
         }
     }
 
-    /// Associates the value with the key.
+    /// Overwriting a file can change the contents of another path through
+    /// a link. Stop the reader before writing to any such path.
     pub fn put(&self, key: &str, value: &[u8]) {
         #[cfg(target_os = "linux")]
-        self.pending.borrow_mut().remove(key);
+        self.pending.take();
         let cache_path = &self.cache_path(key);
         if let Err(e) = self.put_inner(cache_path, value) {
             tracing::info!(?cache_path, "failed to write cache: {e}");
@@ -354,8 +434,13 @@ impl<'gctx> CacheManager<'gctx> {
 
     /// Invalidates the cache associated with the key.
     pub fn invalidate(&self, key: &str) {
+        // Unlink only removes this name. Synchronize with an in-flight read
+        // of the key and let unrelated reads continue. Every hit still
+        // rechecks the metadata at its own path.
         #[cfg(target_os = "linux")]
-        self.pending.borrow_mut().remove(key);
+        if let Some(batch) = self.pending.borrow_mut().as_mut() {
+            batch.claim(key);
+        }
         let cache_path = &self.cache_path(key);
         if let Err(e) = fs::remove_file(cache_path) {
             if e.kind() != io::ErrorKind::NotFound {
@@ -416,14 +501,144 @@ fn speculative_reads_are_one_shot_and_checked() -> CargoResult<()> {
     let link = cache.cache_path("link");
     fs::create_dir_all(link.parent().unwrap())?;
     std::os::unix::fs::symlink(cache.cache_path("first"), link)?;
-    cache.preload(&["first", "second", "link", "../escape", ""], 4);
-    assert_eq!(cache.pending.borrow().len(), 2);
+    cache.preload(&["first", "FIRST", "second", "link", "../escape", ""], 4);
+    // Let the reader finish before demanding either key.
+    {
+        let mut pending = cache.pending.borrow_mut();
+        let batch = pending.as_mut().unwrap();
+        batch.join();
+        assert_eq!(batch.slots.len(), 3);
+        for key in ["first", "second"] {
+            assert!(matches!(*batch.slots[key].lock().unwrap(), Slot::Ready(..)));
+        }
+        assert!(batch.claim("link").is_none());
+    }
     assert_eq!(cache.get("first").unwrap(), b"abc");
-    assert_eq!(cache.pending.borrow().len(), 1);
+    assert_eq!(cache.pending.borrow().as_ref().unwrap().slots.len(), 1);
     fs::rename(cache.cache_path("first"), cache.cache_path("second"))?;
     fs::write(cache.cache_path("second"), b"xyz")?;
     assert_eq!(cache.get("second").unwrap(), b"xyz");
-    assert!(cache.pending.borrow().is_empty());
+    assert!(cache.pending.borrow().as_ref().unwrap().slots.is_empty());
     assert!(preload_file(&cache.cache_path("second"), 2).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn demand_claim_prevents_a_late_speculative_read() -> CargoResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("entry");
+    fs::write(&path, b"abc")?;
+    let slot = Arc::new(Mutex::new(Slot::Queued));
+    let mut batch = Batch {
+        slots: Default::default(),
+        cancel: Default::default(),
+        reader: None,
+    };
+    batch.slots.insert("entry".into(), Arc::clone(&slot));
+    assert!(batch.claim("entry").is_none());
+    let mut budget = 3;
+    assert!(!slot.lock().unwrap().read(&path, &mut budget));
+    assert_eq!(budget, 3);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn invalidate_only_retires_its_own_read() -> CargoResult<()> {
+    use cargo_util_terminal::Shell;
+    let home = tempfile::tempdir()?;
+    let gctx = GlobalContext::new(Shell::new(), home.path().into(), home.path().into());
+    let _lock = gctx.acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;
+    let cache = CacheManager::new(gctx.cargo_home().join("index"), &gctx);
+    let start = || {
+        cache.preload(&["first", "second"], 2);
+        let pending = cache.pending.borrow();
+        let batch = pending.as_ref().unwrap();
+        (
+            Arc::clone(&batch.cancel),
+            Arc::downgrade(&batch.slots["second"]),
+        )
+    };
+    let check = |(cancel, slot): (Arc<AtomicBool>, std::sync::Weak<Mutex<Slot>>)| {
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(slot.upgrade().is_none());
+        assert!(cache.pending.borrow().is_none());
+    };
+    let state = start();
+    cache.put("first", b"first");
+    check(state);
+    assert_eq!(cache.get("first").unwrap(), b"first");
+    cache.put("second", b"second");
+    let state = start();
+    cache.invalidate("missing");
+    cache.invalidate("first");
+    assert!(!state.0.load(Ordering::Relaxed));
+    {
+        let mut pending = cache.pending.borrow_mut();
+        let batch = pending.as_mut().unwrap();
+        batch.join();
+        assert!(!batch.slots.contains_key("first"));
+        assert!(matches!(
+            *batch.slots["second"].lock().unwrap(),
+            Slot::Ready(..)
+        ));
+    }
+    assert!(cache.get("first").is_none());
+    assert_eq!(cache.get("second").unwrap(), b"second");
+    let state = start();
+    cache.preload(&[], 1);
+    check(state);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn early_resolution_error_stops_the_original_reader() -> CargoResult<()> {
+    use crate::sources::SourceConfigMap;
+    use crate::sources::registry::RegistrySource;
+    use crate::sources::source::Source;
+    use crate::workspace::SourceId;
+    use crate::workspace::registry::PackageRegistry;
+    use cargo_util_terminal::Shell;
+    use std::rc::Rc;
+
+    let home = tempfile::tempdir()?;
+    let mut gctx = GlobalContext::new(Shell::new(), home.path().into(), home.path().into());
+    gctx.set_env(Default::default());
+    let mut registry =
+        PackageRegistry::new_with_source_config(&gctx, SourceConfigMap::new(&gctx)?)?;
+    let id = SourceId::for_registry(&url::Url::parse("sparse+https://example.invalid/")?)?;
+    let source = Rc::new(RegistrySource::remote(id, &gctx)?);
+    let active: Rc<dyn Source> = source.clone();
+    let pending = &source.index.cache_manager.pending;
+    let mut observed = None;
+    let result = (|| -> CargoResult<()> {
+        let lock = gctx.acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;
+        let resolution = registry.for_resolution(lock);
+        resolution.registry.index_jobs = 2;
+        resolution
+            .registry
+            .preload_source(&active, &["first", "second"]);
+        {
+            let batch = pending.borrow();
+            let batch = batch.as_ref().unwrap();
+            observed = Some((
+                Arc::clone(&batch.cancel),
+                Arc::downgrade(&batch.slots["first"]),
+            ));
+        }
+        // Looking up this ID at cleanup time would now find a different source.
+        resolution
+            .registry
+            .add_preloaded(Box::new(RegistrySource::remote(id, &gctx)?));
+        anyhow::bail!("stop before resolving");
+    })();
+    assert_eq!(result.unwrap_err().to_string(), "stop before resolving");
+    assert_eq!(registry.index_jobs, 1);
+    let (cancel, slot) = observed.unwrap();
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(slot.upgrade().is_none());
+    assert!(pending.borrow().is_none());
     Ok(())
 }
