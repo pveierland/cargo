@@ -407,7 +407,8 @@ fn restores_unpacked_debug_companions() {
     let run = |p: &Project| {
         let mut cmd = cargo(p, "test --lib");
         cmd.env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "unpacked")
-            .env("CARGO_INCREMENTAL", "1");
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CARGO_LOG", "cargo::build_cache_report=trace");
         cmd
     };
     let files = |p: &Project| {
@@ -422,6 +423,7 @@ fn restores_unpacked_debug_companions() {
             .collect::<std::collections::BTreeMap<_, _>>()
     };
     let first = package("first", PORTABLE);
+    let original = std::fs::read_to_string(first.root().join("src/lib.rs")).unwrap();
     run(&first).with_stderr_contains(UNIT_TEST).run();
     let debug = files(&first);
     assert!(!debug.is_empty());
@@ -436,6 +438,100 @@ fn restores_unpacked_debug_companions() {
         .with_stderr_contains(UNIT_TEST)
         .with_stdout_contains("test edited ... ok")
         .run();
+    let edited = files(&second);
+    assert!(edited.len() > debug.len());
+
+    // A revert can install the original executable while all debug
+    // objects needed by the live incremental session remain available.
+    second.change_file("src/lib.rs", &original);
+    for _ in 0..2 {
+        run(&second)
+            .with_stderr_does_not_contain(UNIT_TEST)
+            .with_stdout_contains("test unit ... ok")
+            .run();
+        assert_eq!(edited, files(&second));
+    }
+    second.change_file("src/lib.rs", "#[test] fn after_restore() {}");
+    run(&second)
+        .with_stderr_contains(UNIT_TEST)
+        .with_stdout_contains("test after_restore ... ok")
+        .run();
+
+    // A file of the right size and name is insufficient. Leave it
+    // untouched and compile the revert privately.
+    let (name, bytes) = debug.iter().find(|(_, data)| !data.is_empty()).unwrap();
+    let path = second
+        .glob("target/debug/build/member/*/out/*.dwo")
+        .map(Result::unwrap)
+        .find(|p| p.file_name() == Some(name.as_os_str()))
+        .unwrap();
+    let mut changed = bytes.clone();
+    changed[0] ^= 1;
+    std::fs::write(&path, &changed).unwrap();
+    second.change_file("src/lib.rs", &original);
+    run(&second)
+        .with_stderr_contains(UNIT_TEST)
+        .with_stderr_contains(
+            r#"[..]"reason":"retained-debug"[..]"publication":"output-layout"[..]"#,
+        )
+        .with_stdout_contains("test unit ... ok")
+        .run();
+    assert_eq!(std::fs::read(path).unwrap(), changed);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn producer_reverts_with_shared_incremental_companions() {
+    use std::os::unix::fs::MetadataExt;
+
+    let p = package("producer", PORTABLE);
+    let run = || {
+        let mut cmd = cargo(&p, "test --lib");
+        cmd.env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "unpacked")
+            .env("CARGO_PROFILE_DEV_CODEGEN_UNITS", "16")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CARGO_LOG", "cargo::build_cache_report=trace");
+        cmd
+    };
+    let files = || {
+        p.glob("target/debug/build/member/*/out/*.dwo")
+            .map(Result::unwrap)
+            .map(|path| {
+                let meta = path.symlink_metadata().unwrap();
+                (path, (meta.dev(), meta.ino(), meta.nlink()))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let base = r#"
+        mod stable {
+            #[inline(never)]
+            fn value() -> u32 { 1 }
+            #[test]
+            fn check() { assert_eq!(value(), 1); }
+        }
+        #[test]
+        fn edited() { println!("original"); }
+    "#;
+    p.change_file("src/lib.rs", base);
+    run().with_stderr_contains(UNIT_TEST).run();
+    let original = files();
+    assert!(original.len() > 1);
+
+    p.change_file("src/lib.rs", &base.replace("original", "changed"));
+    run()
+        .with_stderr_contains(UNIT_TEST)
+        .with_stderr_contains(r#"[..]"publication":"output-layout"[..]"#)
+        .run();
+    let edited = files();
+    // At least one original object is still linked to another name.
+    assert!(original.keys().any(|name| edited[name].2 > 1));
+
+    p.change_file("src/lib.rs", base);
+    run()
+        .with_stderr_does_not_contain(UNIT_TEST)
+        .with_stdout_contains("test stable::check ... ok")
+        .run();
+    assert_eq!(files(), edited);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]

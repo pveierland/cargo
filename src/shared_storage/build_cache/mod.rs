@@ -29,6 +29,8 @@ mod pipeline;
 mod prefetch;
 mod relocation;
 pub(crate) mod report;
+#[cfg(target_os = "linux")]
+mod retained;
 pub(crate) mod runs;
 pub(crate) mod script;
 mod searches;
@@ -1151,15 +1153,21 @@ impl Recipe {
         cmd: &ProcessBuilder,
         width: Option<DiagnosticWidth>,
         has_seed_plan: bool,
+        mode: CompileMode,
     ) -> Result<Request, Bypass> {
-        // Existing incremental companions belong to rustc. A seed plan
-        // still needs a request to validate its private session.
-        if !has_seed_plan && self.occupied_debug_output() {
+        // Reverts may find every original companion still in place. Keep
+        // seed validation and virtual layouts on their existing paths.
+        let retained_debug = !has_seed_plan && self.occupied_debug_output();
+        if retained_debug
+            && (!mode.is_rustc_test()
+                || self.incremental.is_none()
+                || self.cache.virtual_paths.is_some())
+        {
             return Err(Bypass::HostOutputLayout);
         }
         self.diagnostic_width = width;
         let key = self.key;
-        let request = self.prepare_request(cmd);
+        let request = self.prepare_request(cmd, retained_debug);
         if let Err(reason) = &request {
             tracing::trace!(%key, ?reason, "build cache request rejected");
         }
@@ -1211,7 +1219,11 @@ impl Recipe {
             }
     }
 
-    fn prepare_request(mut self, cmd: &ProcessBuilder) -> Result<Request, Bypass> {
+    fn prepare_request(
+        mut self,
+        cmd: &ProcessBuilder,
+        retained_debug: bool,
+    ) -> Result<Request, Bypass> {
         let rejected = Bypass::RequestRejected;
         if cmd.get_cwd().ok_or(rejected)? != self.cwd
             || self.output.to_str().ok_or(rejected)?.contains(['\n', '\r'])
@@ -1336,12 +1348,13 @@ impl Recipe {
         // executable, even when all inputs match. Keep one local writer
         // from lookup to index publication, even when a local source tree
         // exceeds the scheduler's advisory evidence budget.
-        let local_turn = if self.unpacked && self.incremental.is_some() {
+        let local_turn = if self.unpacked && self.incremental.is_some() && !retained_debug {
             lease::try_unpacked(&self.cache.store.layout.leases, digest)
         } else {
             None
         };
         Ok(Request {
+            retained_debug,
             local_turn,
             build_alias: None,
             components: components::Components {
@@ -2067,6 +2080,8 @@ pub(crate) enum Capture {
 }
 
 pub(crate) struct Request {
+    /// Lookup only. Never capture a directory with earlier rustc outputs.
+    pub(crate) retained_debug: bool,
     local_turn: Option<super::locking::StorageLock>,
     pub(crate) build_alias: Option<PathBuf>,
     components: components::Components,

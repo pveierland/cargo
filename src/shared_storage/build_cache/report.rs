@@ -46,6 +46,8 @@ pub(crate) enum Miss {
     ChangedInputs,
     /// The macros of a restored result expand differently in a rebuild.
     RebuildDiffers,
+    /// A local incremental output cannot safely use the stored executable.
+    RetainedDebug,
     StageError,
 }
 

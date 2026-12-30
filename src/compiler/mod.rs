@@ -788,7 +788,7 @@ fn rustc(
             .as_ref()
             .map(|r| timer(&r.timings.request_us));
         let mut request = cache_recipe
-            .and_then(|recipe| recipe.request(&rustc, diagnostic_width, seed.is_some()))
+            .and_then(|recipe| recipe.request(&rustc, diagnostic_width, seed.is_some(), mode))
             .inspect_err(|&reason| {
                 if let Some(report) = &state.measurement {
                     report.decide(Decision::Bypass(reason));
@@ -823,7 +823,10 @@ fn rustc(
             lookup_only = plan.has_private_state() || plan.after_codegen_restore();
             generated = seed.take();
         }
-        if request.as_ref().is_some_and(|r| r.has_debug_companions()) {
+        if request
+            .as_ref()
+            .is_some_and(|r| !r.retained_debug && r.has_debug_companions())
+        {
             if let Some(report) = &state.measurement {
                 report.decide(Decision::Bypass(Bypass::HostOutputLayout));
             }
@@ -846,15 +849,20 @@ fn rustc(
                 {
                     Miss::RebuildDiffers
                 }
-                Ok(Restore::Staged(staged)) => {
-                    if let Some(report) = &state.measurement {
-                        report.entry.set(Some(staged.entry));
-                        report.restored_bytes.set(staged.bytes);
-                    }
-                    state.metadata_only_restore.set(staged.metadata_only);
+                Ok(Restore::Staged(staged)) => 'install: {
                     let entry = staged.entry;
-                    let messages =
-                        staged.install(&root, &dep_info_loc, translate, write_unremap)?;
+                    let bytes = staged.bytes;
+                    let metadata_only = staged.metadata_only;
+                    let Some(messages) =
+                        staged.install(&root, &dep_info_loc, translate, write_unremap)?
+                    else {
+                        break 'install Miss::RetainedDebug;
+                    };
+                    if let Some(report) = &state.measurement {
+                        report.entry.set(Some(entry));
+                        report.restored_bytes.set(bytes);
+                    }
+                    state.metadata_only_restore.set(metadata_only);
                     paths::set_file_time_no_err(dep_info_loc, timestamp);
                     for line in messages {
                         on_stderr_line(
@@ -885,7 +893,14 @@ fn rustc(
             restorable
                 .outcomes()
                 .miss(state.measurement.as_deref(), miss);
-            if lookup_only || matches!(miss, Miss::RebuildDiffers) {
+            if restorable.retained_debug {
+                if let Some(report) = &state.measurement {
+                    report
+                        .publication
+                        .set(Some(PublicationStatus::OutputLayout));
+                }
+                request = None;
+            } else if lookup_only || matches!(miss, Miss::RebuildDiffers) {
                 if lookup_only {
                     tracing::debug!(%package_name,"keeping generated source edit private");
                 }

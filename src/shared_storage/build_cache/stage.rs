@@ -16,6 +16,8 @@ pub(crate) struct Staged {
     /// Files outside the package that the compiler reported in dep-info.
     pub(super) external: Vec<RootedPath>,
     pub(super) dir: TempDir,
+    #[cfg(target_os = "linux")]
+    retained: Option<retained::Retained>,
     raw: PathBuf,
     messages: Vec<String>,
 }
@@ -27,7 +29,7 @@ impl Staged {
         dep_info: &Path,
         translate: impl FnOnce(&Path, &Path) -> CargoResult<()>,
         write_companions: impl FnOnce(&Path) -> CargoResult<()>,
-    ) -> CargoResult<Vec<String>> {
+    ) -> CargoResult<Option<Vec<String>>> {
         match dep_info.symlink_metadata() {
             Ok(meta) => anyhow::ensure!(
                 meta.is_file(),
@@ -41,12 +43,20 @@ impl Staged {
             tempfile::NamedTempFile::new_in(dep_info.parent().unwrap())?.into_temp_path();
         translate(&self.raw, &translated)?;
         write_companions(self.dir.path())?;
+        #[cfg(target_os = "linux")]
+        if let Some(retained) = self.retained {
+            let installed = retained.install(self.dir.path(), output, || {
+                translated.persist(dep_info)?;
+                Ok(())
+            })?;
+            return Ok(installed.then_some(self.messages));
+        }
         // The dirty job created an empty directory. One rename installs all
         // compiler outputs. No compiler may run after this mutation fails.
         fs::remove_dir(output)?;
         fs::rename(self.dir.path(), output)?;
         translated.persist(dep_info)?;
-        Ok(self.messages)
+        Ok(Some(self.messages))
     }
 }
 
@@ -110,12 +120,28 @@ impl Request {
                     && manifest.files.contains_key(name)),
             "unexpected archive recipe"
         );
+        #[cfg(target_os = "linux")]
+        let retained = if self.retained_debug {
+            match retained::Retained::check(recipe, &manifest.files) {
+                Ok(files) => Some(files),
+                Err(error) => {
+                    tracing::debug!(%error, "cannot reuse retained debug objects");
+                    return Ok(Restore::Miss(Miss::RetainedDebug));
+                }
+            }
+        } else {
+            None
+        };
         let dir = tempfile::tempdir_in(recipe.output.parent().unwrap())?;
         let mut bytes = 0;
         let metadata_only = recipe.metadata_only();
         for (name, file) in &manifest.files {
             if recipe.unpacked && dwo::companion(name) {
                 anyhow::ensure!(dwo::valid_name(recipe, name), "invalid split DWARF file");
+                #[cfg(target_os = "linux")]
+                if retained.is_some() {
+                    continue;
+                }
             } else if matches!(recipe.product, Product::BuildScript | Product::Executable) {
                 anyhow::ensure!(
                     file.mode.is_some_and(|mode| mode & 0o100 != 0),
@@ -134,7 +160,13 @@ impl Request {
             };
         }
         if recipe.unpacked {
-            dwo::verify(recipe, dir.path())?;
+            dwo::verify(recipe, dir.path(), |name| {
+                #[cfg(target_os = "linux")]
+                if let Some(objects) = &retained {
+                    return objects.open(name);
+                }
+                super::super::open_regular(&dir.path().join(name))
+            })?;
         }
         let contents = self.dep_info(&manifest, cmd, dep_info, metadata_only)?;
         let raw = dir.path().join(dep_info.file_name().unwrap());
@@ -159,6 +191,8 @@ impl Request {
                 .cloned()
                 .collect(),
             dir,
+            #[cfg(target_os = "linux")]
+            retained,
             raw,
             messages,
         }))

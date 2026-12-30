@@ -101,7 +101,9 @@ pub(super) fn collect(recipe: &Recipe) -> CargoResult<BTreeSet<PathBuf>> {
             files.insert(name);
         }
     }
-    verify(recipe, &recipe.output)?;
+    verify(recipe, &recipe.output, |name| {
+        super::super::open_regular(&recipe.output.join(name))
+    })?;
     Ok(files)
 }
 
@@ -109,14 +111,18 @@ pub(super) fn collect(recipe: &Recipe) -> CargoResult<BTreeSet<PathBuf>> {
 /// Check every such reference, including after copying. It may also produce
 /// empty companions without a skeleton. No name read from the executable is
 /// opened before validating both the exact prefix and the single filename.
-pub(super) fn verify(recipe: &Recipe, directory: &Path) -> CargoResult<()> {
+pub(super) fn verify(
+    recipe: &Recipe,
+    directory: &Path,
+    open: impl Fn(&Path) -> io::Result<fs::File>,
+) -> CargoResult<()> {
     ensure!(recipe.outputs.len() == 1, "expected a single executable");
     let name = recipe.outputs.first().unwrap();
     let prefix = Path::new("/cargo/build-dir").join(recipe.output.strip_prefix(&recipe.build)?);
     let prefix = prefix.to_str().context("invalid split DWARF prefix")?;
     let executable = name.to_str().context("invalid executable name")?;
     let mut section = debug_strings(&directory.join(name))?;
-    check_references(&mut section, prefix, executable, directory)?;
+    check_references(&mut section, prefix, executable, open)?;
     ensure!(section.limit() == 0, "truncated debug strings");
     Ok(())
 }
@@ -132,7 +138,7 @@ fn check_references(
     mut strings: impl std::io::Read,
     prefix: &str,
     executable: &str,
-    directory: &Path,
+    open: impl Fn(&Path) -> io::Result<fs::File>,
 ) -> CargoResult<()> {
     // The string section includes dependencies' debug information. Its
     // size need not fit the ELF metadata budget. Keep a whole Linux path
@@ -164,13 +170,8 @@ fn check_references(
                 valid(executable, Path::new(name)),
                 "invalid split DWARF name"
             );
-            let file = directory.join(name);
-            ensure!(
-                file.symlink_metadata()?.is_file(),
-                "missing split DWARF file"
-            );
             let mut magic = [0; 6];
-            fs::File::open(file)?.read_exact(&mut magic)?;
+            open(Path::new(name))?.read_exact(&mut magic)?;
             ensure!(&magic == b"\x7fELF\x02\x01", "invalid split DWARF object");
             found = true;
         }
@@ -189,7 +190,11 @@ mod tests {
     fn requires_relocated_references_to_present_companions() -> CargoResult<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("tool.a.rcgu.dwo");
-        let verify = |bytes| check_references(bytes, "/cargo/build-dir/out", "tool", dir.path());
+        let verify = |bytes| {
+            check_references(bytes, "/cargo/build-dir/out", "tool", |name| {
+                fs::File::open(dir.path().join(name))
+            })
+        };
         let good = b"\0/cargo/build-dir/out/tool.a.rcgu.dwo\0";
         assert!(verify(good.as_slice()).is_err());
         fs::write(&path, b"not an object")?;

@@ -3426,12 +3426,16 @@ executables and procedural macros compiled for the host with
 requirement for mapped sources. Embedded debug information is supported.
 Cargo can also reuse executables built with `split-debuginfo = "unpacked"`
 and `trim-paths = "all"` when debug information is enabled and retained.
-Dependencies must not use split debug information. For incremental builds,
-the executable's output directory must be free of prior `.dwo` files. Cargo
-restores the executable and its debug files together. Incremental builds of
-these executables use only the local cache because rustc randomizes part
-of the debug filenames. Concurrent builds can compile independently, but
-only one can publish a given request at a time. Libraries with
+Dependencies must not use split debug information. Cargo normally restores
+the executable and its debug files together into an empty output directory.
+Incremental builds can retain `.dwo` files from earlier compilations. When
+using physical paths without a private seed plan, Cargo can restore a test
+executable beside those files if every required debug file already matches
+the cached name, permissions and contents. Cargo preserves earlier debug
+files and does not publish compilations from an occupied directory.
+Incremental builds of these executables use only the local cache because
+rustc randomizes part of the debug filenames. Concurrent builds can compile
+independently, but only one can publish a given request at a time. Libraries with
 loose `.dwo` files compile locally. Other split debug layouts and runtime
 library paths prevent reuse of linked programs. Set
 `storage.build-cache-host-link-id` in Cargo home configuration, via
@@ -3923,7 +3927,9 @@ include private information.
   folder. The separate lookup for explicitly trusted `build-cache-script`
   generators also uses `no-match` for an ordinary miss. Other reasons include
   `stage-error` for unusable outputs and `pipelined` when dependencies are
-  still producing objects.
+  still producing objects. For incremental tests, `retained-debug` means
+  Cargo could not reuse the local `.dwo` files or safely install the
+  executable beside them and ran rustc instead.
 * `installed` replaces one compiler or build script command.
 * `undecided` includes other jobs and failures before a decision.
 
@@ -3955,6 +3961,15 @@ no publication decision was recorded. A registry package with its physical
 source path embedded can report `local` even with a provider configured.
 Other embedded paths, including paths to build outputs, can still prevent
 publication.
+
+`output-layout` means the output directory is unsuitable for publication.
+For example, an incremental test build can retain debug files from earlier
+compilations. Cargo can look up a test executable in this case but cannot
+publish a new executable with a mixture of old and new debug files.
+A failed lookup counts as a `miss` with the reason for that failure and
+`publication` set to `output-layout`. Earlier versions reported a `bypass`
+with reason `host-output-layout` before any lookup. These additional misses
+can lower the reported reuse ratio even when the same commands run.
 
 `previously-embedded-path` means a recent executable contained a local
 path and rustc read a generated file containing one. After a miss Cargo
