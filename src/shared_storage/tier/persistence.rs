@@ -1304,6 +1304,13 @@ impl Persistence {
         }
     }
 
+    /// Would the initial batch consist solely of these requests? Multiple
+    /// consumers of one lookup key share a single provider read.
+    pub(crate) fn fills_foreground(mut keys: impl Iterator<Item = LookupKey>) -> bool {
+        let mut seen = BTreeSet::new();
+        keys.any(|key| seen.insert(key) && seen.len() == INITIAL_LOOKUPS)
+    }
+
     pub(crate) fn prefetch(&self, store: &Store, keys: impl Iterator<Item = LookupKey>) {
         self.prefetch_matching(store, keys, 1, BTreeSet::new(), |_, _| true);
     }
@@ -2160,6 +2167,18 @@ mod tests {
         assert_eq!(totals.batches, 3);
         assert_eq!(totals.index_reads, count);
         Ok(())
+    }
+
+    #[test]
+    fn foreground_counts_distinct_keys() {
+        let mut keys: Vec<_> = (0..INITIAL_LOOKUPS)
+            .map(|n| LookupKey::from_hash(ContentHash::of_bytes(&n.to_le_bytes())))
+            .collect();
+        let last = keys.pop().unwrap();
+        keys.extend_from_within(..);
+        assert!(!Persistence::fills_foreground(keys.iter().copied()));
+        keys.push(last);
+        assert!(Persistence::fills_foreground(keys.into_iter()));
     }
 
     #[test]

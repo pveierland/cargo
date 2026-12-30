@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use cargo_util::collections::HashMap;
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util::paths;
 
 use super::{BuildRunner, CandidateFile, ContentHash, InputDigest, LookupKey, RootedPath, Unit};
@@ -50,6 +50,28 @@ pub(super) fn priorities<'a>(
         *cost = cost.saturating_add(stride.saturating_mul(depth));
     }
     costs
+}
+
+/// A native script may need to transfer a whole output tree before
+/// another script can use it. Among background reads that are still
+/// waiting, favor these runs together with their dirty prerequisites.
+pub(super) fn prioritize_native(
+    runner: &BuildRunner<'_, '_>,
+    waiting: &mut [(&Unit, Option<LookupKey>)],
+) {
+    // The caller sorted the waiting units by decreasing cost. Walk
+    // them backwards to propagate the hint from consumers to producers.
+    let mut needed = HashSet::default();
+    for &(unit, key) in waiting.iter().rev() {
+        if (key.is_some() && super::runs::native_output_candidate(unit)) || needed.contains(unit) {
+            needed.insert(unit);
+            needed.extend(runner.scheduled_deps(unit).iter().map(|dep| &dep.unit));
+        }
+    }
+    if !needed.is_empty() {
+        // Stable partition preserves the ordering along each chain.
+        waiting.sort_by_key(|(unit, _)| !needed.contains(*unit));
+    }
 }
 
 const MAX_SOURCE: u64 = 256 * 1024;

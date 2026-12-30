@@ -78,9 +78,9 @@ const RUN: &str = "[RUNNING] [..]/out/build_script_build[..]";
 const LEAF: &str = "[RUNNING] [..]rustc --crate-name leaf [..]";
 const MID: &str = "[RUNNING] [..]rustc --crate-name mid [..]";
 
-#[cargo_test]
-fn prefetch_starts_with_runnable_dependencies() {
-    let output = check(&fixture("consumer", SOURCE))
+fn planned_lookups(cmd: &mut Execs) -> Vec<String> {
+    let output = cmd
+        .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
         .env(
             "CARGO_STORAGE_DIR",
             cargo_test_support::paths::root().join("shared"),
@@ -88,15 +88,92 @@ fn prefetch_starts_with_runnable_dependencies() {
         .env("CARGO_LOG", "cargo::shared_storage=trace")
         .run();
     let log = String::from_utf8(output.stderr).unwrap();
-    let lookups: Vec<_> = log
-        .lines()
+    log.lines()
         .filter_map(|line| {
             line.split_once("build cache lookup target=")
                 .and_then(|(_, fields)| fields.split_once(" key="))
-                .map(|(name, _)| name)
+                .map(|(name, _)| name.to_owned())
         })
-        .collect();
+        .collect()
+}
+
+#[cargo_test]
+fn prefetch_starts_with_runnable_dependencies() {
+    let lookups = planned_lookups(&mut check(&fixture("consumer", SOURCE)));
     assert_eq!(lookups, ["leaf", "mid", "app"]);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn prefetch_plans_native_runs_after_ready_units_before_other_waiting_units() {
+    use cargo_test_support::registry::Package;
+
+    Package::new("native", "1.0.0")
+        .links("native")
+        .build_dep("helper", "1")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='native'\nversion='1.0.0'\nedition='2021'\nlinks='native'\n\
+             [build-dependencies]\nhelper='1'",
+        )
+        .file("build.rs", "fn main() {}")
+        .file("src/lib.rs", "")
+        .publish();
+    for name in ["leaf", "helper", "left", "right"] {
+        Package::new(name, "1.0.0").file("src/lib.rs", "").publish();
+    }
+    for (name, dep) in [
+        ("early", "leaf"),
+        ("middle", "early"),
+        ("late", "middle"),
+        ("outer", "late"),
+    ] {
+        Package::new(name, "1.0.0")
+            .dep(dep, "1")
+            .file("src/lib.rs", "")
+            .publish();
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n\
+             [dependencies]\nouter='1'\nnative='1'\nleft='1'\nright='1'\n\
+             [profile.dev]\ntrim-paths='all'\nincremental=false",
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let mut lookups = planned_lookups(&mut check(&p));
+    // The four ready libraries fill the foreground. The script needs
+    // helper, and its run and compiler both precede the longer chain.
+    assert_eq!(lookups.len(), 12, "{lookups:?}");
+    lookups[..4].sort();
+    assert_eq!(&lookups[..4], ["helper", "leaf", "left", "right"]);
+    assert_eq!(
+        &lookups[4..8],
+        [
+            "build-script-build",
+            "build-script-build",
+            "early",
+            "middle"
+        ]
+    );
+    assert_eq!(lookups.last().unwrap(), "app");
+
+    // Without a script result to fetch, the longer chain leads again.
+    let lookups = planned_lookups(
+        check(&p)
+            .arg("--target-dir")
+            .arg("no-share")
+            .env("CARGO_BUILD_CACHE_CHECK_SCRIPT_RUNS", "false"),
+    );
+    assert_eq!(lookups[4], "early", "{lookups:?}");
+    assert_eq!(
+        lookups
+            .iter()
+            .filter(|name| *name == "build-script-build")
+            .count(),
+        1
+    );
 }
 
 #[cargo_test]

@@ -3618,7 +3618,10 @@ rebuilding. The bonus scales with the number of direct dependencies
 relative to the widest such suite. Equally wide suites receive equal
 weight. Paths leading to compiled procedural macros break ties between
 prerequisites. These priorities can move a unit ahead of others with
-more consumers. Newly runnable units can
+more consumers. When ready lookups fill the first four slots, the
+background queue favors registry build scripts that declare `links`
+and their prerequisites among units still waiting to run. This gives
+large native output trees more time to transfer. Newly runnable units can
 move ahead of speculative work. A waiting lookup yields its compiler
 slot so that unrelated work can run. If the last ready command builds
 a requested executable or test, an idle scheduler can wait for a
