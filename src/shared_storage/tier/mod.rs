@@ -136,11 +136,24 @@ fn retryable(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Transfer the ingredients to the worker, never its live HTTP pool.
+type OpenTier = Box<dyn FnOnce() -> Box<dyn Tier> + Send>;
+
+/// A cancelled read says nothing about provider health. Repeated stalls
+/// that use the full foreground budget must still bound subsequent reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+enum PrefetchStop {
+    #[error("storage prefetch cancelled")]
+    Cancelled,
+    #[error("storage prefetch deadline expired")]
+    Deadline,
+}
+
 /// A single worker owns the connection. Fetches write only to private files.
-trait Tier: Send {
+trait Tier {
     /// Open an independent connection in the same trust domain. Only
     /// the original worker can start a service.
-    fn fork(&self) -> Option<Box<dyn Tier>> {
+    fn fork(&self) -> Option<OpenTier> {
         None
     }
 
@@ -159,6 +172,23 @@ trait Tier: Send {
     /// Stable repository identity. Read-only tiers have no upload destination.
     fn repository(&mut self) -> CargoResult<Option<ContentHash>>;
     fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch>;
+    /// Only speculative reads may be interrupted. A publisher can read
+    /// the same index on the same connection after prefetch stops.
+    fn prefetch_blob(
+        &mut self,
+        blob: Blob,
+        into: &mut File,
+        _stop: &dyn Fn() -> Option<PrefetchStop>,
+    ) -> CargoResult<Fetch> {
+        self.get(blob, into)
+    }
+    fn prefetch_index(
+        &mut self,
+        key: LookupKey,
+        _stop: &dyn Fn() -> Option<PrefetchStop>,
+    ) -> CargoResult<Option<Root>> {
+        self.read(key)
+    }
     /// Snapshot transport records have a tighter bound than the provider's
     /// object size limit. Read into private memory when possible.
     #[cfg(target_os = "linux")]
@@ -281,14 +311,14 @@ pub(crate) fn prepare_virtual_paths(gctx: &GlobalContext) -> CargoResult<()> {
 fn configured_tier(
     gctx: &GlobalContext,
     store: &Store,
-) -> CargoResult<Option<(PathBuf, Box<dyn Tier>)>> {
+) -> CargoResult<Option<(PathBuf, OpenTier)>> {
     #[cfg(not(unix))]
     let _ = store;
     match Destination::configured(gctx)? {
         Some(Destination::Directory(dir)) => {
             let path = dir.join("cargo").join("v1");
             let tier = Box::new(directory::Directory::new(&path));
-            Ok(Some((path, tier)))
+            Ok(Some((path, Box::new(move || tier))))
         }
         #[cfg(unix)]
         Some(Destination::Service { endpoint, command }) if gctx.network_allowed() => {
@@ -305,15 +335,17 @@ fn configured_tier(
             } else {
                 command
             };
-            let tier = ipc::Client::new(
-                endpoint.clone(),
-                store.layout.staging.clone(),
-                command,
-                timeout,
-            );
+            let path = endpoint.clone();
+            let staging = store.layout.staging.clone();
             #[cfg(target_os = "linux")]
-            let tier = tier.with_sealed_packs(config::sealed_packs(gctx)?);
-            Ok(Some((endpoint, Box::new(tier))))
+            let sealed_packs = config::sealed_packs(gctx)?;
+            let open: OpenTier = Box::new(move || {
+                let tier = ipc::Client::new(endpoint, staging, command, timeout);
+                #[cfg(target_os = "linux")]
+                let tier = tier.with_sealed_packs(sealed_packs);
+                Box::new(tier)
+            });
+            Ok(Some((path, open)))
         }
         _ => Ok(None),
     }
@@ -372,10 +404,10 @@ impl SnapshotReader<'_> {
 
     fn provider(&mut self) -> CargoResult<&mut packs::Reader> {
         if self.remote.is_none() {
-            let (_, tier) = configured_tier(self.gctx, self.store)?
+            let (_, open) = configured_tier(self.gctx, self.store)?
                 .context("virtual snapshot missing locally and no storage provider enabled")?;
             self.remote = Some(packs::Reader::open(
-                tier,
+                open(),
                 &self.store.layout,
                 self.key,
                 self.expected,

@@ -449,11 +449,11 @@ fn transfer(
         let worker = (requests.len() > 1)
             .then(|| tier.fork())
             .flatten()
-            .and_then(|mut reader| {
+            .and_then(|open| {
                 let run = &run;
                 std::thread::Builder::new()
                     .name("cargo-snapshot-reader".into())
-                    .spawn_scoped(scope, move || run(&mut *reader))
+                    .spawn_scoped(scope, move || run(open().as_mut()))
                     .ok()
             });
         let mut stats = run(tier)?;
@@ -710,12 +710,13 @@ mod tests {
             wait: Arc<Mutex<mpsc::Receiver<()>>>,
         }
         impl Tier for Reader {
-            fn fork(&self) -> Option<Box<dyn Tier>> {
-                Some(Box::new(Self {
+            fn fork(&self) -> Option<super::super::OpenTier> {
+                let reader = Self {
                     calls: self.calls.clone(),
                     notify: self.notify.clone(),
                     wait: self.wait.clone(),
-                }))
+                };
+                Some(Box::new(move || Box::new(reader)))
             }
             fn get(&mut self, _: Blob, _: &mut File) -> CargoResult<Fetch> {
                 if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {

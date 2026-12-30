@@ -23,7 +23,7 @@ use itertools::Itertools;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
-use super::{Blob, Fetch, Payload, Publication, Root};
+use super::{Blob, Fetch, Payload, PrefetchStop, Publication, Root};
 use super::{
     Candidate, ContentHash, Index, LookupKey, MAX_CANDIDATES, MAX_INDEX, SharedStorageLayout, Tier,
     decode_index, fetch_shared, publish_with_hint,
@@ -1021,7 +1021,8 @@ impl Totals {
 }
 
 /// The foreground wait is bounded independently of the lifetime of a build.
-/// Speculative reads stop on cancellation, including between blob requests.
+/// Speculative reads check cancellation between requests. The IPC client
+/// can also leave a pending read when this same budget expires.
 /// Publication can continue for a bounded time after the last command exits.
 #[derive(Clone, Copy)]
 enum Budget<'a> {
@@ -1045,11 +1046,24 @@ impl<'a> Budget<'a> {
         matches!(self, Self::Fetch { users: Some(count), .. } if count.load(Ordering::Relaxed) == 0)
     }
 
+    fn prefetch_stop(self, now: Instant) -> Option<PrefetchStop> {
+        let Self::Fetch {
+            until, cancelled, ..
+        } = self
+        else {
+            return None;
+        };
+        if self.retired() || cancelled.get().is_some() {
+            return Some(PrefetchStop::Cancelled);
+        }
+        until
+            .filter(|&end| now >= end)
+            .map(|_| PrefetchStop::Deadline)
+    }
+
     fn expired(self, now: Instant) -> bool {
         match self {
-            Self::Fetch {
-                until, cancelled, ..
-            } => self.retired() || cancelled.get().is_some() || until.is_some_and(|end| now >= end),
+            Self::Fetch { .. } => self.prefetch_stop(now).is_some(),
             Self::Publish(stop) => stop.get().is_some_and(|end| now >= *end),
         }
     }
@@ -1105,7 +1119,12 @@ impl Transfer<'_> {
             "storage transfer exceeds item limit"
         );
         let result = operation(self.tier);
-        self.totals.io_time += now.elapsed();
+        // ReadConcurrency divides elapsed I/O by completed and failed
+        // reads. An interrupted read is counted as neither.
+        let end = Instant::now();
+        if result.is_ok() || self.budget.prefetch_stop(end).is_none() {
+            self.totals.io_time += end.duration_since(now);
+        }
         result
     }
 }
@@ -1127,7 +1146,15 @@ impl Tier for Transfer<'_> {
     }
 
     fn get(&mut self, blob: Blob, into: &mut File) -> CargoResult<Fetch> {
-        let result = self.call(|tier| tier.get(blob, into))?;
+        let budget = self.budget;
+        let result = self.call(|tier| match budget {
+            Budget::Fetch { .. } => {
+                // The shared download guard releases its claim even when
+                // interrupted. Waiters check for verified bytes and retry.
+                tier.prefetch_blob(blob, into, &|| budget.prefetch_stop(Instant::now()))
+            }
+            Budget::Publish(_) => tier.get(blob, into),
+        })?;
         self.totals.blob_reads += 1;
         self.totals.bytes_read += into.metadata()?.len();
         Ok(result)
@@ -1202,7 +1229,13 @@ impl Tier for Transfer<'_> {
     }
 
     fn read(&mut self, key: LookupKey) -> CargoResult<Option<Root>> {
-        let root = self.call(|tier| tier.read(key))?;
+        let budget = self.budget;
+        let root = self.call(|tier| match budget {
+            Budget::Fetch { .. } => {
+                tier.prefetch_index(key, &|| budget.prefetch_stop(Instant::now()))
+            }
+            Budget::Publish(_) => tier.read(key),
+        })?;
         self.totals.index_reads += 1;
         if let Some(root) = &root {
             self.totals.bytes_read += root.bytes.len() as u64;
@@ -1244,10 +1277,10 @@ impl Persistence {
     pub(crate) fn start(gctx: &GlobalContext, store: Arc<Store>) -> CargoResult<Option<Self>> {
         let prefetch_timeout =
             super::config::timeout(gctx, "prefetch-timeout-ms", PREFETCH, 10_000)?;
-        let Some((path, tier)) = super::configured_tier(gctx, &store)? else {
+        let Some((path, open)) = super::configured_tier(gctx, &store)? else {
             return Ok(None);
         };
-        match Self::spawn(store, path, tier, prefetch_timeout) {
+        match Self::spawn_with(store, path, open, prefetch_timeout) {
             Ok(mut worker) => {
                 worker.cli_report = gctx.cli_unstable().build_cache_report;
                 Ok(Some(worker))
@@ -1259,10 +1292,20 @@ impl Persistence {
         }
     }
 
+    #[cfg(test)]
     fn spawn(
         store: Arc<Store>,
         path: PathBuf,
-        mut tier: Box<dyn Tier>,
+        tier: Box<dyn Tier + Send>,
+        prefetch_timeout: Duration,
+    ) -> CargoResult<Self> {
+        Self::spawn_with(store, path, Box::new(move || tier), prefetch_timeout)
+    }
+
+    fn spawn_with(
+        store: Arc<Store>,
+        path: PathBuf,
+        open: super::OpenTier,
         prefetch_timeout: Duration,
     ) -> CargoResult<Self> {
         let (tx, rx) = mpsc::sync_channel(CHANNEL);
@@ -1284,6 +1327,7 @@ impl Persistence {
         std::thread::Builder::new()
             .name("cargo-storage".into())
             .spawn(move || {
+                let mut tier = open();
                 let totals = worker.run(tier.as_mut(), path, rx);
                 // The process can end as soon as it has the totals.
                 drop(tier);
@@ -1871,13 +1915,13 @@ impl Lookups<'_> {
         std::thread::scope(|scope| {
             let mut helpers = Vec::new();
             for _ in 1..readers {
-                let Some(mut reader) = tier.fork() else {
+                let Some(open) = tier.fork() else {
                     break;
                 };
                 let worker = std::thread::Builder::new().name("cargo-storage-read".into());
                 let Ok(handle) = worker.spawn_scoped(scope, move || {
                     let mut stats = Totals::default();
-                    run(reader.as_mut(), &mut stats);
+                    run(open().as_mut(), &mut stats);
                     stats
                 }) else {
                     break;
@@ -1977,7 +2021,7 @@ impl Worker {
                     // key and stay on the established connection. The reader
                     // inherits the repository identity but cannot start a service.
                     if count != 0
-                        && let Some(mut reader) = tier.fork()
+                        && let Some(open) = tier.fork()
                     {
                         let store = self.store.clone();
                         let cancelled = self.cancelled.clone();
@@ -1985,6 +2029,7 @@ impl Worker {
                         let handle = std::thread::Builder::new()
                             .name("cargo-storage-prefetch".into())
                             .spawn(move || {
+                                let mut reader = open();
                                 let batch = Lookups {
                                     downloads: Default::default(),
                                     consumers: &consumers,
@@ -2072,7 +2117,7 @@ impl Worker {
     }
 
     fn publisher(&self, tier: &dyn Tier) -> Option<Publisher> {
-        let mut connection = tier.fork()?;
+        let open = tier.fork()?;
         let (wake, rx) = mpsc::sync_channel(1);
         let mut worker = Worker {
             store: self.store.clone(),
@@ -2086,6 +2131,7 @@ impl Worker {
         let handle = std::thread::Builder::new()
             .name("cargo-storage-publish".into())
             .spawn(move || {
+                let mut connection = open();
                 for () in rx {
                     if worker.drain(connection.as_mut()) == Connection::GivenUp {
                         break;
@@ -2182,6 +2228,11 @@ mod tests {
             cancelled: &cancelled,
         };
         let later = now + Duration::from_secs(30);
+        assert_eq!(foreground.prefetch_stop(now), None);
+        assert_eq!(
+            foreground.prefetch_stop(now + PREFETCH),
+            Some(PrefetchStop::Deadline)
+        );
         assert!(foreground.expired(later));
         assert!(!background.expired(later));
         cancelled.set(()).unwrap();
@@ -2191,6 +2242,7 @@ mod tests {
         assert!(!writer.expired(later));
         stop.set(now + FLUSH).unwrap();
         assert!(writer.expired(later));
+        assert_eq!(writer.prefetch_stop(later), None);
     }
 
     #[test]
@@ -2376,7 +2428,60 @@ mod tests {
         consumers.finished(key);
         assert!(budget.retired());
         assert!(budget.expired(Instant::now()));
+        assert_eq!(
+            budget.prefetch_stop(Instant::now()),
+            Some(PrefetchStop::Cancelled)
+        );
         assert!(cancelled.get().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn last_consumer_interrupts_in_flight_index_and_blob_reads() -> CargoResult<()> {
+        use super::super::{Downloads, ipc::tests::interrupt_get};
+
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("local"))?;
+        let downloads = Downloads::default();
+        let blob = Blob::Object(ContentHash::of_bytes(b"data"));
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"shared"));
+        let cancelled = OnceLock::new();
+        for index in [true, false] {
+            let mut consumers = Consumers::default();
+            consumers.register(key);
+            let budget = Budget::Fetch {
+                until: None,
+                cancelled: &cancelled,
+                users: None,
+            }
+            .for_lookup(&consumers, key);
+            let mut totals = Totals::default();
+            interrupt_get(
+                || consumers.finished(key),
+                |tier| {
+                    let mut transfer = Transfer {
+                        tier,
+                        totals: &mut totals,
+                        uploaded: &Uploads::default(),
+                        budget,
+                        operations: 0,
+                    };
+                    if index {
+                        transfer.read(key)?;
+                    } else {
+                        downloads.install(&mut transfer, &store.layout, blob, || {})?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert!(budget.retired());
+            assert!(cancelled.get().is_none());
+            assert_eq!(totals.index_reads + totals.blob_reads, 0);
+            assert_eq!(totals.io_time, Duration::ZERO);
+        }
+        assert!(downloads.active.lock().unwrap().is_empty());
+        assert!(!blob.path(&store.layout).try_exists()?);
+        Ok(())
     }
 
     #[test]
@@ -3266,7 +3371,7 @@ mod tests {
     struct GivenUp(Directory);
 
     impl Tier for GivenUp {
-        fn fork(&self) -> Option<Box<dyn Tier>> {
+        fn fork(&self) -> Option<super::super::OpenTier> {
             self.0.fork()
         }
         fn repository(&mut self) -> CargoResult<Option<ContentHash>> {

@@ -94,8 +94,9 @@ fn copy(blob: Blob, path: &Path, dest: &mut File) -> CargoResult<Fetch> {
 }
 
 impl Tier for Directory {
-    fn fork(&self) -> Option<Box<dyn Tier>> {
-        Some(Box::new(self.clone()))
+    fn fork(&self) -> Option<super::OpenTier> {
+        let directory = self.clone();
+        Some(Box::new(move || Box::new(directory)))
     }
 
     fn repository(&mut self) -> CargoResult<Option<ContentHash>> {

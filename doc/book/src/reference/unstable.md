@@ -3769,9 +3769,11 @@ when Cargo cannot verify the final command or its inputs. Lease probes do
 not emit a second eligibility decision. At shutdown the storage worker
 reports bytes read and written, uploads, misses, conflicts, cancellations
 and pending work. Read and write counts include completed index and blob
-operations, including absent keys and conflicting writes. I/O time sums the
-time spent on each operation, including failures. At most four concurrent
-readers prefetch later results, bounded by the build's job count. Cargo
+operations, including absent keys and conflicting writes. I/O time includes
+successful and failed operations. It excludes prefetch reads interrupted by
+cancellation, the last consumer finishing or the foreground deadline.
+At most four concurrent readers prefetch later results, bounded by the
+build's job count. Cargo
 reduces concurrency on sustained latency, falling throughput with rising
 latency, or repeated failures. Bytes count payloads, excluding framing.
 By default Cargo waits up to 250 ms for the first four lookups. It can continue
@@ -4888,6 +4890,15 @@ An artifact can require several requests. Longer waits can delay a local
 build when a service is unavailable. Neither setting changes the publication
 wait. Cargo accepts these settings only from the user, environment or
 command line.
+
+When Cargo cancels a prefetch, a foreground lookup runs out of time or
+its last consumer finishes, Cargo can disconnect a speculative provider
+read before the request deadline. After three stalled requests reach the
+foreground deadline without a successful read, that worker stops prefetching.
+Retiring a consumer does not count against this limit. A later connection
+must still identify the same repository. Disconnecting a read does not
+cancel publication, interrupt a blocking filesystem operation, stop the
+provider or undo stored data.
 
 ### Waiting for build cache publication
 
