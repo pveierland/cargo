@@ -401,6 +401,49 @@ fn local_archives_preserve_library_bytes_through_collection_and_repair() {
     if !supported() {
         return;
     }
+    check_local_archive(true);
+}
+
+#[cargo_test]
+fn local_archives_preserve_physical_workspace_libraries() {
+    check_local_archive(false);
+}
+
+#[cargo_test]
+fn local_archives_leave_physical_registry_dependencies_whole() {
+    Package::new("large_registry", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "pub static DATA: [u8; 9 << 20] = [19; 9 << 20];",
+        )
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname='small'\nversion='0.1.0'\nedition='2024'\n\
+            [dependencies]\nlarge_registry='1'\n\
+            [profile.dev]\ndebug=0\nincremental=false\ntrim-paths='all'",
+        )
+        .file("src/lib.rs", "pub use large_registry::DATA;")
+        .build();
+    p.cargo("build -Zbuild-cache --config build-cache.local-archives=true")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env("CARGO_LOG", "cargo::shared_storage=debug")
+        .with_stderr_does_not_contain("[..]captured local library archive[..]")
+        .run();
+    let library = p
+        .glob("target/debug/build/large_registry/*/out/*.rlib")
+        .next()
+        .unwrap()
+        .unwrap();
+    let bytes = std::fs::read(library).unwrap();
+    assert!(bytes.len() > 8 << 20);
+    let hash = blake3::hash(&bytes).to_hex();
+    let objects = cargo_test_support::paths::home().join(".cargo/storage/v2/objects");
+    assert!(objects.join(&hash[..2]).join(&hash[2..]).is_file());
+}
+
+fn check_local_archive(virtual_paths: bool) {
     let lib = |root| {
         project()
             .at(root)
@@ -411,10 +454,23 @@ fn local_archives_preserve_library_bytes_through_collection_and_repair() {
             .file("src/lib.rs", "pub static DATA: [u8; 9 << 20] = [19; 9 << 20];")
             .build()
     };
+    let command = |p: &Project| {
+        let args = "build -v -Zbuild-cache";
+        let mut cmd = if virtual_paths {
+            virtual_cargo(p, args)
+        } else {
+            let mut cmd = p.cargo(args);
+            cmd.masquerade_as_nightly_cargo(&["build-cache"])
+                .args(&["--config", "profile.dev.trim-paths='all'"])
+                .args(&["--config", "profile.dev.debug=0"]);
+            cmd
+        };
+        cmd.env("CARGO_LOG", "cargo::shared_storage=debug");
+        cmd
+    };
     let build = |p: &Project| {
-        let mut cmd = virtual_cargo(p, "build -v -Zbuild-cache");
-        cmd.args(&["--config", "build-cache.local-archives=true"])
-            .env("CARGO_LOG", "cargo::shared_storage=debug");
+        let mut cmd = command(p);
+        cmd.args(&["--config", "build-cache.local-archives=true"]);
         cmd
     };
     let first = lib("archive-first");
@@ -442,7 +498,8 @@ fn local_archives_preserve_library_bytes_through_collection_and_repair() {
     };
     collect("1GB");
     let second = lib("archive-second");
-    build(&second)
+    // Turning off new captures must not disable an existing local recipe.
+    command(&second)
         .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
         .run();
     assert_eq!(blake3::hash(&bytes(&second)), blake3::hash(&expected));
@@ -460,8 +517,33 @@ fn local_archives_preserve_library_bytes_through_collection_and_repair() {
     build(&lib("archive-fourth"))
         .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
         .run();
+    if !virtual_paths {
+        // A configured provider needs whole objects even when the same
+        // outputs are already available as a local recipe.
+        let provider = cargo_test_support::paths::root().join("provider");
+        let fifth = lib("archive-fifth");
+        build(&fifth)
+            .env("CARGO_STORAGE_DIR", &provider)
+            .with_stderr_contains("[RUNNING] [..]rustc --crate-name large [..]")
+            .with_stderr_does_not_contain("[..]captured local library archive[..]")
+            .run();
+        assert_eq!(bytes(&fifth), expected);
+        assert!(objects.join(&hash[..2]).join(&hash[2..]).is_file());
+    }
     collect("0");
     assert!(!chunk.path().exists());
+    let offline = lib("archive-offline");
+    build(&offline)
+        .arg("--offline")
+        .env(
+            "CARGO_STORAGE_ENDPOINT",
+            cargo_test_support::paths::root().join("unreachable.sock"),
+        )
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name large [..]")
+        .with_stderr_does_not_contain("[..]captured local library archive[..]")
+        .run();
+    assert_eq!(bytes(&offline), expected);
+    assert!(objects.join(&hash[..2]).join(&hash[2..]).is_file());
 }
 
 #[cargo_test]

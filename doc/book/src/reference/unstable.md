@@ -2438,20 +2438,31 @@ to keep the target ready for repeated commands.
 
 ### Local library archives
 
-To save local storage across related builds, try the following with
-`-Zbuild-cache` and `-Zvirtual-paths` together.
+To save local storage across edits to large libraries, try the following
+with `-Zbuild-cache`. On physical paths the workspace library must already
+be eligible for sharing. This requires [`trim-paths`](profiles.md#trim-paths)
+set to `"all"` or `"object"` in the active profile. For example, to try
+this with full trimming in a development build, use the following Cargo
+configuration.
 
 ```toml
+[profile.dev]
+trim-paths = "all"
+
 [build-cache]
 local-archives = true
 ```
 
-When there is no persistence provider, Cargo can store the members of a
-new large `.rlib` separately in the existing object store. Identical payloads
-share storage across library versions. Cargo checks the member contents
+When there is no persistence provider configured, Cargo can store the
+members of a new large `.rlib` separately in the existing object store.
+On physical paths this applies to workspace members. With
+`-Zvirtual-paths` it also applies to dependencies outside the workspace,
+and the virtual layout can satisfy the path requirements without trimming.
+Identical payloads share storage across library versions. Cargo checks the member contents
 and the complete archive digest before installing a private copy. Missing
 or damaged objects cause a cache miss. The final output is still a normal
 library. Reading and writing many objects can take longer than using one file.
+For a single revision the extra objects can also use more space.
 
 The experimental writer handles ordinary archives from 8 MiB through
 2 GiB with 2 to 1,024 ASCII member headers. It splits payloads at 8 MiB

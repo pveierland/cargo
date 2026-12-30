@@ -251,10 +251,11 @@ impl UnitCache {
             BTreeSet::new()
         };
         let local_archives = persistence.is_none()
-            && gctx.virtual_paths.is_some()
             && gctx
                 .get::<Option<bool>>(["build-cache", "local-archives"])?
-                .unwrap_or(false);
+                .unwrap_or(false)
+            // A configured provider can be offline. It expects whole objects.
+            && super::tier::Destination::configured(gctx)?.is_none();
         let configured = runner.compilation.guarded_env_config()?;
         let relative_environment = if configured.is_empty() {
             BTreeSet::new()
@@ -947,6 +948,8 @@ impl Product {
 
 pub(crate) struct Recipe {
     unit: UnitIndex,
+    /// A storage choice only. Never changes the compiler request or output.
+    local_archive: bool,
     isolated: Option<Arc<crate::context::LibraryInputs>>,
     excluded: Vec<PathBuf>,
     product: Product,
@@ -1115,6 +1118,12 @@ impl Recipe {
             cwd,
             workspace: workspace.to_owned(),
             relocated_workspace: false,
+            // Retain the virtual layout's existing coverage. On physical
+            // paths focus on edited members, where several large archives
+            // can share codegen objects between revisions.
+            local_archive: cache.local_archives
+                && product == Product::Library
+                && (cache.virtual_paths.is_some() || runner.bcx.ws.is_member(&unit.pkg)),
             cache,
             outputs,
             unpacked: dwo::supported(unit, product),
@@ -2625,8 +2634,7 @@ impl Request {
                 local_key = Some(key);
                 hash
             };
-            if recipe.cache.local_archives
-                && recipe.product == Product::Library
+            if recipe.local_archive
                 && path.extension() == Some(OsStr::new("rlib"))
                 && let Some((file, archive)) = super::archive::Archive::capture(store, &path, hash)?
             {
