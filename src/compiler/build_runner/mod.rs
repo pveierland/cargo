@@ -77,6 +77,9 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Only the built-in executor can postpone command construction without
     /// changing when clients see their initialization callbacks.
     command_preparation: CommandPreparation,
+    /// All executors sharing a build directory must agree on freshness,
+    /// even if the shared store could not be opened.
+    pub(crate) local_packages: BTreeSet<PackageId>,
     /// Only the built-in executor may substitute a cached compilation.
     pub(crate) unit_cache: Option<Arc<crate::shared_storage::build_cache::UnitCache>>,
     /// A large collection of information about the result of the entire compilation.
@@ -162,6 +165,7 @@ enum BuildAttemptOutcome<'a, 'gctx> {
     },
     RetryExclusively {
         recovery: Recovery,
+        local_packages: BTreeSet<PackageId>,
         collisions: HashMap<Unit, HashSet<PathBuf>>,
         jobserver: Client,
         fingerprint_log: Option<Box<FingerprintLog<'a>>>,
@@ -172,6 +176,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// The requested locking policy for this compilation attempt.
     pub(super) fn build_dir_use(&self) -> BuildDirUse {
         self.build_dir_use
+    }
+
+    /// Whether the workspace or the user explicitly excluded this package.
+    pub(crate) fn excludes_package(&self, unit: &Unit) -> bool {
+        !self.local_packages.is_empty() && self.local_packages.contains(&unit.pkg.package_id())
     }
 
     /// A caller-supplied executor and a mandatory command both require
@@ -216,7 +225,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             }
         };
 
-        Self::with_jobserver(bcx, Self::default_build_dir_use(bcx), jobserver)
+        let mut runner = Self::with_jobserver(bcx, Self::default_build_dir_use(bcx), jobserver)?;
+        if bcx.gctx.cli_unstable().build_cache && !bcx.build_config.dry_run {
+            runner.local_packages = crate::shared_storage::build_cache::local_packages(&runner)?;
+        }
+        Ok(runner)
     }
 
     fn with_jobserver(
@@ -229,6 +242,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             build_dir_use,
             command_preparation: CommandPreparation::Eager,
             unit_cache: None,
+            local_packages: BTreeSet::new(),
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
             build_explicit_deps: HashMap::default(),
@@ -296,6 +310,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             BuildAttemptOutcome::Complete { compilation } => Ok(compilation),
             BuildAttemptOutcome::RetryExclusively {
                 recovery,
+                local_packages,
                 collisions,
                 jobserver,
                 fingerprint_log,
@@ -317,6 +332,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     cache.reset_attempt();
                 }
                 runner.unit_cache = unit_cache;
+                runner.local_packages = local_packages;
                 runner.collisions = collisions;
                 runner.fingerprint_log = fingerprint_log;
                 match runner.compile_attempt(exec, Some(recovery))? {
@@ -601,6 +617,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     fn retry(self, reason: RetryReason) -> BuildAttemptOutcome<'a, 'gctx> {
         BuildAttemptOutcome::RetryExclusively {
             recovery: self.locks.recovery(reason),
+            local_packages: self.local_packages,
             collisions: self.collisions,
             jobserver: self.jobserver,
             fingerprint_log: self.fingerprint_log,

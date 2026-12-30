@@ -8,7 +8,7 @@ use crate::workspace::{BuildCacheSharing, PackageId, PackageIdSpecQuery};
 
 /// Either policy may keep an output private. Resolve the package specs
 /// against the same graph used for prefetch, admission and execution.
-pub(super) fn local_packages(runner: &BuildRunner<'_, '_>) -> CargoResult<BTreeSet<PackageId>> {
+pub(crate) fn local_packages(runner: &BuildRunner<'_, '_>) -> CargoResult<BTreeSet<PackageId>> {
     let bcx = runner.bcx;
     let specs = super::super::tier::local_packages(bcx.gctx)?;
     let mut local = BTreeSet::new();
@@ -34,14 +34,13 @@ pub(super) fn policy(runner: &BuildRunner<'_, '_>, unit: &Unit) -> BuildCacheSha
     // Without a package override, no path through a procedural macro can
     // change the answer. Avoid walking the same dependencies for every
     // prefetch, lease probe and compilation.
-    let Some(cache) = &runner.unit_cache else {
+    if runner.unit_cache.is_none() {
         return BuildCacheSharing::Local;
-    };
-    if cache.local_packages.is_empty() {
+    }
+    if runner.local_packages.is_empty() {
         return BuildCacheSharing::Shared;
     }
-    let local = |unit: &Unit| cache.local_packages.contains(&unit.pkg.package_id());
-    if local(unit) {
+    if runner.excludes_package(unit) {
         return BuildCacheSharing::Local;
     }
     let mut seen = BTreeSet::new();
@@ -53,7 +52,7 @@ pub(super) fn policy(runner: &BuildRunner<'_, '_>, unit: &Unit) -> BuildCacheSha
             } else {
                 reached
             };
-            if reached == Reached::ThroughMacro && local(dep) {
+            if reached == Reached::ThroughMacro && runner.excludes_package(dep) {
                 return BuildCacheSharing::Local;
             }
             // The request contains the output of a build script.

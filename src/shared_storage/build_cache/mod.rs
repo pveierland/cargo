@@ -38,6 +38,7 @@ pub(crate) mod runs;
 pub(crate) mod script;
 mod searches;
 mod sharing;
+pub(crate) use sharing::local_packages;
 mod stage;
 mod toolchain;
 mod verify;
@@ -171,7 +172,6 @@ impl CheckPolicy {
 
 pub(crate) struct UnitCache {
     check: CheckPolicy,
-    local_packages: BTreeSet<crate::workspace::PackageId>,
     history: bool,
     report: Option<Arc<report::Report>>,
     host_link_id: Option<String>,
@@ -241,7 +241,6 @@ impl UnitCache {
             return Ok(None);
         };
         let check = CheckPolicy::for_build(runner)?;
-        let local_packages = sharing::local_packages(runner)?;
         let folders = Folders::of_user(gctx);
         let native_folders = super::tier::native_folders(gctx)?;
         let persistence = Persistence::start(gctx, store.clone())?;
@@ -290,7 +289,6 @@ impl UnitCache {
         }
         Ok(Some(Self {
             check,
-            local_packages,
             macro_contracts: macro_contract::Contracts::load(gctx)?,
             history: gctx.cache_observer().is_some(),
             report: report::Report::enabled(gctx),

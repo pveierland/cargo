@@ -126,6 +126,57 @@ fn pure_macro() {
     assert_value(&p, 42);
 }
 
+fn reexport_macro(p: &Project) {
+    // Only the facade directly depends on the macro. The consumer
+    // expands it while rustc is writing an ordinary rlib.
+    p.change_file(
+        "facade/Cargo.toml",
+        &p.read_file("consumer/Cargo.toml")
+            .replace("consumer", "facade"),
+    );
+    p.change_file("facade/src/lib.rs", "pub use probe::value;");
+    p.change_file(
+        "consumer/Cargo.toml",
+        &p.read_file("consumer/Cargo.toml").replace(
+            r#"probe = { path = "../probe" }"#,
+            r#"facade = { path = "../facade" }"#,
+        ),
+    );
+    p.change_file(
+        "consumer/src/lib.rs",
+        "pub fn value() -> u32 { facade::value!() }",
+    );
+}
+
+#[cargo_test]
+fn local_macro_selection_reaches_reexports_on_check() {
+    let p = worktree("reexport", "42");
+    reexport_macro(&p);
+    let selector = [
+        "--config",
+        "storage.build-cache-local-packages=['probe@0.1.0']",
+    ];
+    // Start without shared entries so a change of policy is visible as
+    // a compiler invocation even when sharing is enabled again.
+    p.cargo("check").run();
+    cargo(&p, "check")
+        .args(&selector)
+        .with_stderr_contains(CONSUMER)
+        .run();
+    cargo(&p, "check").with_stderr_contains(CONSUMER).run();
+    cargo(&p, "check")
+        .args(&selector)
+        .with_stderr_contains(CONSUMER)
+        .run();
+    p.cargo("check -v")
+        .args(&selector)
+        .with_stderr_contains(CONSUMER)
+        .run();
+    p.cargo("check -v")
+        .with_stderr_contains("[FRESH] consumer [..]")
+        .run();
+}
+
 #[cargo_test]
 fn reexported_macro_reads_linker_argument() {
     const BODY: &str = r#"
@@ -149,25 +200,7 @@ fn reexported_macro_reads_linker_argument() {
         ("changed", "two", Reuse::Local, 2),
     ] {
         let p = worktree(name, BODY);
-        // Only the facade directly depends on the macro. The consumer
-        // expands it while rustc is writing an ordinary rlib.
-        p.change_file(
-            "facade/Cargo.toml",
-            &p.read_file("consumer/Cargo.toml")
-                .replace("consumer", "facade"),
-        );
-        p.change_file("facade/src/lib.rs", "pub use probe::value;");
-        p.change_file(
-            "consumer/Cargo.toml",
-            &p.read_file("consumer/Cargo.toml").replace(
-                r#"probe = { path = "../probe" }"#,
-                r#"facade = { path = "../facade" }"#,
-            ),
-        );
-        p.change_file(
-            "consumer/src/lib.rs",
-            "pub fn value() -> u32 { facade::value!() }",
-        );
+        reexport_macro(&p);
         let linker = tools.root().join(dir).join("driver");
         let mut cmd = cargo(&p, "build");
         cmd.arg("--target")
@@ -1734,16 +1767,66 @@ fn package_without_sharing() {
     build("local helper", Some("helper"), Reuse::Local);
 }
 
-/// Neither observation nor the environment check finds a name that a macro
-/// computes. Only a rebuild with another environment does.
+// Neither observation nor the environment check finds a name that a macro
+// computes. Only a rebuild with another environment does.
+const UNTRACKED_LIMIT: &str = r#"
+    let name = ["PROBE", "LIMIT"].join("_");
+    std::env::var(name).map_or(0, |value| value.parse().unwrap())
+"#;
+
+#[cargo_test]
+fn local_macro_invalidates_a_restored_target() {
+    Package::new("sibling", "1.0.0")
+        .file("src/lib.rs", "")
+        .publish();
+    let tree = |root| {
+        let p = worktree(root, UNTRACKED_LIMIT);
+        let manifest = p.read_file("consumer/Cargo.toml");
+        p.change_file(
+            "consumer/Cargo.toml",
+            &format!("{manifest}\nsibling = '1'\n"),
+        );
+        p
+    };
+    cargo(&tree("producer"), "build")
+        .env("PROBE_LIMIT", "42")
+        .run();
+    let p = tree("other");
+    cargo(&p, "build")
+        .env("PROBE_LIMIT", "17")
+        .with_stderr_does_not_contain(CONSUMER)
+        .run();
+    assert_value(&p, 42);
+
+    // Keep the same target, including the stale expansion.
+    let build = |version: &str| {
+        let mut cmd = cargo(&p, "build");
+        cmd.env("PROBE_LIMIT", "17").arg("--config").arg(format!(
+            "storage.build-cache-local-packages=['probe@{version}']"
+        ));
+        cmd
+    };
+    build("0.1.1")
+        .with_stderr_contains("[FRESH] consumer [..]")
+        .run();
+    assert_value(&p, 42);
+    build("0.1.0")
+        .with_stderr_contains("[FRESH] sibling [..]")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name probe [..]")
+        .with_stderr_contains(CONSUMER)
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
+        .run();
+    assert_value(&p, 17);
+    build("0.1.0")
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .run();
+    assert_value(&p, 17);
+}
+
 #[cargo_test]
 fn verification_rejects_a_stale_expansion() {
-    const BODY: &str = r#"
-        let name = ["PROBE", "LIMIT"].join("_");
-        std::env::var(name).map_or(0, |value| value.parse().unwrap())
-    "#;
     let build = |root: &str, limit: &str| {
-        let p = worktree(root, BODY);
+        let p = worktree(root, UNTRACKED_LIMIT);
         let mut cmd = cargo(&p, "build");
         cmd.env("PROBE_LIMIT", limit);
         (p, cmd)

@@ -1712,6 +1712,15 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         calculate_normal(build_runner, unit)?
     };
 
+    // A newly excluded package may still have a fresh, restored result.
+    // Its fingerprint reaches consumers through the ordinary dependency
+    // hashes, including reexported macros. Overridden scripts never run.
+    if build_runner.excludes_package(unit)
+        && !(unit.mode.is_run_custom_build() && fingerprint.outputs.is_empty())
+    {
+        fingerprint.config = util::hash_u64(("build-cache-local-package-v1", fingerprint.config));
+    }
+
     if build_runner.locks.keys().is_some() {
         for dep in &fingerprint.deps {
             build_runner

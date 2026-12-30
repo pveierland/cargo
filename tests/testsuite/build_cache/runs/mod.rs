@@ -257,6 +257,19 @@ fn silent_script_uses_overridden_metadata() {
     cargo(&p, "check")
         .with_stderr_contains("[FRESH] member [..]")
         .run();
+
+    // The exclusion affects the library, but the script has no executable
+    // or restored output. Its fingerprint describes only the override.
+    let mut hashes =
+        p.glob("target/debug/build/dep/*/fingerprint/run-build-script-build-script-build");
+    let marker = hashes.next().unwrap().unwrap();
+    assert!(hashes.next().is_none());
+    let before = p.read_file(&marker);
+    cargo(&p, "check")
+        .args(&["--config", "storage.build-cache-local-packages=['dep']"])
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name dep [..]")
+        .run();
+    assert_eq!(before, p.read_file(marker));
 }
 
 #[cargo_test]
@@ -1205,6 +1218,23 @@ fn nobody_waits_again_for_an_unobserved_script() {
             assert_eq!(count(&messages, WAITS), 0, "{messages:#?}");
         }
     }
+}
+
+#[cargo_test]
+fn workspace_exclusion_reruns_a_restored_script_once() {
+    let script = GENERATE.replace("create_dir(", "create_dir_all(");
+    executes(&worktree("producer", &script, INCLUDE));
+    let p = worktree("other", &script, INCLUDE);
+    reuses(&p);
+    p.change_file(
+        "Cargo.toml",
+        &format!("{MANIFEST}\n[workspace.build-cache.package.member]\nshare = false\n"),
+    );
+    executes(&p);
+    cargo(&p, "check")
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_contains("[FRESH] member [..]")
+        .run();
 }
 
 #[cargo_test]

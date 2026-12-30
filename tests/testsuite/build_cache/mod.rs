@@ -157,6 +157,38 @@ fn local_package_version_preserves_workspace_exclusions() {
 }
 
 #[cargo_test]
+fn local_package_stays_fresh_during_verification_and_install() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .publish();
+    let p = app("local");
+    let manifest = p.read_file("Cargo.toml");
+    p.change_file(
+        "Cargo.toml",
+        &format!("{manifest}\n[workspace.build-cache.package.regdep]\nshare = false\n"),
+    );
+    let run = |command: &str| {
+        let mut cmd = p.cargo(command);
+        // install and build can otherwise pick different debug information
+        // defaults for this compiler, producing different dependency units.
+        cmd.args(&["-v", "-Zbuild-cache"])
+            .env("CARGO_PROFILE_DEV_DEBUG", "2")
+            .masquerade_as_nightly_cargo(&["build-cache"]);
+        cmd
+    };
+    run("build").run();
+    for command in [
+        "package --allow-dirty",
+        "install --path . --debug --locked",
+        "build",
+    ] {
+        run(command)
+            .with_stderr_contains("[FRESH] regdep [..]")
+            .run();
+    }
+}
+
+#[cargo_test]
 fn sharing_policy_diagnostics() {
     Package::new("regdep", "0.1.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 42 }")

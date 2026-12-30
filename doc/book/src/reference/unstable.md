@@ -4419,10 +4419,18 @@ specification to restrict it further. A project configuration file cannot
 set this list. A package stays private if either the workspace or the user
 excludes it.
 
-After a verification mismatch, exclude the affected macro and build with
-a fresh target directory. Excluding a package prevents new cache reads and
-publications for it. It leaves existing target files and fingerprints in
-place, and verification alone does not change later sharing policy.
+With `-Zbuild-cache`, adding an exclusion invalidates the package's
+local fingerprints. Cargo checks its dependents again, including users of
+reexported macros. Subsequent builds with the same selection can stay
+fresh. This also applies when verifying a package in the same build
+directory. Use the same settings for all commands sharing that directory.
+Switching the cache off or removing an exclusion can cause another rebuild.
+
+After a verification mismatch, exclude the affected macro. Verification
+alone does not change the sharing policy. Excluding a package leaves older
+cache entries and rustc's incremental state in place. For a clean rebuild,
+use a fresh target directory and, if configured separately, a fresh build
+directory.
 
 ### Reusing build scripts
 

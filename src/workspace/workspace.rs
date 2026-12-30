@@ -105,6 +105,10 @@ pub struct Workspace<'gctx> {
     /// `cargo install` or `cargo package` commands.
     is_ephemeral: bool,
 
+    /// Package verification shares the original build directory, but the
+    /// published manifest omits the workspace's sharing policy.
+    verification_cache: Option<Box<TomlBuildCache>>,
+
     /// `true` if this workspace should enforce optional dependencies even when
     /// not needed; false if this workspace should only enforce dependencies
     /// needed by the current configuration (such as in cargo install). In some
@@ -408,6 +412,7 @@ impl<'gctx> Workspace<'gctx> {
             member_ids: HashSet::default(),
             default_members: Vec::new(),
             is_ephemeral: false,
+            verification_cache: None,
             require_optional_deps: true,
             loaded_packages: RefCell::new(HashMap::default()),
             requested_lockfile_path: None,
@@ -605,10 +610,25 @@ impl<'gctx> Workspace<'gctx> {
         self.root_maybe().profiles()
     }
 
+    /// Build an unpacked crate with the same exclusions as the workspace
+    /// whose dependency fingerprints it reuses.
+    pub(crate) fn for_package_verification(&self, package: Package) -> CargoResult<Self> {
+        let mut ws = Self::ephemeral(package, self.gctx, Some(self.build_dir()), true)?;
+        if self.gctx.cli_unstable().build_cache {
+            ws.verification_cache = self.root_maybe().build_cache().cloned().map(Box::new);
+        }
+        Ok(ws)
+    }
+
+    fn build_cache_policy(&self) -> Option<&TomlBuildCache> {
+        self.verification_cache
+            .as_deref()
+            .or_else(|| self.root_maybe().build_cache())
+    }
+
     /// Whether the workspace opts any package out of the shared build cache.
     pub(crate) fn has_local_build_cache_packages(&self) -> bool {
-        self.root_maybe()
-            .build_cache()
+        self.build_cache_policy()
             .and_then(|cache| cache.package.as_ref())
             .is_some_and(|packages| packages.values().any(|p| p.share == Some(false)))
     }
@@ -616,8 +636,7 @@ impl<'gctx> Workspace<'gctx> {
     /// Whether other worktrees can use the results of packages named `package`.
     pub fn build_cache_sharing(&self, package: &str) -> BuildCacheSharing {
         let share = self
-            .root_maybe()
-            .build_cache()
+            .build_cache_policy()
             .and_then(|cache| cache.package.as_ref()?.get(package)?.share);
         match share {
             Some(false) => BuildCacheSharing::Local,
