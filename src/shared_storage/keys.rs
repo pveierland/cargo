@@ -80,11 +80,27 @@ impl ContentHash {
         if bytes.len() != 64 {
             return Err(InvalidContentHash);
         }
+        // All valid nibbles fit in four bits. Accumulate invalid digits
+        // so parsing a valid digest does not branch on every digit.
+        const NIBBLES: [u8; 256] = {
+            let mut table = [u8::MAX; 256];
+            let mut i = 0;
+            while i < 16 {
+                table[b"0123456789abcdef"[i] as usize] = i as u8;
+                i += 1;
+            }
+            table
+        };
         let mut out = [0u8; 32];
+        let mut seen = 0;
         for (i, chunk) in bytes.chunks_exact(2).enumerate() {
-            let hi = decode_lower_hex_nibble(chunk[0]).ok_or(InvalidContentHash)?;
-            let lo = decode_lower_hex_nibble(chunk[1]).ok_or(InvalidContentHash)?;
+            let hi = NIBBLES[chunk[0] as usize];
+            let lo = NIBBLES[chunk[1] as usize];
+            seen |= hi | lo;
             out[i] = (hi << 4) | lo;
+        }
+        if seen > 15 {
+            return Err(InvalidContentHash);
         }
         Ok(Self(out))
     }
@@ -113,14 +129,6 @@ impl ContentHash {
         let hex = self.to_hex();
         let s = hex.as_str();
         dir.join(&s[..2]).join(format!("{}{ext}", &s[2..]))
-    }
-}
-
-fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
     }
 }
 
@@ -286,6 +294,22 @@ mod tests {
         assert!(ContentHash::from_hex("abcd").is_err());
         assert!(ContentHash::from_hex(&hex.to_uppercase()).is_err());
         assert!(ContentHash::from_hex(&format!("{}z", &hex[..63])).is_err());
+    }
+
+    #[test]
+    fn every_position_requires_a_lowercase_hex_digit() {
+        let mut bytes = [b'0'; 64];
+        for i in 0..64 {
+            for digit in 0..=127 {
+                bytes[i] = digit;
+                let text = std::str::from_utf8(&bytes).unwrap();
+                match ContentHash::from_hex(text) {
+                    Ok(hash) => assert_eq!(hash.to_hex().as_str(), text),
+                    Err(_) => assert!(!matches!(digit, b'0'..=b'9' | b'a'..=b'f')),
+                }
+            }
+            bytes[i] = b'0';
+        }
     }
 
     #[test]
