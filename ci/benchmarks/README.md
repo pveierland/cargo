@@ -321,16 +321,22 @@ so a difference can reflect more than cache reuse.
 After each cold build we verify the selected launcher, flags, cache index
 and provider state. Default settings must have no build-cache entries.
 Only the two modes with Casita may have a provider socket. After timing,
-all four cached configurations also build in a separate clean checkout
-with logging, except for cold-only release builds. We check the layout and
-require at least one restored compilation. The provider must be writable
-when selected and absent from built-in cache diagnostics.
+all four cached configurations also build in a separate clean checkout,
+except for cold-only release builds. Only this extra command receives
+`-Zbuild-cache-report`. We check its explicit layout, match the aggregate
+job counts against individual decisions and require at least one restored
+compilation. The provider must be writable when selected and absent from
+built-in cache diagnostics.
 Restoring only a build-script run is insufficient. The omp-diff timestamp
 probe exercises a locally compiled test executable. The installation check
 can pass with a restored dependency. Cargo integration tests cover checksum
 freshness after restoring a workspace library.
-The raw file includes decision counts and reasons. Installations include
-local Cargo storage and do not establish how many bytes came from Casita.
+The raw file includes decision counts, reasons and `diagnostic_source`.
+Older results without this field used `CARGO_LOG` tracing. That setting
+was visible to compilers and could cause extra misses, especially when
+linking. Both methods describe a later checkout. Neither measures hits
+during timed commands. Installations include local Cargo storage and do
+not establish how many bytes came from Casita.
 See [the matrix](suite.py), [tool pins](peers.sh) and [worker](worker.py).
 
 ## Running locally

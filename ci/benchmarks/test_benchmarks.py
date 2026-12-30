@@ -83,6 +83,7 @@ def job_for(project="ripgrep", case="worktree", tier="quick"):
                 )
             if tool in suite.CACHED and case != "release":
                 rows[-1].update(
+                    diagnostic_source="-Zbuild-cache-report",
                     compiler_installs=1,
                     diagnostics={"installed": 1},
                     adopted_virtual_layout=tool in suite.VIRTUAL,
@@ -136,6 +137,7 @@ class ServiceTests(unittest.TestCase):
         ]
         self.assertEqual(worker.checked(command, "."), "{}\n")
         self.assertEqual(worker.checked(command, ".", diagnostics=True), "progress\n")
+        self.assertEqual(worker.checked(command[:-1], ".", diagnostics=True), "progress\n")
         self.assertEqual(worker.checked(command[:-1], "."), "{}progress\n\n")
 
     @patch.dict(os.environ, BENCH_ENV="/nix/store/test/bin/bench")
@@ -258,7 +260,9 @@ class FixtureTests(unittest.TestCase):
         trial = worker.Trial.__new__(worker.Trial)
         trial.tool, trial.result = "local-virtual", {}
         output = (
-            'adopted virtual layout\nbuild-cache-unit-v1 {"success":true,'
+            'build-cache-layout-v1 {"virtual_paths":true}\n'
+            'build-cache-summary-v1 {"installed":{"jobs":1}}\n'
+            'build-cache-unit-v1 {"success":true,'
             '"decision":{"outcome":"installed"},"identity":{"mode":"check"}}'
         )
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -274,7 +278,7 @@ class FixtureTests(unittest.TestCase):
             trial.check_diagnostics(output)
             self.assertEqual(trial.result["compiler_installs"], 1)
             with self.assertRaisesRegex(worker.InvalidResult, "no compiler installations"):
-                trial.check_diagnostics(output.replace("true", "false"))
+                trial.check_diagnostics(output.replace('"success":true', '"success":false'))
             with self.assertRaisesRegex(worker.InvalidResult, "unexpected storage provider"):
                 trial.check_diagnostics(output + '\nstorage-summary-v1 {"writable":true}')
             (home / "state/cargo-casita").mkdir(parents=True)
@@ -298,6 +302,64 @@ class FixtureTests(unittest.TestCase):
             self.assertTrue(invoke.call_args.kwargs["check"])
 
     @patch("worker.checked")
+    @patch.dict(os.environ, CARGO_LOG="trace")
+    def test_report_is_only_requested_on_the_diagnostic_command(self, checked):
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.tool, trial.result = "virtual", {}
+        command = ["/tools/cargo-casita", "-Zvirtual-paths", "check", "--locked"]
+        trial.command = command.copy()
+        tree = Path("/work/diagnostic")
+        checked.return_value = (
+            'build-cache-layout-v1 {"virtual_paths":true}\n'
+            'build-cache-unit-v1 {"success":true,"decision":{"outcome":"installed"},'
+            '"identity":{"mode":"check"}}\n'
+            'build-cache-summary-v1 {"installed":{"jobs":1}}\n'
+            'storage-summary-v1 {"writable":false}\n'
+            'storage-summary-v1 {"writable":true}\n'
+            'warning: build-cache-layout-v1 {}\n'
+            'DEBUG cargo::build_cache_report: build-cache-unit-v1 {}'
+        )
+        with patch.object(trial, "tree", return_value=tree):
+            trial.diagnose()
+        self.assertEqual(trial.command, command)
+        expected = [command[0], "-Zbuild-cache-report", *command[1:]]
+        env = dict(os.environ, CARGO_TARGET_DIR=str(trial.target(tree)))
+        del env["CARGO_LOG"]
+        checked.assert_called_once_with(expected, tree, env=env, diagnostics=True)
+        self.assertEqual(trial.result["diagnostic_source"], "-Zbuild-cache-report")
+        self.assertEqual(trial.result["diagnostics"], {"installed": 1})
+        self.assertIs(trial.result["storage_writable"], True)
+
+    @patch("worker.checked")
+    def test_report_requires_one_layout_and_matching_job_counts(self, checked):
+        trial = worker.Trial.__new__(worker.Trial)
+        trial.tool, trial.command = "casita", ["cargo", "build"]
+        layout = 'build-cache-layout-v1 {"virtual_paths":false}'
+        summary = 'build-cache-summary-v1 {"installed":{"jobs":1}}'
+        base = (
+            'build-cache-unit-v1 {"success":true,"decision":{"outcome":"installed"},'
+            '"identity":{"mode":"build"}}\n'
+            'storage-summary-v1 {"writable":true}\n'
+        )
+        with patch.object(trial, "tree", return_value=Path("/work/diagnostic")):
+            for records in (
+                summary,
+                "adopted virtual layout\n" + summary,
+                f"{layout}\n{layout}\n{summary}",
+                f"{layout}\n{summary}\nbuild-cache-layout-v1 {{",
+                'build-cache-layout-v1 {}\n' + summary,
+                'build-cache-layout-v1 {"virtual_paths":true,"virtual_paths":false}\n' + summary,
+                layout.replace("false", "0") + "\n" + summary,
+                layout,
+                f"{layout}\n{summary}\n{summary}",
+                layout + "\n" + summary.replace('"jobs":1', '"jobs":2'),
+            ):
+                trial.result = {}
+                checked.return_value = base + records
+                with self.subTest(records=records), self.assertRaises(worker.InvalidResult):
+                    trial.diagnose()
+
+    @patch("worker.checked")
     def test_checksum_diagnostics_require_a_compiler_hit(self, checked):
         trial = worker.Trial.__new__(worker.Trial)
         trial.name, trial.tool, trial.case = "omp-diff", "casita", "worktree"
@@ -311,7 +373,12 @@ class FixtureTests(unittest.TestCase):
         with patch.object(trial, "tree", return_value=Path("/work/diagnostic")):
             for outcome in ("miss", "bypass", "installed"):
                 unit["decision"]["outcome"] = outcome
+                counts = {"installed": {"jobs": 1 + int(outcome == "installed")}}
+                if outcome != "installed":
+                    counts[outcome] = {"jobs": 1}
                 checked.return_value = "\n".join([
+                    'build-cache-layout-v1 {"virtual_paths":false}',
+                    "build-cache-summary-v1 " + json.dumps(counts),
                     "build-cache-unit-v1 " + json.dumps(script),
                     "build-cache-unit-v1 " + json.dumps(unit),
                     'storage-summary-v1 {"writable":true}',
@@ -332,6 +399,8 @@ class FixtureTests(unittest.TestCase):
         trial = worker.Trial.__new__(worker.Trial)
         trial.name, trial.case, trial.command = "ripgrep", "worktree", ["cargo"]
         checked.return_value = (
+            'build-cache-layout-v1 {"virtual_paths":false}\n'
+            'build-cache-summary-v1 {"installed":{"jobs":1},"miss":{"jobs":1}}\n'
             'build-cache-unit-v1 {"success":true,"decision":{"outcome":"installed"},'
             '"identity":{"mode":"build"}}\n'
             'build-cache-unit-v1 {"decision":{"outcome":"miss","reason":"no-match"}}\n'
@@ -989,6 +1058,8 @@ class MatrixTests(unittest.TestCase):
             ("worktree-stress", "4", "local-virtual", {"adopted_virtual_layout": False}),
             ("regex-client", "check-build", "local", {"storage_writable": True}),
             ("ripgrep", "check", "local", {"compiler_installs": 0}),
+            ("ripgrep", "check", "local", {"diagnostic_source": "CARGO_LOG"}),
+            ("ripgrep", "release", "local", {"diagnostic_source": "-Zbuild-cache-report"}),
             ("path-generator", "worktree", "bare", {"cold_provider_socket": 0}),
             ("repeat-check", "repeat", "receipt", {"metadata_value": float(LIBRARIES)}),
             ("repeat-check", "repeat", "cargo", {"metadata_value": 0}),
@@ -1115,6 +1186,7 @@ class MatrixTests(unittest.TestCase):
         row["diagnostics"] = {"bypass": 2}
         with self.assertRaisesRegex(ValueError, "no cache installations"):
             report.validate(job, "quick", "local", "1")
+        del row["diagnostic_source"]
         row["preserved_mtime"] = False
         old = {"tier": "quick", "run": "1", "sha": "local", "jobs": [job]}
         current = dict(old, run="2", jobs=[job_for("omp-diff", "worktree")])
@@ -1152,7 +1224,7 @@ class MatrixTests(unittest.TestCase):
             report.validate(job, "quick", "local", "1")
 
     def test_missing_evidence_identifies_the_trial(self):
-        for name in ("diagnostics", "preserved_mtime", "output", "samples", "command"):
+        for name in ("diagnostics", "diagnostic_source", "preserved_mtime", "output", "samples", "command"):
             job = job_for("omp-diff", "worktree")
             row = next(r for r in job["rows"] if r["tool"] == "casita" and r["round"] == 2)
             del row[name]

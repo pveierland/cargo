@@ -137,8 +137,8 @@ def cpu_seconds(group):
 
 def checked(command, cwd, *, env=None, diagnostics=False):
     # A progress or trace write can land between a JSON object and its
-    # newline if both streams share a pipe. Keep them separate for JSON.
-    separate = "--message-format=json" in command
+    # newline if both streams share a pipe. Reports also need stderr alone.
+    separate = diagnostics or "--message-format=json" in command
     result = subprocess.run(
         command,
         check=False,
@@ -154,7 +154,27 @@ def checked(command, cwd, *, env=None, diagnostics=False):
         if result.stderr:
             print(result.stderr[-3000:], file=sys.stderr)
         raise subprocess.CalledProcessError(result.returncode, command)
-    return result.stderr if separate and diagnostics else result.stdout
+    return result.stderr if diagnostics else result.stdout
+
+
+def diagnostic_records(output, name):
+    """Only accept unprefixed stderr records at the start of a line."""
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise InvalidResult(f"duplicate field in {name}")
+        return fields
+
+    records = []
+    for line in output.split("\n"):
+        if line == name:
+            raise InvalidResult(f"missing payload for {name}")
+        if line.startswith(name + " "):
+            record = json.loads(line[len(name) + 1:], object_pairs_hook=unique_fields)
+            if not isinstance(record, dict):
+                raise InvalidResult(f"malformed {name} record")
+            records.append(record)
+    return records
 
 
 def cargo_messages(output, reason):
@@ -710,26 +730,21 @@ class Trial:
             subprocess.run([*command, "-"], text=True, input=code, check=True)
 
     def diagnose(self):
-        # No tracing or extra wrappers in timed runs.
+        # Inherited logging settings can change the inputs of linked units.
         tree = self.tree("diagnostic")
-        env = dict(
-            os.environ,
-            CARGO_TARGET_DIR=str(self.target(tree)),
-            CARGO_LOG="cargo::storage_summary=debug,cargo::build_cache_report=debug,"
-            "cargo::context::virtual_paths::launch=debug",
-        )
-        output = checked(self.command, tree, env=env, diagnostics=True)
+        env = dict(os.environ, CARGO_TARGET_DIR=str(self.target(tree)))
+        env.pop("CARGO_LOG", None)
+        flag = "-Zbuild-cache-report"
+        self.result["diagnostic_source"] = flag
+        command = [self.command[0], flag, *self.command[1:]]
+        output = checked(command, tree, env=env, diagnostics=True)
         try:
             self.check_diagnostics(output)
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise InvalidResult(f"malformed cache diagnostics: {error}") from error
 
     def check_diagnostics(self, output):
-        records = [
-            json.loads(line.split("build-cache-unit-v1 ", 1)[1])
-            for line in output.splitlines()
-            if "build-cache-unit-v1 " in line
-        ]
+        records = diagnostic_records(output, "build-cache-unit-v1")
         counts = {}
         reasons = {}
         for record in records:
@@ -746,12 +761,20 @@ class Trial:
             for record in records
         )
         self.result["compiler_installs"] = compiler_installs
-        summaries = [
-            json.loads(line.split("storage-summary-v1 ", 1)[1])
-            for line in output.splitlines()
-            if "storage-summary-v1 " in line
-        ]
-        adopted = "adopted virtual layout" in output
+        layouts = diagnostic_records(output, "build-cache-layout-v1")
+        if len(layouts) != 1 or type(layouts[0].get("virtual_paths")) is not bool:
+            raise InvalidResult("expected one explicit cache layout")
+        adopted = layouts[0]["virtual_paths"]
+        totals = diagnostic_records(output, "build-cache-summary-v1")
+        if len(totals) != 1 or totals[0].keys() != counts.keys() or any(
+            type(stats.get("jobs")) is not int or stats["jobs"] != counts[outcome]
+            for outcome, stats in totals[0].items()
+        ):
+            raise InvalidResult("cache summary does not match unit decisions")
+        # Source and build storage can both report. Keep the final provider check.
+        summaries = diagnostic_records(output, "storage-summary-v1")
+        if any(type(summary.get("writable")) is not bool for summary in summaries):
+            raise InvalidResult("malformed storage summary")
         self.result["adopted_virtual_layout"] = adopted
         self.result["storage_writable"] = summaries[-1]["writable"] if summaries else None
         if adopted != (self.tool in VIRTUAL):

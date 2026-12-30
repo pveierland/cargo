@@ -272,7 +272,7 @@ function notes(all) {
     if (!job.all_target_archives) add("These jobs prefetch only Linux dependencies. A tool that fetches other targets can fail offline.");
   }
   if (job.rows.some(r => r.diagnostics && !r.diagnostics.installed)) {
-    add("The diagnostic checkout restored no units. See the cache decision counts in the raw results.", "warning");
+    add("The separate untimed checkout restored no units. See the cache decision counts in the raw results.", "warning");
   }
   if (all.some(g => g.rows.some(r => r.preserved_mtime === false))) {
     add("Some tools missed an edit that kept the file’s timestamp. The table of rounds counts passes per tool.", "warning");
@@ -401,11 +401,16 @@ function provenance(all) {
       add(short[group.tool] + " export", quantile(group.rows.map(r => r.export_seconds)).toFixed(3) + " s median");
     }
   }
+  if (job.rows.some(row => row.diagnostics && !row.diagnostic_source)) {
+    add("Older diagnostics", "CARGO_LOG tracing changed the compiler environment and could cause extra cache misses.");
+  }
   for (const row of job.rows) {
     if (!row.diagnostics) continue;
+    const source = row.diagnostic_source ?? "CARGO_LOG tracing (older runs)";
     const counts = Object.entries(row.diagnostics).map(([k, n]) => n + " " + k);
     const reasons = Object.entries(row.reasons || {}).map(([k, n]) => n + " " + k);
-    add(short[row.tool] + ", round " + row.round, counts.join(", ") + " in a separate checkout" +
+    add(short[row.tool] + ", round " + row.round, counts.join(", ") +
+      " in a separate untimed checkout using " + source +
       (reasons.length ? " (" + reasons.join(", ") + ")" : ""));
   }
   get("provenance").replaceChildren(dl);

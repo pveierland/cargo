@@ -148,6 +148,7 @@ def validate_storage(row, name, case):
             command.append("--locked")
         require(row["command"] == command, "wrong trial command")
     if tool in suite.CACHED and case != "release":
+        require(row["diagnostic_source"] == "-Zbuild-cache-report", "wrong diagnostic source")
         require(row["adopted_virtual_layout"] is (tool in suite.VIRTUAL), "wrong layout")
         writable = True if tool in suite.CASITA else None
         require(row["storage_writable"] is writable, "wrong storage diagnostics")
@@ -159,7 +160,10 @@ def validate_storage(row, name, case):
             "no cache installations confirmed",
         )
     else:
-        fields = {"adopted_virtual_layout", "storage_writable", "diagnostics", "compiler_installs"}
+        fields = {
+            "adopted_virtual_layout", "storage_writable", "diagnostics",
+            "compiler_installs", "diagnostic_source",
+        }
         require(fields.isdisjoint(row), "unexpected cache diagnostics")
 
 
