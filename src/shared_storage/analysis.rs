@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::build_cache::macros::Withheld;
-use super::build_cache::report::{Decision, PublicationStatus};
+use super::build_cache::report::{Decision, Miss, PublicationStatus};
 use super::keys::ContentHash;
 use crate::{CargoResult, GlobalContext};
 
@@ -34,6 +34,13 @@ pub(crate) enum Release {
     Finish,
 }
 
+/// A compiler-visible procedural macro, identified by its actual library bytes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MacroBinary {
+    pub package: String,
+    pub blake3: ContentHash,
+}
+
 /// Packages visible to the compiler when a workspace setting or the
 /// build directory changed. The miss reason distinguishes the two.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,6 +48,19 @@ pub(crate) struct MacroMove {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<String>,
     pub macros: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macro_inputs: Vec<MacroBinary>,
+}
+
+impl MacroMove {
+    pub(crate) fn applies_to(&self, decision: Decision) -> bool {
+        !self.macros.is_empty()
+            && matches!(
+                (decision, self.variables.is_empty()),
+                (Decision::Miss(Miss::EnvironmentMismatch), false)
+                    | (Decision::Miss(Miss::GeneratedPathMismatch), true)
+            )
+    }
 }
 
 #[derive(Serialize, Deserialize)]

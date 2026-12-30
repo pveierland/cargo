@@ -224,6 +224,7 @@ fn cache_opts(args: &ArgMatches) -> CargoResult<ops::ReportCacheOptions> {
     Ok(ops::ReportCacheOptions {
         estimates: detail("estimates"),
         health: detail("health"),
+        macro_inputs: detail("macro-inputs"),
         storage: detail("storage"),
         days,
         scope,
@@ -273,6 +274,10 @@ fn cache_cli() -> Command {
         .arg(flag(
             "redact",
             "Replace package, project and worktree labels with aliases",
+        ))
+        .arg(flag(
+            "macro-inputs",
+            "Include reachable procedural macro binary hashes for path changes (unredacted JSON only)",
         ))
         .arg(flag(
             "misses",

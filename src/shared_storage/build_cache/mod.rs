@@ -2525,8 +2525,8 @@ impl Request {
             }
             if let Some(measurement) = measurement {
                 measurement.macro_difference(|| match detail {
-                    Miss::EnvironmentMismatch => previous.workspace_move(&self.recipe, cmd),
-                    Miss::GeneratedPathMismatch => previous.build_move(&self.recipe, prefix),
+                    Miss::EnvironmentMismatch => previous.workspace_move(self, cmd),
+                    Miss::GeneratedPathMismatch => previous.build_move(self, prefix),
                     _ => None,
                 });
             }

@@ -3835,8 +3835,9 @@ hashed workspace root and machine class, package names and versions, job
 dependencies, decisions, timing, content digests and transfer counts.
 The record can also name a file or program that kept a macro expansion
 local, workspace-relative environment variables that changed and the
-procedural macro packages visible to the compiler. Treat this data as
-private. It omits arguments, other paths,
+procedural macro packages visible to the compiler. For the path changes
+described below, history can also record digests of those macro libraries.
+Treat this data as private. It omits arguments, other paths,
 environment values and diagnostics. It is never sent to a storage provider. Use a
 different project label for unrelated work. Remove the directory to
 clear history after closing Cargo.
@@ -3901,6 +3902,23 @@ The list of reachable procedural macros includes re-exports. The compiler
 itself may have inspected the paths. An observation cannot establish which
 code inspected them or whether a macro declaration would be safe.
 Use `--redact` to hide package names.
+
+To distinguish builds of the same macro package, request the binary
+inventory explicitly in an unredacted JSON report.
+
+```console
+$ cargo +nightly report cache -Zbuild-analysis --format json --macro-inputs
+```
+
+This adds `macro_inputs` to rows in `workspace_moves` and
+`build_directory_moves` and groups jobs by the complete set of visible
+macro binaries. Each entry gives the `package` as `name@version` and
+`blake3` as the full digest of the compiled library used in the cache
+request. Cargo omits the field for older records and when it cannot
+identify every library unambiguously. The inventory includes indirect
+dependencies. Visibility does not prove that a macro ran or that its
+output is independent of an input. Keep these identifiers private.
+Cargo rejects `--macro-inputs` with `--redact` or any other format.
 
 Use `--health` for recorded integrity checks, repairs, transfer failures
 and collection activity. A single damaged file can be encountered several

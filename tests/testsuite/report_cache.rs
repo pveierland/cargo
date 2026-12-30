@@ -28,6 +28,25 @@ fn requires_build_analysis() {
 }
 
 #[cargo_test]
+fn macro_inputs_require_unredacted_json() {
+    for flags in [
+        "",
+        "--misses",
+        "--format text",
+        "--format html",
+        "--format json --redact",
+    ] {
+        cargo_process(&format!(
+            "report cache -Zbuild-analysis --macro-inputs {flags}"
+        ))
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .with_status(101)
+        .with_stderr_contains("[ERROR] --macro-inputs requires --format json without --redact")
+        .run();
+    }
+}
+
+#[cargo_test]
 fn reuse_across_worktrees() {
     Package::new("private_dep", "0.1.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 42 }")

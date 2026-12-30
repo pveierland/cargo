@@ -6,7 +6,7 @@
 
 mod observations;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -15,14 +15,17 @@ use cargo_util::{Access, AccessRecorder, Observation, ProcessBuilder, Scope, pat
 use serde::{Deserialize, Serialize};
 
 use super::searches::{self, Searches};
-use super::{Recipe, Request, RootedPath};
+use super::{ContentHash, Recipe, Request, RootedPath};
+use crate::shared_storage::analysis::MacroBinary;
 use crate::workspace::PackageId;
 
 /// The macro libraries that a compilation can load.
 #[derive(Default)]
 pub(super) struct Macros {
     packages: BTreeSet<PackageId>,
-    libraries: BTreeSet<PathBuf>,
+    // None keeps ambiguous paths visible to the usual checks but prevents
+    // assigning a binary to the wrong package in the history.
+    libraries: BTreeMap<PathBuf, Option<PackageId>>,
 }
 
 impl Macros {
@@ -34,16 +37,45 @@ impl Macros {
     }
 
     pub(super) fn libraries(&self) -> impl Iterator<Item = &Path> {
-        self.libraries.iter().map(PathBuf::as_path)
+        self.libraries.keys().map(PathBuf::as_path)
     }
 
     pub(super) fn contains(&self, path: &Path) -> bool {
-        self.libraries.contains(path)
+        self.libraries.contains_key(path)
+    }
+
+    pub(super) fn package(&self, path: &Path) -> Option<PackageId> {
+        self.libraries.get(path).copied().flatten()
+    }
+
+    pub(super) fn inventory(&self, inputs: &[(PackageId, ContentHash)]) -> Vec<MacroBinary> {
+        // Each artifact path occurs once in the snapshot. An absent or
+        // ambiguous owner means we cannot provide a complete inventory.
+        if inputs.len() != self.libraries.len() {
+            return Vec::new();
+        }
+        let mut binaries: Vec<_> = inputs
+            .iter()
+            .map(|(id, digest)| MacroBinary {
+                package: format!("{}@{}", id.name(), id.version()),
+                blake3: *digest,
+            })
+            .collect();
+        binaries.sort_unstable();
+        binaries.dedup();
+        binaries
     }
 
     pub(super) fn insert(&mut self, package: PackageId, library: PathBuf) {
         self.packages.insert(package);
-        self.libraries.insert(library);
+        self.libraries
+            .entry(library)
+            .and_modify(|owner| {
+                if *owner != Some(package) {
+                    *owner = None;
+                }
+            })
+            .or_insert(Some(package));
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -1190,6 +1222,45 @@ fn toolchain_storage(libraries: &Path) -> BTreeSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_requires_unambiguous_owners_for_every_library() {
+        let root = tempfile::tempdir().unwrap();
+        let source = crate::workspace::SourceId::for_path(root.path()).unwrap();
+        let package =
+            |name: &'static str| PackageId::new(name.into(), semver::Version::new(1, 0, 0), source);
+        let a = package("alpha");
+        let b = package("beta");
+        let mut macros = Macros::default();
+        let first = Path::new("a.so");
+        let last = Path::new("z.so");
+        macros.insert(b, first.into());
+        macros.insert(a, last.into());
+        macros.insert(a, last.into());
+        let digests = |macros: &Macros| {
+            macros
+                .libraries()
+                .filter_map(|p| {
+                    Some((
+                        macros.package(p)?,
+                        ContentHash::of_bytes(p.as_os_str().as_encoded_bytes()),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let inputs = digests(&macros);
+        assert!(macros.inventory(&inputs[..1]).is_empty());
+        let rows = macros.inventory(&inputs);
+        assert_eq!(rows[0].package, "alpha@1.0.0");
+        assert_eq!(rows[0].blake3, ContentHash::of_bytes(b"z.so"));
+        assert_eq!(rows[1].package, "beta@1.0.0");
+        assert_eq!(rows[1].blake3, ContentHash::of_bytes(b"a.so"));
+        macros.insert(a, first.into());
+        macros.insert(b, first.into());
+        assert!(macros.contains(first));
+        assert_eq!(macros.libraries().count(), 2);
+        assert!(macros.inventory(&digests(&macros)).is_empty());
+    }
 
     #[test]
     fn macro_accesses_keep_first_spelling_and_direct_event_order() {

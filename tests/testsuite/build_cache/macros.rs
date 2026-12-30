@@ -2053,6 +2053,10 @@ fn virtual_macro_rechecks_absent_output_roots() {
 fn audited_probe() -> String {
     let p = worktree("audit", "42");
     cargo(&p, "build").run();
+    probe_digest(&p)
+}
+
+fn probe_digest(p: &Project) -> String {
     let file = p
         .glob("target/debug/**/libprobe-*.so")
         .next()
@@ -2099,18 +2103,16 @@ fn history_explains_only_observed_workspace_moves() {
         build.run();
         p
     };
-    let report = |p: &Project, redact: bool| {
+    let report = |p: &Project, flags: &[&str]| {
         let mut cmd = p.cargo("report cache -Zbuild-analysis --format json");
-        cmd.masquerade_as_nightly_cargo(&["build-analysis"]);
-        if redact {
-            cmd.arg("--redact");
-        }
+        cmd.masquerade_as_nightly_cargo(&["build-analysis"])
+            .args(flags);
         serde_json::from_slice::<serde_json::Value>(&cmd.run().stdout).unwrap()
     };
     let producer = build("first-private-root", None);
-    assert!(report(&producer, false).get("workspace_moves").is_none());
+    assert!(report(&producer, &[]).get("workspace_moves").is_none());
     let p = build("other-private-root", None);
-    let summary = report(&p, false);
+    let summary = report(&p, &[]);
     let rows = summary["workspace_moves"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["jobs"], 1);
@@ -2118,7 +2120,16 @@ fn history_explains_only_observed_workspace_moves() {
     assert_eq!(rows[0]["variables"], serde_json::json!(["PROJECT_ROOT"]));
     assert_eq!(rows[0]["macros"], serde_json::json!(["probe@0.1.0"]));
     assert!(!rows[0].to_string().contains("private-root"));
-    let redacted = report(&p, true);
+    let digest = probe_digest(&p);
+    assert!(!summary.to_string().contains(&digest));
+    assert!(rows[0].get("macro_inputs").is_none());
+    let inventory = report(&p, &["--macro-inputs"]);
+    assert_eq!(
+        inventory["workspace_moves"][0]["macro_inputs"],
+        serde_json::json!([{"package": "probe@0.1.0", "blake3": digest}])
+    );
+    let redacted = report(&p, &["--redact"]);
+    assert!(!redacted.to_string().contains(&digest));
     assert!(
         redacted["workspace_moves"]
             .to_string()
@@ -2147,7 +2158,7 @@ fn history_explains_only_observed_workspace_moves() {
     // An effective literal is still an environment miss, but no longer
     // evidence of a configured root changing between the two commands.
     let other = build("overridden", Some("not-a-checkout"));
-    let summary = report(&other, false);
+    let summary = report(&other, &[]);
     assert!(summary.get("workspace_moves").is_none());
     assert!(!summary.to_string().contains("not-a-checkout"));
 }
@@ -2492,12 +2503,7 @@ fn registry_macro_build_directory(case: RegistryCase) {
         expect(&mut cmd, CONSUMER, reuse);
         cmd.run();
         assert_value(&p, value);
-        let file = p
-            .glob("target/debug/**/libprobe-*.so")
-            .next()
-            .unwrap()
-            .unwrap();
-        let digest = blake3::hash(&fs::read(file).unwrap()).to_string();
+        let digest = probe_digest(&p);
         let report = |flags: &str| {
             let mut cmd = p.cargo(&format!("report cache -Zbuild-analysis {flags}"));
             cmd.masquerade_as_nightly_cargo(&["build-analysis"])
@@ -2528,6 +2534,19 @@ fn registry_macro_build_directory(case: RegistryCase) {
                 assert_eq!(rows[0]["macros"], serde_json::json!(["probe@1.0.0"]));
                 assert_eq!(rows[0]["jobs"], 1);
                 assert!(rows[0].get("variables").is_none());
+                assert!(rows[0].get("macro_inputs").is_none());
+                assert!(!summary.to_string().contains(&digest));
+                let data = report("--format json --macro-inputs").run();
+                let inventory: serde_json::Value = serde_json::from_slice(&data.stdout).unwrap();
+                assert_eq!(
+                    inventory["build_directory_moves"][0]["macro_inputs"],
+                    serde_json::json!([{"package": "probe@1.0.0", "blake3": digest}])
+                );
+                assert!(!inventory.to_string().contains(home.to_str().unwrap()));
+                for flags in ["--format html", "--misses"] {
+                    let output = String::from_utf8(report(flags).run().stdout).unwrap();
+                    assert!(!output.contains(&digest), "{flags}");
+                }
                 report("--misses")
                     .with_stdout_contains("[..]consumer@1.0.0  probe@1.0.0")
                     .run();

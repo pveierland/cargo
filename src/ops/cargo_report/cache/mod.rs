@@ -1,6 +1,5 @@
-//! Aggregate one invocation at a time. Keep local content identifiers and
-//! command lines out of all rendered representations. Only an input that
-//! kept a macro expansion local appears by its path, unless redacted.
+//! Aggregate one invocation at a time. Keep command lines private. Only
+//! explicitly requested unredacted JSON can include macro binary digests.
 mod dashboard;
 mod estimates;
 mod model;
@@ -19,7 +18,7 @@ use serde::Serialize;
 use self::totals::Totals;
 use crate::shared_storage::analysis::{self, Dependency, Event, MacroMove, UnitRecord};
 use crate::shared_storage::build_cache::macros::{Program, UncoveredInput, Withheld};
-use crate::shared_storage::build_cache::report::{Decision, Miss, PublicationStatus};
+use crate::shared_storage::build_cache::report::{Decision, PublicationStatus};
 use crate::shared_storage::keys::ContentHash;
 use crate::shared_storage::{StorageInventory, health::Health};
 use crate::workspace::Workspace;
@@ -28,6 +27,7 @@ use crate::{CargoResult, GlobalContext};
 pub struct ReportCacheOptions {
     pub estimates: CacheDetail,
     pub health: CacheDetail,
+    pub macro_inputs: CacheDetail,
     pub storage: CacheDetail,
     pub days: u32,
     pub scope: CacheScope,
@@ -382,13 +382,14 @@ impl Aggregate {
 
     fn macro_move(
         &mut self,
-        labels: &CacheLabels,
+        opts: &ReportCacheOptions,
         package: &str,
         evidence: &MacroMove,
         command_us: u64,
     ) {
         // Count the command once, even with several variables and macros.
         // Reachability does not identify which macro, if any, read an input.
+        let labels = &opts.labels;
         let package = self.label(labels, "package", package);
         let evidence = MacroMove {
             variables: evidence
@@ -401,6 +402,13 @@ impl Aggregate {
                 .iter()
                 .map(|name| self.label(labels, "package", name))
                 .collect(),
+            // Drop binary identities before grouping so ordinary reports
+            // neither reveal distinct builds nor split legacy rows.
+            macro_inputs: if opts.macro_inputs == CacheDetail::Include {
+                evidence.macro_inputs.clone()
+            } else {
+                Vec::new()
+            },
         };
         let (jobs, time) = self.macro_moves.entry((package, evidence)).or_default();
         *jobs += 1;
@@ -480,14 +488,9 @@ impl Aggregate {
                 self.groups.entry(name).or_default().add(&job);
             }
             if let Some(evidence) = &unit.macro_move
-                && !evidence.macros.is_empty()
-                && matches!(
-                    (unit.decision, evidence.variables.is_empty()),
-                    (Decision::Miss(Miss::EnvironmentMismatch), false)
-                        | (Decision::Miss(Miss::GeneratedPathMismatch), true)
-                )
+                && evidence.applies_to(unit.decision)
             {
-                self.macro_move(&opts.labels, &unit.package, evidence, unit.command_us);
+                self.macro_move(opts, &unit.package, evidence, unit.command_us);
             }
             let reason = match unit.decision {
                 Decision::Miss(reason) => Some(format!("miss/{}", label(reason))),
@@ -953,6 +956,14 @@ pub fn report_cache(
     ws: Option<&Workspace<'_>>,
     opts: ReportCacheOptions,
 ) -> CargoResult<String> {
+    ensure!(
+        opts.macro_inputs == CacheDetail::Omit
+            || matches!(
+                (&opts.format, &opts.labels),
+                (CacheFormat::Json, CacheLabels::Original)
+            ),
+        "--macro-inputs requires --format json without --redact"
+    );
     let mut aggregate = Aggregate::default();
     let now = Timestamp::now().as_millisecond();
     let since = now - i64::from(opts.days) * 86_400_000;
@@ -1017,19 +1028,8 @@ mod tests {
     #[test]
     fn workspace_moves_count_jobs_once_and_redact_all_names() {
         let mut aggregate = Aggregate::default();
-        let evidence = MacroMove {
-            variables: vec!["ROOT".into(), "DATA".into()],
-            macros: vec!["derive@1".into(), "helper@2".into()],
-        };
-        for us in [7000, 9000] {
-            aggregate.macro_move(&CacheLabels::Redacted, "app@1", &evidence, us);
-        }
-        let observed = MacroMove {
-            variables: Vec::new(),
-            macros: evidence.macros.clone(),
-        };
-        aggregate.macro_move(&CacheLabels::Redacted, "dependency@2", &observed, 123);
-        let report = aggregate.finish(&ReportCacheOptions {
+        let opts = ReportCacheOptions {
+            macro_inputs: CacheDetail::Omit,
             estimates: CacheDetail::Omit,
             health: CacheDetail::Omit,
             storage: CacheDetail::Omit,
@@ -1038,7 +1038,31 @@ mod tests {
             group_by: CacheGrouping::Package,
             labels: CacheLabels::Redacted,
             format: CacheFormat::Json,
-        });
+        };
+        let evidence = MacroMove {
+            variables: vec!["ROOT".into(), "DATA".into()],
+            macros: vec!["derive@1".into(), "helper@2".into()],
+            macro_inputs: vec![
+                analysis::MacroBinary {
+                    package: "derive@1".into(),
+                    blake3: ContentHash::of_bytes(b"one"),
+                },
+                analysis::MacroBinary {
+                    package: "helper@2".into(),
+                    blake3: ContentHash::of_bytes(b"two"),
+                },
+            ],
+        };
+        let mut other = evidence.clone();
+        other.macro_inputs[1].blake3 = ContentHash::of_bytes(b"rebuilt");
+        aggregate.macro_move(&opts, "app@1", &evidence, 7000);
+        aggregate.macro_move(&opts, "app@1", &other, 9000);
+        let observed = MacroMove {
+            variables: Vec::new(),
+            ..evidence.clone()
+        };
+        aggregate.macro_move(&opts, "dependency@2", &observed, 123);
+        let report = aggregate.finish(&opts);
         assert_eq!(
             serde_json::to_value(&report).unwrap()["build_directory_moves"],
             serde_json::json!([{
@@ -1058,5 +1082,22 @@ mod tests {
                 "command_us": 16000,
             }])
         );
+
+        let opts = ReportCacheOptions {
+            macro_inputs: CacheDetail::Include,
+            labels: CacheLabels::Original,
+            ..opts
+        };
+        let mut aggregate = Aggregate::default();
+        aggregate.macro_move(&opts, "app@1", &evidence, 7000);
+        aggregate.macro_move(&opts, "app@1", &other, 9000);
+        let mut legacy = evidence.clone();
+        legacy.macro_inputs.clear();
+        aggregate.macro_move(&opts, "app@1", &legacy, 1000);
+        let report = aggregate.finish(&opts);
+        assert_eq!(report.workspace_moves.len(), 3);
+        assert_eq!(report.workspace_moves[0].evidence, other);
+        assert_eq!(report.workspace_moves[1].evidence, evidence);
+        assert_eq!(report.workspace_moves[2].evidence, legacy);
     }
 }

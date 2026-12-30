@@ -127,6 +127,7 @@ pub(super) struct Inputs {
 pub(super) struct Snapshot {
     pub(super) digest: ContentHash,
     pub(super) macro_contract: Option<Box<super::macro_contract::Contract>>,
+    pub(super) macro_inputs: Box<[(PackageId, ContentHash)]>,
     /// Compiled artifacts and generator directives for advisory admission.
     pub(super) compiled: Option<ContentHash>,
     /// Only files observed in completed script output trees. Paths are
@@ -551,11 +552,17 @@ impl Inputs {
         // Match declarations against the same bytes as the dependency key.
         // Reopening a library here could see a different version.
         let mut libraries = Vec::new();
+        let mut macro_inputs = Vec::new();
         for (path, relative) in &self.artifacts {
             let digest = cache.artifacts.digest(path, &cache.store.layout.root)?;
             hash.hash_field("artifact", relative.as_os_str().as_encoded_bytes(), digest);
             if !cache.macro_contracts.is_empty() && self.macros.contains(path) {
                 libraries.push(digest);
+            }
+            if cache.history
+                && let Some(package) = self.macros.package(path)
+            {
+                macro_inputs.push((package, digest));
             }
         }
         // Keep the ordinary request digest and its field order unchanged.
@@ -626,6 +633,7 @@ impl Inputs {
         Some(Snapshot {
             digest: hash.finish_hash(),
             macro_contract: cache.macro_contracts.common(&self.macros, &libraries),
+            macro_inputs: macro_inputs.into_boxed_slice(),
             compiled: compiled.map(KeyHasher::finish_hash),
             generated: files,
             native_trees,

@@ -3,6 +3,7 @@
 //! Direct mapping bounds storage to 4096 small records. A collision or
 //! missing record can lose a specific explanation or allow duplicate work.
 
+use super::super::analysis::MacroMove;
 use super::*;
 use std::io::Write as _;
 
@@ -123,31 +124,36 @@ impl Record {
     /// code observed a path.
     pub(super) fn build_move(
         &self,
-        recipe: &Recipe,
+        request: &Request,
         before_build: Option<ContentHash>,
-    ) -> Option<super::super::analysis::MacroMove> {
-        (self.before_build? == before_build?).then(|| super::super::analysis::MacroMove {
-            variables: Vec::new(),
-            macros: recipe.dependencies.macros().names(),
-        })
+    ) -> Option<MacroMove> {
+        (self.before_build? == before_build?).then(|| request.macro_move(Vec::new()))
     }
 
     pub(super) fn workspace_move(
         &self,
-        recipe: &Recipe,
+        request: &Request,
         cmd: &ProcessBuilder,
-    ) -> Option<super::super::analysis::MacroMove> {
+    ) -> Option<MacroMove> {
+        let recipe = &request.recipe;
         let earlier = self.workspace.as_ref()?;
         let mut variables = Vec::new();
         let now = WorkspaceValues::collect(recipe, cmd, self.request, |name| {
             variables.push(name.to_owned());
         })?;
-        (earlier.moved_to(&now) && earlier.relocated == now.relocated).then(|| {
-            super::super::analysis::MacroMove {
-                variables,
-                macros: recipe.dependencies.macros().names(),
-            }
-        })
+        (earlier.moved_to(&now) && earlier.relocated == now.relocated)
+            .then(|| request.macro_move(variables))
+    }
+}
+
+impl Request {
+    fn macro_move(&self, variables: Vec<String>) -> MacroMove {
+        let macros = self.recipe.dependencies.macros();
+        MacroMove {
+            variables,
+            macros: macros.names(),
+            macro_inputs: macros.inventory(&self.dependencies.macro_inputs),
+        }
     }
 }
 

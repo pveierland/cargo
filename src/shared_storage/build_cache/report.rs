@@ -277,7 +277,7 @@ impl Measurement {
                 publication: self.publication.get(),
                 withheld: self.withheld.take(),
                 changed_source: self.changed_source.take(),
-                macro_move: self.macro_move.take(),
+                macro_move: self.macro_move.take().filter(|m| m.applies_to(decision)),
                 entry: self.entry.get(),
                 restored_bytes: self.restored_bytes.get(),
                 success,
