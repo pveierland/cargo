@@ -1,23 +1,25 @@
 //! Compare restored macro expansions with a private rebuild.
 //!
-//! Observation cannot reveal every input of a macro. Compile privately with
-//! the environment of this build and then with a reduced one. Ordinary builds
-//! also vary the package path unless the cache key already pins it. A virtual build promises stable names, so give
-//! its verifier separate writable mounts at those names.
+//! Observation cannot reveal every input of a macro. Check a private copy
+//! with a reduced environment and the actual consumer compilation. Virtual
+//! layouts can reproduce the original paths using separate writable mounts,
+//! so they can run both checks privately.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use cargo_util::{ProcessBuilder, paths};
 use cargo_util_terminal::report::{Group, Level};
 use serde::Deserialize;
 
+use super::super::store::file_hash;
 use super::environment::COMPILER_ENVIRONMENT;
+use super::report::Measurement;
 use super::stage::Staged;
-use super::{Miss, Recipe, Recipient, Request, RootedPath};
+use super::{ContentHash, Miss, Recipe, Recipient, Request, RootedPath};
 use crate::workspace::PackageId;
 use crate::{CargoResult, GlobalContext};
 
@@ -79,6 +81,35 @@ impl Verification {
         }))
     }
 
+    fn record(
+        &self,
+        comparison: Comparison,
+        declared: bool,
+        package: PackageId,
+        macros: impl FnOnce() -> Vec<String>,
+    ) -> Option<Miss> {
+        let (reason, miss) = match comparison {
+            Comparison::Equal => {
+                self.equal.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Comparison::Unavailable => {
+                self.unavailable.fetch_add(1, Ordering::Relaxed);
+                if !declared {
+                    return Some(Miss::RebuildUnavailable);
+                }
+                (Reason::UncheckedDeclaration, Miss::RebuildUnavailable)
+            }
+            Comparison::Different => (Reason::Different { declared }, Miss::RebuildDiffers),
+        };
+        self.problems.lock().unwrap().push(Problem {
+            package,
+            macros: macros(),
+            reason,
+        });
+        Some(miss)
+    }
+
     pub(super) fn summarize(&self, gctx: &GlobalContext) -> CargoResult<()> {
         let equal = self.equal.load(Ordering::Relaxed);
         let unavailable = self.unavailable.load(Ordering::Relaxed);
@@ -97,7 +128,7 @@ impl Verification {
                 let title = format!("could not verify a cached result of `{package}`");
                 let report = Group::with_title(Level::WARNING.primary_title(title))
                     .element(Level::NOTE.message(format!(
-                        "Cargo compiled this package privately. Its macro dependencies include {}", macros.join(", ")
+                        "Cargo did not install the cached result. Macro dependencies include {}", macros.join(", ")
                     )))
                     .element(Level::HELP.message(
                         "review the declarations in `storage.build-cache-macro-contracts` before building without verification",
@@ -106,7 +137,9 @@ impl Verification {
                 continue;
             }
             let title = format!("a cached result of `{package}` differs from a rebuild");
-            let note = if gctx.virtual_paths.is_some() {
+            let note = if matches!(reason, Reason::Different { declared: true }) {
+                "check the declared inputs and paths used by these macros"
+            } else if gctx.virtual_paths.is_some() {
                 "check the environment and inputs of these macros"
             } else {
                 "the rebuild used another path and environment, which can affect these macros"
@@ -141,58 +174,99 @@ impl Verification {
     }
 }
 
+/// Keep the consumer's result private throughout verification.
+pub(crate) struct PrivateRebuild {
+    pub(crate) reason: Miss,
+    pub(crate) check: Option<Box<ConsumerCheck>>,
+}
+
+/// Retain only the comparison evidence, not the request or its storage locks.
+pub(crate) struct ConsumerCheck {
+    verification: Arc<Verification>,
+    declared: bool,
+    package: PackageId,
+    macros: Vec<String>,
+    evidence: Evidence,
+}
+
+impl ConsumerCheck {
+    pub(crate) fn finish(self, output: &Path, success: bool, report: Option<&Measurement>) {
+        let comparison = if success {
+            self.evidence.compare(output).unwrap_or_else(|error| {
+                tracing::debug!(%error, "could not compare the consumer compilation");
+                Comparison::Unavailable
+            })
+        } else {
+            Comparison::Unavailable
+        };
+        if let Some(reason) =
+            self.verification
+                .record(comparison, self.declared, self.package, || self.macros)
+            && let Some(report) = report
+        {
+            report.verification_failed(reason);
+        }
+    }
+}
+
 impl Request {
-    /// Return a reason to compile privately instead of installing a staged result.
-    pub(crate) fn verification_miss(
+    /// Decide whether to install a staged result or run the consumer privately.
+    pub(crate) fn verify(
         &self,
         cmd: &ProcessBuilder,
         package: PackageId,
         restored: &Staged<'_>,
-    ) -> Option<Miss> {
+    ) -> Option<PrivateRebuild> {
         let verification = self.recipe.cache.verification.as_ref()?;
         match verification.selection {
-            Selection::Macros if self.recipe.dependencies.macros().is_empty() => return None,
-            Selection::Macros => {}
-        }
-        // A stale result can be the correct one for another environment.
-        let comparison = [Environment::Actual, Environment::Reduced]
-            .into_iter()
-            .map(|environment| {
-                (self.rebuild(cmd, restored, environment)).unwrap_or_else(|error| {
-                    tracing::debug!(%error, ?environment, "could not rebuild a restored result");
-                    Comparison::Unavailable
-                })
-            })
-            .find(|comparison| *comparison != Comparison::Equal)
-            .unwrap_or(Comparison::Equal);
-        tracing::debug!(?comparison, key = %self.recipe.key, "build cache verified");
-        // Limit the stricter verification policy to jobs whose request
-        // actually selected one of the declared macro input rules.
-        let declared = self.recipe.independent_of_build_dir()
-            || (self.recipe.relocated_workspace && self.recipe.macro_contract.is_some());
-        let (reason, miss) = match comparison {
-            Comparison::Equal => {
-                verification.equal.fetch_add(1, Ordering::Relaxed);
+            Selection::Macros if self.recipe.dependencies.macros().is_empty() => {
                 return None;
             }
-            Comparison::Unavailable => {
-                verification.unavailable.fetch_add(1, Ordering::Relaxed);
-                // The macro could fail precisely because a relocated input
-                // changed. Don't install or publish under an unchecked claim.
-                if !declared {
-                    return None;
+            Selection::Macros => {}
+        }
+        let declared = self.recipe.independent_of_build_dir()
+            || (self.recipe.relocated_workspace && self.recipe.macro_contract.is_some());
+        let macros = || self.recipe.dependencies.macros().names();
+        let mut comparison = Comparison::Unavailable;
+        if let Some(evidence) = Evidence::select(&self.recipe, restored.dir.path()) {
+            // Two temporary paths can both miss a dependency on this exact
+            // consumer, even if only the --out-dir argument changed.
+            let check_consumer = self.recipe.cache.virtual_paths.is_none();
+            let environments: &[_] = if check_consumer {
+                &[Environment::Reduced]
+            } else {
+                &[Environment::Actual, Environment::Reduced]
+            };
+            for &environment in environments {
+                comparison = self
+                    .rebuild(cmd, restored, environment, &evidence)
+                    .unwrap_or_else(|error| {
+                        tracing::debug!(%error, ?environment, "could not rebuild a restored result");
+                        Comparison::Unavailable
+                    });
+                if comparison != Comparison::Equal {
+                    break;
                 }
-                (Reason::UncheckedDeclaration, Miss::RebuildUnavailable)
             }
-            Comparison::Different => (Reason::Different { declared }, Miss::RebuildDiffers),
-        };
-        let problem = Problem {
-            package,
-            macros: self.recipe.dependencies.macros().names(),
+            if check_consumer && comparison == Comparison::Equal {
+                return Some(PrivateRebuild {
+                    reason: Miss::VerifyConsumer,
+                    check: Some(Box::new(ConsumerCheck {
+                        verification: verification.clone(),
+                        declared,
+                        package,
+                        macros: macros(),
+                        evidence,
+                    })),
+                });
+            }
+        }
+        tracing::debug!(?comparison, key = %self.recipe.key, "build cache verified");
+        let reason = verification.record(comparison, declared, package, macros)?;
+        Some(PrivateRebuild {
             reason,
-        };
-        verification.problems.lock().unwrap().push(problem);
-        Some(miss)
+            check: None,
+        })
     }
 
     fn rebuild(
@@ -200,6 +274,7 @@ impl Request {
         original: &ProcessBuilder,
         restored: &Staged<'_>,
         environment: Environment,
+        evidence: &Evidence,
     ) -> CargoResult<Comparison> {
         let recipe = &self.recipe;
         // A declaration covers the macro, not rustc's env! or option_env!.
@@ -223,9 +298,6 @@ impl Request {
                 .iter()
                 .chain(&recipe.cache.macro_environment)
                 .filter(|name| !roots.contains_key(*name))
-        };
-        let Some(evidence) = Evidence::select(recipe) else {
-            return Ok(Comparison::Unavailable);
         };
         let mut builder = tempfile::Builder::new();
         builder.prefix("cargo-build-cache-verify");
@@ -281,12 +353,8 @@ impl Request {
                     cmd.env(name, value);
                 }
             }
-            match environment {
-                Environment::Actual => {
-                    cmd.env("TMPDIR", &copy.temporary);
-                }
-                Environment::Reduced => self.reduce_environment(&mut cmd, Some(&copy), restored)?,
-            }
+            debug_assert!(matches!(environment, Environment::Reduced));
+            self.reduce_environment(&mut cmd, Some(&copy), restored)?;
             copy.output
         };
         // Never relax isolation to reproduce a caller input. For example,
@@ -299,14 +367,7 @@ impl Request {
         }
         cmd.exec_with_output()?;
 
-        for name in evidence.files {
-            if !paths::read_bytes(&restored.dir.path().join(name))?
-                .eq(&paths::read_bytes(&output.join(name))?)
-            {
-                return Ok(Comparison::Different);
-            }
-        }
-        Ok(Comparison::Equal)
+        evidence.compare(&output)
     }
 
     fn prepare_sources(&self, copy: &Copy, restored: &Staged<'_>) -> CargoResult<()> {
@@ -470,6 +531,11 @@ impl Request {
             "CARGO_BUILD_CACHE_VERIFICATION",
             copy.map_or(&self.recipe.cwd, |copy| &copy.cwd),
         );
+        // Even a linked program whose key covers the linker environment
+        // needs private temporary files. The caller checks exact inputs.
+        if let Some(copy) = copy {
+            cmd.env("TMPDIR", &copy.temporary);
+        }
         if self.recipe.product.is_linked() {
             // The host link identity covers the variables of the linker.
             return Ok(());
@@ -500,9 +566,6 @@ impl Request {
             {
                 cmd.env(name, value);
             }
-        }
-        if let Some(copy) = copy {
-            cmd.env("TMPDIR", &copy.temporary);
         }
         Ok(())
     }
@@ -574,24 +637,35 @@ fn virtual_rebuild(
 }
 
 /// Files that show whether two compilations expanded to the same code.
-struct Evidence<'a> {
-    files: Vec<&'a Path>,
+struct Evidence {
+    files: Vec<(PathBuf, ContentHash)>,
 }
 
-impl<'a> Evidence<'a> {
-    fn select(recipe: &'a Recipe) -> Option<Self> {
-        let outputs = || recipe.outputs.iter().map(PathBuf::as_path);
+impl Evidence {
+    fn select(recipe: &Recipe, staged: &Path) -> Option<Self> {
         // Metadata contains a hash of all code of the crate. It does not
         // depend on the partitioning of an incremental compilation.
-        let metadata: Vec<_> = outputs()
-            .filter(|name| name.extension() == Some(OsStr::new("rmeta")))
-            .collect();
-        if !metadata.is_empty() {
-            return Some(Self { files: metadata });
+        let metadata = |name: &PathBuf| name.extension() == Some(OsStr::new("rmeta"));
+        let has_metadata = recipe.outputs.iter().any(metadata);
+        if !has_metadata && recipe.incremental.is_some() {
+            return None;
         }
-        (recipe.incremental.is_none()).then(|| Self {
-            files: outputs().collect(),
-        })
+        let mut files = Vec::new();
+        for name in &recipe.outputs {
+            if !has_metadata || metadata(name) {
+                files.push((name.clone(), file_hash(&staged.join(name)).ok()?));
+            }
+        }
+        (!files.is_empty()).then_some(Self { files })
+    }
+
+    fn compare(&self, output: &Path) -> CargoResult<Comparison> {
+        for (name, expected) in &self.files {
+            if file_hash(&output.join(name))? != *expected {
+                return Ok(Comparison::Different);
+            }
+        }
+        Ok(Comparison::Equal)
     }
 }
 

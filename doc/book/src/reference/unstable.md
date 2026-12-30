@@ -4027,10 +4027,11 @@ include private information.
   still producing objects. For incremental tests, `retained-debug` means
   Cargo could not reuse the local `.dwo` files or safely install the
   executable beside them and ran rustc instead. With macro verification,
-  `rebuild-differs` means the private rebuild produced a different result.
-  `rebuild-unavailable` means Cargo could not check a result that used a
-  macro declaration. In both cases Cargo compiles the package normally
-  and keeps the new result private.
+  `verify-consumer` means Cargo selected the ordinary compiler command
+  to check a result at the consumer's actual paths. A difference
+  in either comparison gives `rebuild-differs`. If Cargo could not check
+  a result, it reports `rebuild-unavailable`. None of these
+  cases installs the cached result or publishes a replacement.
 * `installed` replaces one compiler or build script command.
 * `undecided` includes other jobs and failures before a decision.
 
@@ -4113,21 +4114,29 @@ empty target directory with `build-cache.verify` set to `"macros"`:
 $ cargo +nightly build -Zbuild-cache --config 'build-cache.verify="macros"' --target-dir verify
 ```
 
-Cargo compiles two copies of each restored package in a temporary directory,
-one with the environment of the build and one without the environment variables
-that the request does not contain. It compares the metadata, which covers all code of a library, or the finished
-executable. If the results differ, Cargo names the macros and compiles the
-package normally. It does not share the new result. The last line counts the
-results that were equal, different or not comparable. An incremental build
-script and a package that does not compile at another path are not comparable.
-For local registry results containing a physical package path, both
-rebuilds read the original registry sources from the same working
-directory and preserve environment values pointing into the package,
-including variables set by build scripts. Compiler outputs, incremental
-state and temporary files remain private to each rebuild.
-With virtual paths, both rebuilds retain the original logical names and
-read-only inputs. Cargo gives each rebuild private output, incremental
-and temporary mounts. If that setup fails, the result is not comparable.
+Cargo checks the cached library metadata or finished executable against
+a private rebuild without the environment variables that the request
+does not contain. For results that require a particular registry path,
+the private rebuild reads the original sources and preserves environment
+values pointing into the package, including values set by build scripts.
+
+On physical paths Cargo also runs the ordinary compiler command in the
+receiving checkout. A macro can inspect a path such as `--out-dir` and
+behave differently there than in either of two temporary directories.
+If the first comparison passed, Cargo also compares the ordinary output
+with the cached result. The checkout keeps the ordinary output in all
+cases. This counts as a local compilation and does not publish a replacement.
+
+With virtual paths, Cargo can reproduce the original logical names with
+private output, incremental and temporary mounts. It checks the original
+and reduced environments privately.
+
+The last line counts the results that were equal, different or not
+comparable. An incremental build script and a package that does not compile
+at another path are examples of results that may be impossible to compare.
+Cargo names the macros involved in differences. For any failed or
+inconclusive comparison, Cargo uses the ordinary compiler command and
+neither installs the cached result nor publishes a replacement.
 
 This takes longer than a build without a cache. Use it occasionally, for
 example in a scheduled job or after adding a macro. A macro that depends on
@@ -4182,9 +4191,8 @@ identifies bytes. It cannot establish independence. Include initialization
 code, wrappers, dynamically loaded libraries, helper programs and any indirect
 uses in your review. Revisit it when the tools or their environment change. Use
 [`build-cache.verify`](#verifying-macro-expansions) on a fresh target to
-check individual results. If a result used a declaration and Cargo cannot
-complete that comparison, it compiles the package normally, keeps that
-build private and counts the result as not comparable. Verification does
+check individual results. If Cargo cannot complete the comparison, it
+counts the result as not comparable. Verification does
 not remove declarations or cached results. Remove a suspect declaration
 before building again. A successful comparison cannot prove that a
 declaration holds under every input.

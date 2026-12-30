@@ -483,7 +483,7 @@ mod macros {
         let same = make("same", "2");
         cargo(&same, "build")
             .args(&["--config", "build-cache.verify='macros'"])
-            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(MEMBER)
             .with_stderr_contains(
                 "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
             )
@@ -508,7 +508,7 @@ mod macros {
         let same = make("same", "42");
         cargo(&same, "build")
             .args(&["--config", "build-cache.verify='macros'"])
-            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(MEMBER)
             .with_stderr_contains(
                 "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
             )
@@ -533,7 +533,7 @@ mod macros {
         let same = make("second");
         cargo(&same, "build")
             .args(&["--config", "build-cache.verify='macros'"])
-            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(MEMBER)
             .with_stderr_contains(
                 "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
             )
@@ -561,7 +561,7 @@ mod macros {
         let same = make("second");
         cargo(&same, "build")
             .args(&["--config", "build-cache.verify='macros'"])
-            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(MEMBER)
             .with_stderr_contains(
                 "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
             )
@@ -585,7 +585,7 @@ mod macros {
         let same = make("second");
         cargo(&same, "build")
             .args(&["--config", "build-cache.verify='macros'"])
-            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(MEMBER)
             .with_stderr_contains(
                 "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
             )
@@ -611,7 +611,7 @@ mod macros {
         let same = make("second");
         cargo(&same, "build")
             .args(&["--config", "build-cache.verify='macros'"])
-            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(MEMBER)
             .with_stderr_contains(
                 "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
             )
@@ -651,7 +651,7 @@ mod macros {
         let same = make("second");
         cargo(&same, "build")
             .args(&["--config", "build-cache.verify='macros'"])
-            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(MEMBER)
             .with_stderr_contains(
                 "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
             )
@@ -670,7 +670,7 @@ mod macros {
         compiles(&make("first"));
         cargo(&make("second"), "build")
             .args(&["--config", "build-cache.verify='macros'"])
-            .with_stderr_does_not_contain(MEMBER)
+            .with_stderr_contains(MEMBER)
             .with_stderr_contains(
                 "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
             )

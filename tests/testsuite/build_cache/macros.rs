@@ -1842,6 +1842,30 @@ fn verification_keeps_virtual_paths_and_rechecks_the_environment() {
     assert_value(&changed, value + 17);
 }
 
+/// Both temporary output directories would produce the same value as the
+/// producer. No declaration was needed to share the library.
+#[cargo_test]
+fn verification_checks_the_actual_output_directory() {
+    const BODY: &str = r#"
+        let mut args = std::env::args_os();
+        args.find(|arg| arg == "--out-dir").unwrap();
+        let path = std::path::PathBuf::from(args.next().unwrap());
+        if path.iter().any(|part| part == "receiver-marker") { 5 } else { 3 }
+    "#;
+    let producer = worktree("producer", BODY);
+    cargo(&producer, "build").run();
+    assert_value(&producer, 3);
+    let receiver = worktree("receiver-marker", BODY);
+    let output = cargo(&receiver, "build")
+        .args(&["--config", "build-cache.verify='macros'"])
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stderr_contains("[..]a cached result of `consumer [..]differs from a rebuild")
+        .with_stderr_does_not_contain("[..]storage.build-cache-macro-contracts[..]")
+        .run();
+    assert_private_miss(&output.stderr, "rebuild-differs", true);
+    assert_value(&receiver, 5);
+}
+
 /// Inputs that the request covers do not count as a difference.
 #[cargo_test]
 fn verification_accepts_covered_inputs() {
@@ -1877,17 +1901,18 @@ fn verification_accepts_covered_inputs() {
             .args(&["--config", "build-cache.verify='macros'"]);
         match root {
             "other" => cmd
-                .with_stderr_does_not_contain(CONSUMER)
-                .with_stderr_does_not_contain(SCRIPT)
+                .with_stderr_contains(CONSUMER)
+                .with_stderr_contains(SCRIPT)
                 .with_stderr_contains(
                     "[..]Verified restored macro expansions: 3 equal, 0 different, 0 not comparable",
                 ),
-            // The partitioning of the programs can differ.
+            // The build script's partitioning can differ. Its private
+            // rebuild leaves no shared script result for the final link.
             "incremental other" => cmd
-                .with_stderr_does_not_contain(CONSUMER)
-                .with_stderr_does_not_contain(SCRIPT)
+                .with_stderr_contains(CONSUMER)
+                .with_stderr_contains(SCRIPT)
                 .with_stderr_contains(
-                    "[..]Verified restored macro expansions: 1 equal, 0 different, 2 not comparable",
+                    "[..]Verified restored macro expansions: 1 equal, 0 different, 1 not comparable",
                 ),
             _ => cmd.with_stderr_contains(
                 "[WARNING] `build-cache.verify` had no restored macro expansions to compare",
@@ -1998,7 +2023,7 @@ fn verify_registry_package(extra: &str) {
     build("other", "pub fn value() -> u32 { missing() }")
         .args(&["--config", "build-cache.verify='macros'"])
         .with_status(101)
-        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name expander [..]")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name expander [..]")
         .with_stderr_contains(
             "[..]Verified restored macro expansions: 1 equal, 0 different, 0 not comparable",
         )
@@ -2229,7 +2254,7 @@ fn macro_contract_requires_exact_library_and_workspace_setting() {
     for (name, approved, tracked, reuse) in [
         ("producer", true, false, Reuse::Local),
         ("recipient", true, false, Reuse::Shared),
-        ("verified", true, false, Reuse::Shared),
+        ("verified", true, false, Reuse::Local),
         ("default", false, false, Reuse::Local),
         ("tracked", true, true, Reuse::Local),
     ] {
@@ -2247,12 +2272,23 @@ fn macro_contract_requires_exact_library_and_workspace_setting() {
         }
         if name == "verified" {
             cmd.args(&["--config", "build-cache.verify='macros'"])
+                .env("CARGO_LOG", "cargo::build_cache_report=debug")
                 .with_stderr_contains(
                     "[..]Verified restored macro expansions: 1 equal, 0 different, 0 not comparable",
                 );
         }
         expect(&mut cmd, CONSUMER, reuse);
-        cmd.run();
+        let output = cmd.run();
+        if name == "verified" {
+            assert_private_miss(&output.stderr, "verify-consumer", true);
+            // The consumer wrote its normal dep-info. A repeat should be fresh.
+            cargo(&p, "build")
+                .env_remove("PROJECT_ROOT")
+                .arg("--config")
+                .arg(&pin)
+                .with_stderr_contains("[FRESH] consumer v0.1.0 [..]")
+                .run();
+        }
         assert_value(&p, 42);
     }
 
@@ -2410,21 +2446,25 @@ fn verify_private_fallback(cmd: &mut Execs, reason: &str) {
             ),
         "rebuild-unavailable" => cmd
             .with_stderr_contains("[..]could not verify a cached result of `consumer [..]")
-            .with_stderr_contains("[..]compiled this package privately[..]probe@[..]")
+            .with_stderr_contains("[..]did not install the cached result[..]probe@[..]")
             .with_stderr_contains("[..]review the declarations in [..]")
             .with_stderr_contains(
                 "[..]Verified restored macro expansions: 0 equal, 0 different, 1 not comparable",
             ),
         _ => unreachable!(),
     };
-    let output = cmd.run();
-    let log = String::from_utf8(output.stderr).unwrap();
+    assert_private_miss(&cmd.run().stderr, reason, true);
+}
+
+fn assert_private_miss(stderr: &[u8], reason: &str, success: bool) {
+    let log = std::str::from_utf8(stderr).unwrap();
     let unit = log
         .lines()
         .filter_map(|line| line.split_once("build-cache-unit-v1 "))
         .map(|(_, json)| serde_json::from_str::<serde_json::Value>(json).unwrap())
         .find(|unit| unit["identity"]["package"] == "consumer")
         .unwrap();
+    assert_eq!(unit["success"], success);
     assert_eq!(unit["decision"]["outcome"], "miss");
     assert_eq!(unit["decision"]["reason"], reason);
     assert!(unit.get("publication").unwrap().is_null(), "{unit}");
@@ -2440,6 +2480,56 @@ fn macro_contract_verifier_detects_an_incorrect_claim() {
     "#,
         "rebuild-differs",
     );
+}
+
+#[cargo_test]
+fn macro_contract_verifier_checks_the_actual_workspace() {
+    // Both private roots and the producer would return 3. Only the
+    // receiving workspace exposes the false declaration.
+    verify_incorrect_claim(
+        r#"
+        let root = std::env::var_os(["PROJECT", "ROOT"].join("_")).unwrap();
+        if std::path::Path::new(&root).ends_with("other") { 5 } else { 3 }
+    "#,
+        "rebuild-differs",
+    );
+}
+
+#[cargo_test]
+fn macro_contract_verifier_preserves_a_consumer_error() {
+    let body = r#"
+        let root = std::env::var_os(["PROJECT", "ROOT"].join("_")).unwrap();
+        assert!(!std::path::Path::new(&root).ends_with("other"), "consumer marker");
+        42
+    "#;
+    let p = with_workspace_root("audit", body);
+    cargo(&p, "build").env_remove("PROJECT_ROOT").run();
+    let pin = format!(
+        "storage.build-cache-macro-contracts=['{}:independent-of-env:PROJECT_ROOT']",
+        probe_digest(&p)
+    );
+    let producer = with_workspace_root("one", body);
+    cargo(&producer, "build")
+        .env_remove("PROJECT_ROOT")
+        .arg("--config")
+        .arg(&pin)
+        .run();
+    let p = with_workspace_root("other", body);
+    let output = cargo(&p, "build")
+        .env_remove("PROJECT_ROOT")
+        .arg("--config")
+        .arg(&pin)
+        .args(&["--config", "build-cache.verify='macros'"])
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_status(101)
+        .with_stderr_contains("[..]consumer marker[..]")
+        .with_stderr_contains("[..]did not install the cached result[..]probe@[..]")
+        .with_stderr_contains(
+            "[..]Verified restored macro expansions: 0 equal, 0 different, 1 not comparable",
+        )
+        .run();
+    assert_private_miss(&output.stderr, "rebuild-unavailable", false);
+    assert!(!p.bin("app").exists());
 }
 
 #[cargo_test]

@@ -209,7 +209,7 @@ pub(crate) struct UnitCache {
     macro_contracts: macro_contract::Contracts,
     /// Variables configured as relative paths, excluding literals and inherited overrides.
     relative_environment: BTreeSet<String>,
-    verification: Option<verify::Verification>,
+    verification: Option<Arc<verify::Verification>>,
 }
 
 impl Drop for UnitCache {
@@ -325,7 +325,7 @@ impl UnitCache {
             configured,
             macro_environment,
             relative_environment,
-            verification: verify::Verification::new(gctx)?,
+            verification: verify::Verification::new(gctx)?.map(Arc::new),
         }))
     }
 

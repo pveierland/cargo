@@ -816,13 +816,18 @@ fn non_incremental_unpacked_binary_and_verification() {
         p
     };
     run(&make("producer")).with_stderr_contains(APP).run();
-    let second = make("second");
-    run(&second)
+    run(&make("verification"))
         .args(&["--config", "build-cache.verify='macros'"])
-        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
+        .with_stderr_contains(macros::CONSUMER)
+        .with_stderr_contains(APP)
         .with_stderr_contains(
             "[..]Verified restored macro expansions: 2 equal, 0 different, 0 not comparable",
         )
+        .run();
+    // Only an unverified restore installs the cached executable and DWO files.
+    let second = make("second");
+    run(&second)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]")
         .run();
     let exe = std::fs::read(second.bin("app")).unwrap();
     let map = walkdir::WalkDir::new(second.root().join("target/debug/build/app"))

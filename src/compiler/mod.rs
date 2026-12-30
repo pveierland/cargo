@@ -821,6 +821,7 @@ fn rustc(
             )
         });
         let mut lookup_only = false;
+        let mut verification = None;
         let mut private_edit = false;
         let mut generated = None;
         if let Some(plan) = &seed
@@ -857,8 +858,10 @@ fn rustc(
                 restorable.stage(&rustc, &rustc_dep_info_loc, state.measurement.as_deref());
             let miss = match staged {
                 Ok(Restore::Staged(staged)) => 'install: {
-                    if let Some(miss) = restorable.verification_miss(&rustc, package_id, &staged) {
-                        break 'install miss;
+                    if let Some(rebuild) = restorable.verify(&rustc, package_id, &staged) {
+                        let reason = rebuild.reason;
+                        verification = Some(rebuild);
+                        break 'install reason;
                     }
                     let entry = staged.entry;
                     let bytes = staged.bytes;
@@ -910,8 +913,7 @@ fn rustc(
                         .set(Some(PublicationStatus::OutputLayout));
                 }
                 request = None;
-            } else if lookup_only || matches!(miss, Miss::RebuildDiffers | Miss::RebuildUnavailable)
-            {
+            } else if lookup_only || verification.is_some() {
                 if lookup_only {
                     tracing::debug!(%package_name,"keeping generated source edit private");
                 }
@@ -989,10 +991,10 @@ fn rustc(
                 report.publication.set(Some(PublicationStatus::PrivateEdit));
             }
         }
-        if release_on_bypass && request.is_none() {
-            // A rejected registry snapshot or a private incremental
-            // session cannot publish for a waiting peer. Release only
-            // the speculative cache lease, never the output guard.
+        if verification.is_some() || (release_on_bypass && request.is_none()) {
+            // Private verification, a rejected registry snapshot or a private
+            // incremental session cannot publish for a waiting peer. Release
+            // only the speculative cache lease, never the output guard.
             state.forgo_cache_lease();
         }
         let observer = (request.as_ref()).and_then(|request| request.observer(&command_line));
@@ -1075,6 +1077,10 @@ fn rustc(
             });
 
         state.record_stats(stats);
+
+        if let Some(check) = verification.and_then(|rebuild| rebuild.check) {
+            check.finish(&root, result.is_ok(), state.measurement.as_deref());
+        }
 
         if let Err(e) = result {
             if let Some((seed, _)) = &seed {

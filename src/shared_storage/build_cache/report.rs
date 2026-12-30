@@ -46,8 +46,10 @@ pub(crate) enum Miss {
     ChangedInputs,
     /// The macros of a restored result expand differently in a rebuild.
     RebuildDiffers,
-    /// A private rebuild could not check a macro independence declaration.
+    /// A rebuild could not verify a restored macro result.
     RebuildUnavailable,
+    /// Compare a restored macro result with the ordinary consumer compilation.
+    VerifyConsumer,
     /// A local incremental output cannot safely use the stored executable.
     RetainedDebug,
     StageError,
@@ -261,6 +263,13 @@ impl Measurement {
 
     pub(crate) fn decide(&self, decision: Decision) {
         self.decision.set(Some((decision, self.start.elapsed())));
+    }
+
+    /// The decision to compile preceded rustc. Keep its original timestamp.
+    pub(super) fn verification_failed(&self, reason: Miss) {
+        if let Some((Decision::Miss(Miss::VerifyConsumer), elapsed)) = self.decision.get() {
+            self.decision.set(Some((Decision::Miss(reason), elapsed)));
+        }
     }
 
     pub(crate) fn finish(&self, success: bool) {

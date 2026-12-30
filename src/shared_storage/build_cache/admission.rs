@@ -370,6 +370,7 @@ fn can_suppress(miss: Miss) -> bool {
             | Miss::ChangedInputs
             | Miss::RebuildDiffers
             | Miss::RebuildUnavailable
+            | Miss::VerifyConsumer
             | Miss::Pipelined
     )
 }
@@ -450,6 +451,7 @@ mod tests {
             Miss::Pipelined,
             Miss::RebuildDiffers,
             Miss::RebuildUnavailable,
+            Miss::VerifyConsumer,
         ] {
             assert!(!hint.private_edit(miss));
         }
@@ -550,6 +552,7 @@ mod tests {
             Miss::ChangedInputs,
             Miss::RebuildDiffers,
             Miss::RebuildUnavailable,
+            Miss::VerifyConsumer,
             Miss::Pipelined,
         ] {
             assert!(!can_suppress(miss), "{miss:?}");
