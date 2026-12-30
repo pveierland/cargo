@@ -524,7 +524,7 @@ fn publish(
     key: LookupKey,
     candidate: Candidate,
 ) -> CargoResult<()> {
-    publish_with_hint(tier, local, key, candidate, false)
+    publish_with_hint(tier, local, key, &candidate, false)
 }
 
 /// Transfer the exact closure for one candidate, never the entire local
@@ -533,7 +533,7 @@ fn publish_with_hint(
     tier: &mut dyn Tier,
     local: &SharedStorageLayout,
     key: LookupKey,
-    candidate: Candidate,
+    candidate: &Candidate,
     try_create: bool,
 ) -> CargoResult<()> {
     ensure!(
@@ -560,7 +560,7 @@ fn publish_with_hint(
         && candidate.env.is_empty()
         && candidate.files.is_empty()
         && let Some(root) = tier.read(key)?
-        && decode_index(&root.bytes)?.candidates.contains(&candidate)
+        && decode_index(&root.bytes)?.candidates.contains(candidate)
         && present(tier, local, Blob::Manifest(candidate.entry))?
         && present(tier, local, Blob::Object(hash))?
     {
@@ -599,7 +599,7 @@ fn merge(
     tier: &mut dyn Tier,
     local: &SharedStorageLayout,
     key: LookupKey,
-    candidate: Candidate,
+    candidate: &Candidate,
     try_create: bool,
 ) -> CargoResult<()> {
     let bytes = read_manifest(&local.manifest_path(candidate.entry), candidate.entry)?;
@@ -607,7 +607,7 @@ fn merge(
     (listed.outputs).insert(candidate.entry, OutputDigest::of_manifest(&bytes)?);
     let mut edit = |tier: &mut dyn Tier, current: Index| {
         let mut output = |entry| listed.output(tier, entry);
-        if current.accounts_for(&candidate, &mut output)? {
+        if current.accounts_for(candidate, &mut output)? {
             return Ok(None);
         }
         let next = Index::new(vec![candidate.clone()]);

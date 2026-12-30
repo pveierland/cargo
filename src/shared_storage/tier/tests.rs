@@ -120,7 +120,7 @@ fn missing_or_corrupt_data_never_publishes_a_local_root() {
     assert!(fetch(&mut tier, &empty, key, |_, _| true).is_err());
     fs::write(layout.index_entry(key), b"bad root").unwrap();
     assert!(fetch(&mut tier, &empty, key, |_, _| true).is_err());
-    assert!(merge(&mut tier, &store.layout, key, item, false).is_err());
+    assert!(merge(&mut tier, &store.layout, key, &item, false).is_err());
     assert_eq!(fs::read(layout.index_entry(key)).unwrap(), b"bad root");
 }
 

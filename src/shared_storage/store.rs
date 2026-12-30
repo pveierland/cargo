@@ -312,11 +312,15 @@ enum WireIndex {
 }
 
 impl From<Index> for WireIndex {
-    fn from(index: Index) -> Self {
+    fn from(mut index: Index) -> Self {
         // Earlier clients drop the last candidates of a full index.
-        let records = (index.has_records()).then(|| Withdrawn::encode(&index.withdrawn));
+        if index.has_records() {
+            index
+                .candidates
+                .insert(0, Withdrawn::encode(&index.withdrawn));
+        }
         Self::Current {
-            candidates: records.into_iter().chain(index.candidates).collect(),
+            candidates: index.candidates,
         }
     }
 }
@@ -389,6 +393,9 @@ impl Index {
 
     /// Remove withdrawn outputs that a client without these records added.
     pub(super) fn discard_withdrawn(&mut self, output: &mut FindOutput<'_>) -> CargoResult<()> {
+        if !self.has_records() {
+            return Ok(());
+        }
         let mut usable = Vec::with_capacity(self.candidates.len());
         for candidate in std::mem::take(&mut self.candidates) {
             if !self.has_withdrawn(&candidate, output)? {

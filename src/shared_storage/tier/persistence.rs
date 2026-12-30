@@ -79,11 +79,11 @@ impl Intent {
         })
     }
 
-    /// The candidate, unless the local index no longer lists it.
-    fn find(&self, index: &Index) -> CargoResult<Option<Candidate>> {
-        for candidate in &index.candidates {
+    /// The position of this exact candidate, if still listed.
+    fn position(&self, index: &Index) -> CargoResult<Option<usize>> {
+        for (position, candidate) in index.candidates.iter().enumerate() {
             if candidate.entry == self.entry && Self::new(self.key, candidate)? == *self {
-                return Ok(Some(candidate.clone()));
+                return Ok(Some(position));
             }
         }
         Ok(None)
@@ -112,11 +112,12 @@ impl Intent {
     }
 
     fn demand(&self, store: &Store) -> CargoResult<Demand> {
-        let index = store.current_index(self.key)?;
-        if let Some(candidate) = self.find(&index)?
+        let mut index = store.current_index(self.key)?;
+        if let Some(position) = self.position(&index)?
             && self.has_files(&store.layout)?
         {
-            return Ok(Demand::List(candidate));
+            // Only this candidate survives the local index read.
+            return Ok(Demand::List(index.candidates.swap_remove(position)));
         }
         Ok(match index.has_records() {
             true => Demand::Withdraw(index),
@@ -616,13 +617,9 @@ impl Outbox {
         }
         match &demand {
             Demand::List(candidate) => {
-                if let Err(error) = publish_with_hint(
-                    tier,
-                    &store.layout,
-                    intent.key,
-                    candidate.clone(),
-                    try_create,
-                ) {
+                if let Err(error) =
+                    publish_with_hint(tier, &store.layout, intent.key, candidate, try_create)
+                {
                     // Provider errors can be transient too. Only discard when
                     // the local closure has actually been evicted.
                     return match intent.demand(store)? {
@@ -2789,6 +2786,23 @@ mod tests {
         resume.send(())?;
         drop(worker);
         assert!(store.current_index(last)?.candidates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_selects_the_exact_candidate_without_reordering_the_index() -> CargoResult<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("home"))?;
+        let key = LookupKey::from_hash(ContentHash::of_bytes(b"key"));
+        let item = candidate(&store, b"contents");
+        let mut newer = item.clone();
+        newer.request = Some(ContentHash::of_bytes(b"other request"));
+        let older = candidate(&store, b"older");
+        let index = Index::new(vec![newer, item.clone(), older]);
+        store.edit_index(key, |_| Ok(index.clone()))?;
+        let intent = Intent::new(key, &item)?;
+        assert!(matches!(intent.demand(&store)?, Demand::List(found) if found == item));
+        assert_eq!(store.current_index(key)?, index);
         Ok(())
     }
 
