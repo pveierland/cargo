@@ -139,6 +139,26 @@ fn paths_are_visible_during_build_and_run_and_separate_from_host_artifacts() {
 }
 
 #[cargo_test]
+fn cache_report_describes_the_adopted_layout() {
+    if !supported() {
+        return;
+    }
+    let p = package("checkout");
+    let result = p
+        .cargo("build -Zvirtual-paths -Zbuild-cache -Zbuild-cache-report")
+        .masquerade_as_nightly_cargo(&["virtual-paths", "build-cache", "build-cache-report"])
+        .env_remove("CARGO_LOG")
+        .run();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let mut records = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("build-cache-layout-v1 "));
+    let layout: serde_json::Value = serde_json::from_str(records.next().unwrap()).unwrap();
+    assert_eq!(layout["virtual_paths"], true);
+    assert!(records.next().is_none());
+}
+
+#[cargo_test]
 fn json_names_host_files_even_on_fresh_builds() {
     if !supported() {
         return;

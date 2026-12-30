@@ -233,6 +233,27 @@ fn project_cannot_select_storage_directory() {
 }
 
 #[cargo_test]
+fn cache_report_includes_provider_without_inherited_logging() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 1 }")
+        .publish();
+    let result = app("producer")
+        .cargo("build -Zbuild-cache -Zbuild-cache-report --config storage.build-cache-wait=15")
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-report"])
+        .env("CARGO_STORAGE_DIR", paths::root().join("destination"))
+        .env_remove("CARGO_LOG")
+        .run();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let mut summaries = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("storage-summary-v1 "));
+    let summary: serde_json::Value = serde_json::from_str(summaries.next().unwrap()).unwrap();
+    assert_eq!(summary["writable"], true);
+    assert_eq!(summary["pending"], 0);
+    assert!(summaries.next().is_none());
+}
+
+#[cargo_test]
 fn storage_summary_contains_counters_without_cache_identifiers() {
     Package::new("regdep", "0.1.0")
         .file(

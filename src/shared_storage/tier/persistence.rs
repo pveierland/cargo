@@ -1228,6 +1228,7 @@ impl Tier for Transfer<'_> {
 
 pub(crate) struct Persistence {
     observer: Option<crate::shared_storage::analysis::Sink>,
+    cli_report: bool,
     prefetch_timeout: Duration,
     queue: Mutex<Option<SyncSender<Work>>>,
     consumers: OnceLock<Arc<Consumers>>,
@@ -1247,7 +1248,10 @@ impl Persistence {
             return Ok(None);
         };
         match Self::spawn(store, path, tier, prefetch_timeout) {
-            Ok(worker) => Ok(Some(worker)),
+            Ok(mut worker) => {
+                worker.cli_report = gctx.cli_unstable().build_cache_report;
+                Ok(Some(worker))
+            }
             Err(_) => {
                 tracing::debug!("storage worker unavailable");
                 Ok(None)
@@ -1287,6 +1291,7 @@ impl Persistence {
             })?;
         Ok(Self {
             observer,
+            cli_report: false,
             reads,
             prefetch_timeout,
             queue: Mutex::new(Some(tx)),
@@ -1588,16 +1593,19 @@ impl Persistence {
         }
         // Use a separate target so collecting counters doesn't require logs
         // that include paths, lookup keys or package names.
-        tracing::debug!(
-            target: "cargo::storage_summary",
-            "{SUMMARY_RECORD} {}",
+        let summary = || {
             serde_json::json!({
                 "pending": pending,
                 "unqueued": unqueued,
                 "writable": self.writable(),
                 "totals": totals.as_ref().ok(),
             })
-        );
+        };
+        if self.cli_report {
+            super::super::write_cache_report(SUMMARY_RECORD, summary());
+        } else {
+            tracing::debug!(target: "cargo::storage_summary", "{SUMMARY_RECORD} {}", summary());
+        }
         ensure!(
             totals.is_ok(),
             "storage publication did not finish within {} seconds",
@@ -2578,6 +2586,7 @@ mod tests {
     fn incoming_tier() -> Persistence {
         Persistence {
             observer: None,
+            cli_report: false,
             prefetch_timeout: PREFETCH,
             queue: Mutex::new(None),
             consumers: OnceLock::new(),

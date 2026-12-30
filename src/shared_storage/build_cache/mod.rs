@@ -293,7 +293,7 @@ impl UnitCache {
             local_packages,
             macro_contracts: macro_contract::Contracts::load(gctx)?,
             history: gctx.cache_observer().is_some(),
-            report: report::Report::enabled(),
+            report: report::Report::enabled(gctx),
             host_link_id,
             observe_links,
             immutable: immutable::ImmutableRoots::configured(

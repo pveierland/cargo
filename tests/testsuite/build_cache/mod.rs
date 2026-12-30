@@ -519,6 +519,92 @@ fn disabled_or_unsupported_commands_run_normally() {
 }
 
 #[cargo_test]
+fn invalid_build_cache_report_setting_cannot_enable_output() {
+    let p = project().file("src/lib.rs", "").build();
+    p.cargo("build -Zbuild-cache-report=true")
+        .masquerade_as_nightly_cargo(&["build-cache-report"])
+        .with_status(101)
+        .with_stderr_contains("[ERROR] flag -Zbuild-cache-report does not take a value[..]")
+        .run();
+    p.change_file(
+        ".cargo/config.toml",
+        "[unstable]\nbuild-cache-report = true\n",
+    );
+    p.cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-report"])
+        .env_remove("CARGO_LOG")
+        .with_stderr_does_not_contain("[..]build-cache-unit-v1 [..]")
+        .with_stderr_does_not_contain("[..]build-cache-layout-v1 [..]")
+        .run();
+}
+
+#[cargo_test]
+fn cache_report_is_local_to_the_invocation() {
+    Package::new("regdep", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"pub fn value() -> &'static str { option_env!("CARGO_LOG").unwrap_or("unset") }"#,
+        )
+        .publish();
+    app("seed")
+        .cargo("build -Zbuild-cache")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env_remove("CARGO_LOG")
+        .with_stderr_does_not_contain("[..]build-cache-unit-v1 [..]")
+        .run();
+    let p = app("reader");
+    let output = p
+        .cargo("-Zbuild-cache-report build -Zbuild-cache --message-format=json")
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-report"])
+        .env_remove("CARGO_LOG")
+        .run();
+    for line in String::from_utf8(output.stdout).unwrap().lines() {
+        let message: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(message["reason"].is_string());
+    }
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let records = |marker: &str| {
+        stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix(marker))
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let layout = records("build-cache-layout-v1 ");
+    assert_eq!(layout.len(), 1, "{stderr}");
+    assert_eq!(layout[0]["virtual_paths"], false);
+    let units = records("build-cache-unit-v1 ");
+    assert_eq!(units.len(), 2, "{stderr}");
+    assert_eq!(units[0]["decision"]["outcome"], "installed");
+    let summaries = records("build-cache-summary-v1 ");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0]["installed"]["jobs"], 1);
+    assert!(records("storage-summary-v1 ").is_empty());
+
+    // An application argument must not enable Cargo reporting.
+    p.cargo("run -Zbuild-cache -- -Zbuild-cache-report")
+        .masquerade_as_nightly_cargo(&["build-cache"])
+        .env_remove("CARGO_LOG")
+        .with_stdout_data("unset\n")
+        .with_stderr_does_not_contain("[..]build-cache-unit-v1 [..]")
+        .run();
+    // Explicit user logging is still an input. Do not duplicate its records.
+    let logged = p
+        .cargo("run -Zbuild-cache -Zbuild-cache-report")
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-report"])
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stdout_data("cargo::build_cache_report=debug\n")
+        .run();
+    let stderr = String::from_utf8(logged.stderr).unwrap();
+    assert_eq!(
+        stderr.matches("build-cache-unit-v1 ").count(),
+        2,
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("build-cache-summary-v1 ").count(), 1);
+}
+
+#[cargo_test]
 fn cache_report_distinguishes_local_freshness_from_installed_results() {
     Package::new("regdep", "0.1.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 42 }")

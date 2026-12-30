@@ -47,6 +47,17 @@ use crate::ops::CleanContext;
 use crate::workspace::gc::GcOpts;
 use crate::{CargoResult, GlobalContext};
 
+/// The CLI report is local to this invocation. In particular, changing
+/// CARGO_LOG to request traces would also change the inputs to child jobs.
+fn write_cache_report(marker: &str, value: serde_json::Value) {
+    use std::io::Write;
+
+    // Build one line before taking the stderr lock. Like other diagnostics,
+    // a closed reader must not change the outcome of a build.
+    let line = format!("{marker} {value}\n");
+    let _ = io::stderr().lock().write_all(line.as_bytes());
+}
+
 /// Logical sizes and counts of the records managed by local storage GC.
 /// Staging, locks and provider data are excluded.
 #[derive(Debug, Default, serde::Serialize)]

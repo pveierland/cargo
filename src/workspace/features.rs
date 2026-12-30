@@ -925,6 +925,8 @@ unstable_cli_options!(
     build_analysis: bool = ("Record and persist build metrics across runs, with commands to query past builds."),
     build_cache: bool = ("Cache reusable library compilations"),
     #[serde(skip)]
+    build_cache_report: bool = ("Write build cache decisions and storage summaries to stderr"),
+    #[serde(skip)]
     build_cache_script: Option<TrustedScripts> = ("Trust a workspace package's deterministic build script for caching"),
     #[serde(deserialize_with = "deserialize_comma_separated_list")]
     build_std: Option<Vec<String>>  = ("Enable Cargo to compile the standard library itself as part of a crate graph compilation"),
@@ -1490,6 +1492,7 @@ impl CliUnstable {
             "bindeps" => self.bindeps = parse_empty(k, v)?,
             "build-analysis" => self.build_analysis = parse_empty(k, v)?,
             "build-cache" => self.build_cache = parse_empty(k, v)?,
+            "build-cache-report" => self.build_cache_report = parse_empty(k, v)?,
             "build-cache-script" => {
                 let package = v.filter(|name| !name.is_empty()).ok_or_else(|| {
                     anyhow::anyhow!("-Zbuild-cache-script expected a package name")

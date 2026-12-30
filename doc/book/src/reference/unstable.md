@@ -104,6 +104,7 @@ Each new feature described below should explain how to use it.
     * [shared-object-storage](#shared-object-storage) --- Deduplicates build artifacts between workspaces
     * [virtual-paths](#virtual-paths) --- Give Linux builds stable paths across worktrees.
     * [build-cache](#build-cache) --- Reuses compiled libraries across build directories.
+    * [build-cache-report](#exploring-and-sharing-a-report) --- Prints cache decisions and storage summaries without changing child environments.
     * [build-cache-script](#trusting-a-deterministic-build-script) --- Allows reuse of a trusted workspace build script's outputs.
     * [source-cache](#source-cache) --- Shares registry archives, offline index data and pinned Git sources.
 * Configuration
@@ -3747,7 +3748,8 @@ upload cannot restore one. Another result for the same inputs can be shared
 later. Compiler messages, and build script output that Cargo does not act on,
 can differ without a conflict.
 
-For per-worker counters, set `CARGO_LOG=cargo::storage_summary=debug`.
+For per-worker counters, pass `-Zbuild-cache-report` or set
+`CARGO_LOG=cargo::storage_summary=debug`.
 Read the JSON object following `storage-summary-v1 ` on stderr. Ignore
 unknown fields. The record contains no paths, package names or cache keys.
 `writable` indicates whether Cargo opened an outbox. `pending` counts
@@ -3851,8 +3853,8 @@ Cargo publishes each record on completion and removes old records to meet
 both limits. A full queue drops events and records the count. A failed
 writer or an oversized run can leave a gap. A forced termination can leave
 an unpublished temporary file. For `cargo run` recording ends before
-launching the application. For one-off diagnostics, use the tracing target
-below independently of history.
+launching the application. For one-off diagnostics, use
+[`-Zbuild-cache-report`](#exploring-and-sharing-a-report) independently of history.
 
 Query the last 30 days for the current workspace or configured project.
 Pass `--since 7d` for a rolling seven-day window. Day groups use UTC.
@@ -3995,10 +3997,22 @@ Run a producer, a build in another checkout and a warm repeat with the
 same flags. Capture stderr separately for each invocation. For example:
 
 ```console
-$ CARGO_LOG=cargo::build_cache_report=debug cargo +nightly build -Zbuild-cache 2>producer.log
+$ cargo +nightly build -Zbuild-cache -Zbuild-cache-report 2>producer.log
 ```
 
-Read the JSON following each `build-cache-unit-v1 ` marker. This target
+The command-line flag `-Zbuild-cache-report` prints one JSON object per
+line with a marker on stderr. It does not enable caching on its own.
+The `build-cache-layout-v1 ` record gives the active layout in
+`virtual_paths` (true or false). A provider can also emit
+`storage-summary-v1 ` records. Standard output is unchanged.
+
+You can still collect unit and summary records through
+`CARGO_LOG=cargo::build_cache_report=debug`. Child processes inherit
+`CARGO_LOG`, so changing it between builds can itself cause cache misses.
+The flag leaves that environment unchanged and takes precedence over
+tracing for these records.
+
+Read the JSON following each `build-cache-unit-v1 ` marker. This record
 exposes package names, versions, target names, kinds and compile modes in
 `identity`. For check mode, `identity.test` distinguishes test harnesses
 from ordinary checks. The numeric `identity.unit` is local to the graph. Compare
@@ -4063,6 +4077,13 @@ no publication decision was recorded. A registry package with its physical
 source path embedded can report `local` even with a provider configured.
 Other embedded paths, including paths to build outputs, can still prevent
 publication.
+
+When Cargo finishes a library before its dependencies, publication may
+have to wait for their outputs. The command-line report retains the
+original job timings and prints a single unit record with the final
+publication decision, including `abandoned` if the inputs never completed.
+The tracing target logs the provisional decision (`deferred`) immediately
+and the outcome separately.
 
 `output-layout` means the output directory is unsuitable for publication.
 For example, an incremental test build can retain debug files from earlier

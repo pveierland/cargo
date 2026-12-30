@@ -103,20 +103,41 @@ struct Totals {
     decision_us: u128,
 }
 
-#[derive(Default)]
-pub(super) struct Report(Mutex<BTreeMap<&'static str, Totals>>);
+pub(super) struct Report {
+    cli: bool,
+    totals: Mutex<BTreeMap<&'static str, Totals>>,
+}
 
 impl Report {
-    pub(super) fn enabled() -> Option<Arc<Self>> {
-        tracing::enabled!(target: "cargo::build_cache_report", tracing::Level::DEBUG)
-            .then(Arc::default)
+    pub(super) fn enabled(gctx: &crate::GlobalContext) -> Option<Arc<Self>> {
+        let cli = gctx.cli_unstable().build_cache_report;
+        if cli {
+            super::super::write_cache_report(
+                "build-cache-layout-v1",
+                serde_json::json!({ "virtual_paths": gctx.virtual_paths.is_some() }),
+            );
+        } else if !tracing::enabled!(target: "cargo::build_cache_report", tracing::Level::DEBUG) {
+            return None;
+        }
+        Some(Arc::new(Self {
+            cli,
+            totals: Mutex::default(),
+        }))
+    }
+
+    fn emit(&self, marker: &str, value: serde_json::Value) {
+        if self.cli {
+            super::super::write_cache_report(marker, value);
+        } else {
+            tracing::debug!(target: "cargo::build_cache_report", "{marker} {value}");
+        }
     }
 }
 
 impl Drop for Report {
     fn drop(&mut self) {
-        tracing::debug!(target: "cargo::build_cache_report", "{SUMMARY_RECORD} {}",
-            serde_json::json!(self.0.get_mut().unwrap()));
+        let totals = serde_json::json!(self.totals.get_mut().unwrap());
+        self.emit(SUMMARY_RECORD, totals);
     }
 }
 
@@ -126,6 +147,8 @@ impl Drop for Report {
 pub(super) struct Deferred {
     unit: UnitIndex,
     record: OnceLock<(Sink, Box<UnitRecord>)>,
+    // Keep the CLI summary alive until the last unit can report a final status.
+    cli_record: OnceLock<(Arc<Report>, serde_json::Value)>,
     status: OnceLock<PublicationStatus>,
 }
 
@@ -143,6 +166,10 @@ impl Drop for Deferred {
         if let Some((sink, mut record)) = self.record.take() {
             record.publication = Some(status);
             sink.send(Event::Unit(record));
+        }
+        if let Some((report, mut record)) = self.cli_record.take() {
+            record["publication"] = serde_json::json!(status);
+            report.emit(UNIT_RECORD, record);
         }
     }
 }
@@ -176,6 +203,7 @@ impl Measurement {
         let deferred = Arc::new(Deferred {
             unit: UnitIndex(self.unit),
             record: OnceLock::new(),
+            cli_record: OnceLock::new(),
             status: OnceLock::new(),
         });
         self.deferred.set(Some(deferred.clone()));
@@ -274,6 +302,7 @@ impl Measurement {
 
     pub(crate) fn finish(&self, success: bool) {
         let elapsed = self.start.elapsed().as_micros();
+        let deferred = self.deferred.take();
         let (decision, duration) = self
             .decision
             .get()
@@ -306,7 +335,7 @@ impl Measurement {
                 cpu_user_us: stats.cpu.map(|cpu| micros(cpu.user)),
                 cpu_system_us: stats.cpu.map(|cpu| micros(cpu.system)),
             });
-            if let Some(deferred) = self.deferred.take() {
+            if let Some(deferred) = &deferred {
                 let _ = deferred.record.set((sink.clone(), record));
             } else {
                 sink.send(Event::Unit(record));
@@ -321,15 +350,14 @@ impl Measurement {
             Decision::Undecided => "undecided",
         };
         {
-            let mut report = report.0.lock().unwrap();
+            let mut report = report.totals.lock().unwrap();
             let totals = report.entry(outcome).or_default();
             totals.jobs += 1;
             totals.job_us += elapsed;
             totals.decision_us += duration.as_micros();
         }
         let stats = self.stats.get();
-        tracing::debug!(target: "cargo::build_cache_report", "{UNIT_RECORD} {}",
-        serde_json::json!({
+        let record = serde_json::json!({
             "identity": self.identity,
             "decision": decision,
             "timings": self.timings,
@@ -340,6 +368,13 @@ impl Measurement {
             "peak_rss": stats.peak_rss,
             "cpu_user_us": stats.cpu.map(|cpu|cpu.user.as_micros()),
             "cpu_system_us": stats.cpu.map(|cpu|cpu.system.as_micros()),
-        }));
+        });
+        if report.cli
+            && let Some(deferred) = deferred
+        {
+            let _ = deferred.cli_record.set((report.clone(), record));
+        } else {
+            report.emit(UNIT_RECORD, record);
+        }
     }
 }

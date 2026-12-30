@@ -478,6 +478,31 @@ fn transitive_library_inputs() {
 }
 
 #[cargo_test]
+fn pipelined_cli_report_finishes_units_before_summary() {
+    let result = fixture("producer", SOURCE)
+        .cargo("build -j2 -Zbuild-cache -Zbuild-cache-report")
+        .masquerade_as_nightly_cargo(&["build-cache", "build-cache-report"])
+        .env_remove("CARGO_LOG")
+        .run();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let mut units = std::collections::BTreeSet::new();
+    let mut finished = false;
+    for line in stderr.lines() {
+        if let Some(json) = line.strip_prefix("build-cache-unit-v1 ") {
+            assert!(!finished, "{stderr}");
+            let job: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert!(units.insert(job["identity"]["unit"].as_u64().unwrap()));
+            assert_ne!(job["publication"], "deferred", "{stderr}");
+        } else if line.starts_with("build-cache-summary-v1 ") {
+            assert!(!finished);
+            finished = true;
+        }
+    }
+    assert_eq!(units.len(), 3, "{stderr}");
+    assert!(finished, "{stderr}");
+}
+
+#[cargo_test]
 fn pipelined_library_with_completed_inputs() {
     for (root, leaf) in [
         ("producer", SOURCE),
