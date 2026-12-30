@@ -116,6 +116,47 @@ fn sharing_policy_is_reversible_and_preserves_freshness() {
 }
 
 #[cargo_test]
+fn local_package_version_preserves_workspace_exclusions() {
+    Package::new("regdep", "0.1.0")
+        .file("src/lib.rs", "pub fn value() -> u32 { 42 }")
+        .publish();
+    let build = |p: &Project, spec: &str| {
+        let mut cmd = p.cargo("build -v -Zbuild-cache");
+        cmd.masquerade_as_nightly_cargo(&["build-cache"])
+            .arg("--config")
+            .arg(format!("storage.build-cache-local-packages=['{spec}']"))
+            .env("CARGO_LOG", "cargo::shared_storage::build_cache=trace");
+        cmd
+    };
+    // A user exclusion prevents publishing a new entry.
+    let private = app("private");
+    let manifest = private.read_file("Cargo.toml");
+    private.change_file(
+        "Cargo.toml",
+        &format!("{manifest}\n[workspace.build-cache.package.regdep]\nshare = true\n"),
+    );
+    build(&private, "regdep@0.1.0")
+        .with_stderr_contains("[..]reason=SharingPolicy[..]")
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=0[..]")
+        .run();
+    build(&app("seed"), "regdep@0.1.1")
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=1[..]")
+        .run();
+    let local = app("local");
+    local.change_file(
+        "Cargo.toml",
+        &format!("{manifest}\n[workspace.build-cache.package.regdep]\nshare = false\n"),
+    );
+    build(&local, "regdep@0.1.1")
+        .with_stderr_contains("[..]reason=SharingPolicy[..]")
+        .with_stderr_contains("[..]compiler_hits=0 compiler_misses=0[..]")
+        .run();
+    build(&app("remote"), "regdep@0.1.1")
+        .with_stderr_contains("[..]compiler_hits=1 compiler_misses=0[..]")
+        .run();
+}
+
+#[cargo_test]
 fn sharing_policy_diagnostics() {
     Package::new("regdep", "0.1.0")
         .file("src/lib.rs", "pub fn value() -> u32 { 42 }")

@@ -18,7 +18,7 @@ mod protocol;
 pub(crate) use config::{
     ClosedSelection, Destination, EnvironmentSelection, NativeFolders, OpenSelection,
     environment_selection, history_project, history_settings, host_link_id, immutable_roots,
-    macro_contracts, native_folders, observe_links, publication_wait, seed_budget,
+    local_packages, macro_contracts, native_folders, observe_links, publication_wait, seed_budget,
 };
 pub(crate) use persistence::{Persistence, ReadPhase};
 #[cfg(test)]

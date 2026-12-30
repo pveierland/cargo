@@ -153,7 +153,8 @@ impl Verification {
             }
             let report = report.element(Level::HELP.message(
                 "set `share = false` for the macro in \
-                     `[workspace.build-cache.package.<name>]`",
+                     `[workspace.build-cache.package.<name>]` or list it in \
+                     `storage.build-cache-local-packages` in your Cargo home",
             ));
             gctx.shell().print_report(&[report], false)?;
         }

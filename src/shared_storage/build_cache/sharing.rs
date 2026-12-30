@@ -1,9 +1,29 @@
-//! Apply the sharing policy of the workspace manifest.
+//! Apply the workspace and user sharing policies together.
 
 use std::collections::BTreeSet;
 
 use super::{BuildRunner, Unit};
-use crate::workspace::BuildCacheSharing;
+use crate::CargoResult;
+use crate::workspace::{BuildCacheSharing, PackageId, PackageIdSpecQuery};
+
+/// Either policy may keep an output private. Resolve the package specs
+/// against the same graph used for prefetch, admission and execution.
+pub(super) fn local_packages(runner: &BuildRunner<'_, '_>) -> CargoResult<BTreeSet<PackageId>> {
+    let bcx = runner.bcx;
+    let specs = super::super::tier::local_packages(bcx.gctx)?;
+    let mut local = BTreeSet::new();
+    if bcx.ws.has_local_build_cache_packages() || !specs.is_empty() {
+        for unit in bcx.unit_graph.keys() {
+            let id = unit.pkg.package_id();
+            if bcx.ws.build_cache_sharing(id.name().as_str()) == BuildCacheSharing::Local
+                || specs.iter().any(|spec| spec.matches(id))
+            {
+                local.insert(id);
+            }
+        }
+    }
+    Ok(local)
+}
 
 /// Decide whether the policy keeps the result of a unit in this worktree.
 ///
@@ -14,17 +34,13 @@ pub(super) fn policy(runner: &BuildRunner<'_, '_>, unit: &Unit) -> BuildCacheSha
     // Without a package override, no path through a procedural macro can
     // change the answer. Avoid walking the same dependencies for every
     // prefetch, lease probe and compilation.
-    if runner
-        .unit_cache
-        .as_ref()
-        .is_some_and(|cache| !cache.has_local_packages)
-    {
+    let Some(cache) = &runner.unit_cache else {
+        return BuildCacheSharing::Local;
+    };
+    if cache.local_packages.is_empty() {
         return BuildCacheSharing::Shared;
     }
-    let local = |unit: &Unit| {
-        let name = unit.pkg.name();
-        runner.bcx.ws.build_cache_sharing(name.as_str()) == BuildCacheSharing::Local
-    };
+    let local = |unit: &Unit| cache.local_packages.contains(&unit.pkg.package_id());
     if local(unit) {
         return BuildCacheSharing::Local;
     }

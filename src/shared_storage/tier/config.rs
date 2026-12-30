@@ -89,6 +89,32 @@ impl NativeFolders {
     }
 }
 
+/// Parse user selections once. Cargo merges lists, so check the origin
+/// of the list itself (even when empty) and of every individual entry.
+fn user_packages(gctx: &GlobalContext, key: &str) -> CargoResult<Option<Vec<PackageIdSpec>>> {
+    let Some(packages) = gctx.get::<Option<Value<Vec<Value<String>>>>>(["storage", key])? else {
+        return Ok(None);
+    };
+    ensure!(
+        trusted(gctx, &packages.definition)
+            && packages.val.iter().all(|v| trusted(gctx, &v.definition)),
+        "storage.{key} must be configured by the user"
+    );
+    let mut specs = Vec::with_capacity(packages.val.len());
+    for entry in packages.val {
+        let spec = entry.val;
+        specs.push(PackageIdSpec::parse(&spec).with_context(|| {
+            format!("invalid package ID specification `{spec}` in storage.{key}")
+        })?);
+    }
+    Ok(Some(specs))
+}
+
+/// Packages the user keeps private in addition to workspace exclusions.
+pub(crate) fn local_packages(gctx: &GlobalContext) -> CargoResult<Vec<PackageIdSpec>> {
+    Ok(user_packages(gctx, "build-cache-local-packages")?.unwrap_or_default())
+}
+
 /// Only the user can move a script's first run outside the build tree.
 pub(crate) fn native_folders(gctx: &GlobalContext) -> CargoResult<NativeFolders> {
     let enabled = gctx.get::<Option<Value<bool>>>(["storage", "build-cache-native-folders"])?;
@@ -101,29 +127,9 @@ pub(crate) fn native_folders(gctx: &GlobalContext) -> CargoResult<NativeFolders>
             return Ok(NativeFolders::Disabled);
         }
     }
-    let key = "build-cache-native-packages";
-    let packages = gctx.get::<Option<Value<Vec<Value<String>>>>>(["storage", key])?;
-    let selection = match packages {
-        Some(packages) => {
-            // Cargo merges lists. Check the list itself (including an empty
-            // one) and every entry so a project cannot extend the user's list.
-            ensure!(
-                trusted(gctx, &packages.definition)
-                    && packages.val.iter().all(|v| trusted(gctx, &v.definition)),
-                "storage.{key} must be configured by the user"
-            );
-            if packages.val.is_empty() {
-                return Ok(NativeFolders::Disabled);
-            }
-            let mut specs = Vec::with_capacity(packages.val.len());
-            for entry in packages.val {
-                let spec = entry.val;
-                specs.push(PackageIdSpec::parse(&spec).with_context(|| {
-                    format!("invalid package ID specification `{spec}` in storage.{key}")
-                })?);
-            }
-            NativeFolders::Packages(specs)
-        }
+    let selection = match user_packages(gctx, "build-cache-native-packages")? {
+        Some(specs) if specs.is_empty() => return Ok(NativeFolders::Disabled),
+        Some(specs) => NativeFolders::Packages(specs),
         None if enabled.is_some() => NativeFolders::All,
         None => return Ok(NativeFolders::Disabled),
     };

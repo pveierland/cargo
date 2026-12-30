@@ -1768,6 +1768,25 @@ fn verification_rejects_a_stale_expansion() {
         )
         .run();
     assert_value(&verified, 17);
+
+    // The verifier leaves the producer alone. A user can keep the
+    // affected version private even without changing a project manifest.
+    let (private, mut cmd) = build("private", "23");
+    cmd.args(&[
+        "--config",
+        "storage.build-cache-local-packages=['probe@0.1.0']",
+    ])
+    .with_stderr_contains(CONSUMER)
+    .run();
+    assert_value(&private, 23);
+    let (original, mut cmd) = build("original", "42");
+    cmd.args(&[
+        "--config",
+        "storage.build-cache-local-packages=['probe@0.1.1']",
+    ])
+    .with_stderr_does_not_contain(CONSUMER)
+    .run();
+    assert_value(&original, 42);
 }
 
 #[cargo_test]

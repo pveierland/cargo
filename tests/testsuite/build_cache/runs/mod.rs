@@ -2884,6 +2884,54 @@ fn native_folder_selector_combines_trusted_settings() {
 }
 
 #[cargo_test]
+fn local_package_selector_keeps_script_runs_private() {
+    let first = worktree("first", GENERATE, INCLUDE);
+    executes(&first);
+    let local = worktree("local", GENERATE, INCLUDE);
+    cargo(&local, "check")
+        .args(&[
+            "--config",
+            "storage.build-cache-local-packages=['member@0.1.0']",
+        ])
+        .with_stderr_contains(RUN)
+        .with_stderr_contains(COMPILE)
+        .run();
+    reuses(&worktree("shared", GENERATE, INCLUDE));
+}
+
+#[cargo_test]
+fn local_package_selector_checks_user_input() {
+    let p = worktree("invalid", "", "");
+    cargo(&p, "check")
+        .args(&["--config", "storage.build-cache-local-packages=['member@*']"])
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]invalid package ID specification `member@*` in storage.build-cache-local-packages[..]",
+        )
+        .run();
+    std::fs::create_dir_all(paths::cargo_home()).unwrap();
+    std::fs::write(
+        paths::cargo_home().join("config.toml"),
+        "[storage]\nbuild-cache-local-packages = ['trusted']",
+    )
+    .unwrap();
+    p.change_file(
+        ".cargo/config.toml",
+        "[storage]\nbuild-cache-local-packages = ['injected']",
+    );
+    cargo(&p, "check")
+        .args(&[
+            "--config",
+            "storage.build-cache-local-packages=['also-trusted']",
+        ])
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] storage.build-cache-local-packages must be configured by the user",
+        )
+        .run();
+}
+
+#[cargo_test]
 fn native_folder_selector_rejects_project_entries_in_trusted_list() {
     let p = worktree("untrusted", "", "");
     std::fs::create_dir_all(paths::cargo_home()).unwrap();

@@ -4382,6 +4382,27 @@ less to compile than to verify and transfer. Cargo still checks local
 freshness and can reuse other packages. Removing the setting makes existing
 entries eligible again.
 
+To exclude packages without editing a workspace, list
+[package ID specifications](../reference/pkgid-spec.md) in
+`$CARGO_HOME/config.toml` or supply them with `--config`.
+
+```toml
+[storage]
+build-cache-local-packages = ["example-macro@1.2.3", "local-generator"]
+```
+
+This keeps that version of `example-macro` and every version of
+`local-generator` private across workspaces using the setting. An
+unqualified name can match multiple sources. Use a source-qualified
+specification to restrict it further. A project configuration file cannot
+set this list. A package stays private if either the workspace or the user
+excludes it.
+
+After a verification mismatch, exclude the affected macro and build with
+a fresh target directory. Excluding a package prevents new cache reads and
+publications for it. It leaves existing target files and fingerprints in
+place, and verification alone does not change later sharing policy.
+
 ### Reusing build scripts
 
 On `x86_64-unknown-linux-gnu` Cargo observes each build script and reuses its
