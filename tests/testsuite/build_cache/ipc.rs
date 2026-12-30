@@ -404,6 +404,245 @@ fn registry_library_waits_for_an_incoming_payload() {
     }
 }
 
+// Like the run-cache tests, this needs build script observation.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cargo_test]
+fn native_script_yields_to_an_incoming_payload_while_work_is_ready() {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    // Fill foreground prefetch with ready units. The two links edges
+    // order the script runs gate -> regdep -> app. When gate returns,
+    // regdep's run has one more consumer (app's run) than gate's library.
+    // It gets the single slot first and can yield it to that compilation.
+    let mut dep = Package::new("regdep", "0.1.0");
+    let mut manifest = String::from(
+        "[package]\nname='regdep'\nversion='0.1.0'\nedition='2021'\nlinks='native'\n\
+         [dependencies]\ngate='0.1.0'\n",
+    );
+    for name in ["a", "b", "c", "d"] {
+        Package::new(name, "0.1.0").file("src/lib.rs", "").publish();
+        dep.dep(name, "0.1.0");
+        manifest.push_str(&format!("{name}='0.1.0'\n"));
+    }
+    Package::new("gate", "0.1.0")
+        .links("gate")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='gate'\nversion='0.1.0'\nedition='2021'\nlinks='gate'",
+        )
+        .file(
+            "src/lib.rs",
+            r#"#[cfg(fail_gate)] compile_error!("gate failed while native script was queued");"#,
+        )
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let staged = std::path::PathBuf::from(std::env::var_os("STAGED").unwrap());
+                println!("cargo:rerun-if-changed={}", staged.display());
+                println!("cargo:rustc-check-cfg=cfg(fail_gate)");
+                if staged.with_extension("fail").exists() {
+                    println!("cargo:rustc-cfg=fail_gate");
+                }
+                let start = std::time::Instant::now();
+                while !staged.exists() {
+                    assert!(start.elapsed().as_secs() < 10, "native output was never staged");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            "#,
+        )
+        .publish();
+    dep.dep("gate", "0.1.0")
+        .links("native")
+        .file("Cargo.toml", &manifest)
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("value");
+                std::fs::write(&path, "native output").unwrap();
+                println!("cargo:value={}", path.display());
+            }
+            "#,
+        )
+        .file("src/lib.rs", r#"pub fn value() -> &'static str { "ok" }"#)
+        .publish();
+    let p = app("seed");
+    p.change_file(
+        "Cargo.toml",
+        &format!(
+            "{}\n[workspace.build-cache.package.gate]\nshare=false\n\
+             [workspace.build-cache.package.app]\nshare=false\n",
+            p.read_file("Cargo.toml")
+        ),
+    );
+    // Check the restored file through the real downstream metadata path.
+    p.change_file(
+        "build.rs",
+        r#"
+        fn main() {
+            let path = std::env::var_os("DEP_NATIVE_VALUE").unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"native output");
+        }
+        "#,
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let staged = temp.path().join("staged");
+    let server = Server::start(&socket, &paths::root().join("shared"));
+    server.allow_timeout_ms(5000);
+    let command = |jobs: &str| {
+        let mut cmd = build(&p, &socket);
+        cmd.arg(jobs)
+            .arg("--config")
+            .arg("profile.dev.debug=0")
+            .arg("--config")
+            .arg("storage.build-cache-wait=10")
+            .arg("--config")
+            .arg("storage.request-timeout-ms=5000")
+            .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "10000")
+            .env("CARGO_STORAGE_BUILD_CACHE_NATIVE_FOLDERS", "true")
+            .env("STAGED", &staged)
+            .env(
+                "CARGO_LOG",
+                "cargo::compiler::job_queue=trace,cargo::build_cache_report=debug",
+            );
+        cmd
+    };
+
+    let runs_native = |line: &str| {
+        line.contains("Running `")
+            && line.contains("/build/regdep/")
+            && line.contains("/out/build_script_build")
+    };
+    let yielding = "yielding native script to an incoming payload";
+    let hash = blake3::hash(b"native output");
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scenario {
+        Cancel,
+        Deliver,
+        Drain,
+        Spare,
+    }
+    use Scenario::*;
+    let run = |jobs: &str, scenario: Scenario| {
+        let cancel = scenario == Cancel;
+        let fail = staged.with_extension("fail");
+        let cancelled = "cancelling build cache waits";
+        let needed = "resuming native script to fill a worker slot";
+        for attempt in 1..=3 {
+            // Retain the compiled scripts. Removing the watched marker
+            // reruns gate and its links dependent for each reader.
+            p.cargo("clean -p a -p b -p c -p d").run();
+            evict();
+            fs::remove_file(&staged).unwrap();
+            if cancel {
+                fs::write(&fail, b"").unwrap();
+            }
+            let mut resume = Some(server.pause_object(hash, staged.clone()));
+            let mut released = None;
+            let mut child = command(jobs)
+                .build_command()
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut log = String::new();
+            for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+                let line = line.unwrap();
+                let release = match scenario {
+                    Cancel => line.contains(cancelled),
+                    Deliver => line.contains(yielding),
+                    // Force fallback by withholding the response until the
+                    // script starts, regardless of machine speed.
+                    Drain | Spare => runs_native(&line),
+                };
+                if release && let Some(send) = resume.take() {
+                    released = Some(send.send(()));
+                }
+                log.push_str(&line);
+                log.push('\n');
+            }
+            let status = child.wait().unwrap();
+            if cancel {
+                fs::remove_file(&fail).unwrap();
+                assert_eq!(status.code(), Some(101), "{log}");
+                assert!(
+                    log.contains("gate failed while native script was queued"),
+                    "{log}"
+                );
+            } else {
+                assert!(status.success(), "{log}");
+            }
+            // Retry only on confirmed server pause expiry, or when the
+            // runner descheduled us until the backfill was exhausted.
+            let timed_out = released.is_some_and(|result| result.is_err())
+                || resume.as_ref().is_some_and(|send| send.send(()).is_err());
+            let expired =
+                scenario != Spare && (log.contains("expired=true") || !log.contains(yielding));
+            if attempt < 3
+                && (timed_out || expired || (scenario == Deliver && log.contains(needed)))
+            {
+                continue;
+            }
+            assert!(resume.is_none() && !timed_out, "{log}");
+            assert!(!log.contains("--crate-name build_script_build "), "{log}");
+            assert_eq!(
+                log.matches(yielding).count(),
+                usize::from(scenario != Spare),
+                "{log}"
+            );
+            if scenario != Spare {
+                let (_, after) = log.split_once(yielding).unwrap();
+                assert!(after.contains("--crate-name gate "), "{log}");
+            }
+            let mut reports = log.lines().filter(|line| {
+                line.contains(r#""package":"regdep""#)
+                    && line.contains(r#""mode":"run-custom-build""#)
+            });
+            if cancel {
+                assert!(!log.lines().any(runs_native), "{log}");
+                assert!(
+                    !log.contains(needed)
+                        && !log.contains("finished yielding to a storage transfer"),
+                    "{log}"
+                );
+                assert!(reports.next().is_none(), "{log}");
+            } else {
+                let outcome = if scenario == Deliver {
+                    "installed"
+                } else {
+                    "miss"
+                };
+                assert!(
+                    reports.any(|line| line.contains(&format!(r#""outcome":"{outcome}""#))),
+                    "{log}"
+                );
+                if scenario == Drain {
+                    assert!(log.contains(needed), "{log}");
+                }
+            }
+            return;
+        }
+    };
+    for jobs in ["-j1", "-j12"] {
+        fs::write(&staged, b"").unwrap();
+        p.cargo("clean").run();
+        command(jobs).run();
+        if jobs == "-j1" {
+            run(jobs, Cancel);
+            // The same target must recover, fetching the native output anew.
+            run(jobs, Deliver);
+            run(jobs, Drain);
+        } else {
+            run(jobs, Spare);
+        }
+    }
+}
+
 #[cargo_test]
 fn terminal_link_waits_for_an_incoming_executable() {
     use std::fs;

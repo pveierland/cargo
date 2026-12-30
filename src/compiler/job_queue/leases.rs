@@ -63,6 +63,22 @@ impl Wake {
         }
     }
 
+    /// A newly vacant slot takes precedence over the polling interval.
+    /// Recheck demand after each release, before waking another script.
+    fn script<T>(
+        waiting: &mut BTreeMap<Self, T>,
+        now: Instant,
+        busy: bool,
+        receiving: impl Fn(UnitIndex) -> bool,
+    ) -> Option<T> {
+        if busy {
+            return Self::due(waiting, now, receiving);
+        }
+        let (wake, job) = waiting.pop_first()?;
+        tracing::trace!(index = ?wake.index, "resuming native script to fill a worker slot");
+        Some(job)
+    }
+
     /// Poll only queued jobs. Keep the original deadline across polls
     /// and leave other ready jobs eligible during the same turn.
     fn due<T>(
@@ -91,6 +107,9 @@ impl Wake {
 #[derive(Default)]
 pub(super) struct Leases {
     waiting: BTreeMap<Wake, Pending>,
+    // Polling a transfer needs no descriptor. Keep these separate from
+    // lock retries so they don't truncate a running library's own wait.
+    scripts: BTreeMap<Wake, Pending>,
     // Use at most one backoff interval across the whole attempt. A long
     // dependency chain must not accumulate a fresh delay at every link.
     payload_until: Option<Instant>,
@@ -141,13 +160,26 @@ impl Leases {
     }
 
     pub(super) fn cancel_waits(&mut self) {
-        if !self.waiting.is_empty() {
-            tracing::debug!(count = self.waiting.len(), "cancelling build cache waits");
+        let count = self.waiting.len() + self.scripts.len();
+        if count != 0 {
+            tracing::debug!(count, "cancelling build cache waits");
             self.waiting.clear();
+            self.scripts.clear();
         }
     }
 
+    pub(super) fn has_scripts(&self) -> bool {
+        !self.scripts.is_empty()
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
+        self.probe_deadline()
+            .into_iter()
+            .chain(self.scripts.first_key_value().map(|(key, _)| key.at))
+            .min()
+    }
+
+    pub(super) fn probe_deadline(&self) -> Option<Instant> {
         self.waiting.first_key_value().map(|(key, _)| key.at)
     }
 
@@ -159,7 +191,7 @@ impl Leases {
         (now < end).then_some(end)
     }
 
-    /// Give another job one turn or let an incoming link finish. A retry
+    /// Give another job one turn or let an incoming transfer finish. A retry
     /// can still contend for a lease with an independent deadline.
     pub(super) fn yield_to_reader(
         &mut self,
@@ -170,7 +202,12 @@ impl Leases {
         tracing::trace!(?index, ?until, "yielding to an active storage lookup");
         let wake = Wake::reader(Instant::now(), index, until);
         job.probe = AdmissionProbe::Retry;
-        assert!(self.waiting.insert(wake, job).is_none());
+        let waiting = if until.is_some() && job.unit.mode.is_run_custom_build() {
+            &mut self.scripts
+        } else {
+            &mut self.waiting
+        };
+        assert!(waiting.insert(wake, job).is_none());
     }
 
     pub(super) fn park(&mut self, mut job: Pending, index: UnitIndex, hint: lease::Hint) {
@@ -196,9 +233,12 @@ impl Leases {
     pub(super) fn due(
         &mut self,
         now: Instant,
+        idle: bool,
+        busy: bool,
         receiving: impl Fn(UnitIndex) -> bool,
     ) -> Option<Pending> {
-        Wake::due(&mut self.waiting, now, receiving)
+        Wake::due(&mut self.waiting, now, |index| idle && receiving(index))
+            .or_else(|| Wake::script(&mut self.scripts, now, busy, receiving))
     }
 }
 
@@ -225,6 +265,36 @@ mod tests {
             Some(shorter)
         );
         assert_eq!(Wake::reader(now, UnitIndex(1), Some(shorter)).at, shorter);
+    }
+
+    #[test]
+    fn a_spare_slot_releases_one_script_before_the_next_poll() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(2);
+        let first = Wake::reader(now, UnitIndex(1), Some(deadline));
+        let second = Wake::reader(now, UnitIndex(2), Some(deadline));
+        let mut waiting = BTreeMap::from([(first, "first"), (second, "second")]);
+        assert!(Wake::script(&mut waiting, now, true, |_| panic!()).is_none());
+        assert_eq!(
+            Wake::script(&mut waiting, now, false, |_| panic!()),
+            Some("first")
+        );
+        // The second script keeps the original deadline across polls.
+        assert!(Wake::script(&mut waiting, second.at, true, |_| true).is_none());
+        assert!(
+            Wake::script(
+                &mut waiting,
+                now + Duration::from_millis(1500),
+                true,
+                |_| true
+            )
+            .is_none()
+        );
+        assert_eq!(
+            Wake::script(&mut waiting, deadline, true, |_| panic!()),
+            Some("second")
+        );
+        assert!(waiting.is_empty());
     }
 
     #[test]

@@ -3686,6 +3686,14 @@ a requested executable or test, an idle scheduler can wait for a
 download already transferring that command's objects. Such waits share
 one 80 ms window per build attempt and end by the prefetch deadline.
 
+When other work can fill the available worker slots, a registry build
+script with a `links` key can yield once to an active transfer of its
+output. Cargo keeps no worker, jobserver token or output reservation for
+the script. Cargo returns it to the ready queue as soon as it needs
+another job, the transfer ends or the original prefetch deadline passes.
+All scripts share that deadline. The usual input and output checks still
+apply. A failed or incompatible transfer can delay a critical dependency.
+
 If a registry library finds an empty local index while a provider is
 already transferring its objects, the worker can wait for that transfer
 and retry the local lookup once. The worker keeps its compiler slot,
@@ -4488,9 +4496,9 @@ prefetch-timeout-ms = 5000
 It covers connection establishment, startup if needed, and request and
 response I/O. `prefetch-timeout-ms` accepts 1 to 10,000 milliseconds and
 defaults to 250. This deadline bounds the caller's initial wait across
-requests. As described above, an idle scheduler can wait for an executable
-and a library worker can wait for an incoming transfer within the remaining
-time.
+requests. Within the remaining time, an idle scheduler can wait for an
+executable, a busy scheduler can defer a native build script and a
+library worker can wait for an incoming transfer as described above.
 An artifact can require several requests. Longer waits can delay a local
 build when a service is unavailable. Neither setting changes the publication
 wait. Cargo accepts these settings only from the user, environment or

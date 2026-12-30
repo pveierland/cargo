@@ -140,7 +140,7 @@ use crate::context::WarningHandling;
 use crate::diagnostics::GlobalDiagnosticStats;
 use crate::diagnostics::rules::unused_dependencies;
 use crate::resolver::ResolveBehavior;
-use crate::shared_storage::build_cache::lease;
+use crate::shared_storage::build_cache::{lease, runs};
 use crate::shared_storage::tier::ReadPhase;
 use crate::util::CargoResult;
 use crate::util::diagnostic_server::{self, DiagnosticPrinter};
@@ -881,7 +881,7 @@ impl<'gctx> DrainState<'gctx> {
                 .external
                 .deadline()
                 .into_iter()
-                .chain(self.leases.deadline())
+                .chain(self.leases.probe_deadline())
                 .min()
                 .map_or(WorkerPressure::Spare, WorkerPressure::ProbeDue);
         }
@@ -901,6 +901,32 @@ impl<'gctx> DrainState<'gctx> {
             && self.pending_queue.is_empty()
             && self.external.is_empty()
             && !runner.locks.holds_writer()
+    }
+
+    // Check the slots we could use, including the implicit token. Counting
+    // only held tokens would keep a script parked after we released a token
+    // for lack of ready jobs. Never hold up a lock representative.
+    fn can_yield_script(&self, runner: &BuildRunner<'_, '_>) -> bool {
+        if self.external.has_lock_waits() {
+            return false;
+        }
+        let slots = (runner.bcx.jobs() as usize).max(self.tokens.len() + 1);
+        let limit = runner.locks.worker_limit(self.leases.descriptors());
+        let needed = slots.min(limit).saturating_sub(self.worker_demand());
+        // A released script may first probe for a peer hit, so ordinary
+        // jobserver demand excludes it. Give it a chance to fill the gap
+        // before releasing another transfer for the very same slot.
+        needed == 0
+            || (self.pending_inline >= needed
+                && self
+                    .pending_queue
+                    .iter()
+                    .rev()
+                    .filter(|p| {
+                        p.probe == AdmissionProbe::Retry && p.unit.mode.is_run_custom_build()
+                    })
+                    .nth(needed - 1)
+                    .is_some())
     }
 
     /// A collision warning can describe distinct unit locks. Serialize a
@@ -957,9 +983,9 @@ impl<'gctx> DrainState<'gctx> {
             let now = Instant::now();
             for _ in 0..PROBES_PER_TURN {
                 let idle = self.idle_for_payload(runner);
-                let Some(job) = self.leases.due(now, |index| {
-                    if !idle || runner.locks.holds_guard(index) || runner.locks.must_rebuild(index)
-                    {
+                let busy = self.leases.has_scripts() && self.can_yield_script(runner);
+                let Some(job) = self.leases.due(now, idle, busy, |index| {
+                    if runner.locks.holds_guard(index) || runner.locks.must_rebuild(index) {
                         return false;
                     }
                     matches!(
@@ -1039,9 +1065,10 @@ impl<'gctx> DrainState<'gctx> {
                     Ok(SharedProbe::Ready(None) | SharedProbe::Unavailable)
                         if self.capacity(runner) =>
                     {
-                        // Give another ready command the slot. When a link
-                        // is the last ready job, wait only for an actual
-                        // payload within the original prefetch deadline.
+                        // Give another ready command the slot. A native
+                        // script may keep yielding while those jobs run.
+                        // A terminal link may wait on an active payload
+                        // even when the scheduler is otherwise idle.
                         // Never hold a reservation or park a retried job.
                         if pending.probe == AdmissionProbe::Initial
                             && pending.wait_role == WaitRole::Independent
@@ -1053,6 +1080,20 @@ impl<'gctx> DrainState<'gctx> {
                                 .and_then(|cache| cache.reading(index))
                         {
                             let until = match read {
+                                ReadPhase::Payload { deadline }
+                                    if runs::native_output_candidate(unit)
+                                        && self.can_yield_script(runner)
+                                        && !runner.bcx.gctx.avoid_script_wait()
+                                        && Instant::now() < deadline =>
+                                {
+                                    // All scripts share the original prefetch
+                                    // deadline. A chain cannot extend it.
+                                    tracing::trace!(
+                                        ?index,
+                                        "yielding native script to an incoming payload"
+                                    );
+                                    Some(deadline)
+                                }
                                 ReadPhase::Payload { deadline }
                                     if self.idle_for_payload(runner)
                                         && unit.mode.generates_executable()
@@ -2351,9 +2392,20 @@ mod tests {
         let mut external = polling::Waits::new();
         assert_eq!(pending_workers(0, 0, &external), 0);
         external.defer_writer(LockKey(1), 1, Instant::now());
+        assert!(!external.has_lock_waits());
         assert_eq!(pending_workers(0, 0, &external), 1);
         assert_eq!(pending_workers(3, 2, &external), 2);
         assert_eq!(external.pop_writer(), Some(1));
+        assert_eq!(pending_workers(0, 0, &external), 0);
+        external
+            .defer(
+                LockKey(2),
+                UnitAccess::Write,
+                polling::Activity::Working,
+                Instant::now(),
+            )
+            .push(2);
+        assert!(external.has_lock_waits());
         assert_eq!(pending_workers(0, 0, &external), 0);
     }
 

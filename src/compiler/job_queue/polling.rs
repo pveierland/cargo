@@ -127,6 +127,12 @@ impl<T> Waits<T> {
         !self.writers.is_empty()
     }
 
+    /// A successful shared probe can leave a writer waiting for a worker
+    /// alone. It counts as work, independently of actual lock contention.
+    pub(super) fn has_lock_waits(&self) -> bool {
+        !self.deadlines.is_empty()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.blocked.is_empty()
     }
