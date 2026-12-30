@@ -17,7 +17,7 @@ use serde::Deserialize;
 
 use super::environment::COMPILER_ENVIRONMENT;
 use super::stage::Staged;
-use super::{Recipe, Recipient, Request, RootedPath};
+use super::{Miss, Recipe, Recipient, Request, RootedPath};
 use crate::workspace::PackageId;
 use crate::{CargoResult, GlobalContext};
 
@@ -31,7 +31,7 @@ enum Selection {
 
 /// The relation between a restored result and its rebuild.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Comparison {
+enum Comparison {
     Equal,
     Different,
     /// The rebuild failed, or its outputs differ even for equal inputs.
@@ -52,13 +52,20 @@ pub(super) struct Verification {
     selection: Selection,
     equal: AtomicUsize,
     unavailable: AtomicUsize,
-    different: Mutex<Vec<Difference>>,
+    problems: Mutex<Vec<Problem>>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Difference {
+struct Problem {
     package: PackageId,
     macros: Vec<String>,
+    reason: Reason,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reason {
+    Different { declared: bool },
+    UncheckedDeclaration,
 }
 
 impl Verification {
@@ -68,30 +75,56 @@ impl Verification {
             selection,
             equal: AtomicUsize::new(0),
             unavailable: AtomicUsize::new(0),
-            different: Mutex::default(),
+            problems: Mutex::default(),
         }))
     }
 
     pub(super) fn summarize(&self, gctx: &GlobalContext) -> CargoResult<()> {
         let equal = self.equal.load(Ordering::Relaxed);
         let unavailable = self.unavailable.load(Ordering::Relaxed);
-        let different = self.different.lock().unwrap();
-        for Difference { package, macros } in different.iter().collect::<BTreeSet<_>>() {
+        let problems = self.problems.lock().unwrap();
+        let different = problems
+            .iter()
+            .filter(|p| matches!(p.reason, Reason::Different { .. }))
+            .count();
+        for Problem {
+            package,
+            macros,
+            reason,
+        } in problems.iter().collect::<BTreeSet<_>>()
+        {
+            if *reason == Reason::UncheckedDeclaration {
+                let title = format!("could not verify a cached result of `{package}`");
+                let report = Group::with_title(Level::WARNING.primary_title(title))
+                    .element(Level::NOTE.message(format!(
+                        "Cargo compiled this package privately. Its macro dependencies include {}", macros.join(", ")
+                    )))
+                    .element(Level::HELP.message(
+                        "review the declarations in `storage.build-cache-macro-contracts` before building without verification",
+                    ));
+                gctx.shell().print_report(&[report], false)?;
+                continue;
+            }
             let title = format!("a cached result of `{package}` differs from a rebuild");
             let note = if gctx.virtual_paths.is_some() {
                 "check the environment and inputs of these macros"
             } else {
                 "the rebuild used another path and environment, which can affect these macros"
             };
-            let report = Group::with_title(Level::WARNING.primary_title(title))
-                .element(Level::NOTE.message(format!("{note}: {}", macros.join(", "))))
-                .element(Level::HELP.message(
-                    "set `share = false` for the macro in \
-                     `[workspace.build-cache.package.<name>]`",
+            let mut report = Group::with_title(Level::WARNING.primary_title(title))
+                .element(Level::NOTE.message(format!("{note}: {}", macros.join(", "))));
+            if matches!(reason, Reason::Different { declared: true }) {
+                report = report.element(Level::HELP.message(
+                    "remove the affected declarations from `storage.build-cache-macro-contracts` and check the result again",
                 ));
+            }
+            let report = report.element(Level::HELP.message(
+                "set `share = false` for the macro in \
+                     `[workspace.build-cache.package.<name>]`",
+            ));
             gctx.shell().print_report(&[report], false)?;
         }
-        if equal + unavailable + different.len() == 0 {
+        if equal + unavailable + different == 0 {
             let title = "`build-cache.verify` had no restored macro expansions to compare";
             let report = Group::with_title(Level::WARNING.primary_title(title)).element(
                 Level::HELP.message("select an empty `--target-dir` to restore the results again"),
@@ -101,22 +134,21 @@ impl Verification {
         gctx.shell().status(
             "Verified",
             format!(
-                "restored macro expansions: {equal} equal, {} different, \
+                "restored macro expansions: {equal} equal, {different} different, \
                  {unavailable} not comparable",
-                different.len()
             ),
         )
     }
 }
 
 impl Request {
-    /// Rebuild a restored result if the user asked for its verification.
-    pub(crate) fn verify(
+    /// Return a reason to compile privately instead of installing a staged result.
+    pub(crate) fn verification_miss(
         &self,
         cmd: &ProcessBuilder,
         package: PackageId,
         restored: &Staged<'_>,
-    ) -> Option<Comparison> {
+    ) -> Option<Miss> {
         let verification = self.recipe.cache.verification.as_ref()?;
         match verification.selection {
             Selection::Macros if self.recipe.dependencies.macros().is_empty() => return None,
@@ -134,20 +166,33 @@ impl Request {
             .find(|comparison| *comparison != Comparison::Equal)
             .unwrap_or(Comparison::Equal);
         tracing::debug!(?comparison, key = %self.recipe.key, "build cache verified");
-        match comparison {
+        // Limit the stricter verification policy to jobs whose request
+        // actually selected one of the declared macro input rules.
+        let declared = self.recipe.independent_of_build_dir()
+            || (self.recipe.relocated_workspace && self.recipe.macro_contract.is_some());
+        let (reason, miss) = match comparison {
             Comparison::Equal => {
                 verification.equal.fetch_add(1, Ordering::Relaxed);
+                return None;
             }
             Comparison::Unavailable => {
                 verification.unavailable.fetch_add(1, Ordering::Relaxed);
+                // The macro could fail precisely because a relocated input
+                // changed. Don't install or publish under an unchecked claim.
+                if !declared {
+                    return None;
+                }
+                (Reason::UncheckedDeclaration, Miss::RebuildUnavailable)
             }
-            Comparison::Different => {
-                let macros = self.recipe.dependencies.macros().names();
-                let difference = Difference { package, macros };
-                verification.different.lock().unwrap().push(difference);
-            }
-        }
-        Some(comparison)
+            Comparison::Different => (Reason::Different { declared }, Miss::RebuildDiffers),
+        };
+        let problem = Problem {
+            package,
+            macros: self.recipe.dependencies.macros().names(),
+            reason,
+        };
+        verification.problems.lock().unwrap().push(problem);
+        Some(miss)
     }
 
     fn rebuild(

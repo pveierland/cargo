@@ -40,7 +40,7 @@ mod searches;
 mod sharing;
 mod stage;
 mod toolchain;
-pub(crate) mod verify;
+mod verify;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};

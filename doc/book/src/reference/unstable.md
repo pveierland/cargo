@@ -4026,7 +4026,11 @@ include private information.
   `stage-error` for unusable outputs and `pipelined` when dependencies are
   still producing objects. For incremental tests, `retained-debug` means
   Cargo could not reuse the local `.dwo` files or safely install the
-  executable beside them and ran rustc instead.
+  executable beside them and ran rustc instead. With macro verification,
+  `rebuild-differs` means the private rebuild produced a different result.
+  `rebuild-unavailable` means Cargo could not check a result that used a
+  macro declaration. In both cases Cargo compiles the package normally
+  and keeps the new result private.
 * `installed` replaces one compiler or build script command.
 * `undecided` includes other jobs and failures before a decision.
 
@@ -4178,7 +4182,11 @@ identifies bytes. It cannot establish independence. Include initialization
 code, wrappers, dynamically loaded libraries, helper programs and any indirect
 uses in your review. Revisit it when the tools or their environment change. Use
 [`build-cache.verify`](#verifying-macro-expansions) on a fresh target to
-check individual results. A successful verification cannot prove that a
+check individual results. If a result used a declaration and Cargo cannot
+complete that comparison, it compiles the package normally, keeps that
+build private and counts the result as not comparable. Verification does
+not remove declarations or cached results. Remove a suspect declaration
+before building again. A successful comparison cannot prove that a
 declaration holds under every input.
 
 ### Selecting the environment of a build

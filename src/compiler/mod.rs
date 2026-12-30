@@ -683,7 +683,6 @@ fn rustc(
     use crate::shared_storage::build_cache::{
         Bypass, Capture, Restore,
         report::{Decision, Miss, PublicationStatus, timer},
-        verify::Comparison,
     };
     let mut cache_recipe = if sbom.is_none() {
         crate::shared_storage::build_cache::Recipe::prepare(build_runner, unit)
@@ -857,13 +856,10 @@ fn rustc(
             let staged =
                 restorable.stage(&rustc, &rustc_dep_info_loc, state.measurement.as_deref());
             let miss = match staged {
-                Ok(Restore::Staged(staged))
-                    if restorable.verify(&rustc, package_id, &staged)
-                        == Some(Comparison::Different) =>
-                {
-                    Miss::RebuildDiffers
-                }
                 Ok(Restore::Staged(staged)) => 'install: {
+                    if let Some(miss) = restorable.verification_miss(&rustc, package_id, &staged) {
+                        break 'install miss;
+                    }
                     let entry = staged.entry;
                     let bytes = staged.bytes;
                     let metadata_only = staged.metadata_only;
@@ -914,7 +910,8 @@ fn rustc(
                         .set(Some(PublicationStatus::OutputLayout));
                 }
                 request = None;
-            } else if lookup_only || matches!(miss, Miss::RebuildDiffers) {
+            } else if lookup_only || matches!(miss, Miss::RebuildDiffers | Miss::RebuildUnavailable)
+            {
                 if lookup_only {
                     tracing::debug!(%package_name,"keeping generated source edit private");
                 }

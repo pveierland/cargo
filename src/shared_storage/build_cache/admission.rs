@@ -369,6 +369,7 @@ fn can_suppress(miss: Miss) -> bool {
             | Miss::StageError
             | Miss::ChangedInputs
             | Miss::RebuildDiffers
+            | Miss::RebuildUnavailable
             | Miss::Pipelined
     )
 }
@@ -448,6 +449,7 @@ mod tests {
             Miss::ChangedInputs,
             Miss::Pipelined,
             Miss::RebuildDiffers,
+            Miss::RebuildUnavailable,
         ] {
             assert!(!hint.private_edit(miss));
         }
@@ -547,6 +549,7 @@ mod tests {
             Miss::StageError,
             Miss::ChangedInputs,
             Miss::RebuildDiffers,
+            Miss::RebuildUnavailable,
             Miss::Pipelined,
         ] {
             assert!(!can_suppress(miss), "{miss:?}");

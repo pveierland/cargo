@@ -2310,6 +2310,7 @@ fn macro_contract_preserves_rustc_env_dep() {
             .arg("--config")
             .arg(&pin)
             .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_contains(CONSUMER)
             .with_stderr_contains(
                 "[..]Verified restored macro expansions: 0 equal, 0 different, 1 not comparable",
             )
@@ -2319,19 +2320,47 @@ fn macro_contract_preserves_rustc_env_dep() {
 
 #[cargo_test]
 fn macro_contract_verifier_varies_root_for_registry_consumers() {
+    verify_registry_claim(
+        "independent-of-env:PROJECT_ROOT",
+        r#"
+            let root = std::env::var(["PROJECT", "ROOT"].join("_")).unwrap();
+            assert!(root.ends_with('/'));
+            if root.ends_with("/audit/") { "42" } else { "17" }
+        "#,
+        "rebuild-differs",
+    );
+}
+
+#[cargo_test]
+fn macro_contract_verifier_checks_build_directory_claims() {
+    verify_registry_claim(
+        "independent-of-build-dir",
+        r#"
+            // The private copy cannot compile this macro expansion. No
+            // workspace variable has been declared independent here.
+            assert!(!std::env::args_os().any(|arg| {
+                arg.to_string_lossy().contains("cargo-build-cache-verify")
+            }));
+            "42"
+        "#,
+        "rebuild-unavailable",
+    );
+}
+
+fn verify_registry_claim(property: &str, body: &str, reason: &str) {
     Package::new("probe", "1.0.0")
         .edition("2021")
         .proc_macro(true)
         .file(
             "src/lib.rs",
-            r#"
+            &format!(
+                r#"
             #[proc_macro]
-            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
-                let root = std::env::var(["PROJECT", "ROOT"].join("_")).unwrap();
-                assert!(root.ends_with('/'));
-                if root.ends_with("/audit/") { "42" } else { "17" }.parse().unwrap()
-            }
-            "#,
+            pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
+                {{ {body} }}.parse().unwrap()
+            }}
+            "#
+            ),
         )
         .publish();
     Package::new("consumer", "1.0.0")
@@ -2355,8 +2384,7 @@ fn macro_contract_verifier_varies_root_for_registry_consumers() {
         .unwrap()
         .unwrap();
     let digest = blake3::hash(&std::fs::read(file).unwrap());
-    let pin =
-        format!("storage.build-cache-macro-contracts=['{digest}:independent-of-env:PROJECT_ROOT']");
+    let pin = format!("storage.build-cache-macro-contracts=['{digest}:{property}']");
     // Keep the original checkout. The verifier must supply its own root
     // even though the registry package has a different working directory.
     cargo(&p, "build --target-dir producer")
@@ -2365,26 +2393,73 @@ fn macro_contract_verifier_varies_root_for_registry_consumers() {
         .arg(&pin)
         .with_stderr_contains(CONSUMER)
         .run();
-    cargo(&p, "build --target-dir verify")
-        .env_remove("PROJECT_ROOT")
-        .arg("--config")
-        .arg(&pin)
-        .args(&["--config", "build-cache.verify='macros'"])
-        .with_stderr_contains(
-            "[..]Verified restored macro expansions: 0 equal, 1 different, 0 not comparable",
-        )
-        .with_stderr_contains(CONSUMER)
-        .run();
+    let mut verify = cargo(&p, "build --target-dir verify");
+    verify.env_remove("PROJECT_ROOT").arg("--config").arg(&pin);
+    verify_private_fallback(&mut verify, reason);
+}
+
+fn verify_private_fallback(cmd: &mut Execs, reason: &str) {
+    cmd.args(&["--config", "build-cache.verify='macros'"])
+        .env("CARGO_LOG", "cargo::build_cache_report=debug")
+        .with_stderr_contains(CONSUMER);
+    match reason {
+        "rebuild-differs" => cmd
+            .with_stderr_contains("[..]remove the affected declarations from [..]")
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 0 equal, 1 different, 0 not comparable",
+            ),
+        "rebuild-unavailable" => cmd
+            .with_stderr_contains("[..]could not verify a cached result of `consumer [..]")
+            .with_stderr_contains("[..]compiled this package privately[..]probe@[..]")
+            .with_stderr_contains("[..]review the declarations in [..]")
+            .with_stderr_contains(
+                "[..]Verified restored macro expansions: 0 equal, 0 different, 1 not comparable",
+            ),
+        _ => unreachable!(),
+    };
+    let output = cmd.run();
+    let log = String::from_utf8(output.stderr).unwrap();
+    let unit = log
+        .lines()
+        .filter_map(|line| line.split_once("build-cache-unit-v1 "))
+        .map(|(_, json)| serde_json::from_str::<serde_json::Value>(json).unwrap())
+        .find(|unit| unit["identity"]["package"] == "consumer")
+        .unwrap();
+    assert_eq!(unit["decision"]["outcome"], "miss");
+    assert_eq!(unit["decision"]["reason"], reason);
+    assert!(unit.get("publication").unwrap().is_null(), "{unit}");
 }
 
 #[cargo_test]
 fn macro_contract_verifier_detects_an_incorrect_claim() {
-    const BODY: &str = r#"
+    verify_incorrect_claim(
+        r#"
         let name = ["PROJECT", "ROOT"].join("_");
         let root = std::env::var_os(name).unwrap();
         std::path::Path::new(&root).file_name().unwrap().len() as u32
-    "#;
-    let p = with_workspace_root("audit", BODY);
+    "#,
+        "rebuild-differs",
+    );
+}
+
+#[cargo_test]
+fn macro_contract_verifier_rebuilds_when_the_private_copy_fails() {
+    // The same false declaration can also prevent verification itself.
+    // The cached value is 3. The real compiler must produce 5.
+    verify_incorrect_claim(
+        r#"
+        let name = ["PROJECT", "ROOT"].join("_");
+        let root = std::env::var_os(name).unwrap();
+        let dir = std::path::Path::new(&root).file_name().unwrap();
+        assert!(dir == "audit" || dir == "one" || dir == "other");
+        dir.len() as u32
+    "#,
+        "rebuild-unavailable",
+    );
+}
+
+fn verify_incorrect_claim(body: &str, reason: &str) {
+    let p = with_workspace_root("audit", body);
     cargo(&p, "build").env_remove("PROJECT_ROOT").run();
     let file = p
         .glob("target/debug/**/libprobe-*.so")
@@ -2396,16 +2471,14 @@ fn macro_contract_verifier_detects_an_incorrect_claim() {
     let pin =
         format!("storage.build-cache-macro-contracts=['{digest}:independent-of-env:PROJECT_ROOT']");
     for name in ["one", "other"] {
-        let p = with_workspace_root(name, BODY);
+        let p = with_workspace_root(name, body);
         let mut cmd = cargo(&p, "build");
         cmd.env_remove("PROJECT_ROOT").arg("--config").arg(&pin);
         if name == "other" {
-            cmd.args(&["--config", "build-cache.verify='macros'"])
-                .with_stderr_contains(
-                    "[..]Verified restored macro expansions: 0 equal, 1 different, 0 not comparable",
-                );
+            verify_private_fallback(&mut cmd, reason);
+        } else {
+            cmd.with_stderr_contains(CONSUMER).run();
         }
-        cmd.with_stderr_contains(CONSUMER).run();
         assert_value(&p, name.len() as u32);
     }
 }
