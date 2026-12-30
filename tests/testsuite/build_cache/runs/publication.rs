@@ -2,22 +2,112 @@
 
 use super::*;
 
+// Leave the scratch name for Cargo to remove. Embedding OUT_DIR makes
+// the first ordinary run request a trial at a permanent location.
+const TEMPORARY_LINK: &str = r#"
+    let scratch = std::env::temp_dir().join("generated");
+    std::fs::write(&scratch, out.as_os_str().as_encoded_bytes()).unwrap();
+    std::fs::hard_link(&scratch, out.join("linked")).unwrap();
+"#;
+
+fn temporary_link_check(p: &Project) -> Execs {
+    let mut cmd = cargo(p, "check");
+    // Keep Cargo's temporary directory on the same filesystem as both
+    // the local target and the permanent folders under Cargo home.
+    cmd.env("TMPDIR", paths::root());
+    cmd
+}
+
+fn assert_temporary_link_installed(p: &Project) -> std::path::PathBuf {
+    use std::os::unix::fs::MetadataExt;
+
+    let [out] = folders().try_into().unwrap();
+    let record = p
+        .glob(p.build_dir().join("debug/build/**/root-output"))
+        .next()
+        .unwrap()
+        .unwrap();
+    let location = out.as_os_str().as_encoded_bytes();
+    assert_eq!(std::fs::read(record).unwrap(), location);
+    let linked = out.join("linked");
+    let metadata = linked.metadata().unwrap();
+    assert_eq!(metadata.nlink(), 1);
+    assert!(metadata.permissions().readonly());
+    assert_eq!(std::fs::read(linked).unwrap(), location);
+    out
+}
+
+#[cargo_test]
+fn temporary_link_in_native_initial_folder() {
+    native_package(TEMPORARY_LINK);
+    let first = native_worktree("first");
+    temporary_link_check(&first)
+        .env(NATIVE, "true")
+        .with_stderr_contains(RUN)
+        .run();
+    let native = assert_temporary_link_installed(&first);
+    assert!(native.ends_with("out"));
+    let second = native_worktree("second");
+    temporary_link_check(&second)
+        .env(NATIVE, "true")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    assert_eq!(assert_temporary_link_installed(&second), native);
+}
+
+#[cargo_test]
+fn temporary_link_in_permanent_folder_trial() {
+    let library = r#"pub const DIR: &str = include_str!(concat!(env!("OUT_DIR"), "/linked"));"#;
+    let project = |name| worktree(name, TEMPORARY_LINK, library);
+    temporary_link_check(&project("first"))
+        .with_stderr_contains(RUN)
+        .run();
+    assert!(folders().is_empty());
+
+    let trial = project("trial");
+    temporary_link_check(&trial)
+        .env(
+            "CARGO_LOG",
+            "cargo::shared_storage::build_cache::runs=debug",
+        )
+        .with_stderr_contains("[..]starting a build script trial[..]")
+        .with_stderr_contains(RUN)
+        .run();
+    let permanent = assert_temporary_link_installed(&trial);
+
+    let third = project("third");
+    temporary_link_check(&third)
+        .with_stderr_does_not_contain(RUN)
+        .with_stderr_does_not_contain(COMPILE)
+        .run();
+    assert_eq!(assert_temporary_link_installed(&third), permanent);
+}
+
 #[cargo_test]
 fn trial_can_inspect_the_parent_of_its_temporary_directory() {
-    temporary_parent_trial(false, false);
+    temporary_parent_trial("", false);
 }
 
 #[cargo_test]
 fn trial_can_use_an_external_target_as_its_temporary_parent() {
-    temporary_parent_trial(false, true);
+    temporary_parent_trial("", true);
 }
 
 #[cargo_test]
 fn rejected_trial_can_inspect_the_parent_of_its_temporary_directory() {
-    temporary_parent_trial(true, false);
+    temporary_parent_trial(r#"panic!("ordinary output required");"#, false);
 }
 
-fn temporary_parent_trial(reject: bool, external: bool) {
+#[cargo_test]
+fn unsupported_trial_mode_preserves_the_temporary_parent_until_rejection() {
+    temporary_parent_trial(
+        r#"use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(out.join("mode"), std::fs::Permissions::from_mode(0o1644)).unwrap();"#,
+        false,
+    );
+}
+
+fn temporary_parent_trial(refusal: &str, external: bool) {
     let inspect = if external {
         "std::env::temp_dir().parent().unwrap()"
     } else {
@@ -28,8 +118,8 @@ fn temporary_parent_trial(reject: bool, external: bool) {
         use std::os::unix::fs::MetadataExt;
         let mode = std::fs::metadata({inspect}).unwrap().mode();
         std::fs::write(out.join("mode"), mode.to_string()).unwrap();
-        if {reject} && !out.ends_with("out") {{
-            panic!("ordinary output required");
+        if !out.ends_with("out") {{
+            {refusal}
         }}
     "#
     );
@@ -73,7 +163,7 @@ fn temporary_parent_trial(reject: bool, external: bool) {
         assert!(folders().is_empty());
         return;
     }
-    if reject {
+    if !refusal.is_empty() {
         assert!(folders().is_empty());
         let last = run("last");
         assert!(!last.contains(trial), "{last}");

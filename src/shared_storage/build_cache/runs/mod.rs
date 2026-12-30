@@ -14,6 +14,7 @@
 //! whose name follows from the inputs of the first run.
 
 mod directory;
+mod sealed;
 mod timestamps;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1088,6 +1089,12 @@ impl Request {
                 symlink(target, &claim.path.join(name))?;
             }
             claim.seal()?;
+        } else {
+            // A sealed folder may also have appeared while we waited for the
+            // claim. Check either winner before replacing the local output
+            // or recording its use. Other builds may still need the folder.
+            folders.check_public(&run.folder)?;
+            run.verify_existing()?;
         }
         write(run)?;
         folders.retain(&run.folder, record)?;
@@ -1163,35 +1170,8 @@ impl Request {
         // input in the provider's conflict check.
         if let Some(initial) = initial {
             let claim = &mut initial.0;
-            // Sealing changes permissions and times. Never touch an inode
-            // that could belong to a file outside the private directory.
-            if !claim.path.symlink_metadata()?.is_dir() {
+            if !sealed::may_seal(&claim.path, None)? {
                 return Ok(Verdict::Local);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let mut links = BTreeMap::new();
-                for entry in walkdir::WalkDir::new(&claim.path).min_depth(1) {
-                    let entry = entry?;
-                    if entry.file_type().is_dir() {
-                        continue;
-                    }
-                    let meta = entry.metadata()?;
-                    if meta.nlink() > 1 {
-                        let (expected, seen) = links
-                            .entry((meta.dev(), meta.ino()))
-                            .or_insert((meta.nlink(), 0u64));
-                        if *expected != meta.nlink() {
-                            return Ok(Verdict::Local);
-                        }
-                        *seen += 1;
-                    }
-                }
-                if links.values().any(|(expected, seen)| expected != seen) {
-                    tracing::debug!("script output has external hard links");
-                    return Ok(Verdict::Local);
-                }
             }
             let (tree, files) = self.store(&claim.path)?;
             claim.seal()?;
@@ -1273,6 +1253,9 @@ impl Request {
             return Ok(Verdict::Local);
         };
         let claim = &mut rerun.claim;
+        if !sealed::may_seal(&claim.path, Some(watch.temporary()))? {
+            return Ok(Verdict::Local);
+        }
         let (tree, files) = self.store(&claim.path)?;
         let (path, name) = (claim.path.clone(), claim.name.clone());
         self.share(

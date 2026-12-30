@@ -1189,6 +1189,10 @@ impl Watch<'_> {
         .unwrap_or(invocation)
     }
 
+    pub(super) fn temporary(&self) -> &Path {
+        self.temporary.path()
+    }
+
     pub(super) fn fixed_temporary(&self) -> bool {
         self.surroundings.fixed_locations()
             && self.surroundings.logical_temporary(&self.out).as_deref()

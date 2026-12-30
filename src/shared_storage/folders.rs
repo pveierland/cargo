@@ -249,6 +249,20 @@ impl Folders {
         Ok(record.canonicalize()?)
     }
 
+    /// Native outputs have a dedicated parent. An extra sibling is outside
+    /// the shared manifest, and a private owner may still change the files.
+    pub(crate) fn check_public(&self, name: &FolderName) -> CargoResult<()> {
+        if name.has_parent() {
+            anyhow::ensure!(
+                is_sealed(&self.container(name))
+                    && self.only_output(name)
+                    && !self.is_private(&self.path(name)),
+                "expected a complete public script folder"
+            );
+        }
+        Ok(())
+    }
+
     /// A copy of a build directory does not own its source's writable
     /// output. That output can disappear as soon as the source reruns.
     pub(crate) fn check_user(&self, name: &FolderName, record: &Path) -> CargoResult<()> {
@@ -332,7 +346,7 @@ impl Folders {
         let Some(_reader) = locking::try_lock_shared(&self.lock_path(name)?)? else {
             return Ok(false);
         };
-        Ok(is_sealed(&path))
+        Ok(is_sealed(&path) && (!name.has_parent() || is_sealed(&self.container(name))))
     }
 
     /// Create an empty folder at its final location. Return `None` if there is
@@ -629,6 +643,45 @@ mod tests {
         drop(lock);
         assert!(folders.installed(&output).unwrap());
         assert!(folders.try_lock(&output).unwrap().is_some());
+    }
+
+    #[test]
+    fn only_complete_public_native_folders_can_be_reused() -> CargoResult<()> {
+        let storage = tempfile::tempdir()?;
+        let folders = Folders::new(&SharedStorageLayout::new(storage.path()));
+        let name = name("native").with_parent();
+        let parent = folders.container(&name);
+        let out = folders.create_private(&name)?;
+        assert!(!folders.installed(&name)?);
+        // A crash between sealing out and sealing its parent must allow a
+        // new claim to recreate the folder.
+        let mut mode = out.metadata()?.permissions();
+        mode.set_readonly(true);
+        fs::set_permissions(&out, mode)?;
+        assert!(folders.check_public(&name).is_err());
+        assert!(!folders.installed(&name)?);
+        {
+            let _lock = folders.lock(&name)?;
+            assert_eq!(folders.create(&name)?, Some(out.clone()));
+            fs::write(parent.join("extra"), b"outside")?;
+            folders.seal(&name)?;
+            assert!(folders.check_public(&name).is_err());
+            unseal(&parent)?;
+            fs::remove_file(parent.join("extra"))?;
+            folders.seal(&name)?;
+        }
+        assert!(folders.installed(&name)?);
+        let _lock = folders.lock(&name)?;
+        // Another writer won the claim. Its result still needs checking.
+        assert!(folders.create(&name)?.is_none());
+        folders.check_public(&name)?;
+        let record = storage.path().join("record");
+        fs::write(&record, paths::path2bytes(&out)?)?;
+        folders.retain_private(&name, &record)?;
+        assert!(folders.check_public(&name).is_err());
+        assert!(folders.create(&name).is_err());
+        unseal(&parent)?;
+        Ok(())
     }
 
     #[test]

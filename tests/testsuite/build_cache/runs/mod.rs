@@ -660,6 +660,53 @@ fn incomplete_folder() {
     assert!(!folder.join("unexpected").exists());
 }
 
+#[cargo_test]
+fn damaged_sealed_folder_does_not_replace_local_script_output() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    let script = r#"
+        let value = std::fs::read_to_string("input").unwrap();
+        std::fs::write(out.join("value.rs"), value.trim()).unwrap();
+    "#;
+    let library = r#"
+        const VALUE: u32 = include!(concat!(env!("OUT_DIR"), "/value.rs"));
+        const _: () = assert!(VALUE == 42);
+    "#;
+    executes(&worktree("first", script, library));
+    let [folder] = folders().try_into().unwrap();
+    let file = folder.join("value.rs");
+    let metadata = file.metadata().unwrap();
+    assert!(metadata.permissions().readonly());
+    let time = filetime::FileTime::from_last_modification_time(&metadata);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&file, "43").unwrap();
+    fs::set_permissions(&file, metadata.permissions()).unwrap();
+    filetime::set_file_mtime(&file, time).unwrap();
+
+    let check = |root: &str, input: &str, reason: &str| {
+        let p = worktree(root, script, library);
+        p.change_file("input", input);
+        assert_member_miss(&mut cargo(&p, "check"), reason);
+        let record = p
+            .glob(p.build_dir().join("debug/build/**/root-output"))
+            .next()
+            .unwrap()
+            .unwrap();
+        let out = PathBuf::from(p.read_file(record));
+        assert!(out.starts_with(p.build_dir()));
+        assert_eq!(p.read_file(out.join("value.rs")), "42");
+        // The first worktree can still be using this folder.
+        assert!(folder.metadata().unwrap().permissions().readonly());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "43");
+    };
+    // Reject both the cached run and placement of the freshly generated file.
+    check("restore", "42", "stage-error");
+    // A different watched input produces the same content-based folder name.
+    check("rerun", "42\n", "changed-inputs");
+}
+
 fn make_writable(folder: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2878,6 +2925,63 @@ fn path_with_the_worktree() {
     };
     build("first", "runs");
     build("second", "reuses");
+}
+
+#[cargo_test]
+fn damaged_native_folder_retries_an_intact_producer() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    native_package("");
+    let check = |root: &str, runs: bool| {
+        let p = native_worktree(root);
+        let mut cmd = cargo(&p, "check");
+        cmd.env(NATIVE, "true");
+        if runs {
+            cmd.with_stderr_contains(RUN);
+        } else {
+            cmd.env("CARGO_LOG", "cargo::compiler::custom_build=debug")
+                .with_stderr_contains("[..]ignoring the shared run of a build script[..]")
+                .with_stderr_does_not_contain(RUN);
+        }
+        cmd.run();
+        let record = p
+            .glob(p.build_dir().join("debug/build/**/root-output"))
+            .next()
+            .unwrap()
+            .unwrap();
+        let out = std::path::PathBuf::from(p.read_file(record));
+        assert!(out.starts_with(paths::cargo_home().join("storage/v2/native-out")));
+        assert_eq!(
+            fs::read(out.join("location")).unwrap(),
+            out.as_os_str().as_encoded_bytes()
+        );
+        out
+    };
+    let overwrite = |out: &Path, bytes: &[u8]| {
+        let file = out.join("location");
+        let mode = file.metadata().unwrap().permissions();
+        assert!(mode.readonly());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&file, bytes).unwrap();
+        fs::set_permissions(&file, mode).unwrap();
+    };
+
+    // Leave the cached objects intact and both native directories sealed.
+    let first = check("first", true);
+    overwrite(&first, b"damaged");
+    let second = check("second", true);
+    assert_ne!(second, first);
+    assert_eq!(fs::read(first.join("location")).unwrap(), b"damaged");
+
+    // The newer result is preferred. Reject it before pinning its path and
+    // recover the first producer without running the script again.
+    overwrite(&first, first.as_os_str().as_encoded_bytes());
+    overwrite(&second, b"damaged");
+    assert_eq!(check("third", false), first);
+    assert_eq!(fs::read(second.join("location")).unwrap(), b"damaged");
+    assert_eq!(folders().len(), 2);
 }
 
 #[cargo_test]
