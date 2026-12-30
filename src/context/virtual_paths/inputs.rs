@@ -6,6 +6,9 @@ use crate::workspace::Workspace;
 use crate::{CargoResult, GlobalContext};
 use anyhow::{Context as _, ensure};
 use cargo_util::paths;
+use cargo_util_schemas::manifest::{
+    InheritableDependency, PackageName, TomlDependency, TomlManifest, TomlWorkspace,
+};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -679,38 +682,74 @@ fn immutable_identity(gctx: &GlobalContext, path: &Path) -> CargoResult<String> 
 }
 
 /// Can live namespace setup leave the full member load to the inner Cargo?
-/// Read current manifests every time. A path edge to anything other than
-/// a literal, direct member requires the ordinary recursive discovery pass.
+/// Read current manifests every time. Only defer path edges that provably
+/// lead to literal members, directly or through workspace inheritance.
 /// The root's patches (including configuration) and replacements still run
 /// through `discover` regardless.
 pub(super) fn members_are_local(ws: &Workspace<'_>) -> Option<()> {
-    use cargo_util_schemas::manifest::{TomlDependency, TomlManifest};
-
     let root = ws.root();
     let manifest = ws.root_maybe().original_toml()?;
-    let workspace = manifest.workspace.as_ref()?;
     if manifest.package().is_some()
-        || workspace.exclude.is_some()
-        || workspace.dependencies.is_some()
-        || workspace
-            .default_members
-            .iter()
-            .flatten()
-            .any(|name| !valid_name(name))
+        || manifest.cargo_features.is_some()
         || root.to_str()?.contains(['*', '?', '[', ']'])
         || ws.root_manifest().canonicalize().ok()? != ws.root_manifest()
     {
         return None;
     }
+    local_members(root, manifest.workspace.as_ref()?)
+}
+
+/// Check both ends of every path edge. The inner Cargo still resolves and
+/// validates the workspace, including all the dependencies checked here.
+fn local_members(root: &Path, workspace: &TomlWorkspace) -> Option<()> {
     let members = workspace.members.as_ref()?;
-    if members.is_empty() || !members.iter().all(|name| valid_name(name)) {
+    if workspace.exclude.is_some()
+        || members.is_empty()
+        || !members.iter().all(|name| name.split('/').all(valid_name))
+    {
         return None;
     }
     let names = members.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    for name in &names {
-        let package = root.join(name);
-        let path = package.join("Cargo.toml");
-        if !package.symlink_metadata().ok()?.is_dir() || !path.symlink_metadata().ok()?.is_file() {
+    // Let normal workspace discovery diagnose unlisted defaults before
+    // attempting to mount the root's external patches or replacements.
+    for name in workspace.default_members.iter().flatten() {
+        names.get(name.as_str())?;
+    }
+    let inherited = workspace.dependencies.as_ref();
+    for dep in inherited.into_iter().flat_map(|deps| deps.values()) {
+        // Inherited paths are relative to the root, even for nested members.
+        if let TomlDependency::Detailed(dep) = dep
+            && (dep.base.is_some()
+                || dep.builtin
+                || dep.path.as_deref().is_some_and(|p| !names.contains(p)))
+        {
+            return None;
+        }
+    }
+
+    let mut checked = BTreeSet::new();
+    for &name in &names {
+        let parent = name.rsplit_once('/').map(|(parent, _)| parent);
+        if let Some(parent) = parent
+            && checked.insert(parent)
+        {
+            let mut dir = root.to_owned();
+            for component in parent.split('/') {
+                dir.push(component);
+                // A closer workspace could supply different inherited inputs.
+                if !dir.symlink_metadata().ok()?.is_dir()
+                    || !dir
+                        .join("Cargo.toml")
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return None;
+                }
+            }
+        }
+        let dir = root.join(name);
+        let path = dir.join("Cargo.toml");
+        if !dir.symlink_metadata().ok()?.is_dir() || !path.symlink_metadata().ok()?.is_file() {
             return None;
         }
         let text = std::fs::read_to_string(path).ok()?;
@@ -718,33 +757,56 @@ pub(super) fn members_are_local(ws: &Workspace<'_>) -> Option<()> {
         if member.package()?.workspace.is_some()
             || member.workspace.is_some()
             || member.cargo_features.is_some()
-            || member.target.is_some()
             || member.dev_dependencies2.is_some()
             || member.build_dependencies2.is_some()
         {
             return None;
         }
-        for deps in [
-            &member.dependencies,
-            &member.build_dependencies,
-            &member.dev_dependencies,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            for dep in deps.values() {
-                if let TomlDependency::Detailed(dep) = dep.normalized().ok()? {
-                    if dep.base.is_some() || dep.builtin {
-                        return None;
+
+        let check = |tables: [&Option<BTreeMap<PackageName, InheritableDependency>>; 3]| {
+            for (key, dep) in tables.into_iter().flatten().flatten() {
+                match dep {
+                    InheritableDependency::Inherit(d) if d._unused_keys.is_empty() => {
+                        inherited?.get(key)?;
                     }
-                    if let Some(path) = &dep.path {
-                        let sibling = path.strip_prefix("../")?;
-                        if !names.contains(sibling) {
-                            return None;
+                    InheritableDependency::Value(TomlDependency::Simple(_)) => {}
+                    InheritableDependency::Value(TomlDependency::Detailed(d))
+                        if d.base.is_none() && !d.builtin =>
+                    {
+                        if let Some(path) = &d.path {
+                            // A direct path is relative to this package. Only
+                            // accept one step up, into a checked parent.
+                            let sibling = path.strip_prefix("../")?;
+                            let listed = match parent {
+                                Some(prefix) => {
+                                    names.contains(format!("{prefix}/{sibling}").as_str())
+                                }
+                                None => names.contains(sibling),
+                            };
+                            if !listed {
+                                return None;
+                            }
                         }
                     }
+                    _ => return None,
                 }
             }
+            Some(())
+        };
+        check([
+            &member.dependencies,
+            &member.dev_dependencies,
+            &member.build_dependencies,
+        ])?;
+        for target in member.target.iter().flat_map(|t| t.values()) {
+            if target.dev_dependencies2.is_some() || target.build_dependencies2.is_some() {
+                return None;
+            }
+            check([
+                &target.dependencies,
+                &target.dev_dependencies,
+                &target.build_dependencies,
+            ])?;
         }
     }
     Some(())
@@ -821,5 +883,64 @@ pub(super) fn discover(
         );
         inputs.insert(name.to_owned(), root.to_owned());
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn nested_members_require_unambiguous_inheritance() -> CargoResult<()> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    fs::create_dir_all(root.join("crates/app"))?;
+    let path = root.join("crates/app/Cargo.toml");
+    let package = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'";
+    let workspace = |member: &str| {
+        toml::from_str::<TomlWorkspace>(&format!("members=['{member}']\n[dependencies]\ndep='1'"))
+    };
+    let ws = workspace("crates/app")?;
+    fs::write(&path, package)?;
+    assert!(local_members(&root, &ws).is_some());
+    for name in ["crates/*", "crates/../crates/app", "crates//app"] {
+        assert!(local_members(&root, &workspace(name)?).is_none());
+    }
+    symlink("crates", root.join("alias"))?;
+    assert!(local_members(&root, &workspace("alias/app")?).is_none());
+    for extra in [
+        "workspace='../../other'",
+        "[dependencies]\ndep.workspace=true\nother={path='../other'}",
+        "[target.'cfg(unix)'.dev-dependencies]\nother={path='../other'}",
+        "[target.'cfg(unix)'.build-dependencies]\nother={path='../other'}",
+        "[target.'cfg(unix)'.build_dependencies]\nother={path='../other'}",
+        "[dependencies]\nunknown.workspace=true",
+    ] {
+        fs::write(&path, format!("{package}\n{extra}"))?;
+        assert!(local_members(&root, &ws).is_none(), "{extra}");
+    }
+    fs::write(&path, format!("cargo-features=[]\n{package}"))?;
+    assert!(local_members(&root, &ws).is_none());
+    fs::write(
+        &path,
+        format!("{package}\n[dependencies]\ndep.workspace=true"),
+    )?;
+    assert!(local_members(&root, &ws).is_some());
+    // A nested ../dep must never be confused with a top-level member.
+    let mixed = toml::from_str::<TomlWorkspace>("members=['crates/app','dep']")?;
+    fs::create_dir(root.join("dep"))?;
+    fs::write(root.join("dep/Cargo.toml"), package.replace("app", "dep"))?;
+    fs::write(
+        &path,
+        format!("{package}\n[dependencies]\ndep={{path='../dep'}}"),
+    )?;
+    assert!(local_members(&root, &mixed).is_none());
+    fs::rename(root.join("dep"), root.join("crates/dep"))?;
+    let siblings = toml::from_str::<TomlWorkspace>(
+        "members=['crates/app','crates/dep']\ndefault-members=['crates/app']",
+    )?;
+    assert!(local_members(&root, &siblings).is_some());
+    fs::write(root.join("crates/Cargo.toml"), "[workspace]")?;
+    assert!(local_members(&root, &siblings).is_none());
     Ok(())
 }

@@ -4179,6 +4179,84 @@ fn live_members_discover_changed_paths_and_globs() {
 }
 
 #[cargo_test]
+fn live_members_discover_inherited_nested_paths() {
+    if !supported() {
+        return;
+    }
+    let root = "[workspace]\nmembers=['crates/app','crates/vendor/dep']\nresolver='3'\n[workspace.dependencies]";
+    let local = format!("{root}\ndep={{path='crates/vendor/dep'}}");
+    let app = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'";
+    let target = "[target.'cfg(unix)'.dependencies]";
+    let p = project()
+        .no_manifest()
+        .file("ws/Cargo.toml", &local)
+        .file(
+            "ws/crates/app/Cargo.toml",
+            &format!("{app}\n{target}\ndep.workspace=true"),
+        )
+        .file("ws/crates/app/src/lib.rs", "pub use dep::VALUE;")
+        .file(
+            "ws/crates/vendor/dep/Cargo.toml",
+            "[package]\nname='dep'\nversion='1.0.0'\nedition='2024'",
+        )
+        .file(
+            "ws/crates/vendor/dep/src/lib.rs",
+            "pub const VALUE: u32 = 1;",
+        )
+        .file(
+            "outside/Cargo.toml",
+            "[package]\nname='dep'\nversion='2.0.0'\nedition='2024'",
+        )
+        .file("outside/src/lib.rs", "pub const VALUE: u32 = 2;")
+        .build();
+    let check = || {
+        let mut cmd = virtual_cargo(&p, "check -p app");
+        cmd.cwd(p.root().join("ws"))
+            .env("CARGO_LOG", "cargo::context::virtual_paths=debug");
+        cmd
+    };
+    let fast = "[..]deferred local member loading to the virtual workspace[..]";
+    check().with_stderr_contains(fast).run();
+
+    // An invalid default must be diagnosed before the missing external patch.
+    p.change_file(
+        "ws/Cargo.toml",
+        &format!(
+            "{}\n[patch.crates-io]\nmissing={{path='../missing'}}",
+            local.replace(
+                "[workspace]",
+                "[workspace]\ndefault-members=['crates/typo']"
+            )
+        ),
+    );
+    check()
+        .with_status(101)
+        .with_stderr_does_not_contain(fast)
+        .with_stderr_contains("[..]`[ROOT]/foo/ws/crates/typo` is listed in default-members[..]")
+        .with_stderr_does_not_contain("[..]missing/Cargo.toml[..]")
+        .run();
+
+    // The member did not change. Its inherited path now needs another mount.
+    p.change_file(
+        "ws/Cargo.toml",
+        &format!("{root}\ndep={{path='../outside'}}"),
+    );
+    p.change_file("ws/crates/app/src/lib.rs", "const _: u32 = dep::VALUE - 2;");
+    check()
+        .with_stderr_does_not_contain(fast)
+        .with_stderr_contains("[CHECKING] dep v2.0.0 (/cargo/dependencies/outside)")
+        .run();
+
+    // A direct target-specific path is relative to the member instead.
+    p.change_file("ws/Cargo.toml", &local);
+    p.change_file(
+        "ws/crates/app/Cargo.toml",
+        &format!("{app}\n{target}\ndep={{path='../../../outside'}}"),
+    );
+    check().with_stderr_does_not_contain(fast).run();
+}
+
+#[cargo_test]
 fn live_members_errors_refer_to_the_checkout() {
     if !supported() {
         return;
@@ -4232,12 +4310,12 @@ fn live_members_errors_refer_to_the_checkout() {
         .with_stderr_contains("[WARNING] member/Cargo.toml: unused manifest key: package.unused")
         .with_stderr_contains("[..]file `[ROOT]/foo/member/src/main.rs` found to be present in multiple build targets:")
         .run();
-    // Target dependencies require full host discovery.
+    // The inner Cargo reports target-table warnings at the checkout path.
     p.change_file(
         "member/Cargo.toml",
         &format!("{member}\n[target.'cfg(true = \"yes\")'.dependencies]"),
     );
-    virtual_cargo(&p, "check")
+    check()
         .with_stderr_contains("[..][[ROOT]/foo/member/Cargo.toml] future-incompatibility: [..]")
         .run();
     p.change_file("member/Cargo.toml", member);
@@ -4282,9 +4360,11 @@ fn live_members_errors_refer_to_the_checkout() {
         "Cargo.toml",
         "[workspace]\nmembers=['member']\nresolver='3'\ndefault-members=['other']",
     );
-    fails()
+    virtual_cargo(&p, "check")
+        .with_status(101)
         .with_stderr_contains("[..]`[ROOT]/foo/other` is listed in default-members[..]")
         .with_stderr_contains("for workspace at `[ROOT]/foo/Cargo.toml`.")
+        .with_stderr_does_not_contain("[..]/cargo/source[..]")
         .run();
 }
 
