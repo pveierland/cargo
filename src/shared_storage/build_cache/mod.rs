@@ -2496,13 +2496,19 @@ impl Request {
         // Defer diagnostic I/O until all candidates have been tried.
         if matches!(reason, Miss::RequestMismatch)
             && let Some((request, entry)) = compare
-            && let Some(detail) = self.components.mismatch(store, request)
+            && let Some(previous) = components::Components::previous(store, request)
         {
+            let detail = self.components.mismatch(&previous);
             if matches!(detail, Miss::SourceMismatch)
                 && self.recipe.cache.virtual_paths.is_some()
                 && let Some(measurement) = measurement
             {
                 measurement.source_difference(|| self.changed_source(request, entry));
+            }
+            if matches!(detail, Miss::EnvironmentMismatch)
+                && let Some(measurement) = measurement
+            {
+                measurement.workspace_difference(|| previous.workspace_move(&self.recipe, cmd));
             }
             reason = detail;
         }
@@ -2775,7 +2781,7 @@ impl Request {
             env,
         };
         let (entry, _pin) = store.write_manifest(&manifest)?;
-        let _ = self.components.remember(store, manifest.request);
+        let _ = self.components.remember(recipe, cmd, manifest.request);
         Ok(Capture::Prepared(Publication {
             local_turn: self.local_turn.take(),
             local_registry: local_key.is_some(),

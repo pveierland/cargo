@@ -34,6 +34,14 @@ pub(crate) enum Release {
     Finish,
 }
 
+/// Effective relative settings that moved since one earlier result, and
+/// the macro packages visible to the compiler. Visibility is conservative.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct WorkspaceMove {
+    pub variables: Vec<String>,
+    pub macros: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct UnitRecord {
     pub unit: u64,
@@ -45,6 +53,8 @@ pub(crate) struct UnitRecord {
     pub withheld: Option<Withheld>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_move: Option<WorkspaceMove>,
     pub entry: Option<ContentHash>,
     pub restored_bytes: u64,
     pub success: bool,

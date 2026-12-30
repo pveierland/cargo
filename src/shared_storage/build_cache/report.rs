@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::super::{
-    analysis::{Event, Sink, UnitRecord, micros},
+    analysis::{Event, Sink, UnitRecord, WorkspaceMove, micros},
     keys::ContentHash,
 };
 use cargo_util::ExecStats;
@@ -164,6 +164,7 @@ pub(crate) struct Measurement {
     pub(crate) publication: Cell<Option<PublicationStatus>>,
     withheld: Cell<Option<Withheld>>,
     changed_source: Cell<Option<String>>,
+    workspace_move: Cell<Option<WorkspaceMove>>,
 }
 
 impl Measurement {
@@ -221,12 +222,19 @@ impl Measurement {
             publication: Cell::new(None),
             withheld: Cell::new(None),
             changed_source: Cell::new(None),
+            workspace_move: Cell::new(None),
         }))
     }
 
     pub(super) fn source_difference(&self, compare: impl FnOnce() -> Option<String>) {
         if self.observer.is_some() {
             self.changed_source.set(compare());
+        }
+    }
+
+    pub(super) fn workspace_difference(&self, compare: impl FnOnce() -> Option<WorkspaceMove>) {
+        if self.observer.is_some() {
+            self.workspace_move.set(compare());
         }
     }
 
@@ -269,6 +277,7 @@ impl Measurement {
                 publication: self.publication.get(),
                 withheld: self.withheld.take(),
                 changed_source: self.changed_source.take(),
+                workspace_move: self.workspace_move.take(),
                 entry: self.entry.get(),
                 restored_bytes: self.restored_bytes.get(),
                 success,

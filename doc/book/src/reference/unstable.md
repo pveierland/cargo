@@ -3833,8 +3833,10 @@ The cache history in `$CARGO_HOME/log/cache` is separate from `build.analysis`.
 Each completed invocation records its command name, time, project label,
 hashed workspace root and machine class, package names and versions, job
 dependencies, decisions, timing, content digests and transfer counts.
-The record also names a file or program that kept the expansion of a macro
-local. Treat this data as private. It omits arguments, other paths,
+The record can also name a file or program that kept a macro expansion
+local, workspace-relative environment variables that changed and the
+procedural macro packages visible to the compiler. Treat this data as
+private. It omits arguments, other paths,
 environment values and diagnostics. It is never sent to a storage provider. Use a
 different project label for unrelated work. Remove the directory to
 clear history after closing Cargo.
@@ -3873,6 +3875,18 @@ not shared because of an input of a macro. An install can match
 both an import and an earlier publication in another checkout. These
 associations use the same manifest digest and do not identify the writer
 that supplied the bytes. A prefetch alone never counts as an install.
+
+For a compiler environment miss on physical paths, `--misses` and the
+JSON field `workspace_moves` can show relative `[env]` settings whose
+effective value moved with the workspace root. Cargo compares one
+earlier local result with the current command. Both commands must
+compare the same set of root settings with the same path suffixes.
+Both builds must record history and the local comparison record must
+still be available. The report lists the variable names and the procedural
+macro packages visible to the compiler, including indirect dependencies.
+It omits values and paths. Use `--redact` to hide the names too.
+Other inputs may also have changed. The list cannot tell you which macros
+read a setting or whether it is safe to ignore the change.
 
 Use `--health` for recorded integrity checks, repairs, transfer failures
 and collection activity. A single damaged file can be encountered several
@@ -3935,7 +3949,8 @@ $ cargo +nightly report cache -Zbuild-analysis --project editor --estimates --he
 ```
 
 For sharing, `--redact` assigns report-local aliases to project, workspace
-and package labels. Counts, dates, command names and timings remain visible.
+and package labels and to environment variable names in `workspace_moves`.
+Counts, dates, command names and timings remain visible.
 Review the report before sharing it. The report reads completed histories
 locally. Unsupported or incomplete files are skipped and counted.
 

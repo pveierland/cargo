@@ -2071,6 +2071,88 @@ fn with_workspace_root(name: &str, body: &str) -> Project {
 }
 
 #[cargo_test]
+fn history_explains_only_observed_workspace_moves() {
+    let build = |name: &str, inherited: Option<&str>| {
+        let p = with_workspace_root(name, "42");
+        let manifest = std::fs::read_to_string(p.root().join("Cargo.toml")).unwrap();
+        p.change_file(
+            "Cargo.toml",
+            &format!("{manifest}\n[workspace]\nmembers = ['consumer', 'probe']"),
+        );
+        // End at the consumer. A later publication could replace the local
+        // diagnostic slot even if its cache entry remains available.
+        let mut build = p.cargo("build -p consumer -Zbuild-cache -Zbuild-analysis");
+        build
+            .masquerade_as_nightly_cargo(&["build-cache", "build-analysis"])
+            .env_remove("PROJECT_ROOT")
+            .arg("--config")
+            .arg("storage.history=true")
+            // A declaration for an unrelated binary cannot mask this change.
+            .arg("--config")
+            .arg(format!(
+                "storage.build-cache-macro-contracts=['{}:independent-of-env:PROJECT_ROOT']",
+                "0".repeat(64)
+            ));
+        if let Some(value) = inherited {
+            build.env("PROJECT_ROOT", value);
+        }
+        build.run();
+        p
+    };
+    let report = |p: &Project, redact: bool| {
+        let mut cmd = p.cargo("report cache -Zbuild-analysis --format json");
+        cmd.masquerade_as_nightly_cargo(&["build-analysis"]);
+        if redact {
+            cmd.arg("--redact");
+        }
+        serde_json::from_slice::<serde_json::Value>(&cmd.run().stdout).unwrap()
+    };
+    let producer = build("first-private-root", None);
+    assert!(report(&producer, false).get("workspace_moves").is_none());
+    let p = build("other-private-root", None);
+    let summary = report(&p, false);
+    let rows = summary["workspace_moves"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["jobs"], 1);
+    assert_eq!(rows[0]["package"], "consumer@0.1.0");
+    assert_eq!(rows[0]["variables"], serde_json::json!(["PROJECT_ROOT"]));
+    assert_eq!(rows[0]["macros"], serde_json::json!(["probe@0.1.0"]));
+    assert!(!rows[0].to_string().contains("private-root"));
+    let redacted = report(&p, true);
+    assert!(
+        redacted["workspace_moves"]
+            .to_string()
+            .contains("variable-")
+    );
+    for name in ["PROJECT_ROOT", "probe", "consumer", "private-root"] {
+        assert!(!redacted.to_string().contains(name), "{name}");
+    }
+    let html = p
+        .cargo("report cache -Zbuild-analysis --format html --redact")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .run();
+    let html = String::from_utf8(html.stdout).unwrap();
+    let (_, json) = html
+        .split_once(r#"<script type="application/json" id="report">"#)
+        .unwrap();
+    let (json, _) = json.split_once("</script>").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(json).unwrap(),
+        redacted
+    );
+    p.cargo("report cache -Zbuild-analysis --misses")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .with_stdout_contains("[..]consumer@0.1.0  PROJECT_ROOT  probe@0.1.0")
+        .run();
+    // An effective literal is still an environment miss, but no longer
+    // evidence of a configured root changing between the two commands.
+    let other = build("overridden", Some("not-a-checkout"));
+    let summary = report(&other, false);
+    assert!(summary.get("workspace_moves").is_none());
+    assert!(!summary.to_string().contains("not-a-checkout"));
+}
+
+#[cargo_test]
 fn macro_contract_requires_exact_library_and_workspace_setting() {
     let digest = audited_probe();
     let pin =
