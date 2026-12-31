@@ -1739,6 +1739,24 @@ impl SourceLinks {
     }
 }
 
+fn input_relative<'a>(root: &Path, entry: &'a walkdir::DirEntry) -> Option<&'a Path> {
+    let path = entry.path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        // WalkDir appends actual child names, so a literal prefix followed by
+        // a separator gives the same suffix without parsing every ancestor.
+        let prefix = root.as_os_str().as_bytes();
+        if let Some(rest) = path.as_os_str().as_bytes().strip_prefix(prefix)
+            && let Some(child) = rest.strip_prefix(b"/")
+        {
+            return Some(Path::new(OsStr::from_bytes(child)));
+        }
+    }
+    path.strip_prefix(root).ok()
+}
+
 fn visit_inputs(
     root: &Path,
     link_root: Option<&SourceLinks>,
@@ -1766,7 +1784,7 @@ fn visit_inputs(
         if count + directory_links.len() >= 4096 {
             return None;
         }
-        let relative = entry.path().strip_prefix(root).ok()?;
+        let relative = input_relative(root, &entry)?;
         if relative.to_str()?.contains(['\n', '\r']) {
             return None;
         }
@@ -2633,6 +2651,39 @@ mod tests {
         let mut output = KeyHasher::new("test");
         output.field("out-dir", b"");
         assert_ne!(output.finish_hash(), digest(&["out-dir"]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn input_relative_preserves_walkdir_spelling() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let src = base.join("pkg/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("λ.rs"), "").unwrap();
+        symlink("src/λ.rs", base.join("pkg/link")).unwrap();
+        symlink("pkg", base.join("alias")).unwrap();
+        // Apple filesystems can reject non-UTF-8 filenames.
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            fs::write(src.join(OsStr::from_bytes(b"bad-\xff")), "").unwrap();
+        }
+
+        for spelling in ["pkg", "pkg/.", "pkg/", "pkg//", "pkg//src/..", "alias"] {
+            let root = base.join(spelling);
+            for entry in walkdir::WalkDir::new(&root) {
+                let entry = entry.unwrap();
+                // Path equality would hide changes to separators and dots.
+                assert_eq!(
+                    input_relative(&root, &entry).unwrap().as_os_str(),
+                    entry.path().strip_prefix(&root).unwrap().as_os_str(),
+                    "{root:?} {entry:?}"
+                );
+            }
+        }
     }
 
     #[test]
