@@ -13,7 +13,7 @@ use walkdir::WalkDir;
 
 use super::{ContentHash, KeyHasher, StoredFile, Tree};
 use crate::CargoResult;
-use crate::shared_storage::open_regular_with_len;
+use crate::shared_storage::open_regular_with_metadata;
 
 const RECEIPT: &str = "shared-output-v1";
 
@@ -197,6 +197,20 @@ fn read_stable<T>(
     Ok(result)
 }
 
+// A pathname can resolve to a different file for the duration of open,
+// with the original entry back in place by the time we finish reading.
+fn open_observed(path: &Path, observed: &fs::Metadata) -> CargoResult<fs::File> {
+    let (file, opened) = open_regular_with_metadata(path)?;
+    #[cfg(unix)]
+    ensure!(same_file(observed, &opened), "changed script output");
+    #[cfg(not(unix))]
+    ensure!(
+        opened.len() == observed.len(),
+        "changed script output length"
+    );
+    Ok(file)
+}
+
 pub(super) fn inspect(out: &Path) -> CargoResult<ContentHash> {
     let root = out.symlink_metadata()?;
     ensure!(
@@ -232,13 +246,10 @@ pub(super) fn inspect(out: &Path) -> CargoResult<ContentHash> {
             }
             let buffer = buffer.get_or_insert_with(|| vec![0; 64 * 1024]);
             let stored = read_stable(path, &meta, |path, meta| {
-                let (file, len) = open_regular_with_len(path)?;
+                let file = open_observed(path, meta)?;
                 let hash =
                     super::super::hash_input(file, buffer).context("unreadable script output")?;
-                ensure!(
-                    hash.count() == len && len == meta.len(),
-                    "changed script output length"
-                );
+                ensure!(hash.count() == meta.len(), "changed script output length");
                 Ok(StoredFile::new(hash.finalize().into(), meta))
             })?;
             files.insert(name, stored);
@@ -262,6 +273,38 @@ mod tests {
     use crate::shared_storage::build_cache::runs::Request;
     use crate::shared_storage::folders::{FolderName, Folders, unseal};
     use crate::shared_storage::layout::SharedStorageLayout;
+
+    #[test]
+    fn opened_file_must_match_the_observed_entry() -> CargoResult<()> {
+        let dir = tempfile::tempdir()?;
+        let current = dir.path().join("current");
+        let other = dir.path().join("other");
+        let saved = dir.path().join("saved");
+        for (parent, bytes) in [(&current, b"41"), (&other, b"42")] {
+            fs::create_dir(parent)?;
+            let path = parent.join("leaf");
+            fs::write(&path, bytes)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1, 0))?;
+        }
+        let path = current.join("leaf");
+        let observed = path.symlink_metadata()?;
+        drop(open_observed(&path, &observed)?);
+
+        // Model a different directory at open time. Both pathname samples
+        // still see the original leaf, with unchanged inode and timestamps.
+        let result = read_stable(&path, &observed, |path, meta| {
+            fs::rename(&current, &saved)?;
+            fs::rename(&other, &current)?;
+            let opened = open_observed(path, meta);
+            fs::rename(&current, &other)?;
+            fs::rename(&saved, &current)?;
+            opened
+        });
+        assert!(unchanged(&observed, &path.symlink_metadata()?));
+        assert_eq!(result.unwrap_err().to_string(), "changed script output");
+        Ok(())
+    }
 
     #[test]
     fn link_count_changes_require_another_stable_read() -> CargoResult<()> {
