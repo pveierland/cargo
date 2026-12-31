@@ -92,6 +92,14 @@ fn is_plain(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+')
 }
 
+/// A private folder belongs to one build. A public one needs independent
+/// evidence that its sealed files still match the selected script run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FolderUse {
+    Private,
+    Public,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Folders {
     root: PathBuf,
@@ -265,19 +273,27 @@ impl Folders {
 
     /// A copy of a build directory does not own its source's writable
     /// output. That output can disappear as soon as the source reruns.
-    pub(crate) fn check_user(&self, name: &FolderName, record: &Path) -> CargoResult<()> {
+    pub(crate) fn check_user(&self, name: &FolderName, record: &Path) -> CargoResult<FolderUse> {
         let pin = self.users_for(name).join("private");
         match read_limited(&pin, MAX_PATH) {
-            Ok(owner) => anyhow::ensure!(
-                paths::bytes2path(&owner)? == self.record_path(record)?,
-                "private output belongs to a different build"
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                anyhow::ensure!(is_sealed(&self.path(name)), "script folder has no owner");
+            Ok(owner) => {
+                anyhow::ensure!(
+                    paths::bytes2path(&owner)? == self.record_path(record)?,
+                    "private output belongs to a different build"
+                );
+                Ok(FolderUse::Private)
             }
-            Err(error) => return Err(error.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.check_public(name)?;
+                let (pin, host) = self.public_pin(name, record)?;
+                anyhow::ensure!(
+                    read_limited(&pin, MAX_PATH)? == paths::path2bytes(&host)?,
+                    "missing script folder pin for this build"
+                );
+                Ok(FolderUse::Public)
+            }
+            Err(error) => Err(error.into()),
         }
-        Ok(())
     }
 
     pub(crate) fn previous_private(&self, record: &Path) -> Option<FolderName> {
@@ -403,16 +419,34 @@ impl Folders {
         remove(&self.container(name))
     }
 
+    /// Use the host spelling on both paths. A collector in another process
+    /// must be able to follow the pin outside the virtual layout.
+    fn public_pin(&self, name: &FolderName, record: &Path) -> CargoResult<(PathBuf, PathBuf)> {
+        anyhow::ensure!(
+            record.symlink_metadata()?.is_file(),
+            "expected a regular build record"
+        );
+        // A target can be reached through more than one symlink. Prefer
+        // its physical record, retaining the existing host translation for
+        // a public layout where the host path is hidden in the namespace.
+        let host = match &self.paths {
+            Some(layout) => layout
+                .durable_build_path(record)
+                .unwrap_or_else(|| layout.host(record).into_owned()),
+            None => record.canonicalize()?,
+        };
+        let user = self
+            .users_for(name)
+            .join(ContentHash::of_bytes(paths::path2bytes(&host)?).to_string());
+        Ok((user, host))
+    }
+
     /// Keep the folder as long as `record`, a file in a build directory,
     /// contains its path.
     pub(crate) fn retain(&self, name: &FolderName, record: &Path) -> CargoResult<()> {
-        // A collector in another process must be able to follow the pin.
-        let host = self.paths.as_ref().map(|p| p.host(record));
-        let bytes = paths::path2bytes(host.as_deref().unwrap_or(record))?;
-        let directory = self.users_for(name);
-        paths::create_dir_all(&directory)?;
-        let user = directory.join(ContentHash::of_bytes(bytes).to_string());
-        paths::write_atomic(user, bytes)
+        let (user, host) = self.public_pin(name, record)?;
+        paths::create_dir_all(user.parent().unwrap())?;
+        paths::write_atomic(user, paths::path2bytes(&host)?)
     }
 
     /// This run was not verified for sharing. Only its originating build
@@ -681,6 +715,39 @@ mod tests {
         assert!(folders.check_public(&name).is_err());
         assert!(folders.create(&name).is_err());
         unseal(&parent)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn public_pin_follows_the_build_directory_but_not_a_linked_record() -> CargoResult<()> {
+        use std::os::unix::fs::symlink;
+        let storage = tempfile::tempdir()?;
+        let build = tempfile::tempdir()?;
+        let folders = Folders::new(&SharedStorageLayout::new(storage.path()));
+        let name = name("shared");
+        let out = folders.create(&name)?.unwrap();
+        folders.seal(&name)?;
+        let record = build.path().join("root-output");
+        fs::write(&record, paths::path2bytes(&out)?)?;
+        let alias = build.path().join("linked");
+        symlink(build.path(), &alias)?;
+        let through_alias = alias.join("root-output");
+        folders.retain(&name, &through_alias)?;
+        assert_eq!(folders.check_user(&name, &record)?, FolderUse::Public);
+        folders.retain(&name, &record)?;
+        assert_eq!(
+            folders.check_user(&name, &through_alias)?,
+            FolderUse::Public
+        );
+        assert_eq!(children(&folders.users_for(&name))?.len(), 1);
+        let other = build.path().join("other");
+        fs::copy(&record, &other)?;
+        assert!(folders.check_user(&name, &other).is_err());
+        let link = build.path().join("symlink");
+        symlink(&record, &link)?;
+        assert!(folders.check_user(&name, &link).is_err());
+        unseal(&out)?;
         Ok(())
     }
 

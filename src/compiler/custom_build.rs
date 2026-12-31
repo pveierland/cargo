@@ -1222,11 +1222,6 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
         // This is also the location where we provide feedback into the build
         // state informing what variables were discovered via our script as
         // well.
-        // A private folder needs a regular ownership record. Never redirect
-        // its pin into another build through a symlinked root-output.
-        if initial.is_some() && run_files.root_output.is_symlink() {
-            std::fs::remove_file(&run_files.root_output)?;
-        }
         run_files.write(&output.stdout, &output.stderr, written, timestamp)?;
         let mut parsed_output = parse_in(&output.stdout, written)?;
         if let Some(initial) = &initial {
@@ -1330,7 +1325,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             if let Some(initial) = &mut initial
                 && parsed_output.shared_out_dir.as_deref() == Some(initial.path())
             {
-                initial.keep(&run_files.root_output)?;
+                initial.keep(&run_files.root_output, &output.stdout)?;
             }
         }
         if let Some(request) = request {
@@ -2106,16 +2101,24 @@ fn prev_build_output(read: UnitRead<'_, '_, '_>) -> CargoResult<BuildOutput> {
         .and_then(|bytes| paths::bytes2path(&bytes))
         .unwrap_or_else(|_| script_out_dir.clone());
 
+    // Parse exactly the directives we validated for a shared output.
+    let stdout = paths::read_bytes(&run_files.stdout)?;
     // A permanent folder never moves with the build directory.
     let folders = Folders::of_user(build_runner.bcx.gctx);
     let shared_out_dir = if let Some(name) = folders.name(&prev_script_out_dir) {
-        folders.check_user(&name, &run_files.root_output)?;
+        crate::shared_storage::build_cache::runs::check_previous(
+            &folders,
+            &name,
+            &prev_script_out_dir,
+            &run_files.root_output,
+            &stdout,
+        )?;
         Some(prev_script_out_dir.clone())
     } else {
         None
     };
-    let output = BuildOutput::parse_file(
-        &run_files.stdout,
+    let output = BuildOutput::parse(
+        &stdout,
         unit.pkg.library().map(|t| t.crate_name()),
         &unit.pkg.to_string(),
         &prev_script_out_dir,
@@ -2193,6 +2196,11 @@ impl BuildScriptRunFiles {
         // Preserve detection of source edits made while executing or staging.
         paths::set_file_time_no_err(&self.stdout, timestamp);
         paths::write(&self.stderr, stderr)?;
+        // A folder pin must identify this build's own regular record.
+        // Never redirect a replacement through a symlink to another build.
+        if self.root_output.is_symlink() {
+            std::fs::remove_file(&self.root_output)?;
+        }
         paths::write(&self.root_output, paths::path2bytes(out)?)?;
         Ok(())
     }

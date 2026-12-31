@@ -11,23 +11,65 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, ensure};
 use walkdir::WalkDir;
 
-use super::{ContentHash, KeyHasher, ScriptOutput, StoredFile, Tree};
+use super::{ContentHash, KeyHasher, StoredFile, Tree};
 use crate::CargoResult;
 use crate::shared_storage::open_regular_with_len;
 
-impl ScriptOutput {
-    pub(super) fn verify_existing(&self) -> CargoResult<()> {
-        ensure!(
-            inspect(&self.out)? == fingerprint(&self.out, &self.tree, &self.files),
-            "shared script folder does not match its manifest"
-        );
-        Ok(())
+const RECEIPT: &str = "shared-output-v1";
+
+/// Keep the usual root-output and pin formats. Only one receipt is current
+/// per build record, even if a later run installs a different tree at the
+/// same path. Bind the directives as well as the sealed output.
+fn receipt(stdout: &[u8], tree: ContentHash) -> ContentHash {
+    let mut hash = KeyHasher::new("cargo-script-output-receipt-v1");
+    hash.hash_field("stdout", stdout, tree);
+    hash.finish_hash()
+}
+
+pub(super) fn record(path: &Path, stdout: &[u8], tree: ContentHash) -> CargoResult<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    file.write_all(receipt(stdout, tree).to_hex().as_str().as_bytes())?;
+    // Replace the receipt itself, never a symlink's destination.
+    file.persist(path.with_file_name(RECEIPT))?;
+    Ok(())
+}
+
+/// A shared OUT_DIR is an input even on subsequent builds without
+/// -Zbuild-cache. Missing evidence forces the ordinary dirty script path.
+pub(crate) fn check_previous(
+    folders: &super::Folders,
+    name: &super::FolderName,
+    out: &Path,
+    record: &Path,
+    stdout: &[u8],
+) -> CargoResult<()> {
+    use crate::shared_storage::folders::FolderUse;
+    use crate::shared_storage::read_limited;
+
+    ensure!(
+        folders.path(name).as_os_str() == out.as_os_str(),
+        "noncanonical shared script folder"
+    );
+    if folders.check_user(name, record)? == FolderUse::Private {
+        return Ok(());
     }
+    let expected = read_limited(&record.with_file_name(RECEIPT), 64)?;
+    ensure!(
+        expected.len() == 64
+            && expected == receipt(stdout, inspect(out)?).to_hex().as_str().as_bytes(),
+        "shared script output changed since the previous run"
+    );
+    Ok(())
 }
 
 /// Use literal names and link targets. Path equality treats e.g. x and ./x
 /// as equal. Sealing removes the write bits of the original regular files.
-fn fingerprint(out: &Path, tree: &Tree, files: &BTreeMap<PathBuf, StoredFile>) -> ContentHash {
+pub(super) fn fingerprint(
+    out: &Path,
+    tree: &Tree,
+    files: &BTreeMap<PathBuf, StoredFile>,
+) -> ContentHash {
     let mut hash = KeyHasher::new("cargo-script-sealed-output-v1");
     hash.field("path", out.as_os_str().as_encoded_bytes());
     for name in &tree.directories {
@@ -155,7 +197,7 @@ fn read_stable<T>(
     Ok(result)
 }
 
-fn inspect(out: &Path) -> CargoResult<ContentHash> {
+pub(super) fn inspect(out: &Path) -> CargoResult<ContentHash> {
     let root = out.symlink_metadata()?;
     ensure!(
         root.is_dir() && root.permissions().readonly(),

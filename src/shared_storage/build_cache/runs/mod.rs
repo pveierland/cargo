@@ -15,6 +15,7 @@
 
 mod directory;
 mod sealed;
+pub(crate) use sealed::check_previous;
 mod timestamps;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -319,20 +320,29 @@ struct Claim<'a> {
 
 /// A first run can already contain the path of its output. Never repeat it
 /// if observation withholds the result, or if the script fails.
-pub(crate) struct Initial<'a>(Claim<'a>);
+pub(crate) struct Initial<'a> {
+    claim: Claim<'a>,
+    sealed: Option<ContentHash>,
+}
 
 impl Initial<'_> {
     pub(crate) fn path(&self) -> &Path {
-        &self.0.path
+        &self.claim.path
     }
 
     /// Even a local result needs its files until the build record changes.
-    pub(crate) fn keep(&mut self, record: &Path) -> CargoResult<()> {
-        if self.0.state == ClaimState::Complete {
-            return self.0.folders.retain(&self.0.name, record);
+    pub(crate) fn keep(&mut self, record: &Path, stdout: &[u8]) -> CargoResult<()> {
+        let claim = &mut self.claim;
+        if let Some(digest) = self.sealed {
+            // The initial path is unique. If we cannot save optional
+            // evidence the next build must revalidate or run the script.
+            if let Err(error) = sealed::record(record, stdout, digest) {
+                tracing::debug!(%error, "could not record the initial script output");
+            }
+            return claim.folders.retain(&claim.name, record);
         }
-        self.0.folders.retain_private(&self.0.name, record)?;
-        self.0.state = ClaimState::Complete;
+        claim.folders.retain_private(&claim.name, record)?;
+        claim.state = ClaimState::Complete;
         Ok(())
     }
 }
@@ -1011,13 +1021,16 @@ impl Request {
             .create_private(&name)
             .inspect_err(|error| tracing::debug!(%error,"could not create initial script folder"))
             .ok()?;
-        Some(Initial(Claim {
-            folders,
-            name,
-            path,
-            state: ClaimState::Incomplete,
-            _lock: lock,
-        }))
+        Some(Initial {
+            claim: Claim {
+                folders,
+                name,
+                path,
+                state: ClaimState::Incomplete,
+                _lock: lock,
+            },
+            sealed: None,
+        })
     }
 
     /// Observe the next run in the ordinary `OUT_DIR`, either to share its result
@@ -1068,6 +1081,7 @@ impl Request {
     ) -> CargoResult<u64> {
         let mut bytes = 0;
         let folders = &self.recipe.folders;
+        let expected = sealed::fingerprint(&run.out, &run.tree, &run.files);
         if let Some(rerun) = sealed {
             // Release our exclusive claim after publication, before
             // recording this worktree's use. The result is immutable.
@@ -1094,8 +1108,12 @@ impl Request {
             // claim. Check either winner before replacing the local output
             // or recording its use. Other builds may still need the folder.
             folders.check_public(&run.folder)?;
-            run.verify_existing()?;
+            ensure!(
+                sealed::inspect(&run.out)? == expected,
+                "shared script folder does not match its manifest"
+            );
         }
+        sealed::record(record, run.stdout.as_bytes(), expected)?;
         write(run)?;
         folders.retain(&run.folder, record)?;
         Ok(bytes)
@@ -1155,7 +1173,7 @@ impl Request {
             }
         };
         if let Some(initial) = initial.as_deref()
-            && (!initial.0.folders.only_output(&initial.0.name)
+            && (!initial.claim.folders.only_output(&initial.claim.name)
                 || self.generalize(&written, output).is_none())
         {
             return Ok(Verdict::Local);
@@ -1169,12 +1187,14 @@ impl Request {
         // every initial installation at its exact location and include that
         // input in the provider's conflict check.
         if let Some(initial) = initial {
-            let claim = &mut initial.0;
+            let claim = &mut initial.claim;
             if !sealed::may_seal(&claim.path, None)? {
                 return Ok(Verdict::Local);
             }
             let (tree, files) = self.store(&claim.path)?;
             claim.seal()?;
+            // A failed publication can still leave a valid local run.
+            initial.sealed = Some(sealed::fingerprint(&claim.path, &tree, &files));
             conditions.initial = Some(claim.name.clone());
             return self.share(
                 conditions,

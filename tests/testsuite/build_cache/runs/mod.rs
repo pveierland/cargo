@@ -637,6 +637,86 @@ fn environment() {
 }
 
 #[cargo_test]
+fn shared_script_output_requires_the_current_directives_and_receipt() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let producer = worktree("producer", GENERATE, INCLUDE);
+    executes(&producer);
+    for damage in ["missing", "changed", "linked", "directives"] {
+        let p = worktree(damage, GENERATE, INCLUDE);
+        reuses(&p);
+        let record = p
+            .glob(p.build_dir().join("debug/build/**/root-output"))
+            .next()
+            .unwrap()
+            .unwrap();
+        let receipt = record.with_file_name("shared-output-v1");
+        assert_eq!(fs::metadata(&receipt).unwrap().len(), 64);
+        match damage {
+            "missing" => fs::remove_file(&receipt).unwrap(),
+            "changed" => fs::write(&receipt, "0".repeat(64)).unwrap(),
+            "linked" => {
+                let other = receipt.with_file_name("other");
+                fs::rename(&receipt, &other).unwrap();
+                symlink(&other, &receipt).unwrap();
+            }
+            "directives" => {
+                let stdout = record.with_file_name("stdout");
+                let mut prior = fs::read(&stdout).unwrap();
+                prior.extend_from_slice(b"cargo::rustc-env=UNEXPECTED=yes\n");
+                fs::write(stdout, prior).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        p.cargo("check -v")
+            .masquerade_as_nightly_cargo(&["trim-paths"])
+            .with_stderr_contains(RUN)
+            .run();
+        assert!(
+            !std::path::Path::new(&p.read_file(&record))
+                .starts_with(paths::cargo_home().join("storage"))
+        );
+    }
+}
+
+#[cargo_test]
+fn same_target_rechecks_sealed_output_after_consumer_edit() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let cached = worktree("cached", GENERATE, INCLUDE);
+    let plain = worktree("plain", GENERATE, INCLUDE);
+    executes(&cached);
+    reuses(&plain);
+    let plain_check = || {
+        let mut cmd = plain.cargo("check -v");
+        cmd.masquerade_as_nightly_cargo(&["trim-paths"]);
+        cmd
+    };
+    plain_check()
+        .with_stderr_contains("[FRESH] member v0.1.0 ([ROOT]/plain)")
+        .run();
+
+    // Both targets use the same folder. Preserve the seal, length and mtime.
+    let [folder] = folders().try_into().unwrap();
+    let file = folder.join("dir/value.rs");
+    let metadata = file.metadata().unwrap();
+    let time = filetime::FileTime::from_last_modification_time(&metadata);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&file, "pub const VALUE: u32 = 43;").unwrap();
+    fs::set_permissions(&file, metadata.permissions()).unwrap();
+    filetime::set_file_mtime(&file, time).unwrap();
+
+    // Neither edit changes a watched input. Compiling stale generated code fails.
+    let edited = format!("{INCLUDE}\nconst _: () = assert!(VALUE == 42);");
+    plain.change_file("src/lib.rs", &edited);
+    plain_check().with_stderr_contains(COMPILE).run();
+    cached.change_file("src/lib.rs", &edited);
+    cargo(&cached, "check").with_stderr_contains(COMPILE).run();
+}
+
+#[cargo_test]
 fn missing_folder() {
     let p = worktree("first", GENERATE, INCLUDE);
     executes(&p);
@@ -1167,6 +1247,67 @@ fn native_folder_off_keeps_remaps_stable_under_unit_locks() {
 }
 
 #[cargo_test]
+fn native_producer_rechecks_its_own_sealed_output() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    native_package("");
+    let p = native_worktree("producer");
+    let build = |cached: bool| {
+        if cached {
+            let mut cmd = cargo(&p, "build");
+            cmd.env(NATIVE, "true");
+            cmd
+        } else {
+            let mut cmd = p.cargo("build -v");
+            cmd.masquerade_as_nightly_cargo(&["trim-paths"]);
+            cmd
+        }
+    };
+    build(true).with_stderr_contains(RUN).run();
+    let record = p
+        .glob(p.build_dir().join("debug/build/**/root-output"))
+        .next()
+        .unwrap()
+        .unwrap();
+    let output = || PathBuf::from(p.read_file(&record));
+
+    // The cached rebuild produces a second public folder in this same
+    // target. Check that folder again with the build cache disabled.
+    for cached in [true, false] {
+        let original = output();
+        assert!(original.starts_with(paths::cargo_home().join("storage/v2/native-out")));
+        build(cached)
+            .with_stderr_contains("[FRESH] generated [..]")
+            .with_stderr_does_not_contain(RUN)
+            .run();
+        assert_eq!(output(), original);
+
+        let file = original.join("location");
+        let metadata = file.metadata().unwrap();
+        assert!(metadata.permissions().readonly());
+        let time = filetime::FileTime::from_last_modification_time(&metadata);
+        let mut damaged = original.as_os_str().as_encoded_bytes().to_vec();
+        assert_eq!(fs::read(&file).unwrap(), damaged);
+        damaged[0] = b'x';
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&file, &damaged).unwrap();
+        fs::set_permissions(&file, metadata.permissions()).unwrap();
+        filetime::set_file_mtime(&file, time).unwrap();
+
+        build(cached).with_stderr_contains(RUN).run();
+        let replacement = output();
+        assert_ne!(replacement, original);
+        assert_eq!(
+            p.process(p.bin("member")).run().stdout,
+            format!("{}\n", replacement.display()).into_bytes()
+        );
+        assert_eq!(fs::read(file).unwrap(), damaged);
+    }
+}
+
+#[cargo_test]
 fn native_folder_released_after_disabling_allocation() {
     native_package(
         r#"
@@ -1188,6 +1329,14 @@ fn native_folder_released_after_disabling_allocation() {
     cargo(&other, "build").env(NATIVE, "true").run();
     let [dir] = folders().try_into().unwrap();
     assert!(dir.join("../sibling").is_file());
+    // A private owner can reuse its writable files without a public receipt.
+    other
+        .cargo("build -v")
+        .masquerade_as_nightly_cargo(&["trim-paths"])
+        .with_stderr_contains("[FRESH] generated [..]")
+        .with_stderr_does_not_contain(RUN)
+        .run();
+    assert_eq!(other.read_file(dir.join("../sibling")), "private");
     other
         .cargo("build -v")
         .masquerade_as_nightly_cargo(&["trim-paths"])
@@ -3052,6 +3201,35 @@ fn damaged_native_object_recovers_in_a_new_folder() {
         fourth.process(fourth.bin("member")).run().stdout,
         format!("{}\n", folder.display()).into_bytes()
     );
+}
+
+#[cargo_test]
+fn shared_script_folder_requires_a_pin_for_each_target() {
+    let p = worktree("first", GENERATE, INCLUDE);
+    executes(&p);
+    let [folder] = folders().try_into().unwrap();
+    let users = folder
+        .parent()
+        .unwrap()
+        .with_file_name("out-users")
+        .join(folder.file_name().unwrap());
+    let mut pins = std::fs::read_dir(users).unwrap();
+    let pin = pins.next().unwrap().unwrap().path();
+    assert!(pins.next().is_none());
+
+    // Leave a live pin to the same bytes from a different target.
+    let peer = worktree("peer", GENERATE, INCLUDE);
+    reuses(&peer);
+    std::fs::remove_file(pin).unwrap();
+
+    // Without a cache lookup, only running the script can recover its output.
+    p.cargo("check -v")
+        .masquerade_as_nightly_cargo(&["trim-paths"])
+        .with_stderr_contains(RUN)
+        .run();
+    cargo(&peer, "check")
+        .with_stderr_contains("[FRESH] member v0.1.0 ([ROOT]/peer)")
+        .run();
 }
 
 #[cargo_test]
