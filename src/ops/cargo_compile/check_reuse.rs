@@ -239,7 +239,7 @@ fn eligible_closure(
             if dep.mode.is_run_custom_build() {
                 // Local scripts already run in the same mode in both graphs.
                 // Installed inputs also need a verified script receipt.
-                !installed || (selection.scripts && own_script(graph, unit, dep))
+                !installed || (selection.scripts && own_script(bcx, graph, unit, dep, selection))
             } else {
                 eligible_closure(bcx, graph, dep, selection, memo)
             }
@@ -250,7 +250,13 @@ fn eligible_closure(
 
 // A run without an executable can be overridden. Additional edges can
 // supply native metadata, artifacts, macros or other unverified inputs.
-fn own_script(graph: &UnitGraph, owner: &Unit, run: &Unit) -> bool {
+fn own_script(
+    bcx: &BuildContext<'_, '_>,
+    graph: &UnitGraph,
+    owner: &Unit,
+    run: &Unit,
+    selection: &Selection,
+) -> bool {
     let [edge] = graph[run].as_slice() else {
         return false;
     };
@@ -259,13 +265,13 @@ fn own_script(graph: &UnitGraph, owner: &Unit, run: &Unit) -> bool {
         && run.kind == owner.kind
         && run.features == owner.features
         && run.target.is_custom_build()
-        && run.pkg.manifest().links().is_none()
-        && host.mode == CompileMode::Build
-        && host.kind.is_host()
         && host.pkg == run.pkg
         && host.target == run.target
         && host.features == run.features
-        && graph[host].is_empty()
+        && bcx.check_script_inputs(graph, host).is_some_and(|deps| {
+            deps.iter()
+                .all(|edge| !selection.missing.contains(&edge.unit.pkg.package_id()))
+        })
 }
 
 fn plain_library(unit: &Unit) -> bool {

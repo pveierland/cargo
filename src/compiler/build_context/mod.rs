@@ -6,7 +6,7 @@ use crate::compiler::BuildConfig;
 use crate::compiler::CompileKind;
 use crate::compiler::Unit;
 use crate::compiler::UnitIndex;
-use crate::compiler::unit_graph::UnitGraph;
+use crate::compiler::unit_graph::{UnitDep, UnitGraph};
 use crate::context::GlobalContext;
 use crate::util::Rustc;
 use crate::util::errors::CargoResult;
@@ -146,6 +146,54 @@ impl<'a, 'gctx> BuildContext<'a, 'gctx> {
     pub(crate) fn can_reuse_observed_scripts(&self) -> bool {
         cfg!(all(target_os = "linux", target_arch = "x86_64"))
             && self.gctx.cli_unstable().build_cache
+    }
+
+    /// Script prerequisites that the Check proof can cover. Apply the same
+    /// rule before graph sharing and to the actual units after sharing.
+    /// Only a complete host link can consume the helper's final archive.
+    pub(crate) fn check_script_inputs<'g>(
+        &self,
+        graph: &'g UnitGraph,
+        host: &Unit,
+    ) -> Option<&'g [UnitDep]> {
+        use crate::compiler::CompileMode;
+        use crate::workspace::TargetKind;
+        use cargo_util_schemas::core::CrateType;
+
+        if !self.can_reuse_observed_scripts()
+            || !host.kind.is_host()
+            || host.mode != CompileMode::Build
+            || !host.target.is_custom_build()
+            || host.pkg.manifest().links().is_some()
+            || !host.pkg.package_id().source_id().is_registry()
+        {
+            return None;
+        }
+        let deps = graph.get(host)?.as_slice();
+        let edge = match deps {
+            [] => return Some(deps),
+            [edge] => edge,
+            _ => return None,
+        };
+        let helper = &edge.unit;
+        let source = helper.pkg.package_id().source_id();
+        (helper.kind.is_host()
+            && helper.mode == CompileMode::Build
+            && matches!(helper.target.kind(), TargetKind::Lib(types)
+                if matches!(types.as_slice(), [CrateType::Lib | CrateType::Rlib]))
+            && !helper.profile.incremental
+            && !helper.pkg.has_custom_build()
+            && helper.pkg.manifest().links().is_none()
+            && graph.get(helper)?.is_empty()
+            && source.is_registry()
+            && helper.pkg.summary().checksum().is_some()
+            && self
+                .packages
+                .sources()
+                .get(source)?
+                .replaced_source_id()
+                .is_registry())
+        .then_some(deps)
     }
 
     /// Shared restrictions for recording Build products and consuming them on Check.

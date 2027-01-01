@@ -27,9 +27,14 @@ fn artifacts(cmd: &mut Execs) -> BTreeMap<String, Value> {
     artifacts_with_scripts(cmd, |_| {})
 }
 
-fn artifacts_with_scripts(
+fn artifacts_with_scripts(cmd: &mut Execs, script: impl FnMut(&Path)) -> BTreeMap<String, Value> {
+    collect_artifacts(cmd, script, |_, _| {})
+}
+
+fn collect_artifacts(
     cmd: &mut Execs,
     mut script: impl FnMut(&Path),
+    mut distinguish: impl FnMut(&Value, &mut String),
 ) -> BTreeMap<String, Value> {
     let output = cmd.arg("--message-format=json").run();
     let mut result = BTreeMap::new();
@@ -44,6 +49,7 @@ fn artifacts_with_scripts(
                 name.push('@');
                 name.push_str(message["package_id"].as_str().unwrap());
             }
+            distinguish(&message, &mut name);
             assert!(result.insert(name, message).is_none());
         }
     }
@@ -1790,6 +1796,12 @@ mod shared_cache {
     }
 
     fn reject_modified_archive(p: &Project, base: &Value) {
+        let (archive, bytes) = modify_archive(base);
+        assert_fallback(cached(p, "check").arg(REUSE));
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+    }
+
+    fn modify_archive(base: &Value) -> (std::path::PathBuf, Vec<u8>) {
         let archive = metadata_path(base).with_extension("rlib");
         let mtime = archive.metadata().unwrap().modified().unwrap();
         let mut bytes = fs::read(&archive).unwrap();
@@ -1801,8 +1813,8 @@ mod shared_cache {
             .unwrap()
             .set_modified(mtime)
             .unwrap();
-        assert_fallback(cached(p, "check").arg(REUSE));
-        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        assert_eq!(archive.metadata().unwrap().modified().unwrap(), mtime);
+        (archive, bytes)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1919,6 +1931,7 @@ mod shared_cache {
         fn unflagged(p: &Project, action: &str, target: &str) -> Execs {
             let mut cmd = cached(p, action);
             cmd.args(&["--target-dir", target])
+                .env_remove("REUSE_NARROW_HELPER")
                 .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
                 .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all");
             cmd
@@ -1993,39 +2006,48 @@ mod shared_cache {
         fn each_stage_needs_its_own_author() {
             let p = fixture(false);
             command(&p, "build", "seed").run();
-            let root = paths::cargo_home().join("storage/v2/.check-build-v1");
             for (target, pattern) in [
                 ("host", "build-script-*"),
                 ("run", "run-build-script-*"),
                 ("owner", "lib-scripted"),
             ] {
                 let glob = format!("seed/debug/build/scripted/*/fingerprint/{pattern}.json");
-                let mut files = p.glob(glob);
-                let marker = files.next().unwrap().unwrap();
-                assert!(files.next().is_none());
-                let record: Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
-                let proof = record["check_reuse_build_v1"].as_str().unwrap().as_bytes();
-                assert_eq!(proof.len(), 64);
-                // Locate the original digest without assuming a unique slot.
-                // Leave any other receipt sharing the same file intact.
-                let mut matches = fs::read_dir(&root).unwrap().filter_map(|entry| {
-                    let path = entry.unwrap().path();
-                    let bytes = fs::read(&path).unwrap();
-                    let offset = bytes.windows(proof.len()).position(|part| part == proof)?;
-                    Some((path, bytes, offset))
-                });
-                let (path, saved, offset) = matches.next().unwrap();
-                assert!(matches.next().is_none());
-                let mut damaged = saved.clone();
-                damaged[offset] ^= 1;
-                fs::write(&path, &damaged).unwrap();
-                let built = restore(&mut command(&p, "build", target));
-                assert_eq!(fs::read(&path).unwrap(), damaged);
-                fs::write(&path, saved).unwrap();
+                let built = restore_without_proof(&p, &glob, &mut command(&p, "build", target));
                 // Restoring the private record after Build cannot backfill
                 // the receiving fingerprint on Check.
                 partial(&p, target, &built);
             }
+        }
+
+        fn restore_without_proof(
+            p: &Project,
+            glob: &str,
+            cmd: &mut Execs,
+        ) -> BTreeMap<String, Value> {
+            let root = paths::cargo_home().join("storage/v2/.check-build-v1");
+            let mut files = p.glob(glob);
+            let marker = files.next().unwrap().unwrap();
+            assert!(files.next().is_none());
+            let record: Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+            let proof = record["check_reuse_build_v1"].as_str().unwrap().as_bytes();
+            assert_eq!(proof.len(), 64);
+            // Locate the original digest without assuming a unique slot.
+            // Leave any other receipt sharing the same file intact.
+            let mut matches = fs::read_dir(&root).unwrap().filter_map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = fs::read(&path).unwrap();
+                let offset = bytes.windows(proof.len()).position(|part| part == proof)?;
+                Some((path, bytes, offset))
+            });
+            let (path, saved, offset) = matches.next().unwrap();
+            assert!(matches.next().is_none());
+            let mut damaged = saved.clone();
+            damaged[offset] ^= 1;
+            fs::write(&path, &damaged).unwrap();
+            let built = restore(cmd);
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+            fs::write(&path, saved).unwrap();
+            built
         }
 
         fn generated_inputs(built: &BTreeMap<String, Value>) -> (Vec<u8>, String) {
@@ -2206,6 +2228,300 @@ mod shared_cache {
                     .with_stderr_contains(r#"[..]"outcome":"installed"[..]"mode":"build","package":"scripted","target":"scripted"[..]"#),
             );
             mixed_generated_check(&p, &built);
+        }
+
+        fn publish_helpers() {
+            Package::new("helper", "1.0.0")
+                .feature("runtime", &[])
+                .file(
+                    "src/lib.rs",
+                    r#"
+                    pub fn run() {
+                        println!("cargo:rustc-check-cfg=cfg(wide)");
+                        if option_env!("REUSE_NARROW_HELPER").is_none() {
+                            println!("cargo:rustc-cfg=wide");
+                        }
+                    }
+                "#,
+                )
+                .publish();
+            for name in ["scripted", "other"] {
+                Package::new(name, "1.0.0")
+                    .edition("2021")
+                    .build_dep("helper", "1")
+                    .file("build.rs", "fn main() { helper::run(); }")
+                    .file(
+                        "src/lib.rs",
+                        "pub const SIZE: usize = if cfg!(wide) { 2 } else { 1 };",
+                    )
+                    .publish();
+            }
+        }
+
+        fn shared_helper(extra: &str) -> Project {
+            Package::new("base", "1.0.0").publish();
+            publish_helpers();
+            app(
+                &format!("base = '1'\nscripted = '1'\nother = '1'\n{extra}"),
+                "fn main() { let _: [(); 4] = [(); scripted::SIZE + other::SIZE]; }",
+            )
+        }
+
+        const HELPER_INSTALLED: &str = r#"[..]"outcome":"installed"[..]"package":"helper"[..]"#;
+
+        #[cargo_test]
+        fn shared_host_helper_requires_intact_archive() {
+            let p = shared_helper("");
+            let seed = artifacts(&mut command(&p, "build", "seed"));
+            let first = artifacts(&mut command(&p, "check", "seed"));
+            for name in ["scripted", "other"] {
+                assert_reused(&seed[name], &first[name]);
+            }
+
+            // One restored owner and one local compilation must both
+            // verify the same installed helper through their separate hosts.
+            let metadata = metadata_path(&seed["other"]).file_name().unwrap();
+            remove_manifest(&p, metadata.to_str().unwrap());
+            let built = restore(
+                command(&p, "build", "target")
+                    .with_stderr_contains(HELPER_INSTALLED)
+                    .with_stderr_contains(r#"[..]"outcome":"miss"[..]"mode":"build","package":"other","target":"other"[..]"#),
+            );
+            for fresh in [false, true] {
+                let check = artifacts(&mut command(&p, "check", "target"));
+                for name in ["base", "helper", "scripted", "other"] {
+                    assert_reused(&built[name], &check[name]);
+                }
+                checked(&check["app"], fresh);
+            }
+
+            // The ordinary host fingerprints still look fresh. A changed
+            // helper invalidates both substitutions, even on a repeat.
+            let (archive, bytes) = modify_archive(&seed["helper"]);
+            let check = artifacts(&mut command(&p, "check", "seed"));
+            assert_reused(&seed["base"], &check["base"]);
+            for name in ["scripted", "other", "app"] {
+                checked(&check[name], false);
+            }
+            assert_eq!(fs::read(archive).unwrap(), bytes);
+        }
+
+        #[cargo_test]
+        fn restored_host_helper_needs_its_own_local_proof() {
+            let p = shared_helper("");
+            command(&p, "build", "seed").run();
+            let built = restore_without_proof(
+                &p,
+                "seed/debug/build/helper/*/fingerprint/lib-helper.json",
+                command(&p, "build", "target").with_stderr_contains(HELPER_INSTALLED),
+            );
+            // Putting the sidecar back cannot certify this fresh helper.
+            let fresh = artifacts(&mut command(&p, "build", "target"));
+            assert_reused(&built["helper"], &fresh["helper"]);
+            let host = script_record(&p, "target", "build-script-*");
+            assert!(host.get("check_reuse_build_v1").is_none());
+            let check = artifacts(&mut command(&p, "check", "target"));
+            assert_reused(&built["base"], &check["base"]);
+            for name in ["scripted", "other", "app"] {
+                checked(&check[name], false);
+            }
+        }
+
+        // Ordinary Check can emit a host rlib and target metadata with
+        // the same crate name. A selected target may instead share the host.
+        fn helper_artifacts(cmd: &mut Execs) -> BTreeMap<String, Value> {
+            collect_artifacts(
+                cmd,
+                |_| {},
+                |artifact, name| {
+                    if name == "helper" {
+                        if artifact["filenames"].as_array().unwrap().len() == 1 {
+                            name.push_str("@check");
+                        } else if artifact["features"][0] == "runtime" {
+                            name.push_str("@runtime");
+                        }
+                    }
+                },
+            )
+        }
+
+        #[cargo_test]
+        fn shared_host_helper_is_also_a_producer() {
+            let p = shared_helper("helper = '1'");
+            let built = helper_artifacts(&mut command(&p, "build", "target"));
+            let first = helper_artifacts(&mut command(&p, "check", "target"));
+            for name in ["helper", "scripted", "other"] {
+                assert_reused(&built[name], &first[name]);
+            }
+            assert!(!first.contains_key("helper@check"));
+
+            // Dropping scripts still leaves the damaged normal producer.
+            let (archive, bytes) = modify_archive(&built["helper"]);
+            let plain = helper_artifacts(&mut command(&p, "check", "target"));
+            for name in ["helper@check", "scripted", "other", "app"] {
+                checked(&plain[name], false);
+            }
+            assert_eq!(fs::read(archive).unwrap(), bytes);
+        }
+
+        #[cargo_test]
+        fn split_host_helper_verifies_both_archives() {
+            let p = shared_helper("helper = { version = '1', features = ['runtime'] }");
+            let built = helper_artifacts(&mut command(&p, "build", "target"));
+            let check = || helper_artifacts(&mut command(&p, "check", "target"));
+            let first = check();
+            for name in ["helper", "helper@runtime", "scripted", "other"] {
+                assert_reused(&built[name], &first[name]);
+            }
+            assert_ne!(
+                metadata_path(&built["helper"]),
+                metadata_path(&built["helper@runtime"])
+            );
+
+            // Only the host is bad. The target feature variant can still
+            // serve the application once the scripted owners are excluded.
+            let (archive, bytes) = modify_archive(&built["helper"]);
+            let partial = check();
+            assert_reused(&built["helper@runtime"], &partial["helper@runtime"]);
+            for name in ["scripted", "other"] {
+                checked(&partial[name], false);
+            }
+            assert_eq!(fs::read(archive).unwrap(), bytes);
+
+            // Undo the same bit flip before testing the other archive.
+            let _ = modify_archive(&built["helper"]);
+            let repaired = check();
+            assert_reused(&built["scripted"], &repaired["scripted"]);
+            let (archive, bytes) = modify_archive(&built["helper@runtime"]);
+            let plain = check();
+            checked(&plain["helper@check"], false);
+            assert_reused(&built["helper"], &plain["helper"]);
+            assert_eq!(fs::read(archive).unwrap(), bytes);
+        }
+
+        #[cargo_test]
+        fn missing_helper_proof_keeps_independent_script() {
+            Package::new("kept", "1.0.0")
+                .file("build.rs", "fn main() {}")
+                .file("src/lib.rs", "pub fn call() {}")
+                .publish();
+            let p = shared_helper("kept = '1'");
+            let built = artifacts(&mut command(&p, "build", "target"));
+            let first = artifacts(&mut command(&p, "check", "target"));
+            for name in ["scripted", "other", "kept"] {
+                assert_reused(&built[name], &first[name]);
+            }
+            // Remove only the helper field. Both hosts, runs, and owners
+            // retain their proofs, so package-only filtering is insufficient.
+            remove_library_proof(&p, "helper");
+
+            let partial = artifacts(&mut command(&p, "check", "target"));
+            assert_reused(&built["kept"], &partial["kept"]);
+            for name in ["scripted", "other", "app"] {
+                checked(&partial[name], false);
+            }
+        }
+
+        #[cargo_test]
+        fn missing_owner_keeps_other_host_with_shared_helper() {
+            let p = shared_helper("");
+            let built = artifacts(&mut command(&p, "build", "target"));
+            // The first attempt still needs the helper to verify scripted's
+            // host. The reduced graph must verify it again for other.
+            remove_library_proof(&p, "scripted");
+            let partial = artifacts(&mut command(&p, "check", "target"));
+            for name in ["base", "other"] {
+                assert_reused(&built[name], &partial[name]);
+            }
+            for name in ["scripted", "app"] {
+                checked(&partial[name], false);
+            }
+        }
+
+        fn remove_library_proof(p: &Project, name: &str) -> (std::path::PathBuf, Vec<u8>) {
+            let mut files = p.glob(format!(
+                "target/debug/build/{name}/*/fingerprint/lib-{name}.json"
+            ));
+            let marker = files.next().unwrap().unwrap();
+            assert!(files.next().is_none());
+            let saved = fs::read(&marker).unwrap();
+            let mut record: Value = serde_json::from_slice(&saved).unwrap();
+            let fields = record.as_object_mut().unwrap();
+            assert!(fields.remove("check_reuse_build_v1").unwrap().is_string());
+            fs::write(&marker, serde_json::to_vec(&record).unwrap()).unwrap();
+            (marker, saved)
+        }
+
+        #[cargo_test]
+        fn fresh_helper_supplies_new_host() {
+            add_scripted_consumer(false);
+        }
+
+        #[cargo_test]
+        fn fresh_helper_without_proof_cannot_supply_new_host() {
+            add_scripted_consumer(true);
+        }
+
+        fn add_scripted_consumer(remove_proof: bool) {
+            publish_helpers();
+            let p = app(
+                "other = '1'",
+                "fn main() { let _: [(); 2] = [(); other::SIZE]; }",
+            );
+            let first = artifacts(&mut command(&p, "build", "target"));
+            assert!(!first.contains_key("scripted"));
+            let saved = remove_proof.then(|| remove_library_proof(&p, "helper"));
+
+            p.change_file(
+                "Cargo.toml",
+                &format!("{}\nscripted = '1'\n", p.read_file("Cargo.toml")),
+            );
+            p.change_file(
+                "src/main.rs",
+                "fn main() { let _: [(); 4] = [(); scripted::SIZE + other::SIZE]; }",
+            );
+            let built = artifacts(command(&p, "build", "target").with_stderr_contains(
+                r#"[..]"outcome":"miss"[..]"mode":"build","package":"scripted","target":"build-script-build"[..]"#,
+            ));
+            for name in ["helper", "other"] {
+                assert_reused(&first[name], &built[name]);
+            }
+            let host = script_record(&p, "target", "build-script-*");
+            assert_eq!(host.get("check_reuse_build_v1").is_none(), remove_proof);
+
+            // Restore the helper evidence before Check. A gap during the
+            // second Build affects only the new chain and cannot be repaired here.
+            if let Some((marker, bytes)) = saved {
+                fs::write(marker, bytes).unwrap();
+            }
+            let check = artifacts(&mut command(&p, "check", "target"));
+            assert_reused(&built["other"], &check["other"]);
+            if remove_proof {
+                checked(&check["scripted"], false);
+            } else {
+                assert_reused(&built["scripted"], &check["scripted"]);
+            }
+            checked(&check["app"], false);
+        }
+
+        #[cargo_test]
+        fn stale_helper_changes_both_script_outputs() {
+            let p = shared_helper("");
+            let built = artifacts(&mut command(&p, "build", "target"));
+            let first = artifacts(&mut command(&p, "check", "target"));
+            for name in ["scripted", "other"] {
+                assert_reused(&built[name], &first[name]);
+            }
+            p.change_file(
+                "src/main.rs",
+                "fn main() { let _: [(); 2] = [(); scripted::SIZE + other::SIZE]; }",
+            );
+            let changed = artifacts(command(&p, "check", "target").env("REUSE_NARROW_HELPER", "1"));
+            assert_eq!(changed["helper"]["fresh"], false);
+            assert_reused(&built["base"], &changed["base"]);
+            for name in ["scripted", "other", "app"] {
+                checked(&changed[name], false);
+            }
         }
 
         #[cargo_test]
@@ -2794,9 +3110,14 @@ mod shared_cache {
     }
 
     #[cargo_test]
-    fn registry_script_with_host_dependency_requires_ordinary_check() {
-        Package::new("helper", "1.0.0")
+    fn registry_script_with_transitive_host_dependency_requires_ordinary_check() {
+        Package::new("leaf", "1.0.0")
             .file("src/lib.rs", "pub fn run() {}")
+            .publish();
+        Package::new("helper", "1.0.0")
+            .edition("2021")
+            .dep("leaf", "1")
+            .file("src/lib.rs", "pub use leaf::run;")
             .publish();
         Package::new("scripted", "1.0.0")
             .edition("2021")

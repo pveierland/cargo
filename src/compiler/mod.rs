@@ -331,16 +331,18 @@ fn inspect_build_inputs(
         tracing::debug!(target: "cargo::check_reuse", "shared script output requires the build cache");
         return None;
     }
-    // Check the two non-pipelined script edges before the owner libraries.
+    // Check the non-pipelined script prerequisites before their owners.
     if runner.bcx.gctx.cli_unstable().build_cache {
-        let mut scripts = inputs
-            .iter()
-            .map(|job| &job.unit)
-            .filter(|unit| !producers.contains(*unit));
-        if scripts.any(|unit| {
-            !unit.target.is_custom_build()
+        if runner.unit_cache.is_some() && runner.bcx.can_reuse_observed_scripts() {
+            runner
+                .check_proofs
+                .plan_helpers(runner.bcx, inputs.iter().map(|job| &job.unit));
+        }
+        let mut scripts = inputs.iter().filter(|job| !producers.contains(&job.unit));
+        if scripts.any(|job| {
+            (!job.unit.target.is_custom_build() && !runner.check_proofs.is_helper(job.index))
                 || runner.unit_cache.is_none()
-                || runner.unit_deps(unit) != runner.scheduled_deps(unit)
+                || runner.unit_deps(&job.unit) != runner.scheduled_deps(&job.unit)
         }) {
             return None;
         }
@@ -453,6 +455,12 @@ fn plan<'gctx>(
     // before asking the provider for any data.
     let mut dirty = Vec::new();
     let shared = shared_outputs(build_runner, &planned)?;
+    if build_runner.record_build_metadata
+        && build_runner.unit_cache.is_some()
+        && bcx.can_reuse_observed_scripts()
+    {
+        prepare_script_helpers(build_runner, &planned);
+    }
     for PlannedJob { unit, index, work } in planned {
         if prefetch.is_some() && work.is_dirty() {
             dirty.push(unit.clone());
@@ -528,6 +536,27 @@ fn plan<'gctx>(
         cache.prefetch(build_runner, &dirty, priority);
     }
     Ok(PlanOutcome::Ready)
+}
+
+/// A new script host can depend on a helper that is already fresh. Demand
+/// proof only for hosts this Build will actually produce, under the exclusive
+/// layout lock. Dirty helpers supply their own proof after publication.
+fn prepare_script_helpers(runner: &mut BuildRunner<'_, '_>, jobs: &[PlannedJob]) {
+    runner.check_proofs.plan_helpers(
+        runner.bcx,
+        jobs.iter()
+            .filter(|job| job.work.is_dirty())
+            .map(|job| &job.unit),
+    );
+    for job in jobs {
+        if runner.check_proofs.is_helper(job.index)
+            && !job.work.is_dirty()
+            && let Err(err) = fingerprint::reuse_build_metadata(runner, &job.unit)
+        {
+            // An absent or damaged receipt leaves the input slot empty.
+            tracing::debug!(target: "cargo::check_reuse", "cannot verify fresh helper {}: {err:#}", job.unit.pkg);
+        }
+    }
 }
 
 /// Lazily assemble replay only after accepting a protected result.
@@ -795,10 +824,10 @@ fn rustc(
     let recover_receipt = build_runner.record_build_metadata
         && unit.pkg.manifest().links().is_none()
         && if unit.target.is_custom_build() {
-            build_runner.bcx.can_reuse_observed_scripts()
-                && unit.mode == CompileMode::Build
-                && unit.pkg.package_id().source_id().is_registry()
-                && build_runner.unit_deps(unit).is_empty()
+            build_runner
+                .bcx
+                .check_script_inputs(&build_runner.bcx.unit_graph, unit)
+                .is_some()
         } else {
             fingerprint::eligible_build_library(unit)
                 && (!scripted || build_runner.bcx.can_reuse_observed_scripts())

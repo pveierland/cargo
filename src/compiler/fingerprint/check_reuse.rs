@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::dep_info::{DepInfoPathType, EncodedDepInfo, confined_file};
 use super::{BuildRunner, Fingerprint, Unit, UnitRead, dep_info_loc};
 use crate::compiler::custom_build::BuildScriptRunFiles;
-use crate::compiler::{CompileMode, UnitIndex};
+use crate::compiler::{BuildContext, CompileMode, UnitIndex};
 use crate::shared_storage::folders::Folders;
 use crate::shared_storage::{build_cache, open_regular_with_len};
 use crate::util::{CargoResult, StableHasher};
@@ -72,22 +72,43 @@ pub(super) struct BuildProof {
 
 type Proof = Arc<OnceLock<BuildProof>>;
 
-/// A build script cannot run until its host executable is complete. A
-/// library cannot compile until its script finishes. Pass evidence along
-/// just these two edges, never across an attempt boundary or an rlib
-/// pipeline edge.
+/// Only complete links and script runs consume proofs. Never pass them
+/// along a pipelined rlib edge or across attempts.
 #[derive(Default)]
-pub(in crate::compiler) struct CheckProofs(Mutex<HashMap<UnitIndex, Proof>>);
+pub(in crate::compiler) struct CheckProofs {
+    slots: Mutex<HashMap<UnitIndex, Proof>>,
+    helpers: HashSet<UnitIndex>,
+}
 
 impl CheckProofs {
     fn slot(&self, index: UnitIndex) -> Proof {
-        self.0.lock().unwrap().entry(index).or_default().clone()
+        self.slots.lock().unwrap().entry(index).or_default().clone()
+    }
+
+    /// Index shared units, not package names. A target library and a host
+    /// dependency may share a unit or require distinct compiler products.
+    pub(in crate::compiler) fn plan_helpers<'a>(
+        &mut self,
+        bcx: &BuildContext<'_, '_>,
+        hosts: impl Iterator<Item = &'a Unit>,
+    ) {
+        self.helpers = hosts
+            .filter(|host| host.target.is_custom_build())
+            .filter_map(|host| {
+                let edge = bcx.check_script_inputs(&bcx.unit_graph, host)?.first()?;
+                Some(bcx.unit_to_index[&edge.unit])
+            })
+            .collect();
+    }
+
+    pub(in crate::compiler) fn is_helper(&self, index: UnitIndex) -> bool {
+        self.helpers.contains(&index)
     }
 }
 
 enum Output {
     Library(Vec<LocalRun>),
-    Host(PathBuf),
+    Host(PathBuf, Option<crate::util::interning::InternedString>),
     Run(Box<Run>),
 }
 
@@ -147,7 +168,11 @@ impl Evidence {
                     .collect();
                 (None, local)
             };
-            (Output::Library(local), script, None)
+            let helper = runner
+                .check_proofs
+                .is_helper(runner.bcx.unit_to_index[unit])
+                .then(|| proof(unit));
+            (Output::Library(local), script, helper)
         } else if runner.bcx.can_reuse_observed_scripts()
             && runner.unit_cache.is_some()
             && unit.target.is_custom_build()
@@ -160,7 +185,10 @@ impl Evidence {
                 if host.unit.pkg != unit.pkg
                     || host.unit.target != unit.target
                     || host.unit.mode != CompileMode::Build
-                    || !runner.unit_deps(&host.unit).is_empty()
+                    || runner
+                        .bcx
+                        .check_script_inputs(&runner.bcx.unit_graph, &host.unit)
+                        .is_none()
                     || runner.planned_scripts.contains_key(unit)
                 {
                     return None;
@@ -174,14 +202,20 @@ impl Evidence {
                     Some(proof(&host.unit)),
                     Some(proof(unit)),
                 )
-            } else if unit.mode == CompileMode::Build && runner.unit_deps(unit).is_empty() {
+            } else {
+                let helper = runner
+                    .bcx
+                    .check_script_inputs(&runner.bcx.unit_graph, unit)?
+                    .first();
                 let path = runner
                     .files()
                     .build_script_dir(unit)
                     .join(unit.target.crate_name());
-                (Output::Host(path), None, Some(proof(unit)))
-            } else {
-                return None;
+                (
+                    Output::Host(path, helper.map(|edge| edge.extern_crate_name)),
+                    helper.map(|edge| proof(&edge.unit)),
+                    Some(proof(unit)),
+                )
             }
         } else {
             return None;
@@ -208,7 +242,7 @@ impl Evidence {
     pub(super) fn transferable(&self) -> bool {
         // A scripted library additionally needs the proof of its own run,
         // which in turn requires its host. See the input check in digest.
-        self.cache && matches!(self.output, Output::Library(_) | Output::Host(_))
+        self.cache && matches!(self.output, Output::Library(_) | Output::Host(..))
     }
 
     /// A missing product is used for the read-only Check probe.
@@ -293,7 +327,7 @@ impl Evidence {
                 self.compiler_inputs(&mut hash)?;
             }
             (
-                Output::Host(program),
+                Output::Host(program, helper),
                 None | Some(LocalProduct::Compiler | LocalProduct::Restored(_)),
             ) => {
                 let [executable] = fingerprint.outputs.as_slice() else {
@@ -303,6 +337,13 @@ impl Evidence {
                     return None;
                 }
                 hash.write_all(b"script-host").ok()?;
+                if let Some(name) = helper {
+                    // The digest above covers the helper's archive and metadata.
+                    // Also bind the exact --extern name consumed by this link.
+                    hash.write_all(b"helper-v1").ok()?;
+                    hash.write_all(&(name.len() as u64).to_le_bytes()).ok()?;
+                    hash.write_all(name.as_bytes()).ok()?;
+                }
                 digest_file(&mut hash, executable)?;
                 self.compiler_inputs(&mut hash)?;
             }
@@ -471,6 +512,7 @@ pub(in crate::compiler) fn verify_shared_inputs<'a>(
     inputs: impl Iterator<Item = &'a Unit>,
 ) -> CargoResult<HashSet<PackageId>> {
     let mut missing = HashSet::default();
+    let mut helpers = Vec::new();
     let mut hosts = Vec::new();
     let mut runs = Vec::new();
     let mut libraries = Vec::new();
@@ -481,7 +523,12 @@ pub(in crate::compiler) fn verify_shared_inputs<'a>(
             missing.insert(unit.pkg.package_id());
             continue;
         };
-        if !unit.target.is_custom_build() {
+        if runner
+            .check_proofs
+            .is_helper(runner.bcx.unit_to_index[unit])
+        {
+            helpers.push((unit, expected));
+        } else if !unit.target.is_custom_build() {
             libraries.push((unit, expected));
         } else if unit.mode.is_run_custom_build() {
             runs.push((unit, expected));
@@ -489,14 +536,32 @@ pub(in crate::compiler) fn verify_shared_inputs<'a>(
             hosts.push((unit, expected));
         }
     }
-    // Each run consumes a verified host proof. If we must retry, defer
-    // verification of surviving packages to the new graph. Still reject
-    // a bad host digest even when the corresponding run lacks evidence.
+    if !missing.is_empty() {
+        // The retry will verify surviving inputs under its own locks. Still
+        // check a host with an unproved run if its helper has a receipt.
+        hosts.retain(|(unit, _)| {
+            missing.contains(&unit.pkg.package_id())
+                && !runner
+                    .unit_deps(unit)
+                    .iter()
+                    .any(|edge| missing.contains(&edge.unit.pkg.package_id()))
+        });
+        let required: HashSet<_> = hosts
+            .iter()
+            .flat_map(|(host, _)| runner.unit_deps(host))
+            .map(|edge| &edge.unit)
+            .collect();
+        helpers.retain(|(unit, _)| required.contains(unit));
+    }
+    // A single helper can serve several hosts and also be an ordinary
+    // producer. The traversal includes it only once.
+    for (unit, expected) in helpers {
+        verify(runner, unit, expected)
+            .with_context(|| format!("checking build dependency evidence for {}", unit.pkg))?;
+    }
     for (unit, expected) in hosts {
-        if missing.is_empty() || missing.contains(&unit.pkg.package_id()) {
-            verify(runner, unit, expected)
-                .with_context(|| format!("checking host evidence for {}", unit.pkg))?;
-        }
+        verify(runner, unit, expected)
+            .with_context(|| format!("checking host evidence for {}", unit.pkg))?;
     }
     if missing.is_empty() {
         // Libraries consume the proofs of their own script runs.
