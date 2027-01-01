@@ -459,7 +459,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
     open_regular_with_metadata(path).map(|(file, _)| file)
 }
 
-fn open_regular_with_len(path: &Path) -> io::Result<(File, u64)> {
+pub(crate) fn open_regular_with_len(path: &Path) -> io::Result<(File, u64)> {
     open_regular_with_metadata(path).map(|(file, meta)| (file, meta.len()))
 }
 

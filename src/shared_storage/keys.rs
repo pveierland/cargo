@@ -138,6 +138,12 @@ impl From<blake3::Hash> for ContentHash {
     }
 }
 
+impl From<ContentHash> for blake3::Hash {
+    fn from(hash: ContentHash) -> Self {
+        Self::from_bytes(hash.0)
+    }
+}
+
 impl FromStr for ContentHash {
     type Err = InvalidContentHash;
 

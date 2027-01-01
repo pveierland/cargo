@@ -228,7 +228,14 @@ impl EditHint {
 impl Request {
     pub(crate) fn edit_hint(&self, cmd: &ProcessBuilder, dep_info: &Path) -> Option<EditHint> {
         let recipe = &self.recipe;
-        if recipe.unpacked || !recipe.cache.edit_roots.contains(&recipe.unit) {
+        if recipe.unpacked
+            || !recipe
+                .cache
+                .edit_roots
+                .as_ref()?
+                .get()?
+                .contains(&recipe.unit)
+        {
             return None;
         }
         let tier = recipe.cache.persistence.as_ref();

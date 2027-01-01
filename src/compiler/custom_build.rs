@@ -767,6 +767,12 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
     let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
     let id = unit.pkg.package_id();
     let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
+    let proof_folders = (build_runner.record_build_metadata
+        && bcx.can_reuse_observed_scripts()
+        && shared_recipe.is_some()
+        && unit.pkg.package_id().source_id().is_registry()
+        && unit.pkg.manifest().links().is_none())
+    .then(|| Folders::of_user(bcx.gctx));
     let native_folders = runs::native_output_candidate(unit).then(|| Folders::of_user(bcx.gctx));
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let json_messages = bcx.build_config.emit_json();
@@ -1045,6 +1051,19 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             shared.outcomes().miss(state.measurement.as_deref(), miss);
         }
         state.running(&cmd);
+        // A restore, a rerun in a fixed folder or a trial is never a
+        // producer of local evidence for a later Check.
+        let proof_folders = proof_folders.filter(|_| {
+            initial.is_none()
+                && rerun.is_none()
+                && request.is_none()
+                && script_out_dir
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir())
+                && script_out_dir
+                    .read_dir()
+                    .is_ok_and(|mut entries| entries.next().is_none())
+        });
         // The files of the first run contained the path of `OUT_DIR`.
         if let Some(shared) = &shared
             && let Some(mut rerun) = rerun
@@ -1228,6 +1247,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             parsed_output.shared_out_dir = Some(initial.path().to_owned());
         }
 
+        let mut proof = None;
         // With previous native files, Cargo can decline sharing without
         // observing the run. Still explain that decision after success.
         if let Some(shared) = &shared
@@ -1238,6 +1258,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 .as_ref()
                 .map(|r| timer(&r.timings.record_us));
             let measurement = state.measurement.as_deref();
+            let observed = proof_folders.is_some() && watch.is_some();
             let verdict = shared.finish(
                 initial.as_mut(),
                 watch,
@@ -1255,6 +1276,7 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             {
                 tracing::debug!(%error, "failed to release a build script");
             }
+            let observed = observed && matches!(verdict, Ok(Verdict::Shared(..)));
             let placed = match verdict {
                 Ok(Verdict::Shared(run, status)) => {
                     if let Some(report) = &state.measurement {
@@ -1310,7 +1332,18 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                     .is_none_or(|folder| folder.path() != placed.out)
             {
                 match install(shared, &placed, None) {
-                    Ok(parsed) => parsed_output = parsed,
+                    Ok(parsed) => {
+                        if observed
+                            && let Some(folders) = &proof_folders
+                            && output.stdout == placed.stdout.as_bytes()
+                            && output.stderr.is_empty()
+                            && placed.stderr.is_empty()
+                            && parsed.preserves_check_inputs(&parsed_output)
+                        {
+                            proof = run_files.script_digest(folders, Some(&placed));
+                        }
+                        parsed_output = parsed;
+                    }
                     Err(error) => {
                         tracing::debug!(%error, "keeping the local files of a script");
                         let (stdout, stderr) = (&output.stdout, &output.stderr);
@@ -1351,7 +1384,13 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 }
             }
         }
-        finish(parsed_output)
+        finish(parsed_output)?;
+        if let Some((digest, out)) = proof {
+            state
+                .local_product
+                .set(Some(fingerprint::LocalProduct::Script { digest, out }));
+        }
+        Ok(())
     });
 
     Ok(dirty)
@@ -1415,6 +1454,21 @@ fn insert_log_messages_in_build_outputs(
 }
 
 impl BuildOutput {
+    /// Allow only cfg and rerun directives, unchanged by installation.
+    fn preserves_check_inputs(&self, local: &Self) -> bool {
+        self.library_paths.is_empty()
+            && self.library_links.is_empty()
+            && self.linker_args.is_empty()
+            && self.env.is_empty()
+            && self.metadata.is_empty()
+            && self.log_messages.is_empty()
+            && *local
+                == Self {
+                    shared_out_dir: None,
+                    ..self.clone()
+                }
+    }
+
     /// Like [`BuildOutput::parse`] but from a file path.
     pub fn parse_file(
         path: &Path,
@@ -2168,7 +2222,7 @@ impl BuildScriptOutputs {
 }
 
 /// Files with information about a running build script.
-struct BuildScriptRunFiles {
+pub(super) struct BuildScriptRunFiles {
     /// The directory containing files related to running a build script.
     root: PathBuf,
     /// The stdout produced by the build script
@@ -2181,6 +2235,77 @@ struct BuildScriptRunFiles {
 }
 
 impl BuildScriptRunFiles {
+    fn read_for_check(path: &Path) -> Option<Vec<u8>> {
+        use std::io::Read as _;
+
+        let (file, len) = crate::shared_storage::open_regular_with_len(path).ok()?;
+        if len > 4 << 20 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        (file.take(len + 1).read_to_end(&mut bytes).ok()? as u64 == len).then_some(bytes)
+    }
+
+    /// The ordinary fresh-script path rewrites old output paths when a
+    /// target tree moves. A compiled library can still embed the old value.
+    pub(super) fn local_script_digest(&self, out: &Path) -> Option<blake3::Hash> {
+        use std::io::{self, Read as _};
+
+        const DOMAIN: &[u8] = b"cargo-check-local-script-v1";
+        let recorded = Self::read_for_check(&self.root_output)?;
+        if paths::path2bytes(out).ok()? != recorded {
+            return None;
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(DOMAIN);
+        hash.update(&(recorded.len() as u64).to_le_bytes());
+        hash.update(&recorded);
+        // A local native build can leave large logs. Stream them without
+        // imposing the shared run's manifest size limit or buffering them.
+        for path in [&self.stdout, &self.stderr] {
+            let (file, len) = crate::shared_storage::open_regular_with_len(path).ok()?;
+            hash.update(&len.to_le_bytes());
+            if io::copy(&mut file.take(len.checked_add(1)?), &mut hash).ok()? != len {
+                return None;
+            }
+        }
+        Some(hash.finalize())
+    }
+
+    /// Bind the actual streams and directory that the compiler consumed.
+    /// A pre-existing sealed folder can be installed without copying it.
+    /// At publication compare that folder with the local run's manifest.
+    pub(super) fn script_digest(
+        &self,
+        folders: &Folders,
+        expected: Option<&crate::shared_storage::build_cache::runs::ScriptOutput>,
+    ) -> Option<(blake3::Hash, PathBuf)> {
+        use crate::shared_storage::build_cache::runs;
+
+        let path = Self::read_for_check(&self.root_output)?;
+        let out = paths::bytes2path(&path).ok()?;
+        let name = folders.name(&out)?;
+        if name.has_parent() || !folders.installed(&name).ok()? {
+            return None;
+        }
+        folders.check_user(&name, &self.root_output).ok()?;
+        let stdout = Self::read_for_check(&self.stdout)?;
+        if !Self::read_for_check(&self.stderr)?.is_empty()
+            || expected.is_some_and(|run| run.stdout.as_bytes() != stdout || run.out != out)
+        {
+            return None;
+        }
+        let files = runs::verified_script_files(&out, expected)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"cargo-check-script-v1");
+        hash.update(&(path.len() as u64).to_le_bytes());
+        hash.update(&path);
+        hash.update(&(stdout.len() as u64).to_le_bytes());
+        hash.update(&stdout);
+        hash.update(files.as_bytes());
+        Some((hash.finalize(), out))
+    }
+
     pub fn for_unit(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Self {
         Self::new(build_runner.files().build_script_run_dir(unit))
     }

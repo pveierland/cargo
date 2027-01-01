@@ -1,0 +1,2453 @@
+//! Opt-in reuse of already-built registry dependencies by cargo check.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use cargo_test_support::registry::Package;
+use cargo_test_support::{Execs, Project, project};
+use serde_json::Value;
+
+use crate::prelude::*;
+
+fn ordinary(p: &Project, command: &str) -> Execs {
+    let mut cmd = p.cargo(command);
+    cmd.args(&["--bin", "app"]);
+    cmd.masquerade_as_nightly_cargo(&["check-reuse-build"]);
+    cmd
+}
+
+fn reuse(p: &Project, command: &str) -> Execs {
+    let mut cmd = ordinary(p, command);
+    cmd.arg("-Zcheck-reuse-build");
+    cmd
+}
+
+fn artifacts(cmd: &mut Execs) -> BTreeMap<String, Value> {
+    artifacts_with_scripts(cmd, |_| {})
+}
+
+fn artifacts_with_scripts(
+    cmd: &mut Execs,
+    mut script: impl FnMut(&Path),
+) -> BTreeMap<String, Value> {
+    let output = cmd.arg("--message-format=json").run();
+    let mut result = BTreeMap::new();
+    for line in String::from_utf8(output.stdout).unwrap().lines() {
+        let message: Value = serde_json::from_str(line).unwrap();
+        if message["reason"] == "build-script-executed" {
+            script(Path::new(message["out_dir"].as_str().unwrap()));
+        } else if message["reason"] == "compiler-artifact" {
+            let mut name = message["target"]["name"].as_str().unwrap().to_owned();
+            // Different packages commonly share the default script name.
+            if message["target"]["kind"][0] == "custom-build" {
+                name.push('@');
+                name.push_str(message["package_id"].as_str().unwrap());
+            }
+            assert!(result.insert(name, message).is_none());
+        }
+    }
+    result
+}
+
+fn checked(artifact: &Value, fresh: bool) {
+    let files = artifact["filenames"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{artifact}");
+    assert!(files[0].as_str().unwrap().ends_with(".rmeta"), "{artifact}");
+    assert_eq!(artifact["fresh"], fresh, "{artifact}");
+}
+
+#[cargo_test]
+fn renamed_diamond() {
+    Package::new("leaf", "1.0.0")
+        .file("src/lib.rs", "pub struct Token;")
+        .publish();
+    for (name, body) in [
+        ("left", "pub fn give() -> leaf::Token { leaf::Token }"),
+        ("right", "pub fn take(_: leaf::Token) {}"),
+    ] {
+        Package::new(name, "1.0.0")
+            .edition("2021")
+            .dep("leaf", "1")
+            .file("src/lib.rs", body)
+            .publish();
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "1.0.0"
+                edition = "2021"
+                [dependencies]
+                receiver = { package = "right", version = "1" }
+                bridge = { path = "bridge" }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            "fn main() { receiver::take(bridge::give()); }",
+        )
+        .file(
+            "bridge/Cargo.toml",
+            r#"
+                [package]
+                name = "bridge"
+                version = "1.0.0"
+                edition = "2021"
+                [dependencies]
+                left = "1"
+            "#,
+        )
+        .file("bridge/src/lib.rs", "pub use left::give;")
+        .build();
+
+    let built = artifacts(&mut reuse(&p, "build"));
+    let first = artifacts(&mut reuse(&p, "check"));
+    for name in ["leaf", "left", "right"] {
+        assert_eq!(first[name]["fresh"], true);
+        assert_eq!(first[name]["filenames"], built[name]["filenames"]);
+        assert!(
+            first[name]["filenames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.as_str().unwrap().ends_with(".rlib"))
+        );
+    }
+    for name in ["bridge", "app"] {
+        checked(&first[name], false);
+    }
+    let repeat = artifacts(&mut reuse(&p, "check"));
+    assert_eq!(repeat.len(), 5);
+    assert!(repeat.values().all(|a| a["fresh"] == true));
+
+    p.change_file("src/main.rs", "fn main() { receiver::take(42); }");
+    reuse(&p, "check")
+        .with_status(101)
+        .with_stderr_contains("error[E0308]: mismatched types")
+        .run();
+
+    p.change_file("src/main.rs", "fn main() { let _ = bridge::give(); }");
+    let edited = artifacts(&mut reuse(&p, "check"));
+    checked(&edited["app"], false);
+    checked(&edited["bridge"], true);
+
+    let standard = artifacts(&mut ordinary(&p, "check"));
+    for name in ["leaf", "left", "right", "bridge", "app"] {
+        checked(&standard[name], false);
+    }
+}
+
+fn chain() -> Project {
+    Package::new("base", "1.0.0")
+        .file(
+            "src/lib.rs",
+            r#"
+                pub const VALUE: u32 = if option_env!("REUSE_BREAK_BASE").is_some() {
+                    panic!("base input changed")
+                } else {
+                    42
+                };
+            "#,
+        )
+        .publish();
+    Package::new("middle", "1.0.0")
+        .edition("2021")
+        .dep("base", "1")
+        .file("src/lib.rs", "pub use base::VALUE;")
+        .publish();
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "1.0.0"
+                edition = "2021"
+                [dependencies]
+                middle = "1"
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            "fn main() { assert_eq!(middle::VALUE, 42); }",
+        )
+        .build()
+}
+
+fn assert_fallback(cmd: &mut Execs) {
+    let outputs = artifacts(cmd);
+    for name in ["base", "middle", "app"] {
+        checked(&outputs[name], false);
+    }
+}
+
+#[cargo_test]
+fn cold_check_never_builds() {
+    let p = chain();
+    assert_fallback(&mut reuse(&p, "check"));
+    let standard = artifacts(&mut ordinary(&p, "check"));
+    for name in ["base", "middle", "app"] {
+        checked(&standard[name], true);
+    }
+}
+
+#[cargo_test]
+fn missing_transitive_metadata() {
+    let p = chain();
+    let built = artifacts(&mut reuse(&p, "build"));
+    let base = metadata_path(&built["base"]);
+    fs::remove_file(base).unwrap();
+    assert_fallback(&mut reuse(&p, "check"));
+    assert!(!base.exists());
+}
+
+fn metadata_path(artifact: &Value) -> &Path {
+    artifact["filenames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .find(|f| f.ends_with(".rmeta"))
+        .map(Path::new)
+        .unwrap()
+}
+
+#[cargo_test]
+fn corrupt_metadata_with_unchanged_timestamp() {
+    let p = chain();
+    let built = artifacts(&mut reuse(&p, "build"));
+    let base = metadata_path(&built["base"]);
+    let stamp = base.metadata().unwrap().modified().unwrap();
+    let mut bytes = fs::read(base).unwrap();
+    bytes[0] ^= 1;
+    fs::write(base, &bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(base)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    assert_fallback(&mut reuse(&p, "check"));
+    assert_eq!(fs::read(base).unwrap(), bytes);
+}
+
+#[cargo_test]
+fn stale_transitive_environment_reports_error() {
+    let p = chain();
+    reuse(&p, "build").env_remove("REUSE_BREAK_BASE").run();
+    reuse(&p, "check")
+        .env("REUSE_BREAK_BASE", "1")
+        .with_status(101)
+        .with_stderr_contains("[CHECKING] base v1.0.0")
+        .with_stderr_contains("error[E0080]: [..]base input changed")
+        .run();
+}
+
+#[cargo_test]
+fn wrapper_falls_back_to_check() {
+    let p = chain();
+    reuse(&p, "build").run();
+    assert_fallback(reuse(&p, "check").env("RUSTC_WRAPPER", crate::utils::tools::echo_wrapper()));
+}
+
+#[cargo_test]
+fn custom_flags_fall_back_to_check() {
+    let p = chain();
+    reuse(&p, "build").env("RUSTFLAGS", "--cfg custom").run();
+    assert_fallback(reuse(&p, "check").env("RUSTFLAGS", "--cfg custom"));
+}
+
+#[cargo_test]
+fn unflagged_build_cannot_supply_check() {
+    let p = chain();
+    ordinary(&p, "build").run();
+    // An up-to-date build cannot establish evidence about the original compiler.
+    let opted_in = artifacts(&mut reuse(&p, "build"));
+    for name in ["base", "middle"] {
+        assert_eq!(opted_in[name]["fresh"], true);
+    }
+    assert_fallback(&mut reuse(&p, "check"));
+}
+
+#[cargo_test]
+fn wrapped_build_cannot_supply_check() {
+    let p = chain();
+    reuse(&p, "build")
+        .env("RUSTC_WRAPPER", crate::utils::tools::echo_wrapper())
+        .run();
+    assert_fallback(&mut reuse(&p, "check"));
+}
+
+#[cargo_test]
+fn ordinary_check_uses_separate_fingerprints() {
+    let p = chain();
+    let built = artifacts(&mut reuse(&p, "build"));
+    let standard = artifacts(&mut ordinary(&p, "check"));
+    let selected = artifacts(&mut reuse(&p, "check"));
+    for name in ["base", "middle"] {
+        checked(&standard[name], false);
+        assert_eq!(selected[name]["filenames"], built[name]["filenames"]);
+        assert_eq!(selected[name]["fresh"], true);
+    }
+    checked(&selected["app"], false);
+    assert_ne!(selected["app"]["filenames"], standard["app"]["filenames"]);
+
+    let again = artifacts(&mut ordinary(&p, "check"));
+    for name in ["base", "middle", "app"] {
+        checked(&again[name], true);
+        assert_eq!(again[name]["filenames"], standard[name]["filenames"]);
+    }
+}
+
+#[cargo_test]
+fn project_config_cannot_opt_in() {
+    let p = chain();
+    reuse(&p, "build").run();
+    p.change_file(
+        ".cargo/config.toml",
+        "[unstable]\ncheck-reuse-build = true\n",
+    );
+    assert_fallback(&mut ordinary(&p, "check"));
+}
+
+fn app(deps: &str, main: &str) -> Project {
+    project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                r#"
+                    [package]
+                    name = "app"
+                    version = "1.0.0"
+                    edition = "2021"
+                    [dependencies]
+                    {deps}
+                "#,
+            ),
+        )
+        .file("src/main.rs", main)
+        .build()
+}
+
+fn assert_no_evidence(p: &Project, target: &str, package: &str, stem: &str) {
+    let mut files = p.glob(format!(
+        "{target}/debug/build/{package}/*/fingerprint/{stem}.json"
+    ));
+    let file = files.next().unwrap().unwrap();
+    assert!(files.next().is_none());
+    let record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert!(record.get("check_reuse_build_v1").is_none(), "{file:?}");
+}
+
+#[cfg(target_os = "linux")]
+fn vendored_reader(source: &str) -> Project {
+    Package::new("reader", "1.0.0")
+        .file("src/lib.rs", source)
+        .publish();
+    let p = app("reader = '1'", "fn main() { let _ = reader::N; }");
+    p.change_file("shared/number.rs", "1");
+    p.cargo("vendor --respect-source-config").run();
+    p.change_file(
+        ".cargo/config.toml",
+        r#"
+            [source.crates-io]
+            replace-with = "vendored-sources"
+            [source.vendored-sources]
+            directory = "vendor"
+        "#,
+    );
+    p
+}
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn vendored_exact_workspace_input_without_script() {
+    let p = vendored_reader(r#"pub const N: usize = include!(env!("FOOTER_PATH"));"#);
+    let input = p.root().join("shared/number.rs");
+    reuse(&p, "build").env("FOOTER_PATH", &input).run();
+    cargo_test_support::assert_deps_contains(
+        &p,
+        "target/debug/build/reader/*/fingerprint/dep-lib-reader",
+        &[(2, "shared/number.rs")],
+    );
+    assert_no_evidence(&p, "target", "reader", "lib-reader");
+    let selected = artifacts(reuse(&p, "check").env("FOOTER_PATH", &input));
+    checked(&selected["reader"], false);
+}
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn vendored_workspace_input_follows_copied_target() {
+    use cargo_test_support::paths::{self, CargoPathExt};
+
+    let p = vendored_reader(r#"pub const N: usize = include!("../../../shared/number.rs");"#);
+    let build = |root: &Path| {
+        let mut cmd = reuse(&p, "build");
+        cmd.cwd(root)
+            .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all")
+            .env("CARGO_INCREMENTAL", "0");
+        cmd
+    };
+    build(&p.root()).run();
+    assert_no_evidence(&p, "target", "reader", "lib-reader");
+
+    // Keep the original workspace intact. An absolute dependency would
+    // still exist there and miss edits made only in the copy.
+    let copy = paths::root().join("copy");
+    for src in p.root().ls_r() {
+        let dst = copy.join(src.strip_prefix(p.root()).unwrap());
+        if src.is_dir() {
+            fs::create_dir_all(dst).unwrap();
+        } else {
+            fs::copy(&src, &dst).unwrap();
+            fs::File::open(dst)
+                .unwrap()
+                .set_modified(src.metadata().unwrap().modified().unwrap())
+                .unwrap();
+        }
+    }
+    let moved = artifacts(&mut build(&copy));
+    assert_eq!(moved["reader"]["fresh"], true);
+    let input = copy.join("shared/number.rs");
+    fs::write(&input, r#"compile_error!("copied workspace input")"#).unwrap();
+    input.move_into_the_future();
+    build(&copy)
+        .with_status(101)
+        .with_stderr_contains("[COMPILING] reader v1.0.0")
+        .with_stderr_contains("[ERROR] copied workspace input")
+        .run();
+    cargo_test_support::assert_deps_contains(
+        &p,
+        "target/debug/build/reader/*/fingerprint/dep-lib-reader",
+        &[(2, "*shared/number.rs")],
+    );
+}
+
+#[cargo_test]
+fn registry_selection_changes_the_primary_package_environment() {
+    Package::new("selected", "1.0.0")
+        .file(
+            "src/lib.rs",
+            r#"pub const N: usize = option_env!("CARGO_PRIMARY_PACKAGE").is_some() as usize;"#,
+        )
+        .publish();
+    let p = app(
+        "selected = '1'",
+        "fn main() { let _: [(); 0] = [(); selected::N]; }",
+    );
+    p.cargo("build -p selected -Zcheck-reuse-build")
+        .masquerade_as_nightly_cargo(&["check-reuse-build"])
+        .env_remove("CARGO_PRIMARY_PACKAGE")
+        .run();
+    assert_no_evidence(&p, "target", "selected", "lib-selected");
+    let selected = artifacts(reuse(&p, "check").env_remove("CARGO_PRIMARY_PACKAGE"));
+    checked(&selected["selected"], false);
+    checked(&selected["app"], false);
+}
+
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn inherited_library_path_can_be_a_compiler_input() {
+    Package::new("reader", "1.0.0")
+        .file(
+            "src/lib.rs",
+            r#"
+                const PATH: &[u8] = env!("LD_LIBRARY_PATH").as_bytes();
+                pub const N: usize = matches!(PATH.last(), Some(b'@')) as usize;
+            "#,
+        )
+        .publish();
+    let p = app(
+        "reader = '1'",
+        "fn main() { let _: [(); 1] = [(); reader::N]; }",
+    );
+    // Both invocations construct a library search path for rustc. Only the
+    // first one inherits a final component ending in the marker.
+    let mut paths = std::env::split_paths(&std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default())
+        .collect::<Vec<_>>();
+    paths.push(p.root().join("marker@"));
+    reuse(&p, "build")
+        .env("LD_LIBRARY_PATH", std::env::join_paths(&paths).unwrap())
+        .run();
+    assert_no_evidence(&p, "target", "reader", "lib-reader");
+    p.change_file(
+        "src/main.rs",
+        "fn main() { let _: [(); 0] = [(); reader::N]; }",
+    );
+    paths.push(p.root().join("ordinary"));
+    let selected =
+        artifacts(reuse(&p, "check").env("LD_LIBRARY_PATH", std::env::join_paths(paths).unwrap()));
+    checked(&selected["reader"], false);
+    checked(&selected["app"], false);
+}
+
+#[cargo_test]
+fn relocated_registry_package_observes_its_current_directory() {
+    use cargo_test_support::paths;
+    Package::new("located", "1.0.0")
+        .file(
+            "src/lib.rs",
+            r#"pub const N: usize = env!("CARGO_MANIFEST_DIR").len() + env!("CARGO_MANIFEST_PATH").len();"#,
+        )
+        .publish();
+    let p = app("located = '1'", "fn main() { let _ = located::N; }");
+    let built = artifacts(&mut reuse(&p, "build"));
+    let original = Path::new(built["located"]["manifest_path"].as_str().unwrap());
+    let home = p.root().join("relocated-cargo-home");
+    fs::create_dir(&home).unwrap();
+    fs::copy(
+        paths::cargo_home().join("config.toml"),
+        home.join("config.toml"),
+    )
+    .unwrap();
+    let relocated = home.join(original.strip_prefix(paths::cargo_home()).unwrap());
+    let length = relocated.as_os_str().len() + relocated.parent().unwrap().as_os_str().len();
+    p.change_file(
+        "src/main.rs",
+        &format!("fn main() {{ let _: [(); {length}] = [(); located::N]; }}"),
+    );
+    let selected = artifacts(reuse(&p, "check").env("CARGO_HOME", &home));
+    assert_eq!(
+        Path::new(selected["located"]["manifest_path"].as_str().unwrap()),
+        relocated
+    );
+    checked(&selected["located"], false);
+    checked(&selected["app"], false);
+}
+
+#[cargo_test]
+fn relocated_target_preserves_current_script_output_path() {
+    Package::new("scripted", "1.0.0")
+        .file("build.rs", "fn main() {}")
+        .file(
+            "src/lib.rs",
+            r#"pub const N: usize = env!("OUT_DIR").len();"#,
+        )
+        .publish();
+    let p = app("scripted = '1'", "fn main() { let _ = scripted::N; }");
+    let mut original = None;
+    artifacts_with_scripts(&mut reuse(&p, "build"), |dir| {
+        original = Some(dir.to_owned());
+    });
+    let old = p.root().join("target");
+    let new = p.root().join("relocated-target");
+    fs::rename(&old, &new).unwrap();
+    let expected = new.join(original.unwrap().strip_prefix(old).unwrap());
+    let length = expected.as_os_str().len();
+    p.change_file(
+        "src/main.rs",
+        &format!("fn main() {{ let _: [(); {length}] = [(); scripted::N]; }}"),
+    );
+    let selected =
+        artifacts_with_scripts(reuse(&p, "check").arg("--target-dir").arg(&new), |dir| {
+            assert_eq!(dir, expected);
+        });
+    checked(&selected["scripted"], false);
+    checked(&selected["app"], false);
+}
+
+#[cargo_test]
+fn large_local_script_log_can_still_supply_check() {
+    Package::new("scripted", "1.0.0")
+        .file(
+            "build.rs",
+            r#"fn main() { eprint!("{}", "x".repeat((4 << 20) + 1)); }"#,
+        )
+        .file("src/lib.rs", "pub fn call() {}")
+        .publish();
+    let p = app("scripted = '1'", "fn main() { scripted::call(); }");
+    let built = artifacts(&mut reuse(&p, "build"));
+    let selected = artifacts(&mut reuse(&p, "check"));
+    assert_eq!(selected["scripted"]["fresh"], true);
+    assert_eq!(
+        selected["scripted"]["filenames"],
+        built["scripted"]["filenames"]
+    );
+    checked(&selected["app"], false);
+}
+
+fn replace_digit(input: &Path, digit: &[u8; 1]) {
+    let stamp = input.metadata().unwrap().modified().unwrap();
+    assert_eq!(input.metadata().unwrap().len(), 1);
+    fs::write(input, digit).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(input)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    assert_eq!(input.metadata().unwrap().modified().unwrap(), stamp);
+}
+
+fn external_input(command: fn(&Project, &str) -> Execs) {
+    Package::new("reader", "1.0.0")
+        .file(
+            "src/lib.rs",
+            r#"pub const N: usize = include!(env!("FOOTER_PATH"));"#,
+        )
+        .publish();
+    let p = app(
+        "reader = '1'",
+        "fn main() { let _: [(); 1] = [(); reader::N]; }",
+    );
+
+    // Give each first Check its own Build and input, including when both
+    // targets share a cache. Only the guarded Check may substitute Build.
+    for target in ["control", "guarded"] {
+        let input = p.root().join(format!("{target}.rs"));
+        fs::write(&input, b"1").unwrap();
+        let run = |verb| {
+            let mut cmd = command(&p, verb);
+            cmd.args(&["--target-dir", target])
+                .env("FOOTER_PATH", &input);
+            cmd
+        };
+        run("build").arg("-Zcheck-reuse-build").run();
+        replace_digit(&input, b"2");
+        let mut check = run("check");
+        if target == "guarded" {
+            check.arg("-Zcheck-reuse-build");
+        }
+        check
+            .with_status(101)
+            .with_stderr_contains("[CHECKING] reader v1.0.0")
+            .with_stderr_contains("error[E0308]: mismatched types")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn external_input_without_script() {
+    external_input(ordinary);
+}
+
+#[cargo_test]
+fn local_generated_input_with_unchanged_timestamp() {
+    Package::new("scripted", "1.0.0")
+        .file(
+            "build.rs",
+            r#"fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("number file.rs"), "1").unwrap();
+            }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub const N: usize = include!(concat!(env!("OUT_DIR"), "/number file.rs"))
+                + include_bytes!(concat!(env!("OUT_DIR"), "/number file.rs"))[0] as usize;"#,
+        )
+        .publish();
+    let p = app(
+        "scripted = '1'",
+        "fn main() { let _: [(); 50] = [(); scripted::N]; }",
+    );
+
+    // Start both checks with only Build artifacts. An earlier ordinary Check
+    // could itself be fresh under the default mtime policy.
+    for (target, mut check) in [
+        ("control", ordinary(&p, "check")),
+        ("guarded", reuse(&p, "check")),
+    ] {
+        let mut input = None;
+        let built =
+            artifacts_with_scripts(reuse(&p, "build").args(&["--target-dir", target]), |out| {
+                assert!(input.replace(out.join("number file.rs")).is_none())
+            });
+        let input = input.unwrap();
+        assert_eq!(fs::read(&input).unwrap(), b"1");
+        replace_digit(&input, b"2");
+        check
+            .args(&["--target-dir", target])
+            .with_status(101)
+            .with_stderr_contains("[CHECKING] scripted v1.0.0")
+            .with_stderr_contains("error[E0308]: mismatched types")
+            .run();
+        assert_eq!(fs::read(&input).unwrap(), b"2");
+
+        if target == "guarded" {
+            replace_digit(&input, b"1");
+            let selected = artifacts(reuse(&p, "check").args(&["--target-dir", target]));
+            assert_eq!(selected["scripted"]["fresh"], true);
+            assert_eq!(
+                selected["scripted"]["filenames"],
+                built["scripted"]["filenames"]
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn local_generated_link_into_registry_requires_check() {
+    Package::new("scripted", "1.0.0")
+        .file("number.rs", "1")
+        .file(
+            "build.rs",
+            r#"fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                let source = std::env::current_dir().unwrap().join("number.rs");
+                std::os::unix::fs::symlink(source, out.join("alias.rs")).unwrap();
+            }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub const N: usize = include!(concat!(env!("OUT_DIR"), "/alias.rs"));"#,
+        )
+        .publish();
+    let p = app(
+        "scripted = '1'",
+        "fn main() { let _: [(); 1] = [(); scripted::N]; }",
+    );
+    let mut alias = None;
+    artifacts_with_scripts(&mut reuse(&p, "build"), |out| {
+        assert!(alias.replace(out.join("alias.rs")).is_none());
+    });
+    // The canonical registry path is absent from the translated dep-info.
+    // Replacing the original name must not silently preserve the old value.
+    let alias = alias.unwrap();
+    assert!(alias.is_symlink());
+    fs::remove_file(&alias).unwrap();
+    fs::write(alias, b"2").unwrap();
+    reuse(&p, "check")
+        .with_status(101)
+        .with_stderr_contains("[CHECKING] scripted v1.0.0")
+        .with_stderr_contains("error[E0308]: mismatched types")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn local_generated_aliases_to_script_output() {
+    // Both links resolve to a regular file under the owner's OUT_DIR.
+    // Neither resolution proves that the original input will stay there.
+    for (name, root) in [("internal", "OUT_DIR"), ("incoming", "CARGO_MANIFEST_DIR")] {
+        Package::new(name, "1.0.0")
+            .file(
+                "build.rs",
+                &format!(
+                    r#"fn main() {{
+                    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                    let file = out.join("number.rs");
+                    std::fs::write(&file, "1").unwrap();
+                    let root = std::path::PathBuf::from(std::env::var_os("{root}").unwrap());
+                    std::os::unix::fs::symlink(file, root.join("alias.rs")).unwrap();
+                }}"#
+                ),
+            )
+            .file(
+                "src/lib.rs",
+                &format!(r#"pub const N: usize = include!(concat!(env!("{root}"), "/alias.rs"));"#),
+            )
+            .publish();
+    }
+    let p = app("internal = '1'\nincoming = '1'", "fn main() {}");
+    reuse(&p, "build").run();
+    for name in ["internal", "incoming"] {
+        assert_no_evidence(&p, "target", name, &format!("lib-{name}"));
+    }
+}
+
+#[cargo_test]
+fn local_generated_input_from_another_package() {
+    // The generator reads only macro.rs. The unscripted consumer is the
+    // only library whose dep-info mentions the generated number.
+    Package::new("generator", "1.0.0")
+        .file("build.rs", r##"fn main() {
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let input = out.join("number.rs");
+            std::fs::write(&input, "1").unwrap();
+            let source = format!("#[macro_export] macro_rules! number {{ () => {{ include!({:?}) }} }}", input);
+            std::fs::write(out.join("macro.rs"), source).unwrap();
+        }"##)
+        .file("src/lib.rs", r#"include!(concat!(env!("OUT_DIR"), "/macro.rs"));"#)
+        .publish();
+    Package::new("reader", "1.0.0")
+        .edition("2021")
+        .dep("generator", "1")
+        .file("src/lib.rs", "pub const N: usize = generator::number!();")
+        .publish();
+    let p = app(
+        "reader = '1'",
+        "fn main() { let _: [(); 1] = [(); reader::N]; }",
+    );
+    artifacts_with_scripts(&mut reuse(&p, "build"), |out| {
+        replace_digit(&out.join("number.rs"), b"2");
+    });
+    reuse(&p, "check")
+        .with_status(101)
+        .with_stderr_contains("[CHECKING] reader v1.0.0")
+        .with_stderr_contains("error[E0308]: mismatched types")
+        .run();
+}
+
+#[cargo_test]
+fn local_generated_registry_inside_target() {
+    Package::new("scripted", "1.0.0")
+        .file("build.rs", "fn main() {}")
+        .file("src/lib.rs", "pub fn call() {}")
+        .publish();
+    let p = app("scripted = '1'", "fn main() { scripted::call(); }");
+    let home = p.build_dir().join("cargo-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::copy(
+        cargo_test_support::paths::cargo_home().join("config.toml"),
+        home.join("config.toml"),
+    )
+    .unwrap();
+    let run = |verb| artifacts(reuse(&p, verb).env("CARGO_HOME", &home));
+    let built = run("build");
+    assert!(Path::new(built["scripted"]["manifest_path"].as_str().unwrap()).starts_with(&home));
+    let selected = run("check");
+    assert_eq!(selected["scripted"]["fresh"], true);
+    assert_eq!(
+        selected["scripted"]["filenames"],
+        built["scripted"]["filenames"]
+    );
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn local_generated_replaced_parent_under_linked_target() {
+    use std::os::unix::fs::symlink;
+    Package::new("scripted", "1.0.0")
+        .file(
+            "build.rs",
+            r#"fn main() {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::create_dir(out.join("nested")).unwrap();
+                std::fs::write(out.join("nested/number.rs"), "1").unwrap();
+            }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub const N: usize = include!(concat!(env!("OUT_DIR"), "/nested/number.rs"));"#,
+        )
+        .publish();
+    let p = app("scripted = '1'", "fn main() { let _ = scripted::N; }");
+    fs::create_dir(p.root().join("real")).unwrap();
+    symlink("real", p.build_dir()).unwrap();
+    let mut output = None;
+    let built = artifacts_with_scripts(&mut reuse(&p, "build"), |out| {
+        output = Some(out.to_owned());
+    });
+    let selected = artifacts(&mut reuse(&p, "check"));
+    assert_eq!(selected["scripted"]["fresh"], true);
+    assert_eq!(
+        selected["scripted"]["filenames"],
+        built["scripted"]["filenames"]
+    );
+
+    // Keep the same file and bytes, changing only how its parent resolves.
+    let out = output.unwrap();
+    fs::rename(out.join("nested"), out.join("moved")).unwrap();
+    symlink("moved", out.join("nested")).unwrap();
+    let fallback = artifacts(&mut reuse(&p, "check"));
+    checked(&fallback["scripted"], false);
+}
+
+#[cargo_test]
+fn changed_local_script_directives_require_check() {
+    Package::new("scripted", "1.0.0")
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo:rustc-env=SNAPSHOT=A"); }"#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub const N: usize = env!("SNAPSHOT").as_bytes()[0] as usize;"#,
+        )
+        .publish();
+    let p = app(
+        "scripted = '1'",
+        "fn main() { let _: [(); 65] = [(); scripted::N]; }",
+    );
+    reuse(&p, "build").run();
+    let mut runs = p.glob("target/debug/build/scripted/*/run/stdout");
+    let stdout = runs.next().unwrap().unwrap();
+    assert!(runs.next().is_none());
+    let stamp = fs::metadata(&stdout).unwrap().modified().unwrap();
+    let bytes = fs::read(&stdout).unwrap();
+    assert_eq!(bytes, b"cargo:rustc-env=SNAPSHOT=A\n");
+    fs::write(&stdout, b"cargo:rustc-env=SNAPSHOT=B\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(stdout)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    p.change_file(
+        "src/main.rs",
+        "fn main() { let _: [(); 66] = [(); scripted::N]; }",
+    );
+    let selected = artifacts(&mut reuse(&p, "check"));
+    checked(&selected["scripted"], false);
+    checked(&selected["app"], false);
+}
+
+#[cargo_test]
+fn registry_unused_externs_and_local_script() {
+    // Cargo consumes the unused extern report without showing it to users.
+    Package::new("unused", "1.0.0").publish();
+    Package::new("library", "1.0.0")
+        .edition("2021")
+        .dep("unused", "1")
+        .file("src/lib.rs", "pub fn call() {}")
+        .publish();
+    let p = app("library = '1'", "fn main() { library::call(); }");
+    p.change_file("build.rs", "fn main() {}");
+    let built = artifacts(&mut reuse(&p, "build"));
+    let first = artifacts(&mut reuse(&p, "check"));
+    for name in ["library", "unused"] {
+        assert_eq!(first[name]["fresh"], true);
+        assert_eq!(first[name]["filenames"], built[name]["filenames"]);
+    }
+    p.change_file(
+        "build.rs",
+        "fn main() { println!(\"cargo:rustc-env=APP_ONLY=1\"); }",
+    );
+    reuse(&p, "check").run();
+    let next = artifacts(&mut reuse(&p, "check"));
+    assert_eq!(next["library"]["fresh"], true);
+    assert_eq!(next["library"]["filenames"], built["library"]["filenames"]);
+    let repeat = artifacts(&mut reuse(&p, "check"));
+    assert!(repeat.values().all(|a| a["fresh"] == true));
+}
+
+#[cargo_test]
+fn registry_script_environment_changes() {
+    Package::new("scripted", "1.0.0")
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo:rerun-if-env-changed=REUSE_SIZE");
+                    println!("cargo:rustc-env=SIZE={}", std::env::var("REUSE_SIZE").unwrap());
+                }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub const SIZE: usize = env!("SIZE").len();"#,
+        )
+        .publish();
+    let p = app(
+        "scripted = '1'",
+        "fn main() { let _: [(); 1] = [(); scripted::SIZE]; }",
+    );
+    let built = artifacts(reuse(&p, "build").env("REUSE_SIZE", "x"));
+    let first = artifacts(reuse(&p, "check").env("REUSE_SIZE", "x"));
+    assert_eq!(first["scripted"]["fresh"], true);
+    assert_eq!(
+        first["scripted"]["filenames"],
+        built["scripted"]["filenames"]
+    );
+
+    p.change_file(
+        "src/main.rs",
+        "fn main() { let _: [(); 2] = [(); scripted::SIZE]; }",
+    );
+    let changed = artifacts(reuse(&p, "check").env("REUSE_SIZE", "xx"));
+    checked(&changed["scripted"], false);
+    checked(&changed["app"], false);
+}
+
+#[cargo_test]
+fn fresh_local_scripts_can_have_multiple_runs() {
+    let script = |key: &str| {
+        format!(
+            r#"fn main() {{
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                let file = out.join("{key}");
+                std::fs::write(&file, "x").unwrap();
+                println!("cargo:rustc-env={key}={{}}", file.display());
+            }}"#
+        )
+    };
+    Package::new("scripted", "1.0.0")
+        .file(
+            "Cargo.toml",
+            r#"
+                cargo-features = ["multiple-build-scripts"]
+                [package]
+                name = "scripted"
+                version = "1.0.0"
+                edition = "2021"
+                build = ["first.rs", "second.rs"]
+            "#,
+        )
+        .file("first.rs", &script("FIRST"))
+        .file("second.rs", &script("SECOND"))
+        .file(
+            "src/lib.rs",
+            r#"pub const VALUE: &str = concat!(include_str!(env!("FIRST")), include_str!(env!("SECOND")));"#,
+        )
+        .publish();
+    let p = app(
+        "scripted = '1'",
+        "fn main() { let _: [(); 2] = [(); scripted::VALUE.len()]; }",
+    );
+    let run = |verb| {
+        artifacts(
+            reuse(&p, verb)
+                .masquerade_as_nightly_cargo(&["check-reuse-build", "multiple-build-scripts"]),
+        )
+    };
+    let built = run("build");
+    let selected = run("check");
+    assert_eq!(selected["scripted"]["fresh"], true);
+    assert_eq!(
+        selected["scripted"]["filenames"],
+        built["scripted"]["filenames"]
+    );
+    checked(&selected["app"], false);
+}
+
+#[cargo_test]
+fn proc_macro_shares_a_normal_dependency() {
+    Package::new("shared", "1.0.0")
+        .file("src/lib.rs", "pub const N: usize = 1;")
+        .publish();
+    Package::new("make", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .dep("shared", "1")
+        .file(
+            "src/lib.rs",
+            r#"
+                extern crate proc_macro;
+                use proc_macro::TokenStream;
+                #[proc_macro]
+                pub fn size(_: TokenStream) -> TokenStream {
+                    (shared::N + usize::from(option_env!("REUSE_EXTRA").is_some()))
+                        .to_string().parse().unwrap()
+                }
+            "#,
+        )
+        .publish();
+    let p = app(
+        "shared = '1'\nmake = '1'",
+        "fn main() { let _: [(); shared::N] = [(); make::size!()]; }",
+    );
+    let built = artifacts(reuse(&p, "build").env_remove("REUSE_EXTRA"));
+    let first = artifacts(reuse(&p, "check").env_remove("REUSE_EXTRA"));
+    for name in ["make", "shared"] {
+        assert_eq!(first[name]["fresh"], true);
+        assert_eq!(first[name]["filenames"], built[name]["filenames"]);
+    }
+    checked(&first["app"], false);
+
+    // Only the application uses this macro. It must be recompiled, while
+    // the shared library can still serve both the macro and the application.
+    p.change_file(
+        "src/main.rs",
+        "fn main() { let _: [(); shared::N + 1] = [(); make::size!()]; }",
+    );
+    let changed = artifacts(reuse(&p, "check").env("REUSE_EXTRA", "1"));
+    assert_eq!(changed["make"]["fresh"], false);
+    assert_eq!(changed["shared"]["fresh"], true);
+    assert_eq!(changed["shared"]["filenames"], built["shared"]["filenames"]);
+    checked(&changed["app"], false);
+    let next = artifacts(reuse(&p, "check").env("REUSE_EXTRA", "1"));
+    assert!(next.values().all(|a| a["fresh"] == true));
+}
+
+fn mode_dependent_macro() -> Project {
+    Package::new("mode", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            r##"
+                extern crate proc_macro;
+                #[proc_macro]
+                pub fn require_link(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                    let linking = std::env::args_os().any(|arg| arg.to_str().is_some_and(|s|
+                        s.strip_prefix("--emit=").is_some_and(|kinds|
+                            kinds.split(',').any(|kind| kind == "link"))));
+                    if linking { "1" } else { r#"compile_error!("mode-dependent expansion")"# }
+                        .parse().unwrap()
+                }
+            "##,
+        )
+        .publish();
+    Package::new("consumer", "1.0.0")
+        .edition("2021")
+        .dep("mode", "1")
+        .file("src/lib.rs", "pub const N: usize = mode::require_link!();")
+        .publish();
+    app(
+        "consumer = '1'",
+        "fn main() { let _: [(); 1] = [(); consumer::N]; }",
+    )
+}
+
+#[cargo_test]
+fn check_cannot_skip_mode_dependent_macro_expansion() {
+    let p = mode_dependent_macro();
+    reuse(&p, "build").run();
+    reuse(&p, "check")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] mode-dependent expansion")
+        .run();
+}
+
+#[cargo_test]
+fn macro_consumers_and_dependents_stay_in_check_mode() {
+    Package::new("make", "1.0.0")
+        .edition("2021")
+        .proc_macro(true)
+        .file(
+            "src/lib.rs",
+            r#"
+                extern crate proc_macro;
+                #[proc_macro]
+                pub fn size(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                    env!("REUSE_SIZE").parse().unwrap()
+                }
+            "#,
+        )
+        .publish();
+    Package::new("consumer", "1.0.0")
+        .edition("2021")
+        .dep("make", "1")
+        .file("src/lib.rs", "pub const N: usize = make::size!();")
+        .publish();
+    Package::new("wrapper", "1.0.0")
+        .edition("2021")
+        .dep("consumer", "1")
+        .file("src/lib.rs", "pub use consumer::N;")
+        .publish();
+    Package::new("base", "1.0.0")
+        .file("src/lib.rs", "pub const OFFSET: usize = 0;")
+        .publish();
+    let p = app(
+        "wrapper = '1'\nbase = '1'",
+        "fn main() { let _: [(); 1] = [(); wrapper::N + base::OFFSET]; }",
+    );
+    let built = artifacts(reuse(&p, "build").env("REUSE_SIZE", "1"));
+    let first = artifacts(reuse(&p, "check").env("REUSE_SIZE", "1"));
+    for name in ["make", "base"] {
+        assert_eq!(first[name]["fresh"], true);
+        assert_eq!(first[name]["filenames"], built[name]["filenames"]);
+    }
+    for name in ["consumer", "wrapper", "app"] {
+        checked(&first[name], false);
+    }
+    p.change_file(
+        "src/main.rs",
+        "fn main() { let _: [(); 2] = [(); wrapper::N + base::OFFSET]; }",
+    );
+    let changed = artifacts(reuse(&p, "check").env("REUSE_SIZE", "2"));
+    assert_eq!(changed["make"]["fresh"], false);
+    assert_eq!(changed["base"]["filenames"], built["base"]["filenames"]);
+    for name in ["consumer", "wrapper", "app"] {
+        checked(&changed[name], false);
+    }
+}
+
+#[cargo_test]
+fn library_root() {
+    let p = chain();
+    p.change_file("src/lib.rs", "pub use middle::VALUE;");
+    let selected = |verb| {
+        let mut cmd = p.cargo(verb);
+        cmd.masquerade_as_nightly_cargo(&["check-reuse-build"]);
+        cmd.args(&["--lib", "-Zcheck-reuse-build"]);
+        artifacts(&mut cmd)
+    };
+    let built = selected("build");
+    let first = selected("check");
+    for name in ["base", "middle"] {
+        assert_eq!(first[name]["fresh"], true);
+        assert_eq!(first[name]["filenames"], built[name]["filenames"]);
+    }
+    checked(&first["app"], false);
+    let repeat = selected("check");
+    assert!(repeat.values().all(|a| a["fresh"] == true));
+}
+
+#[cargo_test]
+fn shared_dependency_across_roots() {
+    Package::new("common", "1.0.0")
+        .file("src/lib.rs", "pub struct Token;")
+        .publish();
+    let p = app("common = '1'", "fn main() { app::take(common::Token); }");
+    p.change_file("src/lib.rs", "pub fn take(_: common::Token) {}");
+    p.change_file(
+        "src/bin/second.rs",
+        "fn main() { app::take(common::Token); }",
+    );
+    let selected = |verb| {
+        let mut cmd = p.cargo(verb);
+        cmd.masquerade_as_nightly_cargo(&["check-reuse-build"]);
+        cmd.arg("-Zcheck-reuse-build");
+        cmd
+    };
+    selected("build").run();
+    selected("check")
+        .with_stderr_does_not_contain("[CHECKING] common [..]")
+        .with_stderr_contains("[CHECKING] app [..]")
+        .run();
+    selected("check")
+        .with_stderr_does_not_contain("[CHECKING] [..]")
+        .run();
+    p.cargo("check")
+        .masquerade_as_nightly_cargo(&["check-reuse-build"])
+        .with_stderr_contains("[CHECKING] common [..]")
+        .run();
+}
+
+#[cargo_test]
+fn registry_future_incompatibility_is_reported() {
+    // A real future-incompatibility lint keeps the rustflags eligibility
+    // check active. Passing -Zfuture-incompat-test would itself force fallback.
+    Package::new("legacy", "1.0.0")
+        .file("src/lib.rs", "pub fn old<T = u8>() {}")
+        .publish();
+    let p = app("legacy = '1'", "fn main() { legacy::old::<u8>(); }");
+    reuse(&p, "build").run();
+    reuse(&p, "check")
+        .with_stderr_contains("[CHECKING] legacy v1.0.0")
+        .with_stderr_contains(
+            "[WARNING] [..]will be rejected by a future version of Rust: legacy v1.0.0",
+        )
+        .run();
+}
+
+mod shared_cache {
+    use super::*;
+    use cargo_test_support::paths::{self, CargoPathExt};
+
+    const REUSE: &str = "-Zcheck-reuse-build";
+    const APP_SUBMITTED: &str = r#"[..]"package":"app"[..]"publication":"submitted"[..]"#;
+    const APP_INSTALLED: &str = r#"[..]"outcome":"installed"[..]"package":"app"[..]"#;
+    const BASE_COMPILED: &str = r#"[..]"outcome":"miss"[..]"package":"base"[..]"#;
+    const BASE_INSTALLED: &str = r#"[..]"outcome":"installed"[..]"package":"base"[..]"#;
+
+    fn cached(p: &Project, command: &str) -> Execs {
+        let mut cmd = ordinary(p, command);
+        cmd.masquerade_as_nightly_cargo(&["build-cache", "check-reuse-build", "virtual-paths"])
+            .arg("-Zbuild-cache")
+            .env_remove("REUSE_BREAK_BASE")
+            .env("CARGO_LOG", "cargo::build_cache_report=debug");
+        cmd
+    }
+
+    fn assert_reused(build: &Value, check: &Value) {
+        assert_eq!(check["fresh"], true);
+        assert_eq!(check["filenames"], build["filenames"]);
+        assert!(metadata_path(check).is_file());
+        assert!(
+            check["filenames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.as_str().unwrap().ends_with(".rlib"))
+        );
+    }
+
+    #[cargo_test]
+    fn external_input_without_script() {
+        external_input(cached);
+    }
+
+    #[cargo_test]
+    fn local_build_preserves_both_check_identities() {
+        let p = chain();
+        let built = artifacts(
+            cached(&p, "build")
+                .arg(REUSE)
+                .with_stderr_contains(BASE_COMPILED),
+        );
+        let ordinary = artifacts(&mut cached(&p, "check"));
+        let selected = artifacts(cached(&p, "check").arg(REUSE));
+        for name in ["base", "middle"] {
+            checked(&ordinary[name], false);
+            assert_reused(&built[name], &selected[name]);
+        }
+        checked(&selected["app"], false);
+        assert_ne!(selected["app"]["filenames"], ordinary["app"]["filenames"]);
+
+        for (repeat, expected) in [
+            (artifacts(&mut cached(&p, "check")), ordinary),
+            (artifacts(cached(&p, "check").arg(REUSE)), selected),
+        ] {
+            for name in ["base", "middle", "app"] {
+                assert_eq!(repeat[name]["fresh"], true);
+                assert_eq!(repeat[name]["filenames"], expected[name]["filenames"]);
+            }
+        }
+    }
+
+    #[cargo_test]
+    fn unselected_producer_cannot_be_certified_by_a_fresh_build() {
+        let p = chain();
+        cached(&p, "build")
+            .with_stderr_contains(BASE_COMPILED)
+            .run();
+        let fresh = artifacts(cached(&p, "build").arg(REUSE));
+        assert_eq!(fresh["base"]["fresh"], true);
+        assert_fallback(cached(&p, "check").arg(REUSE));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cargo_test]
+    fn restored_local_build_supplies_check() {
+        Package::new("base", "1.0.0").publish();
+        // Keep a real unused-extern report and a tracked environment input
+        // alongside a source file with a space in its name.
+        Package::new("middle", "1.0.0")
+            .edition("2021")
+            .dep("base", "1")
+            .file("src/lib.rs", r#"include!("two words.rs");"#)
+            .file(
+                "src/two words.rs",
+                r#"pub const VALUE: bool = option_env!("REUSE_BREAK_BASE").is_some();"#,
+            )
+            .publish();
+        let p = app("middle = '1'", "fn main() { assert!(!middle::VALUE); }");
+        let seed = artifacts(
+            cached(&p, "build")
+                .arg(REUSE)
+                .args(&["--target-dir", "seed"])
+                .with_stderr_contains(BASE_COMPILED)
+                .with_stderr_contains(r#"[..]"outcome":"miss"[..]"package":"middle"[..]"#),
+        );
+        let inputs = |lib: &Value| {
+            let dir = metadata_path(lib)
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("fingerprint");
+            let dep = fs::read(dir.join("dep-lib-middle")).unwrap();
+            let report = fs::read(dir.join("output-lib-middle")).unwrap();
+            (dep, report)
+        };
+        let (dep, messages) = inputs(&seed["middle"]);
+        assert!(String::from_utf8_lossy(&dep).contains("REUSE_BREAK_BASE"));
+        let report: Value = serde_json::from_slice(&messages).unwrap();
+        assert_eq!(report["unused_extern_names"], serde_json::json!(["base"]));
+        p.root().join("seed").rm_rf();
+        let built = artifacts(
+            cached(&p, "build")
+                .arg(REUSE)
+                .with_stderr_contains(BASE_INSTALLED)
+                .with_stderr_contains(r#"[..]"outcome":"installed"[..]"package":"middle"[..]"#),
+        );
+        assert_eq!(inputs(&built["middle"]), (dep, messages));
+        let selected = artifacts(cached(&p, "check").arg(REUSE));
+        for name in ["base", "middle"] {
+            assert_reused(&built[name], &selected[name]);
+        }
+        checked(&selected["app"], false);
+        reject_modified_archive(&p, &built["base"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cargo_test]
+    fn restored_local_build_with_writable_provider() {
+        provider_restore(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cargo_test]
+    fn restored_local_build_with_read_only_provider() {
+        provider_restore(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn provider_restore(read_only: bool) {
+        let p = chain();
+        let shared = paths::root().join("shared");
+        fs::create_dir(&shared).unwrap();
+        let _guard = read_only.then(|| paths::ReadOnly::new(&shared));
+        if read_only && fs::create_dir(shared.join("probe")).is_ok() {
+            // Privileged users can bypass the directory's read-only mode.
+            return;
+        }
+        let command = |action| {
+            let mut cmd = cached(&p, action);
+            cmd.arg(REUSE)
+                .env("CARGO_STORAGE_DIR", &shared)
+                .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all");
+            if !read_only {
+                cmd.args(&["--config", "storage.build-cache-wait=15"]);
+            }
+            cmd
+        };
+        // Both publications update the local index. Only one can queue an upload.
+        let publication = if read_only {
+            r#"[..]"package":"base"[..]"publication":"queue-error"[..]"#
+        } else {
+            r#"[..]"package":"base"[..]"publication":"submitted"[..]"#
+        };
+        command("build")
+            .args(&["--target-dir", "seed"])
+            .with_stderr_contains(publication)
+            .run();
+        check_restored_chain(command("build"), command("check"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cargo_test]
+    fn restored_trimmed_virtual_dependency_chain() {
+        if !crate::virtual_paths::supported() {
+            return;
+        }
+        let p = chain();
+        let command = |action| {
+            let mut cmd = cached(&p, action);
+            cmd.args(&[REUSE, "-Zvirtual-paths"])
+                .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all");
+            cmd
+        };
+        command("build")
+            .args(&["--target-dir", "seed"])
+            .with_stderr_contains(BASE_COMPILED)
+            .run();
+        // The trimmed dependency adds a negative remap probe to middle.
+        check_restored_chain(command("build"), command("check"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_restored_chain(mut build: Execs, mut check: Execs) {
+        let built = artifacts(
+            build
+                .with_stderr_contains(BASE_INSTALLED)
+                .with_stderr_contains(r#"[..]"outcome":"installed"[..]"package":"middle"[..]"#),
+        );
+        let selected = artifacts(&mut check);
+        for name in ["base", "middle"] {
+            assert_reused(&built[name], &selected[name]);
+        }
+        checked(&selected["app"], false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cargo_test]
+    fn restored_build_requires_intact_local_evidence() {
+        Package::new("base", "1.0.0")
+            .file("src/lib.rs", "pub fn call() {}")
+            .publish();
+        let p = app("base = '1'", "fn main() { base::call(); }");
+        let command = |action, target: &str| {
+            let mut cmd = cached(&p, action);
+            cmd.arg(REUSE).args(&["--target-dir", target]);
+            cmd
+        };
+        command("build", "seed")
+            .with_stderr_contains(BASE_COMPILED)
+            .run();
+
+        // A damaged or missing local record affects only Check eligibility.
+        // Both ordinary Build restorations must still succeed.
+        let root = paths::cargo_home().join("storage/v2/.check-build-v1");
+        let mut records = walkdir::WalkDir::new(&root)
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file());
+        let path = records.next().unwrap().into_path();
+        assert!(records.next().is_none());
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(path, bytes).unwrap();
+        for target in ["damaged", "missing"] {
+            if target == "missing" {
+                root.rm_rf();
+            }
+            command("build", target)
+                .with_stderr_contains(BASE_INSTALLED)
+                .run();
+            let selected = artifacts(&mut command("check", target));
+            checked(&selected["base"], false);
+            checked(&selected["app"], false);
+        }
+    }
+
+    #[cargo_test]
+    fn restored_leaf_blocks_locally_compiled_parent() {
+        let p = chain();
+        // The unflagged seed has no authority to supply the leaf.
+        let manifest = p.read_file("Cargo.toml");
+        let main = p.read_file("src/main.rs");
+        p.change_file("Cargo.toml", &manifest.replace("middle", "base"));
+        p.change_file("src/main.rs", &main.replace("middle", "base"));
+        cached(&p, "build")
+            .args(&["--target-dir", "seed"])
+            .with_stderr_contains(BASE_COMPILED)
+            .run();
+        p.change_file("Cargo.toml", &manifest);
+        p.change_file("src/main.rs", &main);
+        cached(&p, "build")
+            .arg(REUSE)
+            .with_stderr_contains(BASE_INSTALLED)
+            .with_stderr_contains(r#"[..]"outcome":"miss"[..]"package":"middle"[..]"#)
+            .run();
+        assert_fallback(cached(&p, "check").arg(REUSE));
+    }
+
+    #[cargo_test]
+    fn restored_library_keeps_independent_builds() {
+        mixed_library_restore(false);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn restored_library_and_script_keep_independent_builds() {
+        mixed_library_restore(true);
+    }
+
+    fn mixed_library_restore(scripted: bool) {
+        Package::new("base", "1.0.0")
+            .file("src/lib.rs", "pub fn call() {}")
+            .publish();
+        Package::new("independent", "1.0.0")
+            .file("src/lib.rs", "pub fn call() {}")
+            .publish();
+        let mut layer = Package::new("layer", "1.0.0");
+        layer.edition("2021").dep("base", "1");
+        let mut kept = Package::new("kept", "1.0.0");
+        if scripted {
+            // The same retry must exclude both gaps and retain a proven script.
+            Package::new("seeded", "1.0.0")
+                .file("build.rs", "fn main() {}")
+                .file("src/lib.rs", "pub fn call() {}")
+                .publish();
+            layer.dep("seeded", "1").file(
+                "src/lib.rs",
+                "pub fn call() { base::call(); seeded::call(); }",
+            );
+            kept.file(
+                "build.rs",
+                r#"fn main() { println!("cargo:rerun-if-env-changed=REUSE_CHANGE_KEPT"); }"#,
+            );
+        } else {
+            layer.file("src/lib.rs", "pub use base::call;");
+        }
+        layer.publish();
+        kept.file("src/lib.rs", "pub fn call() {}").publish();
+        let p = app(
+            "layer = '1'\nkept = '1'\nindependent = '1'",
+            "fn main() { layer::call(); kept::call(); independent::call(); }",
+        );
+
+        let cached_command = |args| {
+            let mut cmd = p.cargo(args);
+            cmd.env_remove("REUSE_CHANGE_KEPT")
+                .masquerade_as_nightly_cargo(&["build-cache", "check-reuse-build"])
+                .arg("-Zbuild-cache")
+                .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+                .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all")
+                .env("CARGO_LOG", "cargo::build_cache_report=debug");
+            cmd
+        };
+        // Leave the restored dependencies without local Check evidence.
+        cached_command("build -p layer --target-dir seed").run();
+        let command = |args| {
+            let mut cmd = cached_command(args);
+            cmd.arg(REUSE);
+            cmd
+        };
+        let mut build = command("build --bin app");
+        build
+            .with_stderr_contains(BASE_INSTALLED)
+            .with_stderr_contains(r#"[..]"outcome":"miss"[..]"package":"layer"[..]"#);
+        if scripted {
+            build.with_stderr_contains(
+                r#"[..]"outcome":"installed"[..]"mode":"build","package":"seeded","target":"build-script-build"[..]"#,
+            );
+        }
+        let built = artifacts(&mut build);
+        let mut files = p.glob("target/debug/build/base/*/fingerprint/lib-base.json");
+        let path = files.next().unwrap().unwrap();
+        assert!(files.next().is_none());
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(record.get("check_reuse_build_v1").is_none());
+
+        for fresh in [false, true] {
+            let selected = artifacts(&mut command("check --bin app"));
+            assert_reused(&built["kept"], &selected["kept"]);
+            for name in ["base", "layer", "app"] {
+                checked(&selected[name], fresh);
+            }
+            if scripted {
+                checked(&selected["seeded"], fresh);
+            }
+        }
+
+        if scripted {
+            // First exclude base and seeded. A bad retained run digest then
+            // drops scripts without forgetting the ordinary library gap.
+            let mut runs = p.glob("target/debug/build/kept/*/fingerprint/run-build-script-*.json");
+            let run = runs.next().unwrap().unwrap();
+            assert!(runs.next().is_none());
+            let saved = fs::read(&run).unwrap();
+            let mut bad: Value = serde_json::from_slice(&saved).unwrap();
+            bad["check_reuse_build_v1"] = Value::String("00".repeat(32));
+            fs::write(&run, serde_json::to_vec(&bad).unwrap()).unwrap();
+            let plain = artifacts(&mut command("check --bin app"));
+            assert_reused(&built["independent"], &plain["independent"]);
+            checked(&plain["kept"], false);
+            fs::write(&run, saved).unwrap();
+
+            // Now reject the stale script before reading the receipts.
+            // The script-free graph discovers the missing library first.
+            let stale = artifacts(command("check --bin app").env("REUSE_CHANGE_KEPT", "yes"));
+            assert_reused(&built["independent"], &stale["independent"]);
+            checked(&stale["kept"], false);
+        } else {
+            // A present but malformed digest must reject the whole substitution.
+            record["check_reuse_build_v1"] = Value::Null;
+            fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+            let rejected = artifacts(&mut command("check --bin app"));
+            checked(&rejected["kept"], false);
+        }
+    }
+
+    #[cargo_test]
+    fn directory_restore_replaces_old_evidence() {
+        Package::new("base", "1.0.0")
+            .file("src/lib.rs", "pub fn call() {}")
+            .publish();
+        let p = app("base = '1'", "fn main() { base::call(); }");
+        let shared = paths::root().join("shared");
+        let command = |action| {
+            let mut cmd = cached(&p, action);
+            cmd.arg(REUSE)
+                .env("CARGO_STORAGE_DIR", &shared)
+                .env(
+                    "CARGO_LOG",
+                    "cargo::build_cache_report=debug,cargo::shared_storage::tier::persistence=trace",
+                )
+                .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all")
+                .args(&["--config", "storage.build-cache-wait=15"])
+                .args(&["--config", "storage.prefetch-timeout-ms=5000"]);
+            cmd
+        };
+        let built = artifacts(command("build").with_stderr_contains(BASE_COMPILED));
+        assert!(shared.join("cargo/v1/index").is_dir());
+        let publish = || {
+            artifacts(
+                command("check")
+                    .with_stderr_contains(APP_SUBMITTED)
+                    .with_stderr_contains("[..]storage publication acknowledged key=[..]"),
+            )
+        };
+        let restore = |original: &Value| {
+            // Preserve the Build evidence while forcing Check to fetch its
+            // own output from the provider, with no local storage available.
+            fs::remove_file(metadata_path(original)).unwrap();
+            paths::cargo_home().join("storage").rm_rf();
+            let restored = artifacts(command("check").with_stderr_contains(APP_INSTALLED));
+            assert_eq!(restored["app"]["filenames"], original["filenames"]);
+            assert!(metadata_path(&restored["app"]).is_file());
+        };
+        let first = publish();
+        assert_reused(&built["base"], &first["base"]);
+        restore(&first["app"]);
+
+        // Force installation into the same slot, leaving the previous
+        // fingerprint and all the successful selected Check outputs in place.
+        fs::remove_file(metadata_path(&built["base"])).unwrap();
+        paths::cargo_home().join("storage").rm_rf();
+        command("build").with_stderr_contains(BASE_INSTALLED).run();
+        // A provider import must not confer local authorship, even after
+        // another flagged Build finds the imported library fresh.
+        let fresh = artifacts(&mut command("build"));
+        assert_eq!(fresh["base"]["fresh"], true);
+        let fallback = publish();
+        checked(&fallback["base"], false);
+        checked(&fallback["app"], false);
+        assert_ne!(first["app"]["filenames"], fallback["app"]["filenames"]);
+        restore(&fallback["app"]);
+    }
+
+    #[cargo_test]
+    fn rejected_probe_keeps_incremental_root_edits_private() {
+        // The alternate graph coalesces the two alpha units. Since alpha
+        // sorts before app, restoring the original graph moves the root.
+        Package::new("alpha", "1.0.0")
+            .file("src/lib.rs", "pub fn call() {}")
+            .publish();
+        let p = app(
+            "alpha = '1'\n[build-dependencies]\nalpha = '1'",
+            "fn main() { alpha::call(); }",
+        );
+        p.change_file(
+            "build.rs",
+            r#"fn main() { println!("cargo:rerun-if-changed=build.rs"); }"#,
+        );
+        let check = || {
+            let mut cmd = cached(&p, "check");
+            cmd.env("CARGO_INCREMENTAL", "1")
+                .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all")
+                .env("CARGO_STORAGE_DIR", paths::root().join("shared"));
+            cmd
+        };
+        // An ordinary Check gives the root an edit baseline and leaves
+        // alpha's host build without evidence for the alternate graph.
+        check().with_stderr_contains(APP_SUBMITTED).run();
+        p.change_file("src/main.rs", "fn main() { alpha::call(); alpha::call(); }");
+        check()
+            .arg(REUSE)
+            .with_stderr_contains(r#"[..]"package":"app"[..]"publication":"private-edit"[..]"#)
+            .run();
+    }
+
+    #[cargo_test]
+    fn cache_policy_must_match_and_verification_excludes_reuse() {
+        let p = chain();
+        let verify = ["--config", "build-cache.verify='macros'"];
+        let built = artifacts(
+            cached(&p, "build")
+                .arg(REUSE)
+                .with_stderr_contains(BASE_COMPILED),
+        );
+        assert_fallback(cached(&p, "check").arg(REUSE).args(&verify));
+        let plain = artifacts(&mut reuse(&p, "check"));
+        let selected = artifacts(cached(&p, "check").arg(REUSE));
+        for name in ["base", "middle"] {
+            checked(&plain[name], true);
+            assert_reused(&built[name], &selected[name]);
+        }
+        assert_ne!(selected["app"]["filenames"], plain["app"]["filenames"]);
+    }
+
+    #[cargo_test]
+    fn verifying_build_cannot_certify() {
+        let p = chain();
+        cached(&p, "build")
+            .arg(REUSE)
+            .args(&["--config", "build-cache.verify='macros'"])
+            .with_stderr_contains(BASE_COMPILED)
+            .run();
+        assert_fallback(cached(&p, "check").arg(REUSE));
+    }
+
+    #[cargo_test]
+    fn native_script_and_its_consumers_stay_on_check() {
+        Package::new("common", "1.0.0")
+            .file("src/lib.rs", "pub struct Token;")
+            .publish();
+        Package::new("scripted", "1.0.0")
+            .edition("2021")
+            .dep("common", "1")
+            .links("native")
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "scripted"
+                version = "1.0.0"
+                edition = "2021"
+                links = "native"
+                [dependencies]
+                common = "1"
+            "#,
+            )
+            .file("build.rs", "fn main() {}")
+            .file(
+                "src/lib.rs",
+                "pub fn give() -> common::Token { common::Token }",
+            )
+            .publish();
+        Package::new("layer", "1.0.0")
+            .edition("2021")
+            .dep("scripted", "1")
+            .file("src/lib.rs", "pub use scripted::give;")
+            .publish();
+        let p = app(
+            "layer = '1'\ncommon = '1'",
+            "fn main() { let _: common::Token = layer::give(); }",
+        );
+        let built = artifacts(cached(&p, "build").arg(REUSE));
+        let selected = artifacts(cached(&p, "check").arg(REUSE));
+        assert_reused(&built["common"], &selected["common"]);
+        let ordinary = artifacts(&mut cached(&p, "check"));
+        checked(&ordinary["common"], false);
+        for name in ["layer", "scripted", "app"] {
+            checked(&selected[name], false);
+            checked(&ordinary[name], false);
+            assert_ne!(selected[name]["filenames"], ordinary[name]["filenames"]);
+        }
+        let again = artifacts(cached(&p, "check").arg(REUSE));
+        assert!(again.values().all(|a| a["fresh"] == true));
+    }
+
+    #[cargo_test]
+    fn modified_archive_rejects_the_entire_plan() {
+        let p = chain();
+        let built = artifacts(cached(&p, "build").arg(REUSE));
+        let selected = artifacts(cached(&p, "check").arg(REUSE));
+        assert_reused(&built["middle"], &selected["middle"]);
+        reject_modified_archive(&p, &built["base"]);
+    }
+
+    fn reject_modified_archive(p: &Project, base: &Value) {
+        let archive = metadata_path(base).with_extension("rlib");
+        let mtime = archive.metadata().unwrap().modified().unwrap();
+        let mut bytes = fs::read(&archive).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&archive, &bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_fallback(cached(p, "check").arg(REUSE));
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn empty_script_requires_local_run_evidence_and_fresh_inputs() {
+        Package::new("base", "1.0.0").publish();
+        Package::new("scripted", "1.0.0")
+            .file(
+                "build.rs",
+                r#"fn main() {
+                    println!("cargo:rerun-if-env-changed=REUSE_WIDE");
+                    println!("cargo:rustc-check-cfg=cfg(wide)");
+                    if std::env::var_os("REUSE_WIDE").is_some() {
+                        println!("cargo:rustc-cfg=wide");
+                    }
+                }"#,
+            )
+            .file(
+                "src/lib.rs",
+                "pub const SIZE: usize = if cfg!(wide) { 2 } else { 1 };",
+            )
+            .publish();
+        let p = app(
+            "base = '1'\nscripted = '1'",
+            "fn main() { let _: [(); 1] = [(); scripted::SIZE]; }",
+        );
+        let command = |action| {
+            let mut cmd = cached(&p, action);
+            cmd.arg(REUSE).env_remove("REUSE_WIDE");
+            cmd
+        };
+        let built = artifacts(&mut command("build"));
+        let selected = artifacts(&mut command("check"));
+        for name in ["base", "scripted"] {
+            assert_reused(&built[name], &selected[name]);
+        }
+
+        // Leave the ordinary short fingerprint, host binary and library intact.
+        let mut files = p.glob("target/debug/build/scripted/*/fingerprint/run-build-script-*.json");
+        let path = files.next().unwrap().unwrap();
+        assert!(files.next().is_none());
+        let saved = fs::read(&path).unwrap();
+        let mut run: Value = serde_json::from_slice(&saved).unwrap();
+        assert!(
+            run.as_object_mut()
+                .unwrap()
+                .remove("check_reuse_build_v1")
+                .is_some()
+        );
+        fs::write(&path, serde_json::to_vec(&run).unwrap()).unwrap();
+        let partial = artifacts(&mut command("check"));
+        assert_reused(&built["base"], &partial["base"]);
+        checked(&partial["scripted"], false);
+        assert_ne!(selected["app"]["filenames"], partial["app"]["filenames"]);
+
+        fs::write(&path, saved).unwrap();
+        let again = artifacts(&mut command("check"));
+        assert_reused(&built["scripted"], &again["scripted"]);
+        p.change_file(
+            "src/main.rs",
+            "fn main() { let _: [(); 2] = [(); scripted::SIZE]; }",
+        );
+        let changed = artifacts(command("check").env("REUSE_WIDE", "1"));
+        assert_reused(&built["base"], &changed["base"]);
+        checked(&changed["scripted"], false);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn restored_host_only_excludes_its_script_and_consumers() {
+        Package::new("seeded", "1.0.0")
+            .file("build.rs", "fn main() {}")
+            .file("src/lib.rs", "pub fn call() {}")
+            .publish();
+        Package::new("layer", "1.0.0")
+            .edition("2021")
+            .dep("seeded", "1")
+            .file("src/lib.rs", "pub use seeded::call;")
+            .publish();
+        Package::new("base", "1.0.0")
+            .file("src/lib.rs", "pub struct Token;")
+            .publish();
+        Package::new("kept", "1.0.0")
+            .edition("2021")
+            .dep("base", "1")
+            .file("build.rs", "fn main() {}")
+            .file("src/lib.rs", "pub fn accept(_: base::Token) {}")
+            .publish();
+        let p = app(
+            "layer = '1'\nkept = '1'\nbase = '1'",
+            "fn main() { layer::call(); kept::accept(base::Token); }",
+        );
+
+        // Keep the scripted package a dependency in both targets. Selecting
+        // it directly as a non-workspace root bypasses compiler publication.
+        p.cargo("build -p layer --target-dir seed")
+            .masquerade_as_nightly_cargo(&["build-cache", "check-reuse-build"])
+            .args(&["-Zbuild-cache", REUSE])
+            .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+            .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all")
+            .env("CARGO_LOG", "cargo::build_cache_report=debug")
+            .run();
+        let command = |action| {
+            let mut cmd = cached(&p, action);
+            cmd.arg(REUSE)
+                .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+                .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all");
+            cmd
+        };
+        let built = artifacts(
+            command("build")
+                .with_stderr_contains(r#"[..]"outcome":"installed"[..]"mode":"build","package":"seeded","target":"build-script-build"[..]"#)
+                .with_stderr_contains(r#"[..]"outcome":"miss"[..]"package":"layer"[..]"#),
+        );
+        let selected = artifacts(&mut command("check"));
+        for name in ["base", "kept"] {
+            assert_reused(&built[name], &selected[name]);
+        }
+        for name in ["seeded", "layer", "app"] {
+            checked(&selected[name], false);
+        }
+
+        // With the seeded host absent, the filtered graph must still
+        // verify kept. A bad run digest forces the plain graph. Restore it
+        // before testing malformed and mismatched host evidence separately.
+        let marker = |pattern| {
+            let mut paths = p.glob(pattern);
+            let path = paths.next().unwrap().unwrap();
+            assert!(paths.next().is_none());
+            path
+        };
+        let host = marker("target/debug/build/seeded/*/fingerprint/build-script-*.json");
+        let run = marker("target/debug/build/kept/*/fingerprint/run-build-script-*.json");
+        let wrong = Value::String("00".repeat(32));
+        for (path, bad) in [(&run, wrong.clone()), (&host, Value::Null), (&host, wrong)] {
+            let saved = fs::read(path).unwrap();
+            let mut record: Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(record.get("check_reuse_build_v1").is_some(), path == &run);
+            record["check_reuse_build_v1"] = bad;
+            fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+            let plain = artifacts(&mut command("check"));
+            fs::write(path, saved).unwrap();
+            assert_reused(&built["base"], &plain["base"]);
+            checked(&plain["kept"], path == &host);
+            assert_ne!(selected["app"]["filenames"], plain["app"]["filenames"]);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn unsupported_run_keeps_independent_script_evidence() {
+        Package::new("setsenv", "1.0.0")
+            .file(
+                "build.rs",
+                r#"fn main() { println!("cargo:rustc-env=VALUE=yes"); }"#,
+            )
+            .file("src/lib.rs", r#"pub const VALUE: &str = env!("VALUE");"#)
+            .publish();
+        Package::new("kept", "1.0.0")
+            .file("build.rs", "fn main() {}")
+            .file("src/lib.rs", "pub fn accept(_: &str) {}")
+            .publish();
+        let p = app(
+            "setsenv = '1'\nkept = '1'",
+            "fn main() { kept::accept(setsenv::VALUE); }",
+        );
+        let built = artifacts(cached(&p, "build").arg(REUSE));
+        // The host is eligible. Only the run lacks local evidence.
+        for (prefix, expected) in [("build-script", true), ("run-build-script", false)] {
+            let pattern = format!("target/debug/build/setsenv/*/fingerprint/{prefix}-*.json");
+            let mut paths = p.glob(&pattern);
+            let path = paths.next().unwrap().unwrap();
+            assert!(paths.next().is_none());
+            let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(record.get("check_reuse_build_v1").is_some(), expected);
+        }
+        let selected = artifacts(cached(&p, "check").arg(REUSE));
+        assert_reused(&built["kept"], &selected["kept"]);
+        checked(&selected["setsenv"], false);
+        checked(&selected["app"], false);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn generated_source() -> Project {
+        Package::new("base", "1.0.0")
+            .file("src/lib.rs", "pub const N: usize = 1;")
+            .publish();
+        Package::new("scripted", "1.0.0")
+            .edition("2021")
+            .dep("base", "1")
+            .file(
+                "build.rs",
+                r#"fn main() {
+                    println!("cargo:rerun-if-changed=build.rs");
+                    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                    std::fs::write(out.join("number.rs"), "1").unwrap();
+                }"#,
+            )
+            .file("src/lib.rs", r#"pub const SIZE: usize = base::N + include!(concat!(env!("OUT_DIR"), "/number.rs"));"#)
+            .publish();
+        app(
+            "scripted = '1'",
+            "fn main() { let _: [(); 2] = [(); scripted::SIZE]; }",
+        )
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn generated_source_under_a_linked_cargo_home() {
+        let p = generated_source();
+        let home = paths::root().join("linked-home");
+        std::os::unix::fs::symlink(paths::cargo_home(), &home).unwrap();
+        check_generated_home(&p, &home);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn generated_source_under_a_workspace_cargo_home() {
+        let p = generated_source();
+        check_generated_home(&p, &workspace_cargo_home(&p));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn workspace_cargo_home(p: &Project) -> std::path::PathBuf {
+        let home = p.root().join(".cargo");
+        fs::create_dir_all(&home).unwrap();
+        fs::copy(
+            paths::cargo_home().join("config.toml"),
+            home.join("config.toml"),
+        )
+        .unwrap();
+        home
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn workspace_sibling_lacks_script_proof() {
+        let p = workspace_script(r#"env!("FOOTER_PATH")"#);
+        // A valid run cannot vouch for a sibling with the same name and bytes.
+        p.change_file("shared/number.rs", "1");
+        let input = p.root().join("shared/number.rs");
+        assert_uncovered_input(&p, "FOOTER_PATH", &input, Some(&input));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn workspace_script_output_through_external_alias() {
+        let p = workspace_script(r#"concat!(env!("ALIAS_ROOT"), env!("OUT_DIR"), "/number.rs")"#);
+        // Prefix the absolute OUT_DIR with an external symlink. This reaches
+        // the same file as the direct spelling even on the very first Build.
+        let alias = paths::root().join("alias");
+        std::os::unix::fs::symlink("/", &alias).unwrap();
+        assert_uncovered_input(&p, "ALIAS_ROOT", &alias, None);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn workspace_script(input: &str) -> Project {
+        Package::new("scripted", "1.0.0")
+            .edition("2021")
+            .file(
+                "build.rs",
+                r#"fn main() {
+                    println!("cargo:rerun-if-changed=build.rs");
+                    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                    std::fs::write(out.join("number.rs"), "1").unwrap();
+                }"#,
+            )
+            .file(
+                "src/lib.rs",
+                &format!("pub const N: usize = include!({input});"),
+            )
+            .publish();
+        app("scripted = '1'", "fn main() { let _ = scripted::N; }")
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn assert_uncovered_input(p: &Project, key: &str, value: &Path, sibling: Option<&Path>) {
+        let home = workspace_cargo_home(p);
+        let mut generated = None;
+        artifacts_with_scripts(
+            cached(p, "build")
+                .arg(REUSE)
+                .env("CARGO_HOME", &home)
+                .env(key, value),
+            |out| assert!(generated.replace(out.join("number.rs")).is_none()),
+        );
+        let output = generated.unwrap();
+        assert!(output.starts_with(home.join("storage")), "{output:?}");
+        assert_eq!(fs::read(&output).unwrap(), b"1");
+        let relative = sibling.unwrap_or(&output).strip_prefix(p.root()).unwrap();
+        cargo_test_support::assert_deps_contains(
+            p,
+            "target/debug/build/scripted/*/fingerprint/dep-lib-scripted",
+            &[(2, relative.to_str().unwrap())],
+        );
+        let mut runs = p.glob("target/debug/build/scripted/*/fingerprint/run-build-script-*.json");
+        let path = runs.next().unwrap().unwrap();
+        assert!(runs.next().is_none());
+        let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(record["check_reuse_build_v1"].is_string(), "{path:?}");
+        assert_no_evidence(p, "target", "scripted", "lib-scripted");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn nested_generated_source_under_a_workspace_cargo_home() {
+        Package::new("scripted", "1.0.0")
+            .file(
+                "build.rs",
+                r#"fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::create_dir_all(out.join("nested")).unwrap();
+                std::fs::write(out.join("nested/number.rs"), "1").unwrap();
+            }"#,
+            )
+            .file(
+                "src/lib.rs",
+                r#"pub const N: usize = include!(concat!(env!("OUT_DIR"), "/nested/number.rs"));"#,
+            )
+            .publish();
+        let p = app("scripted = '1'", "fn main() { let _ = scripted::N; }");
+        let home = workspace_cargo_home(&p);
+        let mut generated = None;
+        artifacts_with_scripts(
+            cached(&p, "build").arg(REUSE).env("CARGO_HOME", &home),
+            |out| assert!(generated.replace(out.join("nested/number.rs")).is_none()),
+        );
+        let input = generated.unwrap();
+        assert!(input.starts_with(home.join("storage")), "{input:?}");
+        assert_eq!(fs::read(&input).unwrap(), b"1");
+        assert_no_evidence(&p, "target", "scripted", "lib-scripted");
+        cargo_test_support::assert_deps_contains(
+            &p,
+            "target/debug/build/scripted/*/fingerprint/dep-lib-scripted",
+            &[(2, input.strip_prefix(p.root()).unwrap().to_str().unwrap())],
+        );
+        let selected = artifacts(cached(&p, "check").arg(REUSE).env("CARGO_HOME", &home));
+        checked(&selected["scripted"], false);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn check_generated_home(p: &Project, home: &Path) {
+        let mut generated = None;
+        let built = artifacts_with_scripts(
+            cached(p, "build").arg(REUSE).env("CARGO_HOME", home),
+            |out| assert!(generated.replace(out.join("number.rs")).is_none()),
+        );
+        let input = generated.unwrap();
+        assert!(input.starts_with(home.join("storage")), "{input:?}");
+        assert_eq!(fs::read(&input).unwrap(), b"1");
+        let selected = artifacts(cached(p, "check").arg(REUSE).env("CARGO_HOME", home));
+        assert_reused(&built["scripted"], &selected["scripted"]);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn generated_source_requires_unchanged_installed_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let p = generated_source();
+        let mut generated = None;
+        let built = artifacts_with_scripts(cached(&p, "build").arg(REUSE), |out| {
+            assert!(generated.replace(out.join("number.rs")).is_none());
+        });
+        let selected = artifacts(cached(&p, "check").arg(REUSE));
+        assert_reused(&built["scripted"], &selected["scripted"]);
+        checked(&selected["app"], false);
+
+        let path = generated.unwrap();
+        assert!(path.starts_with(paths::cargo_home().join("storage")));
+        let metadata = path.metadata().unwrap();
+        assert!(metadata.permissions().readonly());
+        assert_eq!(fs::read(&path).unwrap(), b"1");
+        // Restore the sealed mode and timestamp after an equal-length edit.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, b"2").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(metadata.modified().unwrap())
+            .unwrap();
+        fs::set_permissions(&path, metadata.permissions()).unwrap();
+        // The fallback Check must consume the regenerated bytes. The damaged
+        // shared copy can still be in use by another target.
+        let mut local = None;
+        let partial = artifacts_with_scripts(cached(&p, "check").arg(REUSE), |out| {
+            assert!(local.replace(out.join("number.rs")).is_none());
+        });
+        let local = local.unwrap();
+        assert!(local.starts_with(p.build_dir()));
+        assert_eq!(fs::read(local).unwrap(), b"1");
+        assert_eq!(fs::read(path).unwrap(), b"2");
+        assert_reused(&built["base"], &partial["base"]);
+        checked(&partial["scripted"], false);
+        assert_ne!(selected["app"]["filenames"], partial["app"]["filenames"]);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn empty_script_output_requires_current_folder_receipt() {
+        Package::new("scripted", "1.0.0")
+            .file("build.rs", "fn main() {}")
+            .file("src/lib.rs", "pub fn call() {}")
+            .publish();
+        let p = app("scripted = '1'", "fn main() { scripted::call(); }");
+        let built = artifacts(cached(&p, "build").arg(REUSE));
+        let selected = artifacts(cached(&p, "check").arg(REUSE));
+        assert_reused(&built["scripted"], &selected["scripted"]);
+
+        // The host, run and library still have intact Check reuse evidence.
+        // Only the receipt for replaying the shared OUT_DIR is missing.
+        let mut receipts = p.glob("target/debug/build/scripted/**/shared-output-v1");
+        let receipt = receipts.next().unwrap().unwrap();
+        assert!(receipts.next().is_none());
+        let saved = fs::read(&receipt).unwrap();
+        fs::remove_file(&receipt).unwrap();
+        let fallback = artifacts(cached(&p, "check").arg(REUSE));
+        checked(&fallback["scripted"], false);
+        checked(&fallback["app"], false);
+        assert_eq!(fs::read(receipt).unwrap(), saved);
+    }
+
+    #[cargo_test]
+    fn multiple_scripts_cannot_supply_partial_proof() {
+        Package::new("scripted", "1.0.0")
+            .file(
+                "Cargo.toml",
+                r#"
+                cargo-features = ["multiple-build-scripts"]
+                [package]
+                name = "scripted"
+                version = "1.0.0"
+                edition = "2021"
+                build = ["first.rs", "second.rs"]
+            "#,
+            )
+            .file("first.rs", "fn main() {}")
+            .file("second.rs", "fn main() {}")
+            .file("src/lib.rs", "pub fn call() {}")
+            .publish();
+        let p = app("scripted = '1'", "fn main() { scripted::call(); }");
+        let command = |action| {
+            let mut cmd = cached(&p, action);
+            cmd.masquerade_as_nightly_cargo(&[
+                "build-cache",
+                "multiple-build-scripts",
+                "check-reuse-build",
+            ])
+            .arg(REUSE);
+            cmd
+        };
+        let mut runs = 0;
+        let _ = artifacts_with_scripts(&mut command("build"), |_| runs += 1);
+        assert_eq!(runs, 2);
+        let mut paths = p.glob("target/debug/build/scripted/*/fingerprint/lib-scripted.json");
+        let bytes = fs::read(paths.next().unwrap().unwrap()).unwrap();
+        let fingerprint: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(fingerprint.get("check_reuse_build_v1").is_none());
+        let fallback = artifacts(&mut command("check"));
+        checked(&fallback["scripted"], false);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn rebuilding_an_owner_does_not_certify_a_fresh_or_restored_script() {
+        Package::new("scripted", "1.0.0")
+            .file("build.rs", "fn main() {}")
+            .file(
+                "src/lib.rs",
+                r#"pub const KEY: &str = env!("SCRIPT_OWNER_KEY");"#,
+            )
+            .publish();
+        let p = app("scripted = '1'", "fn main() { let _ = scripted::KEY; }");
+        let cmd = |action, target: &str, key: &str| {
+            let mut cmd = cached(&p, action);
+            cmd.arg(REUSE)
+                .args(&["--target-dir", target])
+                .env("SCRIPT_OWNER_KEY", key);
+            cmd
+        };
+        let first = artifacts(&mut cmd("build", "target", "one"));
+        let reused = artifacts(&mut cmd("check", "target", "one"));
+        assert_reused(&first["scripted"], &reused["scripted"]);
+
+        let rebuilt = artifacts(cmd("build", "target", "two").with_stderr_contains(
+            r#"[..]"outcome":"fresh"[..]"mode":"run-custom-build"[..]"package":"scripted"[..]"#,
+        ));
+        assert_eq!(rebuilt["scripted"]["fresh"], false);
+        let host = rebuilt
+            .values()
+            .find(|a| a["target"]["name"] == "build-script-build")
+            .unwrap();
+        assert_eq!(host["fresh"], true);
+        checked(
+            &artifacts(&mut cmd("check", "target", "two"))["scripted"],
+            false,
+        );
+
+        // A cache hit for the script in a new target cannot create local
+        // evidence either, even though the library itself recompiles.
+        let remote = artifacts(
+            cmd("build", "other", "three")
+                .with_stderr_contains(
+                    r#"[..]"outcome":"installed"[..]"mode":"run-custom-build"[..]"package":"scripted"[..]"#,
+                )
+                .with_stderr_contains(r#"[..]"outcome":"miss"[..]"package":"scripted"[..]"#),
+        );
+        assert_eq!(remote["scripted"]["fresh"], false);
+        checked(
+            &artifacts(&mut cmd("check", "other", "three"))["scripted"],
+            false,
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn virtual_script_uses_the_verified_layout_only() {
+        if !crate::virtual_paths::supported() {
+            return;
+        }
+        Package::new("scripted", "1.0.0")
+            .file(
+                "build.rs",
+                r#"fn main() {
+                println!("cargo:rerun-if-changed=build.rs");
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("n.rs"), "42").unwrap();
+            }"#,
+            )
+            .file(
+                "src/lib.rs",
+                r#"pub const N: usize = include!(concat!(env!("OUT_DIR"), "/n.rs"));"#,
+            )
+            .publish();
+        let p = app(
+            "scripted = '1'",
+            "fn main() { let _: [(); 42] = [(); scripted::N]; }",
+        );
+        let flags = [REUSE, "-Zvirtual-paths"];
+        let built = artifacts(cached(&p, "build").args(&flags));
+        let selected = artifacts(cached(&p, "check").args(&flags));
+        assert_reused(&built["scripted"], &selected["scripted"]);
+        let changed = artifacts(
+            cached(&p, "check")
+                .args(&flags)
+                .args(&["--config", "virtual-paths.root='/alternate'"]),
+        );
+        checked(&changed["scripted"], false);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cargo_test]
+    fn shared_script_folder_requires_a_cache_enabled_probe() {
+        Package::new("scripted", "1.0.0")
+            .file("build.rs", "fn main() {}")
+            .file("src/lib.rs", "pub fn call() {}")
+            .publish();
+        let p = app("scripted = '1'", "fn main() { scripted::call(); }");
+        let mut out_dir = None;
+        let built = artifacts_with_scripts(cached(&p, "build").arg(REUSE), |out| {
+            out_dir = Some(out.to_owned());
+        });
+        let out = out_dir.unwrap();
+        assert!(out.starts_with(paths::cargo_home().join("storage")));
+        // Rebuild only the owner. The same fresh run and shared folder
+        // are visible even with the cache disabled.
+        fs::remove_file(metadata_path(&built["scripted"])).unwrap();
+        let mut inherited = None;
+        let rebuilt = artifacts_with_scripts(&mut reuse(&p, "build"), |out| {
+            inherited = Some(out.to_owned());
+        });
+        assert_eq!(inherited.as_ref(), Some(&out));
+        assert_eq!(rebuilt["scripted"]["fresh"], false);
+        let fallback = artifacts(&mut reuse(&p, "check"));
+        checked(&fallback["scripted"], false);
+    }
+
+    #[cargo_test]
+    fn shared_check_cannot_skip_mode_dependent_macro_expansion() {
+        let p = mode_dependent_macro();
+        cached(&p, "build").arg(REUSE).run();
+        cached(&p, "check")
+            .arg(REUSE)
+            .with_status(101)
+            .with_stderr_contains("[ERROR] mode-dependent expansion")
+            .run();
+    }
+
+    #[cargo_test]
+    fn registry_script_with_host_dependency_requires_ordinary_check() {
+        Package::new("helper", "1.0.0")
+            .file("src/lib.rs", "pub fn run() {}")
+            .publish();
+        Package::new("scripted", "1.0.0")
+            .edition("2021")
+            .build_dep("helper", "1")
+            .file("build.rs", "fn main() { helper::run(); }")
+            .file("src/lib.rs", "pub fn call() {}")
+            .publish();
+        let p = app("scripted = '1'", "fn main() { scripted::call(); }");
+        cached(&p, "build").arg(REUSE).run();
+        let fallback = artifacts(cached(&p, "check").arg(REUSE));
+        checked(&fallback["scripted"], false);
+        checked(&fallback["app"], false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cargo_test]
+    fn virtual_build_without_cache() {
+        if !crate::virtual_paths::supported() {
+            return;
+        }
+        let p = chain();
+        let built = artifacts(reuse(&p, "build").arg("-Zvirtual-paths"));
+        let selected = artifacts(reuse(&p, "check").arg("-Zvirtual-paths"));
+        for name in ["base", "middle"] {
+            assert_reused(&built[name], &selected[name]);
+        }
+        checked(&selected["app"], false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cargo_test]
+    fn virtual_build_requires_same_layout() {
+        if !crate::virtual_paths::supported() {
+            return;
+        }
+        let p = chain();
+        let flags = [REUSE, "-Zvirtual-paths"];
+        let built = artifacts(
+            cached(&p, "build")
+                .args(&flags)
+                .with_stderr_contains(BASE_COMPILED),
+        );
+        let selected = artifacts(cached(&p, "check").args(&flags));
+        for name in ["base", "middle"] {
+            assert_reused(&built[name], &selected[name]);
+        }
+        checked(&selected["app"], false);
+        assert_fallback(
+            cached(&p, "check")
+                .args(&flags)
+                .args(&["--config", "virtual-paths.root='/alternate'"]),
+        );
+    }
+}

@@ -66,6 +66,7 @@ use crate::util::{CargoResult, Rustc, StableHasher};
 use crate::workspace::profiles::Profiles;
 use crate::workspace::{PackageId, PackageSet, SourceId, TargetKind, Workspace};
 
+mod check_reuse;
 mod compile_filter;
 pub use compile_filter::{CompileFilter, FilterRule, LibRule};
 
@@ -238,7 +239,7 @@ fn compile_ws<'a>(
     // Custom executors can query the index through the build context.
     let private_build =
         exec.is_none() && !options.build_config.dry_run && !options.build_config.unit_graph;
-    let mut bcx = create_bcx_with_rustc(
+    let (mut bcx, raw_check) = create_bcx_with_rustc(
         ws,
         options,
         &interner,
@@ -256,6 +257,9 @@ fn compile_ws<'a>(
         bcx.packages.release_unused_index_entries();
     }
     crate::workspace::gc::auto_gc(bcx.gctx);
+    if let Some(raw) = raw_check {
+        return check_reuse::compile(&mut bcx, &interner, raw);
+    }
     let runner = BuildRunner::new(&bcx)?;
     if options.build_config.dry_run {
         runner.dry_run()
@@ -309,7 +313,7 @@ pub fn create_bcx<'a, 'gctx>(
     interner: &'a UnitInterner,
     logger: Option<&'a BuildLogger>,
 ) -> CargoResult<BuildContext<'a, 'gctx>> {
-    create_bcx_with_rustc(ws, options, interner, logger, None, false)
+    create_bcx_with_rustc(ws, options, interner, logger, None, false).map(|(bcx, _)| bcx)
 }
 
 #[tracing::instrument(name = "create_bcx", skip_all)]
@@ -320,7 +324,7 @@ fn create_bcx_with_rustc<'a, 'gctx>(
     logger: Option<&'a BuildLogger>,
     rustc: Option<Rustc>,
     private_build: bool,
-) -> CargoResult<BuildContext<'a, 'gctx>> {
+) -> CargoResult<(BuildContext<'a, 'gctx>, Option<check_reuse::RawGraph>)> {
     let CompileOptions {
         ref build_config,
         ref cli_features,
@@ -607,20 +611,41 @@ fn create_bcx_with_rustc<'a, 'gctx>(
         .requested_kinds
         .iter()
         .any(CompileKind::is_host);
+    // Keep deferred profiles and explicit host kinds only for opted-in Check.
+    let raw_check = if private_build
+        && gctx.cli_unstable().check_reuse_build
+        && matches!(build_config.intent, UserIntent::Check { test: false })
+        && build_config.requested_kinds == [CompileKind::Host]
+        && logger.is_none()
+        && !build_config.compile_time_deps_only
+        && !root_units.is_empty()
+    {
+        Some(check_reuse::RawGraph {
+            graph: unit_graph.clone(),
+            roots: root_units.clone(),
+            to_host: explicit_host_kind,
+        })
+    } else {
+        None
+    };
     // Rebuild the unit graph, replacing the explicit host targets with
     // CompileKind::Host, removing `artifact_target_for_features` and merging any dependencies
     // shared with build and artifact dependencies.
     //
     // NOTE: after this point, all units and the unit graph must be immutable.
-    let (root_units, scrape_units, unit_graph) = rebuild_unit_graph_shared(
+    let (root_units, mapping, unit_graph) = rebuild_unit_graph_shared(
         interner,
         unit_graph,
         &root_units,
-        &scrape_units,
         host_kind_requested.then_some(explicit_host_kind),
         build_config.compile_time_deps_only,
     );
 
+    let scrape_units = scrape_units
+        .iter()
+        .map(|unit| mapping[unit].clone())
+        .collect();
+    drop(mapping);
     let units: Vec<_> = unit_graph.keys().sorted().collect();
     let unit_to_index: HashMap<_, _> = units
         .iter()
@@ -774,7 +799,7 @@ where `<compatible-ver>` is the latest version supporting rustc {rustc_version}"
         scrape_units,
     )?;
 
-    Ok(bcx)
+    Ok((bcx, raw_check))
 }
 
 // Checks if a target path exists and is a source file, not a directory
@@ -914,10 +939,9 @@ fn rebuild_unit_graph_shared(
     interner: &UnitInterner,
     mut unit_graph: UnitGraph,
     roots: &[Unit],
-    scrape_units: &[Unit],
     to_host: Option<CompileKind>,
     compile_time_deps_only: bool,
-) -> (Vec<Unit>, Vec<Unit>, UnitGraph) {
+) -> (Vec<Unit>, HashMap<Unit, Unit>, UnitGraph) {
     let mut result = UnitGraph::default();
 
     // Map of the old unit to the new unit, used to avoid recursing into units
@@ -944,14 +968,8 @@ fn rebuild_unit_graph_shared(
             )
         })
         .collect();
-    // If no unit in the unit graph ended up having scrape units attached as dependencies,
-    // then they won't have been discovered in traverse_and_share and hence won't be in
-    // memo. So we filter out missing scrape units.
-    let new_scrape_units = scrape_units
-        .iter()
-        .map(|unit| memo.get(unit).unwrap().clone())
-        .collect();
-    (new_roots, new_scrape_units, result)
+    // Let callers translate any other retained units through the same mapping.
+    (new_roots, memo, result)
 }
 
 /// Recursive function for rebuilding the graph.

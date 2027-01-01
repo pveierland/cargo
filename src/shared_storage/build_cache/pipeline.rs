@@ -31,6 +31,7 @@ struct Pending {
     key: LookupKey,
     candidate: Candidate,
     local_registry: bool,
+    receipt: Option<blake3::Hash>,
     validation: Box<Validation>,
 }
 
@@ -138,6 +139,7 @@ impl UnitCache {
         local_registry: bool,
         validation: Box<Validation>,
         report: Option<&report::Measurement>,
+        receipt: Option<blake3::Hash>,
     ) -> PublicationStatus {
         let mut pipeline = self.pipeline.lock().unwrap();
         // A producer may have finished since the last check in the worker.
@@ -166,6 +168,7 @@ impl UnitCache {
                     key,
                     candidate,
                     local_registry,
+                    receipt,
                     validation,
                 },
             );
@@ -174,7 +177,7 @@ impl UnitCache {
         }
         drop(pipeline);
         if validation.unchanged(self) {
-            self.publish(key, candidate, local_registry)
+            self.publish(key, candidate, local_registry, receipt)
         } else {
             PublicationStatus::ChangedInputs
         }
@@ -202,7 +205,12 @@ impl UnitCache {
         drop(pipeline);
         for pending in ready {
             let status = if pending.validation.unchanged(self) {
-                self.publish(pending.key, pending.candidate, pending.local_registry)
+                self.publish(
+                    pending.key,
+                    pending.candidate,
+                    pending.local_registry,
+                    pending.receipt,
+                )
             } else {
                 PublicationStatus::ChangedInputs
             };
@@ -273,6 +281,31 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn receipt_requires_opt_in_and_successful_index_update() {
+        let (_dir, cache, key, candidate) = setup();
+        let root = &cache.store.layout.root;
+        let receipt = blake3::hash(b"receipt");
+        assert!(matches!(
+            cache.publish(key, candidate.clone(), false, None),
+            PublicationStatus::Local
+        ));
+        assert!(!root.join(".check-build-v1").exists());
+        let missing = Candidate::unconditional(ContentHash::of_bytes(b"missing"));
+        assert!(matches!(
+            cache.publish(key, missing, false, Some(receipt)),
+            PublicationStatus::IndexError
+        ));
+        assert!(!root.join(".check-build-v1").exists());
+        let entry = candidate.entry;
+        assert!(matches!(
+            cache.publish(key, candidate, false, Some(receipt)),
+            PublicationStatus::Local
+        ));
+        assert_eq!(authorship::read(root, entry), Some(receipt));
+    }
+
     #[test]
     fn provisional_publication() {
         enum Finish {
@@ -313,6 +346,9 @@ mod tests {
                 excluded: vec![],
                 links: None,
             });
+            let receipt = blake3::hash(b"receipt");
+            #[cfg(target_os = "linux")]
+            let issued = || authorship::read(&cache.store.layout.root, candidate.entry);
             let publish = |validation| {
                 Publication {
                     local_turn: None,
@@ -322,7 +358,7 @@ mod tests {
                     candidate: candidate.clone(),
                     validation,
                 }
-                .publish(None)
+                .publish(None, Some(receipt))
             };
             let available = || {
                 !cache
@@ -339,6 +375,8 @@ mod tests {
                     PublicationStatus::Abandoned
                 ));
                 assert!(!cache.waiting_for_inputs(UnitIndex(3)));
+                #[cfg(target_os = "linux")]
+                assert_eq!(issued(), None);
                 continue;
             }
             if !matches!(case, Finish::Failure) {
@@ -352,6 +390,8 @@ mod tests {
                     PublicationStatus::ChangedInputs
                 ));
                 assert!(!available());
+                #[cfg(target_os = "linux")]
+                assert_eq!(issued(), None);
                 continue;
             }
             assert!(matches!(
@@ -365,6 +405,8 @@ mod tests {
                 matches!(case, Finish::Private)
             );
             assert!(!available());
+            #[cfg(target_os = "linux")]
+            assert_eq!(issued(), None);
             let owner = dir.path().join("owner.lock");
             let supported = crate::util::flock::test_support::locking_supported(dir.path());
             let acquire = || crate::shared_storage::locking::try_lock_exclusive(&owner).unwrap();
@@ -393,6 +435,8 @@ mod tests {
                 available(),
                 matches!(case, Finish::Success | Finish::Private)
             );
+            #[cfg(target_os = "linux")]
+            assert_eq!(issued(), available().then_some(receipt));
             if supported {
                 assert_eq!(cache.retain_deferred_lease(UnitIndex(2), None), 0);
                 assert!(acquire().is_some());

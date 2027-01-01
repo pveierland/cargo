@@ -89,6 +89,7 @@ Each new feature described below should explain how to use it.
     * [build-std](#build-std) --- Builds the standard library instead of using pre-built binaries.
     * [build-std-features](#build-std-features) --- Sets features to use with the standard library.
     * [binary-dep-depinfo](#binary-dep-depinfo) --- Causes the dep-info file to track binary dependencies.
+    * [check-reuse-build](#check-reuse-build) --- Reuse verified registry build outputs when checking a project.
     * [checksum-freshness](#checksum-freshness) --- When passed, the decision as to whether a crate needs to be rebuilt is made using file checksums instead of the file mtime.
     * [panic-abort-tests](#panic-abort-tests) --- Allows running tests with the "abort" panic strategy.
     * [host-config](#host-config) --- Allows setting `[target]`-like configuration settings for host build targets.
@@ -668,6 +669,92 @@ that information for change-detection (if any binary dependency changes, then
 the crate will be rebuilt). The primary use case is for building the compiler
 itself, which has implicit dependencies on the standard library that would
 otherwise be untracked for change-detection.
+
+## check-reuse-build
+
+Use `-Zcheck-reuse-build` on both commands to try reusing registry
+dependencies from a previous build in the same build directory.
+
+```console
+$ cargo +nightly build --bin app -Zcheck-reuse-build
+$ cargo +nightly check --bin app -Zcheck-reuse-build
+```
+
+The build records digests of eligible registry outputs in their local
+fingerprints when it compiles them. It cannot add evidence to artifacts
+that were already fresh from an earlier, unflagged build. Those dependencies
+must be recompiled with the flag before a check can reuse them. If you
+used an earlier version of this experiment, a fresh compilation is also
+required when the recorded input policy changes. A cache restore alone
+cannot upgrade an older record.
+Set `CARGO_LOG=cargo::check_reuse=debug` to see why a check declined reuse.
+
+Select local binaries or ordinary libraries for the check. This experiment
+supports the host dev profile without an explicit target, custom rustflags,
+compiler wrappers or fine-grained locking. It requires exclusive access
+to the build directory. Use the same virtual layout and build cache mode
+for the build and the check.
+
+In every layout, Cargo reuses only ordinary registry libraries whose
+library dependencies are also eligible. A procedural macro can observe
+whether the compiler was asked to emit linked code. Cargo checks libraries
+that use procedural macros and their dependents as usual, even when the
+macro itself is fresh. A compiler output that depends on
+`CARGO_PRIMARY_PACKAGE` or the dynamic library search path is also
+ineligible. Those inputs can differ between invocations.
+
+Cargo checks compiler inputs even for libraries without a build script.
+An input outside the package and its own scripts’ output directories
+prevents reuse. This includes a file from another package’s `OUT_DIR`,
+even if a macro supplies its path. Links below these roots can also
+prevent reuse. Cargo relies on the registry checksum for package sources
+and verifies the contents of any package files retained in local dep-info,
+such as when `CARGO_HOME` is inside the build directory.
+
+For ordinary local build scripts, Cargo verifies the saved script output
+and the contents of generated files listed in compiler dep-info. It also
+checks that each script’s recorded output directory still matches its
+current location. If the target directory moved, a library could still
+contain the old value of `OUT_DIR`. Cargo checks it again.
+
+On Linux, a flagged build can also recover evidence for a registry library
+without a build script when it restores both compiler outputs into another
+target directory. Cargo keeps a bounded record in the local build cache
+after a flagged compilation. The entry, fingerprint, installed files,
+dep-info and diagnostics must match. This record stays local. Importing
+an entry from a provider alone cannot supply it. If the record is absent
+or no longer matches, Cargo checks the affected libraries as usual.
+
+On x86-64 Linux, `-Zbuild-cache` also allows a library with one observed build
+script without dependencies or a `links` key. The same flagged build must
+compile the script, run it and compile the library locally. Cargo verifies
+the executable, script output and all files in the shared output directory.
+The directory must be empty or contain only regular files at its top level.
+The script may emit cfg, check-cfg and rerun instructions. Linker options,
+environment settings, metadata, warnings and stderr prevent reuse.
+
+With `-Zbuild-cache`, if a current fingerprint lacks evidence for a library,
+a script executable or its run, Cargo retries once without those packages
+or their dependents. It verifies the remaining libraries again under new
+locks. If script verification fails, Cargo can still reuse libraries that
+need no build scripts.
+
+Cache verification, incremental
+seed restoration and generator planning disable this experiment. Shared and
+virtual builds also exclude shared object storage and custom codegen backends.
+
+Cargo verifies that every substituted registry library and its prerequisites
+are fresh and that the recorded files match. If no reusable graph passes
+verification or the configuration is unsupported, Cargo runs a normal
+check. It never builds missing registry libraries to fill a gap. The project
+and its path dependencies still use check mode. Their own build scripts
+and procedural macros can run as usual.
+
+Reusing a build can change the identities of downstream crates and which
+diagnostics you see for dependencies. JSON artifact messages for reused
+dependencies describe the actual build outputs, including the library
+archives. A later ordinary check may need to check the dependencies again.
+The flag is command-line only.
 
 ## checksum-freshness
 * Tracking issue: [#14136](https://github.com/rust-lang/cargo/issues/14136)

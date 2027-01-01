@@ -1,0 +1,515 @@
+//! Local integrity evidence for checking against an installed build.
+//!
+//! Write the evidence in the detailed fingerprint, before publishing the
+//! ordinary short hash. A rebuild with the feature off replaces both files,
+//! so it cannot accidentally renew evidence from an earlier build.
+
+use std::hash::Hasher;
+use std::io::{self, BufWriter, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use anyhow::{Context as _, ensure};
+use cargo_util::collections::{HashMap, HashSet};
+use itertools::Itertools as _;
+use serde::{Deserialize, Serialize};
+
+use super::dep_info::{DepInfoPathType, EncodedDepInfo, confined_file};
+use super::{BuildRunner, Fingerprint, Unit, UnitRead, dep_info_loc};
+use crate::compiler::custom_build::BuildScriptRunFiles;
+use crate::compiler::{CompileMode, UnitIndex};
+use crate::shared_storage::folders::Folders;
+use crate::shared_storage::{build_cache, open_regular_with_len};
+use crate::util::{CargoResult, StableHasher};
+use crate::workspace::PackageId;
+
+const LOCAL_SCRIPT: &[u8] = b"local-script-v1";
+const EVIDENCE_DOMAIN: &[u8] = b"cargo-check-reuse-build-v1";
+
+/// Package selection and the caller's library search path can affect
+/// rustc even when the ordinary local fingerprint is fresh.
+pub(super) fn invocation_env() -> [&'static str; 2] {
+    [
+        "CARGO_PRIMARY_PACKAGE",
+        cargo_util::paths::dylib_path_envvar(),
+    ]
+}
+
+pub(in crate::compiler) enum LocalProduct {
+    Compiler,
+    /// The original local Build receipt, bound to this exact cache entry.
+    Restored(blake3::Hash),
+    Script {
+        digest: blake3::Hash,
+        out: PathBuf,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct BuildProof {
+    // Only a verified script run can authorize files under this directory.
+    out: Option<PathBuf>,
+    pub(super) digest: blake3::Hash,
+}
+
+type Proof = Arc<OnceLock<BuildProof>>;
+
+/// A build script cannot run until its host executable is complete. A
+/// library cannot compile until its script finishes. Pass evidence along
+/// just these two edges, never across an attempt boundary or an rlib
+/// pipeline edge.
+#[derive(Default)]
+pub(in crate::compiler) struct CheckProofs(Mutex<HashMap<UnitIndex, Proof>>);
+
+impl CheckProofs {
+    fn slot(&self, index: UnitIndex) -> Proof {
+        self.0.lock().unwrap().entry(index).or_default().clone()
+    }
+}
+
+enum Output {
+    Library(Vec<LocalRun>),
+    Host(PathBuf),
+    Run(Box<Run>),
+}
+
+struct LocalRun {
+    files: BuildScriptRunFiles,
+    out: PathBuf,
+}
+
+struct Run {
+    files: BuildScriptRunFiles,
+    folders: Folders,
+}
+
+pub(super) struct Evidence {
+    cache: bool,
+    layout: Option<u64>,
+    checksum: String,
+    build: PathBuf,
+    workspace: PathBuf,
+    package: PathBuf,
+    dep_info: PathBuf,
+    messages: PathBuf,
+    output: Output,
+    input: Option<Proof>,
+    provided: Option<Proof>,
+}
+
+impl Evidence {
+    pub(super) fn for_build(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Box<Self>> {
+        if !runner.record_build_metadata {
+            return None;
+        }
+        Some(Box::new(Self::paths(runner, unit)?))
+    }
+
+    fn paths(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
+        let gctx = runner.bcx.gctx;
+        if !unit.pkg.package_id().source_id().is_registry() {
+            return None;
+        }
+        let cache = gctx.cli_unstable().build_cache;
+        let proof = |unit: &Unit| runner.check_proofs.slot(runner.bcx.unit_to_index[unit]);
+        let (output, input, provided) = if eligible(unit) {
+            let runs = runner
+                .unit_deps(unit)
+                .iter()
+                .map(|edge| &edge.unit)
+                .filter(|dep| dep.mode.is_run_custom_build());
+            let (script, local) = if cache {
+                (runs.at_most_one().ok()?.map(proof), Vec::new())
+            } else {
+                let local = runs
+                    .map(|run| LocalRun {
+                        files: BuildScriptRunFiles::for_unit(runner, run),
+                        out: runner.files().out_dir(run),
+                    })
+                    .collect();
+                (None, local)
+            };
+            (Output::Library(local), script, None)
+        } else if runner.bcx.can_reuse_observed_scripts()
+            && runner.unit_cache.is_some()
+            && unit.target.is_custom_build()
+            && unit.pkg.manifest().links().is_none()
+        {
+            if unit.mode.is_run_custom_build() {
+                let [host] = runner.unit_deps(unit) else {
+                    return None;
+                };
+                if host.unit.pkg != unit.pkg
+                    || host.unit.target != unit.target
+                    || host.unit.mode != CompileMode::Build
+                    || !runner.unit_deps(&host.unit).is_empty()
+                    || runner.planned_scripts.contains_key(unit)
+                {
+                    return None;
+                }
+                let files = BuildScriptRunFiles::for_unit(runner, unit);
+                (
+                    Output::Run(Box::new(Run {
+                        files,
+                        folders: Folders::of_user(gctx),
+                    })),
+                    Some(proof(&host.unit)),
+                    Some(proof(unit)),
+                )
+            } else if unit.mode == CompileMode::Build && runner.unit_deps(unit).is_empty() {
+                let path = runner
+                    .files()
+                    .build_script_dir(unit)
+                    .join(unit.target.crate_name());
+                (Output::Host(path), None, Some(proof(unit)))
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        Some(Self {
+            cache,
+            output,
+            input,
+            provided,
+            layout: gctx.virtual_paths.as_ref().map(|paths| {
+                let mut hash = StableHasher::new();
+                paths.hash_layout(&mut hash);
+                Hasher::finish(&hash)
+            }),
+            checksum: unit.pkg.summary().checksum()?.to_owned(),
+            build: super::build_root(runner),
+            workspace: runner.bcx.ws.root().to_owned(),
+            package: unit.pkg.root().to_owned(),
+            dep_info: dep_info_loc(runner, unit),
+            messages: runner.files().message_cache_path(unit),
+        })
+    }
+
+    pub(super) fn transferable(&self) -> bool {
+        self.cache && matches!(self.output, Output::Library(_)) && self.input.is_none()
+    }
+
+    /// A missing product is used for the read-only Check probe.
+    pub(super) fn digest(
+        &self,
+        fingerprint: &Fingerprint,
+        product: Option<LocalProduct>,
+    ) -> Option<BuildProof> {
+        // Only the original compiler can supply new evidence. A cache hit
+        // must reproduce it, including both installed files, the receiving
+        // fingerprint, diagnostics and regenerated dep-info.
+        let expected = match &product {
+            Some(LocalProduct::Restored(expected)) if self.transferable() => Some(*expected),
+            Some(LocalProduct::Restored(_)) => return None,
+            _ => None,
+        };
+        // Buffer headers and file contents together so BLAKE3 usually
+        // receives large, aligned updates.
+        let mut hash = BufWriter::with_capacity(64 * 1024, blake3::Hasher::new());
+        hash.write_all(EVIDENCE_DOMAIN).ok()?;
+        // Bind the input policy so an earlier producer that did not check
+        // these names cannot supply evidence for a new invocation.
+        for name in invocation_env() {
+            hash.write_all(name.as_bytes()).ok()?;
+            hash.write_all(&[0]).ok()?;
+        }
+        if self.cache || self.layout.is_some() {
+            hash.write_all(b"shared-or-virtual").ok()?;
+            hash.write_all(&[self.cache as u8, self.layout.is_some() as u8])
+                .ok()?;
+            hash.write_all(&self.layout.unwrap_or_default().to_le_bytes())
+                .ok()?;
+        }
+        hash.write_all(&(self.checksum.len() as u64).to_le_bytes())
+            .ok()?;
+        hash.write_all(self.checksum.as_bytes()).ok()?;
+        hash.write_all(&fingerprint.hash_u64().to_le_bytes()).ok()?;
+        if let Some(input) = &self.input {
+            hash.write_all(b"script-input").ok()?;
+            hash.write_all(input.get()?.digest.as_bytes()).ok()?;
+        }
+        let mut out = None;
+        match (&self.output, product) {
+            (
+                Output::Library(local),
+                None | Some(LocalProduct::Compiler | LocalProduct::Restored(_)),
+            ) => {
+                for run in local {
+                    let digest = run.files.local_script_digest(&run.out)?;
+                    hash.write_all(LOCAL_SCRIPT).ok()?;
+                    hash.write_all(digest.as_bytes()).ok()?;
+                }
+                let [a, b] = fingerprint.outputs.as_slice() else {
+                    return None;
+                };
+                let (metadata, archive) = if a.extension()? == "rmeta" {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                if metadata.extension()? != "rmeta" || archive.extension()? != "rlib" {
+                    return None;
+                }
+                digest_file(&mut hash, metadata)?;
+                digest_file(&mut hash, archive)?;
+                self.compiler_inputs(&mut hash)?;
+            }
+            (Output::Host(program), None | Some(LocalProduct::Compiler)) => {
+                let [executable] = fingerprint.outputs.as_slice() else {
+                    return None;
+                };
+                if executable != program {
+                    return None;
+                }
+                hash.write_all(b"script-host").ok()?;
+                digest_file(&mut hash, executable)?;
+                self.compiler_inputs(&mut hash)?;
+            }
+            (Output::Run(run), product) => {
+                let (digest, directory) = match product {
+                    Some(LocalProduct::Script { digest, out }) => (digest, out),
+                    None => run.files.script_digest(&run.folders, None)?,
+                    _ => return None,
+                };
+                out = Some(directory);
+                hash.write_all(b"script-run").ok()?;
+                hash.write_all(digest.as_bytes()).ok()?;
+            }
+            _ => return None,
+        }
+        let actual = hash.into_inner().ok()?.finalize();
+        if expected.is_some_and(|digest| digest != actual) {
+            tracing::debug!(target: "cargo::check_reuse", "restored build receipt changed");
+            return None;
+        }
+        Some(BuildProof {
+            digest: actual,
+            out,
+        })
+    }
+
+    /// Expose the proof to the next job only after the publication marker
+    /// was written, or the recorded evidence was checked successfully.
+    pub(super) fn provide(&self, proof: BuildProof) {
+        if let Some(provided) = &self.provided {
+            provided.set(proof).expect("script unit visited twice");
+        }
+    }
+
+    fn compiler_inputs(&self, hash: &mut BufWriter<blake3::Hasher>) -> Option<()> {
+        // Even an unscripted library can include an external file. Bind
+        // the count on every compiler receipt, including zero, so evidence
+        // predating the checks on original paths cannot match.
+        let (file, len) = open_regular_with_len(&self.dep_info).ok()?;
+        if len > 4 << 20 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        if file.take(len + 1).read_to_end(&mut bytes).ok()? as u64 != len {
+            return None;
+        }
+        digest_header(hash, &self.dep_info, len)?;
+        hash.write_all(&bytes).ok()?;
+        let files = EncodedDepInfo::parse(&bytes)?.files;
+        hash.write_all(&(files.len() as u64).to_le_bytes()).ok()?;
+        for (kind, relative, _) in files {
+            let path = match kind {
+                DepInfoPathType::BuildRootRelative => self.build.join(&relative),
+                DepInfoPathType::WorkspaceRootRelative if !relative.is_absolute() => {
+                    self.workspace.join(&relative)
+                }
+                _ => return None,
+            };
+            // A shared run digest covers all regular top-level files. Its
+            // proof must belong to this unit and match the exact spelling.
+            if let Some(out) = self
+                .input
+                .as_ref()
+                .and_then(|proof| proof.get()?.out.as_ref())
+                && out.join(path.file_name()?).as_os_str() == path.as_os_str()
+            {
+                continue;
+            }
+            if kind != DepInfoPathType::BuildRootRelative {
+                return None;
+            }
+            // Registry files normally disappear during translation. They
+            // remain build-relative when CARGO_HOME is under the build root.
+            let package = self.package.starts_with(&self.build) && path.starts_with(&self.package);
+            let generated = matches!(&self.output, Output::Library(local)
+                if local.iter().any(|run| path.starts_with(&run.out)));
+            if relative.is_absolute() || !(package || generated) {
+                return None;
+            }
+            let resolved = confined_file(&self.build, &relative)?;
+            if !(package && self.build.join(&resolved).starts_with(&self.package))
+                && resolved.as_os_str() != relative.as_os_str()
+            {
+                return None;
+            }
+            // An empty include_bytes! input is valid.
+            digest_regular(hash, &path)?;
+        }
+        match self.messages.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_file() => {
+                let report = build_cache::silent_build_report(&self.messages)?;
+                digest_header(hash, &self.messages, report.len() as u64)?;
+                hash.write_all(report.as_bytes()).ok()?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+pub(in crate::compiler) fn eligible(unit: &Unit) -> bool {
+    unit.mode == CompileMode::Build
+        && unit.pkg.package_id().source_id().is_registry()
+        && unit.target.is_lib()
+        && !unit.target.proc_macro()
+        && !unit.profile.incremental
+}
+
+fn digest_file(hash: &mut BufWriter<blake3::Hasher>, path: &Path) -> Option<()> {
+    (digest_regular(hash, path)? != 0).then_some(())
+}
+
+fn digest_regular(hash: &mut BufWriter<blake3::Hasher>, path: &Path) -> Option<u64> {
+    let (file, len) = open_regular_with_len(path).ok()?;
+    digest_header(hash, path, len)?;
+    (io::copy(&mut file.take(len.checked_add(1)?), hash).ok()? == len).then_some(len)
+}
+
+fn digest_header(hash: &mut BufWriter<blake3::Hasher>, path: &Path, len: u64) -> Option<()> {
+    let name = path.file_name()?.as_encoded_bytes();
+    hash.write_all(&(name.len() as u64).to_le_bytes()).ok()?;
+    hash.write_all(name).ok()?;
+    hash.write_all(&len.to_le_bytes()).ok()
+}
+
+pub(super) fn serialize(
+    fingerprint: &Fingerprint,
+    digest: blake3::Hash,
+) -> serde_json::Result<String> {
+    #[derive(Serialize)]
+    struct WithEvidence<'a> {
+        #[serde(flatten)]
+        fingerprint: &'a Fingerprint,
+        check_reuse_build_v1: &'a str,
+    }
+    serde_json::to_string(&WithEvidence {
+        fingerprint,
+        check_reuse_build_v1: digest.to_hex().as_str(),
+    })
+}
+
+/// Called only after the ordinary freshness check, under the same lock.
+pub(in crate::compiler) fn reuse_build_metadata(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<()> {
+    let expected = read_receipt(runner, unit)?.context("missing local build evidence")?;
+    verify(runner, unit, expected)
+}
+
+/// A restored build or an unsupported script can lack local evidence. Keep
+/// absence distinct from a malformed receipt. Never carry positive evidence
+/// into a smaller graph, which must acquire its own locks and recheck every
+/// surviving unit.
+pub(in crate::compiler) fn verify_shared_inputs<'a>(
+    runner: &BuildRunner<'_, '_>,
+    inputs: impl Iterator<Item = &'a Unit>,
+) -> CargoResult<HashSet<PackageId>> {
+    let mut missing = HashSet::default();
+    let mut hosts = Vec::new();
+    let mut runs = Vec::new();
+    let mut libraries = Vec::new();
+    for unit in inputs {
+        let Some(expected) = read_receipt(runner, unit)
+            .with_context(|| format!("reading build evidence for {}", unit.pkg))?
+        else {
+            missing.insert(unit.pkg.package_id());
+            continue;
+        };
+        if !unit.target.is_custom_build() {
+            libraries.push((unit, expected));
+        } else if unit.mode.is_run_custom_build() {
+            runs.push((unit, expected));
+        } else {
+            hosts.push((unit, expected));
+        }
+    }
+    // Each run consumes a verified host proof. If we must retry, defer
+    // verification of surviving packages to the new graph. Still reject
+    // a bad host digest even when the corresponding run lacks evidence.
+    for (unit, expected) in hosts {
+        if missing.is_empty() || missing.contains(&unit.pkg.package_id()) {
+            verify(runner, unit, expected)
+                .with_context(|| format!("checking host evidence for {}", unit.pkg))?;
+        }
+    }
+    if missing.is_empty() {
+        // Libraries consume the proofs of their own script runs.
+        for (unit, expected) in runs.into_iter().chain(libraries) {
+            verify(runner, unit, expected)
+                .with_context(|| format!("checking build evidence for {}", unit.pkg))?;
+        }
+    }
+    Ok(missing)
+}
+
+fn read_receipt(runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Option<blake3::Hash>> {
+    // Only an absent field in an otherwise current fingerprint is a gap.
+    // In particular, explicit null and malformed digests are errors.
+    fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+        String::deserialize(de).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    struct Recorded {
+        #[serde(flatten)]
+        fingerprint: Fingerprint,
+        #[serde(default, deserialize_with = "present")]
+        check_reuse_build_v1: Option<String>,
+    }
+
+    let loc = UnitRead::require(runner, unit)
+        .marker()
+        .with_extension("json");
+    let (file, len) = open_regular_with_len(&loc).context("missing build fingerprint")?;
+    ensure!(len <= 4 << 20, "oversized build fingerprint");
+    let mut bytes = Vec::with_capacity(len as usize);
+    let count = file.take(len + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        count as u64 == len,
+        "build fingerprint changed while reading"
+    );
+    let recorded = serde_json::from_slice::<Recorded>(&bytes)
+        .context("missing or invalid evidence from a flagged build")?;
+    let fingerprint = runner
+        .fingerprints
+        .get(unit)
+        .context("no current fingerprint")?;
+    ensure!(
+        recorded.fingerprint.hash_u64() == fingerprint.hash_u64(),
+        "build fingerprint changed"
+    );
+    Ok(recorded
+        .check_reuse_build_v1
+        .map(blake3::Hash::from_hex)
+        .transpose()?)
+}
+
+fn verify(runner: &BuildRunner<'_, '_>, unit: &Unit, expected: blake3::Hash) -> CargoResult<()> {
+    let fingerprint = &runner.fingerprints[unit];
+    let files = Evidence::paths(runner, unit).context("unsupported build dependency")?;
+    let actual = files
+        .digest(fingerprint, None)
+        .context("unavailable build outputs or diagnostics")?;
+    ensure!(actual.digest == expected, "build output digest changed");
+    files.provide(actual);
+    Ok(())
+}

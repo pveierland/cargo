@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 
+use super::super::check_reuse::Evidence;
 use super::super::{DirtyReason, Fingerprint, UnitFingerprintUpdate, write_fingerprint};
 use super::UnitPreparation;
 use super::storage::{UnitStorageMutation, UnitStoragePublisher};
@@ -211,13 +212,15 @@ impl InvalidatedUnit {
             Some(publisher) => publisher.store()?,
             None => None,
         };
-        self.fingerprint_publisher.publish()?;
+        let receipt = self
+            .fingerprint_publisher
+            .publish(state.local_product.take())?;
         let mut edit = state.cache_edit.take();
         if let Some(publication) = state.cache_publication.take() {
             if let Some(report) = &state.measurement {
                 report.entry.set(Some(publication.entry()));
             }
-            let status = publication.publish(state.measurement.as_deref());
+            let status = publication.publish(state.measurement.as_deref(), receipt);
             // A successful built-in index update is also a baseline. The
             // other local-only publications (registry fallbacks and split
             // DWARF) never carry edit hints.
@@ -247,6 +250,8 @@ pub(in crate::compiler::fingerprint) struct UnitFingerprintPublisher {
     fingerprint: Arc<Fingerprint>,
     /// Adjusts the fingerprint once the unit has run, before it is written.
     update: Option<UnitFingerprintUpdate>,
+    /// Optional evidence for a later check using these build products.
+    evidence: Option<Box<Evidence>>,
 }
 
 impl UnitFingerprintPublisher {
@@ -254,19 +259,42 @@ impl UnitFingerprintPublisher {
         hash_path: PathBuf,
         fingerprint: Arc<Fingerprint>,
         update: Option<UnitFingerprintUpdate>,
+        evidence: Option<Box<Evidence>>,
     ) -> Self {
         Self {
             hash_path,
             fingerprint,
             update,
+            evidence,
         }
     }
 
-    fn publish(self) -> CargoResult<()> {
+    fn publish(
+        self,
+        product: Option<super::super::LocalProduct>,
+    ) -> CargoResult<Option<blake3::Hash>> {
+        let compiled = matches!(product, Some(super::super::LocalProduct::Compiler));
         if let Some(update) = self.update {
             update(&self.fingerprint)?;
         }
-        write_fingerprint(&self.hash_path, &self.fingerprint)
+        let evidence = self
+            .evidence
+            .as_deref()
+            .zip(product)
+            .and_then(|(files, product)| files.digest(&self.fingerprint, Some(product)));
+        write_fingerprint(
+            &self.hash_path,
+            &self.fingerprint,
+            evidence.as_ref().map(|proof| proof.digest),
+        )?;
+        if let Some((files, proof)) = self.evidence.zip(evidence) {
+            let digest = proof.digest;
+            files.provide(proof);
+            if compiled && files.transferable() {
+                return Ok(Some(digest));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -352,6 +380,7 @@ impl UnitMutation {
                 unit.hash_path.clone(),
                 fingerprint,
                 update,
+                None,
             ),
             output_mutation,
         }
@@ -452,7 +481,7 @@ mod tests {
             TestUnitOutputs::BuildScriptRun,
             Some(update),
         );
-        let err = mutation.fingerprint_publisher.publish().err().unwrap();
+        let err = mutation.fingerprint_publisher.publish(None).err().unwrap();
         assert_eq!(err.to_string(), "distinctive update failure");
         assert_eq!(fs::read_to_string(&unit.hash_path).unwrap(), "");
         assert_eq!(fs::read_to_string(&json_path).unwrap(), "{\"old\": true}");
@@ -495,7 +524,7 @@ mod tests {
             Some(update),
         );
         let fingerprint = Arc::clone(&mutation.fingerprint_publisher.fingerprint);
-        mutation.fingerprint_publisher.publish().unwrap();
+        mutation.fingerprint_publisher.publish(None).unwrap();
 
         let json = fs::read_to_string(unit.hash_path.with_extension("json")).unwrap();
         assert!(json.contains("updated"));

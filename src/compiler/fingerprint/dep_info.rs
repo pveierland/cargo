@@ -394,6 +394,16 @@ impl EncodedDepInfo {
     }
 }
 
+/// Compiler environment observations before and after local fingerprint filtering.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TranslatedEnv {
+    pub(crate) inherited: Vec<String>,
+    /// A fresh Build fingerprint alone cannot establish these values for Check.
+    pub(crate) uses_invocation_env: bool,
+    /// Resolving a link can hide a generated input or change the name rustc read.
+    pub(crate) ambiguous_input: bool,
+}
+
 /// Parses the dep-info file coming out of rustc into a Cargo-specific format.
 ///
 /// This function will parse `rustc_dep_info` as a makefile-style dep info to
@@ -423,7 +433,7 @@ impl EncodedDepInfo {
 /// The `env_config` argument is a set of environment variables that are
 /// defined in `[env]` table of the `config.toml`.
 ///
-/// Return the names of the variables that the compiler inherited.
+/// Return the inherited variables and observations needed for Build reuse.
 ///
 /// Only a restored registry unit can supply `direct_paths` for a fresh
 /// symlink-free lookup of package inputs that would be discarded.
@@ -439,16 +449,25 @@ pub(crate) fn translate_dep_info(
     track_links: Option<&super::SourcePolicy>,
     env_config: &Arc<HashMap<String, OsString>>,
     direct_paths: Option<&crate::shared_storage::store::DirectPaths<'_>>,
-) -> CargoResult<Vec<String>> {
+    check_local_inputs: bool,
+) -> CargoResult<TranslatedEnv> {
     let depinfo = parse_rustc_dep_info(rustc_dep_info)?;
 
     let original_ws = ws_root;
     let original_pkg = pkg_root;
+    let original_build = build_root;
     let build_root = crate::util::try_canonicalize(build_root)?;
     let pkg_root = crate::util::try_canonicalize(pkg_root)?;
     let ws_root = crate::util::try_canonicalize(ws_root)?;
     let package_in_workspace = pkg_root.starts_with(&ws_root);
     let mut on_disk_info = EncodedDepInfo::default();
+    // Check the raw observations before removing values Cargo sets.
+    let invocation_env = super::check_reuse::invocation_env();
+    let uses_invocation_env = depinfo.env.iter().any(|(name, _)| {
+        invocation_env
+            .iter()
+            .any(|key| name == key || (cfg!(windows) && name.eq_ignore_ascii_case(key)))
+    });
     on_disk_info.env = depinfo.env;
 
     // This is a bit of a tricky statement, but here we're *removing* the
@@ -488,7 +507,8 @@ pub(crate) fn translate_dep_info(
             || key == CARGO_ENV
     });
 
-    let serialize_path = |file, files: &mut Vec<_>| {
+    let mut ambiguous_input = false;
+    let mut serialize_path = |file, files: &mut Vec<_>| {
         // The path may be absolute or relative, canonical or not. Make sure
         // it is canonicalized so we are comparing the same kinds of paths.
         let abs_file = rustc_cwd.join(file);
@@ -505,9 +525,37 @@ pub(crate) fn translate_dep_info(
         // If canonicalization fails, just use the abs path. There is currently
         // a bug where --remap-path-prefix is affecting .d files, causing them
         // to point to non-existent paths.
-        let canon_file =
-            crate::util::try_canonicalize(&abs_file).unwrap_or_else(|_| abs_file.clone());
+        let canon_file = crate::util::try_canonicalize(&abs_file).unwrap_or_else(|_| {
+            ambiguous_input |= check_local_inputs;
+            abs_file.clone()
+        });
 
+        if check_local_inputs {
+            // Check before filtering registry sources. A generated link
+            // into the package would otherwise leave no recorded input.
+            // Permit a symlinked root and ordinary package paths like
+            // src/../README.md, but never a link below either root.
+            let direct = if let Ok(relative) = abs_file
+                .strip_prefix(original_pkg)
+                .or_else(|_| abs_file.strip_prefix(&pkg_root))
+            {
+                canon_file.strip_prefix(&pkg_root).is_ok_and(|resolved| {
+                    relative == resolved
+                        || (has_parent(relative)
+                            && confined_file(&pkg_root, relative).as_deref() == Some(resolved))
+                })
+            } else if let Ok(relative) = abs_file.strip_prefix(original_build) {
+                canon_file.strip_prefix(&build_root).ok() == Some(relative)
+            } else {
+                // Outside both roots we check the exact spelling. A sealed
+                // script directory may have a symlinked Cargo home. Only a
+                // direct child of that verified directory can supply proof
+                // in Evidence::compiler_inputs. Reject aliases into either
+                // root here, before filtering or relativizing loses the name.
+                !canon_file.starts_with(&pkg_root) && !canon_file.starts_with(&build_root)
+            };
+            ambiguous_input |= !direct;
+        }
         let (ty, path) = if let Ok(stripped) = canon_file.strip_prefix(&build_root) {
             (DepInfoPathType::BuildRootRelative, stripped)
         } else if let Ok(stripped) = canon_file.strip_prefix(&pkg_root) {
@@ -516,6 +564,12 @@ pub(crate) fn translate_dep_info(
             }
             (DepInfoPathType::PackageRootRelative, stripped)
         } else if package_in_workspace && let Ok(stripped) = canon_file.strip_prefix(&ws_root) {
+            // Preserve ordinary workspace-relative tracking when a registry
+            // lives in the workspace. A script proof can cover a file here
+            // only if relativizing it has not hidden an alias.
+            ambiguous_input |= check_local_inputs
+                && !allow_package
+                && original_ws.join(stripped).as_os_str() != abs_file.as_os_str();
             (DepInfoPathType::WorkspaceRootRelative, stripped)
         } else {
             // It's definitely not target root relative, but this is an absolute path (since it was
@@ -629,7 +683,11 @@ pub(crate) fn translate_dep_info(
     let inherited = (on_disk_info.env.into_iter())
         .map(|(name, _)| name)
         .filter(|name| !rustc_cmd.get_envs().contains_key(name));
-    Ok(inherited.collect())
+    Ok(TranslatedEnv {
+        inherited: inherited.collect(),
+        uses_invocation_env,
+        ambiguous_input,
+    })
 }
 
 /// Resolve a relative file while checking the entire original traversal.

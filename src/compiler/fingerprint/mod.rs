@@ -393,6 +393,11 @@
 //! [`CompileMode::RunCustomBuild`]: crate::compiler::CompileMode::RunCustomBuild
 //! [`A-rebuild-detection`]: https://github.com/rust-lang/cargo/issues?q=is%3Aissue+is%3Aopen+label%3AA-rebuild-detection
 
+mod check_reuse;
+pub(super) use self::check_reuse::{
+    CheckProofs, LocalProduct, eligible as eligible_build_library, reuse_build_metadata,
+    verify_shared_inputs,
+};
 pub(super) mod clippy;
 mod dep_info;
 mod dirty_reason;
@@ -663,7 +668,8 @@ pub(super) fn prepare_unit(
         UnitPreparation::BuildScriptRun => Some(prepare_fingerprint_update(build_runner, unit)?),
         UnitPreparation::Compilation { .. } => None,
     };
-    let publisher = UnitFingerprintPublisher::new(hash_path, fingerprint, update);
+    let evidence = check_reuse::Evidence::for_build(build_runner, unit);
+    let publisher = UnitFingerprintPublisher::new(hash_path, fingerprint, update, evidence);
     let dirty = DirtyUnit::prepare(build_runner, unit, preparation, dirty_reason, publisher)?;
     Ok(PreparedUnit::Dirty { unit: dirty })
 }
@@ -2366,7 +2372,11 @@ fn local_fingerprints_deps(
 
 /// Writes the short fingerprint hash value to `<loc>`
 /// and logs detailed JSON information to `<loc>.json`.
-fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
+fn write_fingerprint(
+    loc: &Path,
+    fingerprint: &Fingerprint,
+    evidence: Option<blake3::Hash>,
+) -> CargoResult<()> {
     debug_assert_ne!(fingerprint.rustc, 0);
     // fingerprint::new().rustc == 0, make sure it doesn't make it to the file system.
     // This is mostly so outside tools can reliably find out what rust version this file is for,
@@ -2374,7 +2384,10 @@ fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
     let hash = fingerprint.hash_u64();
     debug!("write fingerprint ({:x}) : {}", hash, loc.display());
 
-    let json = serde_json::to_string(fingerprint)?;
+    let json = match evidence {
+        Some(digest) => check_reuse::serialize(fingerprint, digest)?,
+        None => serde_json::to_string(fingerprint)?,
+    };
     if cfg!(debug_assertions) {
         let f: Fingerprint = serde_json::from_str(&json).unwrap();
         assert_eq!(f.hash_u64(), hash);
@@ -2405,7 +2418,7 @@ pub fn prepare_init(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Carg
 
 /// Returns the location that the dep-info file will show up at
 /// for the [`Unit`] specified.
-pub fn dep_info_loc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> PathBuf {
+pub fn dep_info_loc(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> PathBuf {
     build_runner.files().fingerprint_file_path(unit, "dep-")
 }
 

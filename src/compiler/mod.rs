@@ -275,6 +275,100 @@ impl PlannedWork {
     }
 }
 
+/// Every producer and its prerequisites must be fresh. Keep their exact
+/// observations under the exclusive directory lock. Unrelated build scripts
+/// and proc macros are still ordinary Check jobs and may need rebuilding.
+fn inspect_build_inputs(
+    runner: &mut BuildRunner<'_, '_>,
+    producers: &HashSet<Unit>,
+    missing_inputs: &mut HashSet<PackageId>,
+) -> Option<Vec<PlannedJob>> {
+    let mut pending: Vec<_> = producers.iter().collect();
+    pending.sort_unstable_by_key(|unit| runner.bcx.unit_to_index[*unit]);
+    let mut inputs = Vec::with_capacity(runner.bcx.unit_to_index.len());
+    while let Some(unit) = pending.pop() {
+        if !runner.compiled.insert(unit.clone()) {
+            continue;
+        }
+        if unit.mode.is_check() {
+            tracing::debug!(target: "cargo::check_reuse", "build depends on a Check unit for {}", unit.pkg);
+            return None;
+        }
+        pending.extend(runner.scheduled_deps(unit).iter().map(|dep| &dep.unit));
+        let rebuild = RebuildPolicy::IfStale;
+        let observation = fingerprint::inspect_unit(runner, unit, rebuild).inspect_err(|err| {
+            tracing::debug!(target: "cargo::check_reuse", "cannot inspect {}: {err:#}", unit.pkg);
+        }).ok()?;
+        if let Some(reason) = &observation.dirty_reason {
+            tracing::debug!(target: "cargo::check_reuse", "stale {}: {reason:?}", unit.pkg);
+            return None;
+        }
+        let work = if unit.mode.is_run_custom_build() {
+            PlannedWork::BuildScript { observation }
+        } else {
+            PlannedWork::Compile {
+                observation,
+                rebuild,
+            }
+        };
+        inputs.push(PlannedJob {
+            unit: unit.clone(),
+            index: runner.bcx.unit_to_index[unit],
+            work,
+        });
+    }
+    // Even a build with caching disabled can inherit a shared folder from
+    // a previous invocation. It cannot establish local script provenance.
+    if !runner.bcx.gctx.cli_unstable().build_cache
+        && inputs.iter().any(|job| {
+            job.unit.mode.is_run_custom_build()
+                && runner
+                    .build_explicit_deps
+                    .get(&job.unit)
+                    .is_some_and(|deps| deps.shared_out_dir.is_some())
+        })
+    {
+        tracing::debug!(target: "cargo::check_reuse", "shared script output requires the build cache");
+        return None;
+    }
+    // Check the two non-pipelined script edges before the owner libraries.
+    if runner.bcx.gctx.cli_unstable().build_cache {
+        let mut scripts = inputs
+            .iter()
+            .map(|job| &job.unit)
+            .filter(|unit| !producers.contains(*unit));
+        if scripts.any(|unit| {
+            !unit.target.is_custom_build()
+                || runner.unit_cache.is_none()
+                || runner.unit_deps(unit) != runner.scheduled_deps(unit)
+        }) {
+            return None;
+        }
+        *missing_inputs = fingerprint::verify_shared_inputs(
+            runner,
+            inputs.iter().map(|job| &job.unit),
+        )
+        .inspect_err(|err| {
+            tracing::debug!(target: "cargo::check_reuse", "cannot certify build inputs: {err:#}");
+        })
+        .ok()?;
+        if !missing_inputs.is_empty() {
+            tracing::debug!(target: "cargo::check_reuse", ?missing_inputs, "inputs without local evidence");
+            return None;
+        }
+        return Some(inputs);
+    }
+    for job in &inputs {
+        if producers.contains(&job.unit)
+            && let Err(err) = fingerprint::reuse_build_metadata(runner, &job.unit)
+        {
+            tracing::debug!(target: "cargo::check_reuse", "cannot reuse {}: {err:#}", job.unit.pkg);
+            return None;
+        }
+    }
+    Some(inputs)
+}
+
 /// Inspect every job before accepting any of them. A later sibling can
 /// require releasing the same lock, even when it is not a dependency.
 fn plan<'gctx>(
@@ -282,9 +376,10 @@ fn plan<'gctx>(
     jobs: &mut JobQueue<'gctx>,
     exec: &Arc<dyn Executor>,
     prefetch: Option<&crate::shared_storage::build_cache::UnitCache>,
+    inputs: Option<Vec<PlannedJob>>,
 ) -> CargoResult<PlanOutcome> {
     let bcx = build_runner.bcx;
-    let mut planned = Vec::with_capacity(bcx.unit_to_index.len());
+    let mut planned = inputs.unwrap_or_else(|| Vec::with_capacity(bcx.unit_to_index.len()));
     // A root may first be visited as a dependency of another root.
     let mut forced = HashSet::default();
     if bcx.build_config.force_rebuild {
@@ -693,6 +788,14 @@ fn rustc(
     let release_on_bypass =
         cache_recipe.is_ok() && (package_id.source_id().is_registry() || seed.is_some());
     let scripted = unit.pkg.has_custom_build();
+    // Local compiler evidence is independent of cache publication.
+    let check_local_inputs = build_runner.record_build_metadata
+        && (fingerprint::eligible_build_library(unit)
+            || (unit.target.is_custom_build() && build_runner.bcx.can_reuse_observed_scripts()));
+    let recover_receipt = build_runner.record_build_metadata
+        && !scripted
+        && unit.pkg.manifest().links().is_none()
+        && fingerprint::eligible_build_library(unit);
     if seed.is_some() && build_runner.files().physical_seeds.is_some() {
         // Bubblewrap always sets PWD after changing directory, even with
         // --unsetenv. Match the actual process for lookup and dep-info.
@@ -764,9 +867,10 @@ fn rustc(
             }
             Ok(())
         };
-        let translate =
+        let mut can_record = false;
+        let mut translate =
             |raw: &Path, dest: &Path, direct_paths: Option<&DirectPaths<'_>>| -> CargoResult<()> {
-                let inherited = fingerprint::translate_dep_info(
+                let inputs = fingerprint::translate_dep_info(
                     raw,
                     dest,
                     &cwd,
@@ -779,11 +883,13 @@ fn rustc(
                     track_links.as_ref(),
                     &env_config,
                     direct_paths,
+                    check_local_inputs,
                 )?;
+                can_record = !inputs.uses_invocation_env && !inputs.ambiguous_input;
                 environment.request(
                     Recipient::WorkspaceWrapper,
                     &package_name,
-                    inherited.iter().map(String::as_str),
+                    inputs.inherited.iter().map(String::as_str),
                 );
                 Ok(())
             };
@@ -866,8 +972,13 @@ fn rustc(
                     let entry = staged.entry;
                     let bytes = staged.bytes;
                     let metadata_only = staged.metadata_only;
+                    let receipt = if recover_receipt {
+                        restorable.local_receipt(&staged)
+                    } else {
+                        None
+                    };
                     let Some(messages) =
-                        staged.install(&root, &dep_info_loc, translate, write_unremap)?
+                        staged.install(&root, &dep_info_loc, &mut translate, write_unremap)?
                     else {
                         break 'install Miss::RetainedDebug;
                     };
@@ -891,6 +1002,17 @@ fn rustc(
                         seed.restored(entry);
                     } else if let Some(plan) = &generated {
                         plan.restored_without_seed();
+                    }
+                    if recover_receipt && receipt.is_none() {
+                        tracing::debug!(
+                            target: "cargo::check_reuse", %package_id,
+                            "restored library has no eligible local build receipt"
+                        );
+                    }
+                    if let Some(digest) = receipt.filter(|_| can_record) {
+                        state
+                            .local_product
+                            .set(Some(fingerprint::LocalProduct::Restored(digest)));
                     }
                     state.cache_edit.set(edit.map(Box::new));
                     restorable.outcomes().hit(state.measurement.as_deref());
@@ -1117,6 +1239,11 @@ fn rustc(
             // This mtime shift allows Cargo to detect if a source file was
             // modified in the middle of the build.
             paths::set_file_time_no_err(dep_info_loc, timestamp);
+            if can_record {
+                state
+                    .local_product
+                    .set(Some(fingerprint::LocalProduct::Compiler));
+            }
             if let Some(request) = request {
                 let _record = state
                     .measurement
@@ -1933,7 +2060,7 @@ fn rustdoc(
             return Err(e);
         }
         if rustdoc_depinfo_enabled && rustdoc_dep_info_loc.exists() {
-            let inherited = fingerprint::translate_dep_info(
+            let inputs = fingerprint::translate_dep_info(
                 &rustdoc_dep_info_loc,
                 &dep_info_loc,
                 &cwd,
@@ -1946,6 +2073,7 @@ fn rustdoc(
                 track_links.as_ref(),
                 &env_config,
                 None,
+                false,
             )
             .with_context(|| {
                 internal(format_args!(
@@ -1956,7 +2084,7 @@ fn rustdoc(
             environment.request(
                 Recipient::WorkspaceWrapper,
                 &package_name,
-                inherited.iter().map(String::as_str),
+                inputs.inherited.iter().map(String::as_str),
             );
             // This mtime shift allows Cargo to detect if a source file was
             // modified in the middle of the build.

@@ -5,12 +5,15 @@
 mod admission;
 pub(crate) use admission::EditHint;
 #[cfg(target_os = "linux")]
+mod authorship;
+#[cfg(target_os = "linux")]
 pub(crate) mod compiler_probe;
 mod components;
 #[cfg(target_os = "linux")]
 mod compressed;
 mod dependencies;
 mod diagnostics;
+pub(crate) use diagnostics::silent_build_report;
 mod dwo;
 mod effects;
 pub(crate) mod environment;
@@ -190,7 +193,7 @@ pub(crate) struct UnitCache {
     /// Non-root units for which all local consumers use separate metadata.
     metadata_only: BTreeSet<UnitIndex>,
     /// Terminal development targets whose edits can stay in this build directory.
-    edit_roots: BTreeSet<UnitIndex>,
+    edit_roots: Option<OnceLock<BTreeSet<UnitIndex>>>,
     publish_edits: Option<bool>,
     publication_wait: Option<std::time::Duration>,
     lookups: OnceLock<BTreeMap<UnitIndex, prefetch::Planned>>,
@@ -256,9 +259,9 @@ impl UnitCache {
                 && host_link_id.is_none()
                 && super::tier::Destination::configured(gctx)?.is_none())
         {
-            Self::edit_roots(runner)
+            Some(OnceLock::new())
         } else {
-            BTreeSet::new()
+            None
         };
         let local_archives = persistence.is_none()
             && gctx
@@ -328,6 +331,15 @@ impl UnitCache {
             relative_environment,
             verification: verify::Verification::new(gctx)?.map(Arc::new),
         }))
+    }
+
+    /// Unit indices can change while selecting an alternate Check graph.
+    /// Do not bind edit policy until the graph is final. Exclusive retries
+    /// keep the same indices.
+    pub(crate) fn bind_edit_roots(&self, runner: &BuildRunner<'_, '_>) {
+        if let Some(roots) = &self.edit_roots {
+            roots.get_or_init(|| Self::edit_roots(runner));
+        }
     }
 
     /// Restrict the entire graph, including transitive consumers. A direct
@@ -3124,7 +3136,11 @@ impl Publication {
         self.validation.is_none().then_some(self.entry())
     }
 
-    pub(crate) fn publish(self, report: Option<&report::Measurement>) -> PublicationStatus {
+    pub(crate) fn publish(
+        self,
+        report: Option<&report::Measurement>,
+        receipt: Option<blake3::Hash>,
+    ) -> PublicationStatus {
         // A retry closes admission before draining the remaining workers.
         // Successful workers can still publish concurrently with one another.
         let attempt = self.cache.admission.read().unwrap();
@@ -3148,10 +3164,11 @@ impl Publication {
                 self.local_registry,
                 validation,
                 report,
+                receipt,
             );
         }
         self.cache
-            .publish(self.key, self.candidate, self.local_registry)
+            .publish(self.key, self.candidate, self.local_registry, receipt)
     }
 }
 
@@ -3161,7 +3178,12 @@ impl UnitCache {
         key: LookupKey,
         candidate: Candidate,
         local_registry: bool,
+        receipt: Option<blake3::Hash>,
     ) -> PublicationStatus {
+        #[cfg(target_os = "linux")]
+        let entry = candidate.entry;
+        #[cfg(not(target_os = "linux"))]
+        let _ = receipt;
         let upload = self
             .persistence
             .as_ref()
@@ -3170,6 +3192,13 @@ impl UnitCache {
         if let Err(error) = self.store.update_index(key, candidate) {
             tracing::debug!(%error, "failed to publish cached compilation");
             return PublicationStatus::IndexError;
+        }
+        // A failed remote upload does not undo the local publication.
+        #[cfg(target_os = "linux")]
+        if let Some(receipt) = receipt
+            && !self.verifying()
+        {
+            authorship::record(&self.store.layout.root, entry, receipt);
         }
         match upload {
             None => PublicationStatus::Local,

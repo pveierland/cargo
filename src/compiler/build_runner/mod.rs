@@ -27,6 +27,7 @@ use crate::compiler::inspection::UnitKeys;
 use crate::compiler::layout::BuildDirAccess;
 use crate::compiler::locking::{GuardBudget, Recovery, RetryReason, UnitLocks};
 use crate::compiler::{self, Unit, UnitIndex, UserIntent, artifact};
+use crate::shared_storage::build_cache::UnitCache;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
 use crate::workspace::PackageId;
@@ -64,6 +65,34 @@ enum CommandPreparation {
     Deferred,
 }
 
+/// Resources opened before inspecting any unit of an alternate Check graph.
+/// A failed probe must drop its directory locks before the ordinary graph
+/// starts, while keeping the provider and jobserver alive.
+pub(crate) struct CheckFallback {
+    /// A negative selection hint only. Never carry proofs between attempts.
+    pub(crate) missing_inputs: HashSet<PackageId>,
+    jobserver: Client,
+    unit_cache: Option<Arc<UnitCache>>,
+}
+
+impl CheckFallback {
+    fn resume<'a, 'gctx>(
+        self,
+        bcx: &'a BuildContext<'a, 'gctx>,
+    ) -> CargoResult<BuildRunner<'a, 'gctx>> {
+        let mut runner = BuildRunner::new_with_jobserver(bcx, self.jobserver)?;
+        runner.unit_cache = self.unit_cache;
+        Ok(runner)
+    }
+
+    pub(crate) fn compile<'gctx>(
+        self,
+        bcx: &BuildContext<'_, 'gctx>,
+    ) -> CargoResult<Compilation<'gctx>> {
+        self.resume(bcx)?.compile_with_cache()
+    }
+}
+
 /// Collection of all the stuff that is needed to perform a build.
 ///
 /// Different from the [`BuildContext`], `Context` is a _mutable_ state used
@@ -74,6 +103,12 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Mostly static information about the build task.
     pub bcx: &'a BuildContext<'a, 'gctx>,
     build_dir_use: BuildDirUse,
+    /// Only an explicitly requested, ordinary Build may provide future Check inputs.
+    pub(super) record_build_metadata: bool,
+    /// Successful script and host proofs belong to one graph and lock lifetime.
+    pub(super) check_proofs: super::fingerprint::CheckProofs,
+    /// Check consumers of the accepted graph read only Build rmeta, never code.
+    reuse_build_metadata: bool,
     /// Only the built-in executor can postpone command construction without
     /// changing when clients see their initialization callbacks.
     command_preparation: CommandPreparation,
@@ -81,7 +116,7 @@ pub struct BuildRunner<'a, 'gctx> {
     /// even if the shared store could not be opened.
     pub(crate) local_packages: BTreeSet<PackageId>,
     /// Only the built-in executor may substitute a cached compilation.
-    pub(crate) unit_cache: Option<Arc<crate::shared_storage::build_cache::UnitCache>>,
+    pub(crate) unit_cache: Option<Arc<UnitCache>>,
     /// A large collection of information about the result of the entire compilation.
     pub compilation: Compilation<'gctx>,
     /// Output from build scripts, updated after each build script runs.
@@ -225,6 +260,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             }
         };
 
+        Self::new_with_jobserver(bcx, jobserver)
+    }
+
+    fn new_with_jobserver(
+        bcx: &'a BuildContext<'a, 'gctx>,
+        jobserver: Client,
+    ) -> CargoResult<Self> {
         let mut runner = Self::with_jobserver(bcx, Self::default_build_dir_use(bcx), jobserver)?;
         if bcx.gctx.cli_unstable().build_cache && !bcx.build_config.dry_run {
             runner.local_packages = crate::shared_storage::build_cache::local_packages(&runner)?;
@@ -240,6 +282,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         Ok(Self {
             bcx,
             build_dir_use,
+            record_build_metadata: false,
+            check_proofs: Default::default(),
+            reuse_build_metadata: false,
             command_preparation: CommandPreparation::Eager,
             unit_cache: None,
             local_packages: BTreeSet::new(),
@@ -354,6 +399,101 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     ) -> CargoResult<BuildAttemptOutcome<'a, 'gctx>> {
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
+        if self.record_build_metadata {
+            self.record_build_metadata = self.exclusive_layouts();
+        }
+        self.run_prepared(exec, recovery, None)
+    }
+
+    fn exclusive_layouts(&self) -> bool {
+        self.files().layouts().all(|layout| {
+            matches!(
+                layout.build_dir().access(),
+                BuildDirAccess::Exclusive { .. }
+            )
+        })
+    }
+
+    fn check_fallback(self) -> CheckFallback {
+        CheckFallback {
+            missing_inputs: HashSet::default(),
+            jobserver: self.jobserver,
+            unit_cache: self.unit_cache,
+        }
+    }
+
+    /// Validate the whole alternate graph before creating output directories,
+    /// preparing jobs, or emitting artifact messages. On a miss the caller
+    /// restores the original graph and retains the same implicit jobserver slot.
+    pub(crate) fn try_reuse_build(
+        bcx: &'a BuildContext<'a, 'gctx>,
+        producers: &HashSet<Unit>,
+        fallback: Option<CheckFallback>,
+    ) -> CargoResult<Result<Compilation<'gctx>, CheckFallback>> {
+        let runner = match fallback {
+            Some(previous) => previous.resume(bcx)?,
+            None => {
+                let mut runner = Self::new(bcx)?;
+                runner.open_unit_cache()?;
+                runner
+            }
+        };
+        runner.try_reuse_with_cache(producers)
+    }
+
+    fn try_reuse_with_cache(
+        mut self,
+        producers: &HashSet<Unit>,
+    ) -> CargoResult<Result<Compilation<'gctx>, CheckFallback>> {
+        let gctx = self.bcx.gctx;
+        if self
+            .unit_cache
+            .as_ref()
+            .is_some_and(|cache| cache.verifying())
+        {
+            tracing::debug!(target: "cargo::check_reuse", "cache verification requires the ordinary graph");
+            return Ok(Err(self.check_fallback()));
+        }
+        let cache_lock = gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
+        self.lto = super::lto::generate(self.bcx)?;
+        self.prepare_units()?;
+        if !self.exclusive_layouts() {
+            tracing::debug!(target: "cargo::check_reuse", "no exclusive build directory");
+            return Ok(Err(self.check_fallback()));
+        }
+        custom_build::build_map(&mut self)?;
+        let mut missing_inputs = HashSet::default();
+        let Some(planned) = super::inspect_build_inputs(&mut self, producers, &mut missing_inputs)
+        else {
+            let mut fallback = self.check_fallback();
+            fallback.missing_inputs = missing_inputs;
+            return Ok(Err(fallback));
+        };
+        let exec: Arc<dyn Executor> = Arc::new(super::DefaultExecutor);
+        tracing::debug!(target: "cargo::check_reuse", "verified {} build dependencies", producers.len());
+        self.reuse_build_metadata = true;
+        let cache = self.unit_cache.clone();
+        let result =
+            self.run_prepared(&exec, None, Some(planned))
+                .and_then(|outcome| match outcome {
+                    BuildAttemptOutcome::Complete { compilation } => Ok(compilation),
+                    BuildAttemptOutcome::RetryExclusively { .. } => {
+                        bail!("unexpected retry during an exclusively locked check")
+                    }
+                });
+        drop(cache_lock);
+        Self::finish_default(gctx, cache, result).map(Ok)
+    }
+
+    fn run_prepared(
+        mut self,
+        exec: &Arc<dyn Executor>,
+        recovery: Option<Recovery>,
+        inputs: Option<Vec<super::PlannedJob>>,
+    ) -> CargoResult<BuildAttemptOutcome<'a, 'gctx>> {
+        if let Some(cache) = &self.unit_cache {
+            cache.bind_edit_roots(&self);
+        }
         #[cfg(target_os = "linux")]
         let check_generation = {
             let layout = self.files().layout(CompileKind::Host).build_dir();
@@ -367,7 +507,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .unit_cache
             .clone()
             .filter(|cache| recovery.is_none() && cache.has_provider());
-        let allow_preflight = recovery.is_none();
+        let allow_preflight = recovery.is_none() && inputs.is_none();
         if let Some(recovery) = recovery {
             self.require_exclusive(&recovery.reason)?;
             self.locks.recover(recovery, self.files().layouts().count());
@@ -404,9 +544,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             0
         };
         let mut queue = JobQueue::new(self.bcx, skipped);
-        custom_build::build_map(&mut self)?;
+        if inputs.is_none() {
+            custom_build::build_map(&mut self)?;
+        }
         if let super::PlanOutcome::RetryForSkippedInput =
-            super::plan(&mut self, &mut queue, exec, prefetch.as_deref())?
+            super::plan(&mut self, &mut queue, exec, prefetch.as_deref(), inputs)?
         {
             return Ok(self.retry(RetryReason::SkippedInput));
         }
@@ -436,14 +578,29 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         })
     }
 
+    fn open_unit_cache(&mut self) -> CargoResult<()> {
+        if self.bcx.gctx.cli_unstable().build_cache {
+            self.unit_cache = UnitCache::new(self)?.map(Arc::new);
+        }
+        Ok(())
+    }
+
     pub(crate) fn compile_default(mut self) -> CargoResult<Compilation<'gctx>> {
+        self.open_unit_cache()?;
+        self.compile_with_cache()
+    }
+
+    fn compile_with_cache(mut self) -> CargoResult<Compilation<'gctx>> {
+        self.record_build_metadata = self.bcx.gctx.cli_unstable().check_reuse_build
+            && matches!(self.bcx.build_config.intent, UserIntent::Build)
+            && self
+                .unit_cache
+                .as_ref()
+                .is_none_or(|cache| !cache.verifying())
+            && self.bcx.can_reuse_build();
         let exec: Arc<dyn Executor> = Arc::new(super::DefaultExecutor);
         if self.build_dir_use == BuildDirUse::FineGrained {
             self.command_preparation = CommandPreparation::Deferred;
-        }
-        if self.bcx.gctx.cli_unstable().build_cache {
-            self.unit_cache =
-                crate::shared_storage::build_cache::UnitCache::new(&self)?.map(Arc::new);
         }
         // Keep the persistence worker alive across both attempts. Flush
         // after the runners and their unit guards are gone, including on
@@ -451,6 +608,14 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         let cache = self.unit_cache.clone();
         let gctx = self.bcx.gctx;
         let result = self.compile(&exec);
+        Self::finish_default(gctx, cache, result)
+    }
+
+    fn finish_default(
+        gctx: &'gctx crate::GlobalContext,
+        cache: Option<Arc<UnitCache>>,
+        result: CargoResult<Compilation<'gctx>>,
+    ) -> CargoResult<Compilation<'gctx>> {
         if let Some(cache) = &cache {
             cache.report_verification(gctx)?;
         }
@@ -1114,7 +1279,14 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
 
     /// Is rustc given only this producer's metadata for the dependency?
     pub(crate) fn uses_metadata(&self, parent: &Unit, dep: &Unit) -> bool {
-        self.only_requires_rmeta(parent, dep) || dep.mode.is_check()
+        self.only_requires_rmeta(parent, dep)
+            || dep.mode.is_check()
+            || (self.reuse_build_metadata
+                && parent.mode.is_check()
+                && dep.mode == CompileMode::Build
+                && !dep.requires_upstream_objects()
+                && !dep.target.for_host()
+                && !dep.artifact.is_true())
     }
 
     /// Returns whether when `unit` is built whether it should emit metadata as

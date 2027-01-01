@@ -146,6 +146,23 @@ fn read_limited(path: &Path, limit: u64) -> io::Result<Option<String>> {
     }
 }
 
+/// Bind the exact bytes classified as silent to the local Check receipt.
+/// Registry libraries can have unused externs without user-visible diagnostics.
+pub(crate) fn silent_build_report(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    let (file, len) = crate::shared_storage::open_regular_with_len(path).ok()?;
+    if len == 0 || len > Diagnostics::REPORT_LIMIT {
+        return None;
+    }
+    let mut text = String::with_capacity(len as usize);
+    if file.take(len + 1).read_to_string(&mut text).ok()? as u64 != len {
+        return None;
+    }
+    Diagnostics::parse_report(&text)?;
+    Some(text)
+}
+
 impl Diagnostics {
     const PREFIX: &str =
         r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":"#;
@@ -171,6 +188,10 @@ impl Diagnostics {
         let Some(text) = read_limited(path, Self::REPORT_LIMIT).ok()? else {
             return Some(Self::Silent);
         };
+        Self::parse_report(&text)
+    }
+
+    fn parse_report(text: &str) -> Option<Self> {
         // Refuse additional diagnostics, fields and unexpected lint levels.
         let array = text
             .trim_end()
@@ -308,6 +329,24 @@ mod tests {
     }
 
     #[test]
+    fn silent_report_preserves_exact_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        let link = dir.path().join("alias");
+        let mut text = format!("{}[ \"unused\" ]}}\r\n", Diagnostics::PREFIX);
+        text.push_str(&" ".repeat(Diagnostics::REPORT_LIMIT as usize - text.len()));
+        fs::write(&path, &text).unwrap();
+        assert_eq!(silent_build_report(&path).as_ref(), Some(&text));
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(silent_build_report(&link), None);
+        text.push(' ');
+        fs::write(&path, text).unwrap();
+        assert_eq!(silent_build_report(&path), None);
+        fs::write(&path, "").unwrap();
+        assert_eq!(silent_build_report(&path), None);
+    }
+
+    #[test]
     fn unused_extern_reports() {
         let report = |array: &str| format!("{}{array}}}", Diagnostics::PREFIX);
         for names in ["[]", r#"["first","second_2"]"#] {
@@ -323,6 +362,7 @@ mod tests {
         ] {
             fs::write(file.path(), text).unwrap();
             assert_eq!(Diagnostics::read_report(file.path()), None);
+            assert_eq!(silent_build_report(file.path()), None);
         }
     }
 }

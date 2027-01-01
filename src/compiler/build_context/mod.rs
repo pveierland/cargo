@@ -136,6 +136,70 @@ impl<'a, 'gctx> BuildContext<'a, 'gctx> {
         })
     }
 
+    /// Shared and virtual layouts can contain installed host binaries or
+    /// generated files. Require a local proof for the whole dependency tree.
+    pub(crate) fn may_have_installed_inputs(&self) -> bool {
+        self.gctx.cli_unstable().build_cache || self.gctx.virtual_paths.is_some()
+    }
+
+    /// Only platforms with script observation can prove local script output.
+    pub(crate) fn can_reuse_observed_scripts(&self) -> bool {
+        cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && self.gctx.cli_unstable().build_cache
+    }
+
+    /// Shared restrictions for recording Build products and consuming them on Check.
+    pub(crate) fn can_reuse_build(&self) -> bool {
+        let config = self.build_config;
+        let unstable = self.gctx.cli_unstable();
+        let installed = self.may_have_installed_inputs();
+        !(config.dry_run
+            || config.unit_graph
+            || config.requested_profile.as_str() != "dev"
+            || config.requested_kinds != [CompileKind::Host]
+            || config.force_rebuild
+            || config.compile_time_deps_only
+            || config.future_incompat_report
+            || config.timing_report
+            || config.sbom
+            || config.export_dir.is_some()
+            || config.primary_unit_rustc.is_some()
+            || config.rustfix_diagnostic_server.borrow().is_some()
+            || self.logger.is_some()
+            || !self.extra_compiler_args.is_empty()
+            || self.rustc().wrapper.is_some()
+            || self.rustc().workspace_wrapper.is_some()
+            || self.gctx.extra_verbose()
+            || (installed && unstable.shared_object_storage)
+            || (unstable.build_cache
+                && unstable
+                    .build_cache_script
+                    .as_ref()
+                    .is_some_and(|script| script.generator.is_some()))
+            || self
+                .gctx
+                .virtual_paths
+                .as_ref()
+                .is_some_and(|paths| paths.seed_budget().is_some())
+            || (unstable.build_cache
+                && self.gctx.virtual_paths.is_none()
+                && !matches!(
+                    crate::shared_storage::tier::seed_budget(self.gctx),
+                    Ok(None)
+                ))
+            || unstable.fine_grain_locking
+            || self.unit_graph.keys().any(|unit| {
+                unit.artifact.is_true()
+                    || unit.is_std
+                    || (installed && unit.profile.codegen_backend.is_some())
+                    || !unit.rustflags.is_empty()
+                    || !unit.profile.rustflags.is_empty()
+                    || !unit.links_overrides.is_empty()
+                    || unit.pkg.manifest().metabuild().is_some()
+                    || unit.mode.is_any_test()
+            }))
+    }
+
     /// Information of the `rustc` this build task will use.
     pub fn rustc(&self) -> &Rustc {
         &self.target_data.rustc

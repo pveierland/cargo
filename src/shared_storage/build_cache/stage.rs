@@ -64,6 +64,26 @@ impl Staged<'_> {
 }
 
 impl Request {
+    /// Only a complete library restore can reproduce a local Build receipt.
+    /// A staged hit alone is insufficient until installation and comparison.
+    pub(crate) fn local_receipt(&self, staged: &Staged<'_>) -> Option<blake3::Hash> {
+        #[cfg(target_os = "linux")]
+        if self.recipe.registry
+            && self.recipe.product == Product::Library
+            && !self.recipe.cache.verifying()
+            && self.local_turn.is_none()
+            && !self.retained_debug
+            && staged.retained.is_none()
+            && !staged.metadata_only
+            && staged.external.is_empty()
+        {
+            return authorship::read(&self.recipe.cache.store.layout.root, staged.entry);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = staged;
+        None
+    }
+
     pub(crate) fn stage(
         &self,
         cmd: &ProcessBuilder,
@@ -202,14 +222,17 @@ impl Request {
             metadata_only,
             local_registry: key != recipe.key,
             environment: manifest.env.iter().map(|env| env.name.clone()).collect(),
+            // As in dep_info, an absent remap or linker probe has
+            // already been validated and is not an external source.
             external: (manifest.inputs.iter())
                 .filter(|input| {
                     !matches!(
                         input.digest,
-                        InputDigest::MacroPath {
-                            input: MacroInput::PathOnly | MacroInput::Immutable(_),
-                            ..
-                        }
+                        InputDigest::Absent
+                            | InputDigest::MacroPath {
+                                input: MacroInput::PathOnly | MacroInput::Immutable(_),
+                                ..
+                            }
                     )
                 })
                 .map(|input| &input.path)
@@ -411,6 +434,7 @@ fn restored_registry_paths_preserve_dep_info() -> CargoResult<()> {
             None,
             &Default::default(),
             direct,
+            false,
         )?;
         Ok((fs::read(&encoded)?, names))
     };

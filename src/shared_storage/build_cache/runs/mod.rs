@@ -404,6 +404,108 @@ pub(crate) struct ScriptOutput {
     tree: Tree,
 }
 
+/// Bind a retained, content-named folder to the files actually installed.
+/// Only the producing run can supply the expected manifest. A later Check
+/// compares the same digest with the one recorded by the producer.
+#[cfg(target_os = "linux")]
+pub(crate) fn verified_script_files(
+    out: &Path,
+    expected: Option<&ScriptOutput>,
+) -> Option<blake3::Hash> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    fn unchanged(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+        a.dev() == b.dev()
+            && a.ino() == b.ino()
+            && a.mode() == b.mode()
+            && a.len() == b.len()
+            && a.nlink() == b.nlink()
+            && a.ctime() == b.ctime()
+            && a.ctime_nsec() == b.ctime_nsec()
+    }
+
+    if expected.is_some_and(|run| {
+        run.out.as_os_str() != out.as_os_str()
+            || run.folder.has_parent()
+            || !run.tree.directories.is_empty()
+            || !run.tree.links.is_empty()
+    }) {
+        return None;
+    }
+
+    // A trailing slash or dot would make the last name an intermediate
+    // component, bypassing O_NOFOLLOW. Anchor all children to the open fd.
+    if out.parent()?.join(out.file_name()?).as_os_str() != out.as_os_str() {
+        return None;
+    }
+    let dir = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(out)
+        .ok()?;
+    let root = dir.metadata().ok()?;
+    if !root.permissions().readonly() {
+        return None;
+    }
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(&pinned).ok()? {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_file() || !names.insert(entry.file_name()) {
+            return None;
+        }
+    }
+    if expected.is_some_and(|run| run.files.len() != names.len()) {
+        return None;
+    }
+
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"cargo-check-script-files-v1");
+    let path = out.as_os_str().as_encoded_bytes();
+    hash.update(&(path.len() as u64).to_le_bytes());
+    hash.update(path);
+    hash.update(&root.mode().to_le_bytes());
+    hash.update(&(names.len() as u64).to_le_bytes());
+    let mut buffer: Option<Vec<u8>> = None;
+    for name in names {
+        let path = pinned.join(&name);
+        let (file, len) = crate::shared_storage::open_regular_with_len(&path).ok()?;
+        let metadata = file.metadata().ok()?;
+        let mode = metadata.mode() & 0o7777;
+        if metadata.nlink() != 1 || mode & 0o7222 != 0 {
+            return None;
+        }
+        let buffer = buffer.get_or_insert_with(|| vec![0; 64 * 1024]);
+        let bytes = super::hash_input(file, buffer)?;
+        if bytes.count() != len || !unchanged(&metadata, &path.symlink_metadata().ok()?) {
+            return None;
+        }
+        let digest = bytes.finalize();
+        if let Some(run) = expected {
+            let (key, stored) = run.files.get_key_value(Path::new(&name))?;
+            if key.as_os_str() != name.as_os_str()
+                || stored.mode? & !0o222 != mode
+                || stored.hash != ContentHash::from_blake3(digest)
+            {
+                return None;
+            }
+        }
+        let name = name.to_str()?.as_bytes();
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name);
+        hash.update(&len.to_le_bytes());
+        hash.update(&mode.to_le_bytes());
+        hash.update(digest.as_bytes());
+    }
+    unchanged(&root, &out.symlink_metadata().ok()?).then(|| hash.finalize())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn verified_script_files(_: &Path, _: Option<&ScriptOutput>) -> Option<blake3::Hash> {
+    None
+}
+
 /// The entries of a folder besides its regular files.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Tree {
@@ -1516,7 +1618,7 @@ impl Request {
         if let Some(claim) = trial {
             claim.seal()?;
         }
-        Ok((entry, publication.publish(measurement)))
+        Ok((entry, publication.publish(measurement, None)))
     }
 }
 
@@ -1578,6 +1680,60 @@ fn symlink(_: &Path, _: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::shared_storage::store::{OutputDigest, encode_manifest};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installed_script_files_must_match_the_flat_manifest() -> CargoResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let out = temp.path().join("out");
+        fs::create_dir(&out)?;
+        let path = out.join("empty");
+        fs::write(&path, b"")?;
+        let hash = ContentHash::of_bytes(b"");
+        let run = ScriptOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            out: out.clone(),
+            folder: FolderName::new(hash, "member", "1"),
+            files: BTreeMap::from([(
+                PathBuf::from("empty"),
+                StoredFile {
+                    hash,
+                    mode: Some(0o644),
+                },
+            )]),
+            tree: Tree::default(),
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        let verify = |expected| -> CargoResult<_> {
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o555))?;
+            let digest = verified_script_files(&out, expected);
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o755))?;
+            Ok(digest)
+        };
+        let proof = verify(Some(&run))?.unwrap();
+        assert_eq!(verify(None)?, Some(proof));
+        let extra = out.join("extra");
+        fs::write(&extra, b"")?;
+        fs::set_permissions(&extra, fs::Permissions::from_mode(0o444))?;
+        assert_eq!(verify(Some(&run))?, None);
+        assert_ne!(verify(None)?, Some(proof));
+        fs::remove_file(extra)?;
+        fs::remove_file(&path)?;
+        assert_eq!(verify(Some(&run))?, None);
+        fs::write(&path, b"changed")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        assert_eq!(verify(Some(&run))?, None);
+        assert_ne!(verify(None)?, Some(proof));
+        fs::hard_link(&path, temp.path().join("alias"))?;
+        assert_eq!(verify(None)?, None);
+        fs::remove_file(&path)?;
+        symlink(&temp.path().join("alias"), &path)?;
+        assert_eq!(verify(None)?, None);
+        Ok(())
+    }
 
     #[test]
     fn script_output_digests_are_independent_across_files() -> CargoResult<()> {
