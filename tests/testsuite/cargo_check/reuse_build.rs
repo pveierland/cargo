@@ -276,6 +276,184 @@ fn unflagged_build_cannot_supply_check() {
         assert_eq!(opted_in[name]["fresh"], true);
     }
     assert_fallback(&mut reuse(&p, "check"));
+    let repeated = artifacts(&mut reuse(&p, "check"));
+    for name in ["base", "middle", "app"] {
+        checked(&repeated[name], true);
+    }
+}
+
+fn assert_reused(build: &Value, check: &Value) {
+    assert_eq!(check["fresh"], true, "build={build}, check={check}");
+    assert_eq!(check["filenames"], build["filenames"]);
+    assert!(metadata_path(check).is_file());
+    assert!(
+        check["filenames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str().unwrap().ends_with(".rlib"))
+    );
+}
+
+// Keep the registry libraries in their normal dependency role during
+// both builds. Selecting them as primary packages can change their outputs.
+fn prime_dependencies(p: &Project, deps: &str) -> BTreeMap<String, Value> {
+    p.change_file(
+        "Cargo.toml",
+        &format!(
+            "{}\n[workspace]\nmembers = ['primer']\n",
+            p.read_file("Cargo.toml")
+        ),
+    );
+    p.change_file(
+        "primer/Cargo.toml",
+        &format!("[package]\nname = 'primer'\nversion = '1.0.0'\nedition = '2021'\n[dependencies]\n{deps}\n"),
+    );
+    p.change_file("primer/src/lib.rs", "");
+    let mut cmd = p.cargo("build -p primer");
+    cmd.masquerade_as_nightly_cargo(&["check-reuse-build"]);
+    artifacts(&mut cmd)
+}
+
+fn incomplete_local_build() -> (Project, BTreeMap<String, Value>) {
+    for name in ["left", "right", "kept"] {
+        Package::new(name, "1.0.0")
+            .file("src/lib.rs", "pub const N: usize = 1;")
+            .publish();
+    }
+    Package::new("layer", "1.0.0")
+        .edition("2021")
+        .dep("left", "1")
+        .dep("right", "1")
+        .file("src/lib.rs", "pub const N: usize = left::N + right::N;")
+        .publish();
+    let p = app(
+        "layer = '1'\nkept = '1'",
+        "fn main() { let _: [(); 3] = [(); layer::N + kept::N]; }",
+    );
+    // The flagged Build can attest layer and kept, but not its fresh inputs.
+    let primed = prime_dependencies(&p, "left = '1'\nright = '1'");
+    let built = artifacts(&mut reuse(&p, "build"));
+    for name in ["left", "right"] {
+        assert_reused(&primed[name], &built[name]);
+        assert_no_evidence(&p, "target", name, &format!("lib-{name}"));
+    }
+    (p, built)
+}
+
+#[cargo_test]
+fn incomplete_local_build_keeps_independent_library() {
+    let (p, built) = incomplete_local_build();
+    let snapshot = || {
+        built
+            .iter()
+            .filter(|(name, _)| name.as_str() != "app")
+            .flat_map(|(_, artifact)| artifact["filenames"].as_array().unwrap())
+            .map(|file| {
+                let path = Path::new(file.as_str().unwrap());
+                (
+                    path.metadata().unwrap().modified().unwrap(),
+                    fs::read(path).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = snapshot();
+    for fresh in [false, true] {
+        let mut cmd = reuse(&p, "check");
+        cmd.arg("-v")
+            .with_stderr_does_not_contain("[COMPILING] [..]");
+        if fresh {
+            cmd.with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name [..]");
+        } else {
+            cmd.with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name kept [..]")
+                .with_stderr_contains(
+                    "[RUNNING] [..]rustc --crate-name layer [..]--emit=dep-info,metadata [..]",
+                );
+        }
+        let selected = artifacts(&mut cmd);
+        assert_reused(&built["kept"], &selected["kept"]);
+        for name in ["left", "right", "layer", "app"] {
+            checked(&selected[name], fresh);
+        }
+        assert_eq!(original, snapshot());
+    }
+}
+
+// Ordinary Check can emit a host rlib and target metadata with
+// the same crate name. A selected target may instead share the host.
+fn helper_artifacts(cmd: &mut Execs) -> BTreeMap<String, Value> {
+    collect_artifacts(
+        cmd,
+        |_| {},
+        |artifact, name| {
+            if name == "helper" {
+                if artifact["filenames"].as_array().unwrap().len() == 1 {
+                    name.push_str("@check");
+                } else if artifact["features"][0] == "runtime" {
+                    name.push_str("@runtime");
+                }
+            }
+        },
+    )
+}
+
+#[cargo_test]
+fn incomplete_local_build_follows_script_dependencies() {
+    Package::new("helper", "1.0.0")
+        .file("src/lib.rs", "pub const N: usize = 1;")
+        .publish();
+    Package::new("affected", "1.0.0")
+        .edition("2021")
+        .build_dep("helper", "1")
+        .file("build.rs", "fn main() { assert_eq!(helper::N, 1); }")
+        .file("src/lib.rs", "pub const N: usize = 1;")
+        .publish();
+    Package::new("scripted", "1.0.0")
+        .file("build.rs", "fn main() {}")
+        .file("src/lib.rs", "pub const N: usize = 1;")
+        .publish();
+    Package::new("kept", "1.0.0")
+        .file("src/lib.rs", "pub const N: usize = 1;")
+        .publish();
+    let p = app(
+        "helper = '1'\naffected = '1'\nscripted = '1'\nkept = '1'",
+        "fn main() { let _: [(); 4] = [(); helper::N + affected::N + scripted::N + kept::N]; }",
+    );
+    // Build shares helper between the script and the application. Returning
+    // the runtime copy to Check can change debuginfo for the host copy.
+    let primed = prime_dependencies(&p, "helper = '1'");
+    let built = helper_artifacts(&mut reuse(&p, "build"));
+    assert_reused(&primed["helper"], &built["helper"]);
+    assert_no_evidence(&p, "target", "helper", "lib-helper");
+    for fresh in [false, true] {
+        let selected = helper_artifacts(&mut reuse(&p, "check"));
+        for name in ["scripted", "kept"] {
+            assert_reused(&built[name], &selected[name]);
+        }
+        for name in ["helper@check", "affected", "app"] {
+            checked(&selected[name], fresh);
+        }
+    }
+}
+
+#[cargo_test]
+fn incomplete_local_build_rejects_damaged_dependent() {
+    let (p, built) = incomplete_local_build();
+    // Even a library that would be excluded on retry must not hide corruption.
+    let mut files = p.glob("target/debug/build/layer/*/fingerprint/lib-layer.json");
+    let path = files.next().unwrap().unwrap();
+    assert!(files.next().is_none());
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(record["check_reuse_build_v1"].is_string());
+    for (fresh, bad) in [(false, Value::Null), (true, Value::String("00".repeat(32)))] {
+        record["check_reuse_build_v1"] = bad;
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let rejected = artifacts(&mut reuse(&p, "check"));
+        for name in built.keys() {
+            checked(&rejected[name], fresh);
+        }
+    }
 }
 
 #[cargo_test]
@@ -1242,19 +1420,6 @@ mod shared_cache {
             .env_remove("REUSE_BREAK_BASE")
             .env("CARGO_LOG", "cargo::build_cache_report=debug");
         cmd
-    }
-
-    fn assert_reused(build: &Value, check: &Value) {
-        assert_eq!(check["fresh"], true);
-        assert_eq!(check["filenames"], build["filenames"]);
-        assert!(metadata_path(check).is_file());
-        assert!(
-            check["filenames"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f.as_str().unwrap().ends_with(".rlib"))
-        );
     }
 
     #[cargo_test]
@@ -2325,24 +2490,6 @@ mod shared_cache {
             for name in ["scripted", "other", "app"] {
                 checked(&check[name], false);
             }
-        }
-
-        // Ordinary Check can emit a host rlib and target metadata with
-        // the same crate name. A selected target may instead share the host.
-        fn helper_artifacts(cmd: &mut Execs) -> BTreeMap<String, Value> {
-            collect_artifacts(
-                cmd,
-                |_| {},
-                |artifact, name| {
-                    if name == "helper" {
-                        if artifact["filenames"].as_array().unwrap().len() == 1 {
-                            name.push_str("@check");
-                        } else if artifact["features"][0] == "runtime" {
-                            name.push_str("@runtime");
-                        }
-                    }
-                },
-            )
         }
 
         #[cargo_test]

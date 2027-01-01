@@ -36,7 +36,7 @@ pub(super) fn compile<'gctx>(
     };
     let mut fallback = None;
     loop {
-        let can_filter = bcx.gctx.cli_unstable().build_cache && selection.missing.is_empty();
+        let can_filter = selection.missing.is_empty();
         let may_retry = can_filter || selection.scripts;
         if let Some(candidate) = Candidate::new(bcx, interner, &mut raw, &selection, may_retry) {
             selection.scripts = candidate.has_scripts;
@@ -237,7 +237,8 @@ fn eligible_closure(
         && graph[unit].iter().all(|edge| {
             let dep = &edge.unit;
             if dep.mode.is_run_custom_build() {
-                // Local scripts already run in the same mode in both graphs.
+                // A local retry already excludes owners affected by missing
+                // script dependencies in the original Build graph.
                 // Installed inputs also need a verified script receipt.
                 !installed || (selection.scripts && own_script(bcx, graph, unit, dep, selection))
             } else {

@@ -331,8 +331,8 @@ fn inspect_build_inputs(
         tracing::debug!(target: "cargo::check_reuse", "shared script output requires the build cache");
         return None;
     }
-    // Check the non-pipelined script prerequisites before their owners.
-    if runner.bcx.gctx.cli_unstable().build_cache {
+    *missing_inputs = if runner.bcx.gctx.cli_unstable().build_cache {
+        // Check the non-pipelined script prerequisites before their owners.
         if runner.unit_cache.is_some() && runner.bcx.can_reuse_observed_scripts() {
             runner
                 .check_proofs
@@ -346,27 +346,17 @@ fn inspect_build_inputs(
         }) {
             return None;
         }
-        *missing_inputs = fingerprint::verify_shared_inputs(
-            runner,
-            inputs.iter().map(|job| &job.unit),
-        )
-        .inspect_err(|err| {
-            tracing::debug!(target: "cargo::check_reuse", "cannot certify build inputs: {err:#}");
-        })
-        .ok()?;
-        if !missing_inputs.is_empty() {
-            tracing::debug!(target: "cargo::check_reuse", ?missing_inputs, "inputs without local evidence");
-            return None;
-        }
-        return Some(inputs);
+        fingerprint::verify_shared_inputs(runner, inputs.iter().map(|job| &job.unit))
+    } else {
+        fingerprint::verify_local_inputs(runner, producers, inputs.iter().map(|job| &job.unit))
     }
-    for job in &inputs {
-        if producers.contains(&job.unit)
-            && let Err(err) = fingerprint::reuse_build_metadata(runner, &job.unit)
-        {
-            tracing::debug!(target: "cargo::check_reuse", "cannot reuse {}: {err:#}", job.unit.pkg);
-            return None;
-        }
+    .inspect_err(|err| {
+        tracing::debug!(target: "cargo::check_reuse", "cannot certify build inputs: {err:#}");
+    })
+    .ok()?;
+    if !missing_inputs.is_empty() {
+        tracing::debug!(target: "cargo::check_reuse", ?missing_inputs, "inputs without local evidence");
+        return None;
     }
     Some(inputs)
 }

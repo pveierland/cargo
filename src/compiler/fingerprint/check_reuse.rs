@@ -503,6 +503,61 @@ pub(in crate::compiler) fn reuse_build_metadata(
     verify(runner, unit, expected)
 }
 
+/// Local scripts are covered by the producer's own evidence. Read every
+/// receipt before deciding which products need verification under this lock.
+pub(in crate::compiler) fn verify_local_inputs<'a>(
+    runner: &BuildRunner<'_, '_>,
+    producers: &HashSet<Unit>,
+    inputs: impl Iterator<Item = &'a Unit>,
+) -> CargoResult<HashSet<PackageId>> {
+    let mut missing = HashSet::default();
+    let mut receipts = Vec::with_capacity(producers.len());
+    for unit in producers {
+        match read_receipt(runner, unit)
+            .with_context(|| format!("reading build evidence for {}", unit.pkg))?
+        {
+            Some(expected) => receipts.push((unit, expected)),
+            None => {
+                missing.insert(unit.pkg.package_id());
+            }
+        }
+    }
+    if !missing.is_empty() {
+        // Exclude whole packages, crossing script and host edges too.
+        // Dropping a runtime producer can change its shared host profile
+        // and hence the identity of every script that depends on it.
+        let mut consumers: HashMap<PackageId, Vec<PackageId>> = HashMap::default();
+        for unit in inputs {
+            let owner = unit.pkg.package_id();
+            for dep in runner.unit_deps(unit) {
+                let input = dep.unit.pkg.package_id();
+                if input != owner {
+                    consumers.entry(input).or_default().push(owner);
+                }
+            }
+        }
+        let mut pending: Vec<_> = missing.iter().copied().collect();
+        while let Some(input) = pending.pop() {
+            if let Some(owners) = consumers.get(&input) {
+                pending.extend(
+                    owners
+                        .iter()
+                        .copied()
+                        .filter(|owner| missing.insert(*owner)),
+                );
+            }
+        }
+        // The retry verifies survivors under new locks. Still reject a
+        // damaged dependent that would disappear from the smaller graph.
+        receipts.retain(|(unit, _)| missing.contains(&unit.pkg.package_id()));
+    }
+    for (unit, expected) in receipts {
+        verify(runner, unit, expected)
+            .with_context(|| format!("checking build evidence for {}", unit.pkg))?;
+    }
+    Ok(missing)
+}
+
 /// A restored build or an unsupported script can lack local evidence. Keep
 /// absence distinct from a malformed receipt. Never carry positive evidence
 /// into a smaller graph, which must acquire its own locks and recheck every

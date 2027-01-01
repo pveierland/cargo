@@ -743,11 +743,13 @@ The directory must be empty or contain only regular files at its top level.
 The script may emit cfg, check-cfg and rerun instructions. Linker options,
 environment settings, metadata, warnings and stderr prevent reuse.
 
-With `-Zbuild-cache`, if a current fingerprint lacks evidence for a library,
-a script executable or its run, Cargo retries once without those packages
-or their dependents. It verifies the remaining libraries again under new
-locks. If script verification fails, Cargo can still reuse libraries that
-need no build scripts.
+If a fresh library lacks evidence in its current fingerprint, Cargo retries
+once without that package and its dependents. It excludes all such packages
+together and verifies the remaining libraries again under new locks.
+A malformed record or a digest mismatch fails verification.
+With `-Zbuild-cache`, the same retry also covers missing evidence for a
+script executable or its run. If script verification fails in that mode,
+Cargo can still reuse libraries that need no build scripts.
 
 Cache verification, incremental
 seed restoration and generator planning disable this experiment. Shared and
