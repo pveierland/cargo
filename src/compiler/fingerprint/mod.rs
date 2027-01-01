@@ -395,8 +395,8 @@
 
 mod check_reuse;
 pub(super) use self::check_reuse::{
-    CheckProofs, LocalProduct, eligible as eligible_build_library, reuse_build_metadata,
-    verify_local_inputs, verify_shared_inputs,
+    CheckProofs, LocalProduct, MemberInputs, eligible as eligible_build_library, member_library,
+    reuse_build_metadata, verify_local_inputs, verify_shared_inputs,
 };
 pub(super) mod clippy;
 mod dep_info;

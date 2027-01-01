@@ -23,6 +23,9 @@ use crate::shared_storage::{build_cache, open_regular_with_len};
 use crate::util::{CargoResult, StableHasher};
 use crate::workspace::PackageId;
 
+mod member;
+pub(in crate::compiler) use member::MemberInputs;
+
 const LOCAL_SCRIPT: &[u8] = b"local-script-v1";
 const EVIDENCE_DOMAIN: &[u8] = b"cargo-check-reuse-build-v1";
 
@@ -37,6 +40,8 @@ pub(super) fn invocation_env() -> [&'static str; 2] {
 
 pub(in crate::compiler) enum LocalProduct {
     Compiler,
+    /// Snapshot taken just before this compiler actually ran.
+    Member(blake3::Hash),
     /// The original local Build receipt, bound to this exact cache entry.
     Restored(build_cache::RestoredReceipt),
     Script(Box<ScriptProduct>),
@@ -122,10 +127,15 @@ struct Run {
     folders: Folders,
 }
 
+enum Source {
+    Registry(String),
+    Member(Box<MemberInputs>),
+}
+
 pub(super) struct Evidence {
     cache: bool,
     layout: Option<u64>,
-    checksum: String,
+    source: Source,
     build: PathBuf,
     workspace: PathBuf,
     package: PathBuf,
@@ -146,12 +156,22 @@ impl Evidence {
 
     fn paths(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
         let gctx = runner.bcx.gctx;
-        if !unit.pkg.package_id().source_id().is_registry() {
+        let build = super::build_root(runner);
+        let source = if unit.pkg.package_id().source_id().is_registry() {
+            Source::Registry(unit.pkg.summary().checksum()?.to_owned())
+        } else if member_library(runner, unit) {
+            // Only prepare the expected command here. Imports may be in
+            // flight until the job can actually run.
+            let (cmd, _) = crate::compiler::prepare_rustc(runner, unit).ok()?;
+            Source::Member(Box::new(MemberInputs::new(&cmd, &build)?))
+        } else {
             return None;
-        }
+        };
         let cache = gctx.cli_unstable().build_cache;
         let proof = |unit: &Unit| runner.check_proofs.slot(runner.bcx.unit_to_index[unit]);
-        let (output, input, provided) = if eligible(unit) {
+        let (output, input, provided) = if matches!(source, Source::Member(_)) {
+            (Output::Library(Vec::new()), None, None)
+        } else if eligible(unit) {
             let runs = runner
                 .unit_deps(unit)
                 .iter()
@@ -230,8 +250,8 @@ impl Evidence {
                 paths.hash_layout(&mut hash);
                 Hasher::finish(&hash)
             }),
-            checksum: unit.pkg.summary().checksum()?.to_owned(),
-            build: super::build_root(runner),
+            source,
+            build,
             workspace: runner.bcx.ws.root().to_owned(),
             package: unit.pkg.root().to_owned(),
             dep_info: dep_info_loc(runner, unit),
@@ -272,7 +292,24 @@ impl Evidence {
         // Buffer headers and file contents together so BLAKE3 usually
         // receives large, aligned updates.
         let mut hash = BufWriter::with_capacity(64 * 1024, blake3::Hasher::new());
-        hash.write_all(EVIDENCE_DOMAIN).ok()?;
+        match &self.source {
+            Source::Registry(_) => {
+                if matches!(product, Some(LocalProduct::Member(_))) {
+                    return None;
+                }
+                hash.write_all(EVIDENCE_DOMAIN).ok()?;
+            }
+            Source::Member(inputs) => {
+                let current = inputs.digest(&self.package)?;
+                match product {
+                    None => {}
+                    Some(LocalProduct::Member(before)) if *before == current => {}
+                    _ => return None,
+                }
+                hash.write_all(b"cargo-check-workspace-member-v1").ok()?;
+                hash.write_all(current.as_bytes()).ok()?;
+            }
+        }
         // Bind the input policy so an earlier producer that did not check
         // these names cannot supply evidence for a new invocation.
         for name in invocation_env() {
@@ -286,9 +323,11 @@ impl Evidence {
             hash.write_all(&self.layout.unwrap_or_default().to_le_bytes())
                 .ok()?;
         }
-        hash.write_all(&(self.checksum.len() as u64).to_le_bytes())
-            .ok()?;
-        hash.write_all(self.checksum.as_bytes()).ok()?;
+        if let Source::Registry(checksum) = &self.source {
+            hash.write_all(&(checksum.len() as u64).to_le_bytes())
+                .ok()?;
+            hash.write_all(checksum.as_bytes()).ok()?;
+        }
         hash.write_all(&fingerprint.hash_u64().to_le_bytes()).ok()?;
         if let Some(input) = &self.input {
             hash.write_all(b"script-input").ok()?;
@@ -304,7 +343,8 @@ impl Evidence {
         match (&self.output, product) {
             (
                 Output::Library(local),
-                None | Some(LocalProduct::Compiler | LocalProduct::Restored(_)),
+                None
+                | Some(LocalProduct::Compiler | LocalProduct::Member(_) | LocalProduct::Restored(_)),
             ) => {
                 for run in local {
                     let digest = run.files.local_script_digest(&run.out)?;
@@ -402,7 +442,20 @@ impl Evidence {
         hash.write_all(&bytes).ok()?;
         let files = EncodedDepInfo::parse(&bytes)?.files;
         hash.write_all(&(files.len() as u64).to_le_bytes()).ok()?;
+        let member = matches!(self.source, Source::Member(_));
+        if member && files.is_empty() {
+            return None;
+        }
         for (kind, relative, _) in files {
+            if member {
+                // The full snapshot covers only files below this package.
+                if kind != DepInfoPathType::PackageRootRelative
+                    || confined_file(&self.package, &relative)?.as_os_str() != relative.as_os_str()
+                {
+                    return None;
+                }
+                continue;
+            }
             let path = match kind {
                 DepInfoPathType::BuildRootRelative => self.build.join(&relative),
                 DepInfoPathType::WorkspaceRootRelative if !relative.is_absolute() => {
@@ -443,6 +496,8 @@ impl Evidence {
         match self.messages.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Ok(meta) if meta.is_file() => {
+                // Cargo also requests a silent unused-extern report for
+                // workspace packages. Preserve those bytes on replay.
                 let report = build_cache::silent_build_report(&self.messages)?;
                 digest_header(hash, &self.messages, report.len() as u64)?;
                 hash.write_all(report.as_bytes()).ok()?;
@@ -451,6 +506,12 @@ impl Evidence {
         }
         Some(())
     }
+}
+
+pub(in crate::compiler) fn member_library(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    unit.mode == CompileMode::Build
+        && runner.bcx.check_member(unit)
+        && !runner.is_primary_package(unit)
 }
 
 pub(in crate::compiler) fn eligible(unit: &Unit) -> bool {

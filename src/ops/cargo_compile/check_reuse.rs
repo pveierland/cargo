@@ -1,4 +1,4 @@
-//! Try checking against already built registry libraries.
+//! Try checking against already built libraries.
 //!
 //! Change units, never paths or fingerprints. Check consumers get new identities
 //! through the ordinary recursive metadata calculation. Keep the original graph
@@ -27,18 +27,20 @@ pub(super) fn compile<'gctx>(
     mut raw: RawGraph,
 ) -> CargoResult<Compilation<'gctx>> {
     // Rebuild from the resolved graph before host and target sharing.
-    // Only exclusions survive a release of the locks. An attempt can
-    // exclude all missing packages once and drop scripts once, in either
-    // order, so even a stale script permits a later library-only retry.
+    // Only exclusions survive a release of the locks. Each layout can
+    // exclude missing packages once. Independently, a workspace attempt
+    // can drop members or a cache attempt can drop scripts, in either order.
     let mut selection = Selection {
+        members: bcx.can_reuse_workspace(),
         scripts: bcx.can_reuse_observed_scripts(),
         missing: HashSet::default(),
     };
     let mut fallback = None;
     loop {
         let can_filter = selection.missing.is_empty();
-        let may_retry = can_filter || selection.scripts;
+        let may_retry = can_filter || selection.scripts || selection.members;
         if let Some(candidate) = Candidate::new(bcx, interner, &mut raw, &selection, may_retry) {
+            selection.members = candidate.has_members;
             selection.scripts = candidate.has_scripts;
             let original_graph = std::mem::replace(&mut bcx.unit_graph, candidate.graph);
             let original_indices = std::mem::replace(&mut bcx.unit_to_index, candidate.indices);
@@ -59,10 +61,13 @@ pub(super) fn compile<'gctx>(
                 }
             }
         }
-        if !selection.scripts {
+        if selection.members {
+            selection.members = false;
+        } else if selection.scripts {
+            selection.scripts = false;
+        } else {
             break;
         }
-        selection.scripts = false;
     }
     match fallback {
         Some(previous) => previous.compile(bcx),
@@ -74,11 +79,13 @@ pub(super) fn compile<'gctx>(
 }
 
 struct Selection {
+    members: bool,
     scripts: bool,
     missing: HashSet<PackageId>,
 }
 
 struct Candidate {
+    has_members: bool,
     has_scripts: bool,
     graph: UnitGraph,
     indices: HashMap<Unit, UnitIndex>,
@@ -111,10 +118,11 @@ impl Candidate {
         // target kind, while its build-dependency twin is a host unit.
         let mut replacements = HashMap::default();
         let mut eligible = HashMap::default();
+        let mut has_members = false;
         let mut has_scripts = false;
         for unit in raw.graph.keys() {
             let source = unit.pkg.package_id().source_id();
-            if !unit.mode.is_check() || !source.is_registry() {
+            if !unit.mode.is_check() {
                 continue;
             }
             // A procedural macro can observe rustc's --emit and expand
@@ -122,9 +130,12 @@ impl Candidate {
             if !eligible_closure(bcx, &raw.graph, unit, selection, &mut eligible) {
                 continue;
             }
-            if unit.kind != to_host
-                || !plain_library(unit)
-                || unit.pkg.summary().checksum().is_none()
+            if unit.kind != to_host {
+                return None;
+            }
+            if !source.is_registry() {
+                has_members = true;
+            } else if unit.pkg.summary().checksum().is_none()
                 || !bcx
                     .packages
                     .sources()
@@ -201,6 +212,7 @@ impl Candidate {
             .map(|(i, unit)| (unit.clone(), UnitIndex(i as u64)))
             .collect();
         Some(Self {
+            has_members,
             has_scripts,
             graph,
             indices,
@@ -210,7 +222,7 @@ impl Candidate {
     }
 }
 
-// Only ordinary registry libraries are substituted. A script is a
+// Only ordinary libraries are substituted. A script is a
 // prerequisite to verify, never a replacement or a reason to run a Build.
 fn eligible_closure(
     bcx: &BuildContext<'_, '_>,
@@ -226,7 +238,8 @@ fn eligible_closure(
     // Exclude all variants and all consumers of any unproved package.
     let eligible = !selection.missing.contains(&unit.pkg.package_id())
         && unit.mode.is_check()
-        && unit.pkg.package_id().source_id().is_registry()
+        && (unit.pkg.package_id().source_id().is_registry()
+            || (selection.members && bcx.check_member(unit)))
         && plain_library(unit)
         // An installed library receipt binds at most one run.
         && (!installed || graph[unit]

@@ -934,6 +934,8 @@ unstable_cli_options!(
     build_std_features: Option<Vec<String>>  = ("Configure features enabled for the standard library itself when building the standard library"),
     #[serde(skip)]
     check_reuse_build: bool = ("Reuse verified registry build outputs when checking a project"),
+    #[serde(skip)]
+    check_reuse_workspace: bool = ("Extend -Zcheck-reuse-build to verified workspace dependencies"),
     checksum_freshness: bool = ("Use a checksum to determine if output is fresh rather than filesystem mtime"),
     codegen_backend: bool = ("Enable the `codegen-backend` option in profiles in .cargo/config.toml file"),
     config_root: bool = ("Enable the `root` key in .cargo/config.toml file"),
@@ -1345,6 +1347,9 @@ impl CliUnstable {
         for flag in flags {
             self.add(flag, &mut warnings)?;
         }
+        if self.check_reuse_workspace && !self.check_reuse_build {
+            bail!("-Zcheck-reuse-workspace requires -Zcheck-reuse-build");
+        }
 
         Ok(warnings)
     }
@@ -1504,6 +1509,7 @@ impl CliUnstable {
             "build-std" => self.build_std = Some(parse_list(v)),
             "build-std-features" => self.build_std_features = Some(parse_list(v)),
             "check-reuse-build" => self.check_reuse_build = parse_empty(k, v)?,
+            "check-reuse-workspace" => self.check_reuse_workspace = parse_empty(k, v)?,
             "codegen-backend" => self.codegen_backend = parse_empty(k, v)?,
             "config-root" => self.config_root = parse_empty(k, v)?,
             "direct-minimal-versions" => self.direct_minimal_versions = parse_empty(k, v)?,

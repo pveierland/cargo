@@ -142,6 +142,33 @@ impl<'a, 'gctx> BuildContext<'a, 'gctx> {
         self.gctx.cli_unstable().build_cache || self.gctx.virtual_paths.is_some()
     }
 
+    /// Mutable members need a source proof produced and consumed locally.
+    pub(crate) fn can_reuse_workspace(&self) -> bool {
+        let flags = self.gctx.cli_unstable();
+        flags.check_reuse_workspace
+            && cfg!(target_os = "linux")
+            && !self.may_have_installed_inputs()
+            && !flags.shared_object_storage
+            && !flags.binary_dep_depinfo
+    }
+
+    /// Apply the same restrictions before graph sharing and when reading or
+    /// writing evidence. A library next to a requested binary is primary too.
+    pub(crate) fn check_member(&self, unit: &Unit) -> bool {
+        self.can_reuse_workspace()
+            && unit.is_local()
+            && unit.pkg.package_id().source_id().is_path()
+            && unit.target.is_lib()
+            && !unit.target.proc_macro()
+            && !unit.pkg.has_custom_build()
+            && unit.pkg.manifest().links().is_none()
+            && unit.profile.codegen_backend.is_none()
+            && self.ws.is_member(&unit.pkg)
+            && unit.pkg.root() != self.ws.root()
+            && unit.pkg.root().starts_with(self.ws.root())
+            && self.roots.iter().all(|root| root.pkg != unit.pkg)
+    }
+
     /// Only platforms with script observation can prove local script output.
     pub(crate) fn can_reuse_observed_scripts(&self) -> bool {
         cfg!(all(target_os = "linux", target_arch = "x86_64"))

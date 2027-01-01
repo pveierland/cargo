@@ -463,11 +463,14 @@ pub(crate) fn translate_dep_info(
     let mut on_disk_info = EncodedDepInfo::default();
     // Check the raw observations before removing values Cargo sets.
     let invocation_env = super::check_reuse::invocation_env();
-    let uses_invocation_env = depinfo.env.iter().any(|(name, _)| {
-        invocation_env
-            .iter()
-            .any(|key| name == key || (cfg!(windows) && name.eq_ignore_ascii_case(key)))
-    });
+    // Mutable workspace members get no exemption for values Cargo
+    // supplied. Reject even variables that disappear during translation.
+    let uses_invocation_env = (check_local_inputs && allow_package && !depinfo.env.is_empty())
+        || depinfo.env.iter().any(|(name, _)| {
+            invocation_env
+                .iter()
+                .any(|key| name == key || (cfg!(windows) && name.eq_ignore_ascii_case(key)))
+        });
     on_disk_info.env = depinfo.env;
 
     // This is a bit of a tricky statement, but here we're *removing* the

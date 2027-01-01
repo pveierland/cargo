@@ -808,9 +808,13 @@ fn rustc(
         cache_recipe.is_ok() && (package_id.source_id().is_registry() || seed.is_some());
     let scripted = unit.pkg.has_custom_build();
     // Local compiler evidence is independent of cache publication.
-    let check_local_inputs = build_runner.record_build_metadata
-        && (fingerprint::eligible_build_library(unit)
-            || (unit.target.is_custom_build() && build_runner.bcx.can_reuse_observed_scripts()));
+    let check_member_inputs =
+        build_runner.record_build_metadata && fingerprint::member_library(build_runner, unit);
+    let check_local_inputs = check_member_inputs
+        || (build_runner.record_build_metadata
+            && (fingerprint::eligible_build_library(unit)
+                || (unit.target.is_custom_build()
+                    && build_runner.bcx.can_reuse_observed_scripts())));
     let recover_receipt = build_runner.record_build_metadata
         && unit.pkg.manifest().links().is_none()
         && if unit.target.is_custom_build() {
@@ -1172,6 +1176,12 @@ fn rustc(
         if let Some(fingerprint) = &clippy {
             fingerprint::clippy::record(fingerprint, &command_line, &ws_root);
         }
+        let member_inputs = if check_member_inputs {
+            fingerprint::MemberInputs::new(&command_line, &build_dir)
+                .and_then(|inputs| inputs.digest(&pkg_root))
+        } else {
+            None
+        };
         let (stats, result) = exec.exec(
             &command_line,
             package_id,
@@ -1266,9 +1276,11 @@ fn rustc(
             // modified in the middle of the build.
             paths::set_file_time_no_err(dep_info_loc, timestamp);
             if can_record {
-                state
-                    .local_product
-                    .set(Some(fingerprint::LocalProduct::Compiler));
+                state.local_product.set(if check_member_inputs {
+                    member_inputs.map(fingerprint::LocalProduct::Member)
+                } else {
+                    Some(fingerprint::LocalProduct::Compiler)
+                });
             }
             if let Some(request) = request {
                 let _record = state
@@ -2198,6 +2210,9 @@ impl DiagnosticWidth {
     }
 }
 
+const RUSTC_JSON: &str =
+    "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent";
+
 /// Adds [`--error-format`] to the command to execute.
 ///
 /// Cargo always uses JSON output. This has several benefits, such as being
@@ -2220,9 +2235,7 @@ fn add_error_format_and_color(
 
     cmd.arg("--error-format=json");
 
-    let mut json = String::from(
-        "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent",
-    );
+    let mut json = String::from(RUSTC_JSON);
     if let MessageFormat::Short | MessageFormat::Json { short: true, .. } =
         build_runner.bcx.build_config.message_format
     {

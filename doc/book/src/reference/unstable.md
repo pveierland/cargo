@@ -90,6 +90,7 @@ Each new feature described below should explain how to use it.
     * [build-std-features](#build-std-features) --- Sets features to use with the standard library.
     * [binary-dep-depinfo](#binary-dep-depinfo) --- Causes the dep-info file to track binary dependencies.
     * [check-reuse-build](#check-reuse-build) --- Reuse verified registry build outputs when checking a project.
+    * [check-reuse-workspace](#check-reuse-workspace) --- Extend build output reuse to workspace libraries.
     * [checksum-freshness](#checksum-freshness) --- When passed, the decision as to whether a crate needs to be rebuilt is made using file checksums instead of the file mtime.
     * [panic-abort-tests](#panic-abort-tests) --- Allows running tests with the "abort" panic strategy.
     * [host-config](#host-config) --- Allows setting `[target]`-like configuration settings for host build targets.
@@ -759,7 +760,8 @@ Cargo verifies that every substituted registry library and its prerequisites
 are fresh and that the recorded files match. If no reusable graph passes
 verification or the configuration is unsupported, Cargo runs a normal
 check. It never builds missing registry libraries to fill a gap. The project
-and its path dependencies still use check mode. Their own build scripts
+and its path dependencies still use check mode with this flag alone.
+Their own build scripts
 and procedural macros can run as usual.
 
 Reusing a build can change the identities of downstream crates and which
@@ -767,6 +769,38 @@ diagnostics you see for dependencies. JSON artifact messages for reused
 dependencies describe the actual build outputs, including the library
 archives. A later ordinary check may need to check the dependencies again.
 The flag is command-line only.
+
+## check-reuse-workspace
+
+On Linux, add `-Zcheck-reuse-workspace` to both [check-reuse-build](#check-reuse-build)
+commands to include ordinary libraries in workspace subdirectories.
+
+```console
+$ cargo +nightly build --bin app -Zcheck-reuse-build -Zcheck-reuse-workspace
+$ cargo +nightly check --bin app -Zcheck-reuse-build -Zcheck-reuse-workspace
+```
+
+The selected packages, including libraries alongside requested binaries,
+still use check mode. Only dependencies with verified inputs qualify.
+This extension requires local, physical builds without shared storage.
+It excludes members with build scripts, procedural macros, compiler
+environment reads, diagnostics or source files outside the package.
+
+Cargo reads the member's entire directory, including hidden entries,
+before and after compilation and on each check. It also compares the
+compiler command, imported libraries, local fingerprint and build products.
+This can make repeated checks slower. Links, special files, unreadable
+entries or trees exceeding 4,096 entries, 32 directory levels or 32 MiB
+of file contents prevent reuse.
+
+The retry for missing evidence also excludes workspace members that
+depend on a package without evidence. Independent members can still
+qualify. If verification fails, Cargo retries with only registry libraries
+and keeps any previous exclusions. A change to a file outside rustc's
+dependency list, such as a README, may leave the build fresh
+but invalidate its evidence. Restore the file or recompile the library
+with both flags to make it eligible again. Neither flag can be set in
+configuration.
 
 ## checksum-freshness
 * Tracking issue: [#14136](https://github.com/rust-lang/cargo/issues/14136)

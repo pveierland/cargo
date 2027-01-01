@@ -1,4 +1,6 @@
-//! Opt-in reuse of already-built registry dependencies by cargo check.
+//! Opt-in reuse of already-built dependencies by cargo check.
+
+mod workspace;
 
 use std::collections::BTreeMap;
 use std::fs;
