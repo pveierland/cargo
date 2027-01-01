@@ -730,6 +730,114 @@ fn parked_job_yields_the_only_slot_and_replaces_a_failed_owner() {
     assert!(!retry.compiled("bar"));
 }
 
+#[cfg(unix)]
+#[cargo_test]
+fn workspace_link_shares_a_cold_compilation() {
+    workspace_link_lease(false);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn workspace_link_changed_while_waiting_makes_independent_progress() {
+    workspace_link_lease(true);
+}
+
+#[cfg(unix)]
+fn workspace_link_lease(change_target: bool) {
+    if !locking_supported() {
+        return;
+    }
+    let make = |dir| {
+        let p = project()
+            .at(dir)
+            .file(
+                "Cargo.toml",
+                r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+                [workspace]
+                members = ["bar"]
+                [dependencies]
+                bar = { path = "bar" }
+            "#,
+            )
+            .file(
+                "src/main.rs",
+                r#"fn main() { println!("{}", bar::VALUE); }"#,
+            )
+            .file("LICENSE", "alpha")
+            .file(
+                "bar/Cargo.toml",
+                r#"
+                [package]
+                name = "bar"
+                version = "1.0.0"
+                edition = "2021"
+                [lib]
+                path = "lib.rs"
+            "#,
+            )
+            .file(
+                "bar/lib.rs",
+                r#"pub const VALUE: &str = include_str!("LICENSE");"#,
+            )
+            .build();
+        std::os::unix::fs::symlink("../LICENSE", p.root().join("bar/LICENSE")).unwrap();
+        p
+    };
+    let compile = |p: &Project, controls: &WrapperControls| {
+        let mut cmd = build(p, controls, "same");
+        cmd.arg("-j1").env("CARGO_INCREMENTAL", "1");
+        cmd
+    };
+    let first = make("first");
+    let second = make("second");
+    let leader = WrapperControls::new();
+    let follower = WrapperControls::new();
+    let mut cmd = compile(&first, &leader);
+    cmd.env("WRAPPER_PAUSE", "bar");
+    let mut owner = CargoProcess::spawn(cmd, &leader);
+    owner.wait_entered("bar");
+
+    let mut cmd = compile(&second, &follower);
+    if change_target {
+        cmd.env("WRAPPER_PAUSE", "bar");
+    }
+    let mut waiter = CargoProcess::spawn(cmd, &follower);
+    waiter.wait_for_stderr("waiting for build cache lease");
+    assert!(!follower.compiled("bar"));
+    if change_target {
+        // Only the bytes outside the member change. The link still names
+        // the same file and the owner has not published anything yet.
+        second.change_file("LICENSE", "bravo");
+        waiter.wait_entered("bar");
+        assert!(!waiter.stderr().contains("lease wait expired"));
+        follower.resume("bar");
+    }
+    leader.resume("bar");
+    owner.wait_success();
+    waiter.wait_success();
+
+    let bar_count = |controls: &WrapperControls| {
+        controls
+            .invocations()
+            .iter()
+            .filter(|name| name.as_str() == "bar")
+            .count()
+    };
+    assert_eq!(bar_count(&leader), 1);
+    assert_eq!(bar_count(&follower), usize::from(change_target));
+    let expected = if change_target { "bravo\n" } else { "alpha\n" };
+    for (p, value) in [(&first, "alpha\n"), (&second, expected)] {
+        p.process(p.bin("app")).with_stdout_data(value).run();
+        let controls = WrapperControls::new();
+        compile(p, &controls).run();
+        assert!(controls.invocations().is_empty());
+    }
+}
+
 #[cargo_test]
 fn changed_module_can_proceed_while_another_worktree_is_building() {
     if !locking_supported() {

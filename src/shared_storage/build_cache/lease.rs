@@ -29,7 +29,11 @@ pub(crate) enum Probe {
 }
 
 fn bounded_digest(path: &Path, budget: &mut u64) -> Option<ContentHash> {
-    let mut source = open_regular(path).ok()?.take(*budget + 1);
+    bounded_file(open_regular(path).ok()?, budget)
+}
+
+fn bounded_file(file: fs::File, budget: &mut u64) -> Option<ContentHash> {
+    let mut source = file.take(*budget + 1);
     let mut hash = blake3::Hasher::new();
     *budget = budget.checked_sub(io::copy(&mut source, &mut hash).ok()?)?;
     Some(hash.finalize().into())
@@ -76,13 +80,60 @@ fn hash_command_inputs(
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Evidence {
+    files: BTreeMap<PathBuf, ContentHash>,
+    links: BTreeMap<PathBuf, ContentHash>,
+}
+
+/// Only consider a link at the package root naming a plain file at the
+/// workspace root. Bound the extra parent checks on the scheduler thread.
+fn linked_file(
+    package: &Path,
+    path: &Path,
+    links: &super::SourceLinks,
+    bytes: &mut u64,
+) -> Option<(ContentHash, ContentHash)> {
+    let super::SourceLinks::Workspace { root, .. } = links else {
+        return None;
+    };
+    let depth = package
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .take(5)
+        .count();
+    if path.parent()? != package || !(1..=4).contains(&depth) {
+        return None;
+    }
+    let target = fs::read_link(path).ok()?;
+    let raw = target.as_os_str().as_encoded_bytes();
+    *bytes = bytes.checked_sub(raw.len() as u64)?;
+    let mut expected = PathBuf::new();
+    for _ in 0..depth {
+        expected.push("..");
+    }
+    expected.push(target.file_name()?);
+    if target.as_os_str() != expected.as_os_str() {
+        return None;
+    }
+    // Reuse the worker's workspace, output and link-chain checks. Only
+    // recipes without excluded directories enable this probe.
+    let file = links.workspace_file(path, &target, &[])?;
+    Some((ContentHash::of_bytes(raw), bounded_file(file, bytes)?))
+}
+
 /// Bound the scheduler's work even on the first build, when no dep-info is
 /// available. Discard partial evidence. Never open a path from the index.
-fn source_evidence(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
+fn source_evidence<'a>(
+    root: &Path,
+    workspace: impl FnOnce() -> Option<&'a super::SourceLinks>,
+) -> Option<Evidence> {
     const LIMIT: u64 = 256 * 1024;
+    let workspace = std::cell::LazyCell::new(workspace);
     let mut bytes = LIMIT;
     let mut entries = 128usize;
-    let mut sources = BTreeMap::new();
+    let mut sources = Evidence::default();
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
         check_directory(&dir).ok()?;
@@ -90,14 +141,25 @@ fn source_evidence(root: &Path) -> Option<BTreeMap<PathBuf, ContentHash>> {
             entries = entries.checked_sub(1)?;
             let entry = entry.ok()?;
             let path = entry.path();
-            if entry.file_type().ok()?.is_dir() {
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
                 pending.push(path);
                 continue;
             }
-            sources.insert(
-                path.strip_prefix(root).ok()?.to_owned(),
-                bounded_digest(&path, &mut bytes)?,
-            );
+            let relative = path.strip_prefix(root).ok()?.to_owned();
+            let digest = if kind.is_symlink() {
+                if sources.links.len() >= 4 {
+                    return None;
+                }
+                let (payload, digest) = linked_file(root, &path, (*workspace)?, &mut bytes)?;
+                if sources.links.insert(relative.clone(), payload).is_some() {
+                    return None;
+                }
+                digest
+            } else {
+                bounded_digest(&path, &mut bytes)?
+            };
+            sources.files.insert(relative, digest);
         }
     }
     tracing::trace!(bytes = LIMIT - bytes, "build cache lease inputs hashed");
@@ -150,11 +212,41 @@ fn rustc_miss(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<ContentHash> 
     let sources = if registry {
         BTreeMap::new()
     } else {
-        let sources = source_evidence(&recipe.package)?;
-        for (path, digest) in &sources {
+        let sources = source_evidence(&recipe.package, || {
+            // Only extend coordination for cold local incremental libraries.
+            // Keep possible hits, provider transfers and private sessions on
+            // their existing paths. No extra configuration reads without links.
+            let bcx = runner.bcx;
+            if !index.candidates.is_empty()
+                || index.has_records()
+                || recipe.product != super::Product::Library
+                || recipe.incremental.is_none()
+                || !recipe.excluded.is_empty()
+                || recipe.cache.virtual_paths.is_some()
+                || recipe.cache.verifying()
+                || recipe.cache.persistence.is_some()
+                || !unit.pkg.package_id().source_id().is_path()
+                || !bcx.ws.is_member(&unit.pkg)
+                || super::super::tier::seed_budget(bcx.gctx).ok()?.is_some()
+                || super::super::tier::Destination::configured(bcx.gctx)
+                    .ok()?
+                    .is_some()
+            {
+                return None;
+            }
+            recipe.links.as_ref()
+        })?;
+        for (path, digest) in &sources.links {
+            key.hash_field(
+                "workspace-link",
+                path.as_os_str().as_encoded_bytes(),
+                *digest,
+            );
+        }
+        for (path, digest) in &sources.files {
             key.hash_field("source", path.as_os_str().as_encoded_bytes(), *digest);
         }
-        sources
+        sources.files
     };
     // A macro can compute a name without leaving dep-info. Even without
     // macros, a test linker can see test-only settings that the ordinary
@@ -579,11 +671,94 @@ mod tests {
         fs::write(root.join("src/lib.rs"), "mod other;").unwrap();
         let module = root.join("src/other.rs");
         fs::write(&module, "pub const N: u8 = 1;").unwrap();
-        let first = source_evidence(root).unwrap();
+        let first = source_evidence(root, || None).unwrap();
         fs::write(&module, "pub const N: u8 = 2;").unwrap();
-        assert_ne!(first, source_evidence(root).unwrap());
+        assert_ne!(first, source_evidence(root, || None).unwrap());
         fs::write(&module, vec![0; 256 * 1024]).unwrap();
-        assert!(source_evidence(root).is_none());
+        assert!(source_evidence(root, || None).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_link_evidence_binds_spelling_and_contents() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let package = root.join("crates/lib");
+        fs::create_dir_all(&package).unwrap();
+        let links = super::super::SourceLinks::Workspace {
+            root: root.to_owned(),
+            build: root.join("build"),
+            target: root.join("target"),
+            outputs: BTreeMap::new(),
+        };
+        let observe = || source_evidence(&package, || Some(&links));
+        let link = package.join("notice");
+        let replace = |target: &str| {
+            fs::remove_file(&link).unwrap();
+            symlink(target, &link).unwrap();
+        };
+        fs::write(root.join("a"), "one").unwrap();
+        fs::write(root.join("b"), "two").unwrap();
+        symlink("../../a", &link).unwrap();
+        assert!(source_evidence(&package, || None).is_none());
+        let first = observe().unwrap();
+        fs::write(root.join("a"), "two").unwrap();
+        let changed = observe().unwrap();
+        assert_eq!(first.links, changed.links);
+        assert_ne!(first.files, changed.files);
+        replace("../../b");
+        let moved = observe().unwrap();
+        assert_eq!(changed.files, moved.files);
+        assert_ne!(changed.links, moved.links);
+
+        fs::create_dir(package.join("inner")).unwrap();
+        let nested = package.join("inner/notice");
+        symlink("../../../b", &nested).unwrap();
+        assert!(observe().is_none());
+        fs::remove_file(nested).unwrap();
+        symlink("b", root.join("chain")).unwrap();
+        fs::write(root.join("target"), "two").unwrap();
+        for target in [
+            "../../chain",
+            "../../target",
+            "../../../b",
+            "../.././b",
+            "../../missing",
+        ] {
+            replace(target);
+            assert!(observe().is_none(), "{target}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_links_share_the_source_budget() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let package = root.join("lib");
+        fs::create_dir(&package).unwrap();
+        let links = super::super::SourceLinks::Workspace {
+            root: root.to_owned(),
+            build: root.join("build"),
+            target: root.join("target"),
+            outputs: BTreeMap::new(),
+        };
+        let observe = || source_evidence(&package, || Some(&links));
+        let payload = "../a";
+        fs::write(root.join("a"), vec![0; 256 * 1024 - payload.len()]).unwrap();
+        symlink(payload, package.join("notice")).unwrap();
+        assert!(observe().is_some());
+        fs::write(package.join("src"), "x").unwrap();
+        assert!(observe().is_none());
+        fs::write(root.join("a"), "x").unwrap();
+        for i in 1..=4 {
+            symlink(payload, package.join(i.to_string())).unwrap();
+            assert_eq!(observe().is_some(), i < 4);
+        }
     }
 
     #[cfg(all(unix, not(target_os = "solaris")))]
