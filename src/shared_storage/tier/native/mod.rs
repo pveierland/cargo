@@ -2,6 +2,8 @@
 //! The library is already required. Its members can supply exact bytes for
 //! other required hashes without changing the provider or local format.
 
+pub(super) mod headers;
+
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;

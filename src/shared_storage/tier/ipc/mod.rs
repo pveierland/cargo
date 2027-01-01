@@ -503,6 +503,10 @@ impl From<Blob> for Key {
 }
 
 impl Tier for Client {
+    fn prefers_local_sources(&self) -> bool {
+        true
+    }
+
     fn supports_optimistic_create(&self) -> bool {
         true
     }

@@ -507,6 +507,7 @@ impl UnitCache {
             }
             let mut lookups = BTreeMap::new();
             let mut hints = BTreeMap::new();
+            let mut archives = BTreeMap::new();
             let mut plan = |unit: &Unit| {
                 let key = if let Ok(lookup) = lookup(runner, unit) {
                     if unit.profile.incremental && dwo::supported(unit, lookup.product) {
@@ -519,7 +520,13 @@ impl UnitCache {
                 } else if let Some(recipe) = script::Recipe::prepare(runner, unit) {
                     recipe.lookup_key()
                 } else {
-                    runs::Recipe::prepare(runner, unit)?.lookup_key()
+                    let key = runs::Recipe::prepare(runner, unit)?.lookup_key();
+                    if let Some(archive) =
+                        super::tier::RegistryArchive::new(runner.bcx.gctx, &unit.pkg)
+                    {
+                        archives.insert(key, archive);
+                    }
+                    key
                 };
                 let cost = costs[unit]
                     .saturating_mul(2)
@@ -577,19 +584,26 @@ impl UnitCache {
                     }
                 }
             }
-            tier.prefetch_matching(&self.store, keys, jobs, metadata, move |key, candidate| {
-                overrides.as_ref().is_none_or(|values| {
-                    matches_inherited_env(candidate, |name| {
-                        values
-                            .get(name)
-                            .map(|value| value.as_os_str())
-                            .or_else(|| inherited.get_env_os(name))
-                            .map(|value| ContentHash::of_bytes(value.as_encoded_bytes()))
-                    })
-                }) && hints
-                    .get(&key)
-                    .is_none_or(|source| source.matches(&candidate.files))
-            });
+            tier.prefetch_matching(
+                &self.store,
+                keys,
+                jobs,
+                metadata,
+                archives,
+                move |key, candidate| {
+                    overrides.as_ref().is_none_or(|values| {
+                        matches_inherited_env(candidate, |name| {
+                            values
+                                .get(name)
+                                .map(|value| value.as_os_str())
+                                .or_else(|| inherited.get_env_os(name))
+                                .map(|value| ContentHash::of_bytes(value.as_encoded_bytes()))
+                        })
+                    }) && hints
+                        .get(&key)
+                        .is_none_or(|source| source.matches(&candidate.files))
+                },
+            );
             let _ = self.lookups.set(lookups);
         }
     }

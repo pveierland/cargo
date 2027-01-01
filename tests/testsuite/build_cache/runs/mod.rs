@@ -1248,7 +1248,12 @@ fn sharing_policy() {
 }
 
 fn native_package(body: &str) {
-    Package::new("generated", "1.0.0")
+    native_package_builder(body).publish();
+}
+
+fn native_package_builder(body: &str) -> Package {
+    let mut package = Package::new("generated", "1.0.0");
+    package
         .links("native")
         .file(
             "Cargo.toml",
@@ -1269,8 +1274,8 @@ fn native_package(body: &str) {
         .file(
             "src/lib.rs",
             r#"pub const DIR: &str = include_str!(concat!(env!("OUT_DIR"), "/location"));"#,
-        )
-        .publish();
+        );
+    package
 }
 
 fn native_worktree(root: &str) -> Project {
@@ -4319,6 +4324,23 @@ fn virtual_native_output_restores_dependency_metadata_from_provider() {
     assert_eq!(run("second", 0), original);
 }
 
+fn native_provider_build(p: &Project, socket: &std::path::Path) -> Execs {
+    let mut cmd = cargo(p, "build");
+    cmd.env(NATIVE, "true")
+        .env("CARGO_STORAGE_ENDPOINT", socket)
+        .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "10000")
+        .env("CARGO_LOG", "cargo::shared_storage::tier=debug")
+        .args(&["--config", "storage.request-timeout-ms=5000"]);
+    cmd
+}
+
+fn native_directory(p: &Project) -> std::path::PathBuf {
+    let stdout = p.process(p.bin("member")).run().stdout;
+    let out = std::path::PathBuf::from(std::str::from_utf8(&stdout).unwrap().trim());
+    assert!(folders().contains(&out));
+    out
+}
+
 /// Only the content digest connects a loose object to an archive member.
 /// The archive deliberately assigns every member the wrong loose name.
 #[cargo_test]
@@ -4326,7 +4348,7 @@ fn native_archive_supplies_verified_objects_from_the_provider() {
     use super::provider::{Fault, Server};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     native_package(
         r#"
@@ -4359,27 +4381,13 @@ fn native_archive_supplies_verified_objects_from_the_provider() {
     let socket = temp.path().join("socket");
     let server = Server::start(&socket, &paths::root().join("provider"));
     server.allow_timeout_ms(5000);
-    let build = |p: &Project| {
-        let mut cmd = cargo(p, "build");
-        cmd.env(NATIVE, "true")
-            .env("CARGO_STORAGE_ENDPOINT", &socket)
-            .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "10000")
-            .env("CARGO_LOG", "cargo::shared_storage::tier=debug")
-            .args(&["--config", "storage.request-timeout-ms=5000"]);
-        cmd
-    };
-    let directory = |p: &Project| {
-        let stdout = p.process(p.bin("member")).run().stdout;
-        let out = PathBuf::from(std::str::from_utf8(&stdout).unwrap().trim());
-        assert!(folders().contains(&out));
-        out
-    };
+    let build = |p: &Project| native_provider_build(p, &socket);
     let seed = native_worktree("seed");
     build(&seed)
         .args(&["--config", "storage.build-cache-wait=10"])
         .with_stderr_contains(RUN)
         .run();
-    let original = directory(&seed);
+    let original = native_directory(&seed);
     let archive = fs::read(original.join("lib/libdemo.a")).unwrap();
     let hash = blake3::hash(&archive);
     let key = |bytes: &[u8]| format!("object/{}", blake3::hash(bytes));
@@ -4429,7 +4437,7 @@ fn native_archive_supplies_verified_objects_from_the_provider() {
             "piece{i}: {gets:?}"
         );
     }
-    assert_eq!(directory(&reader), original);
+    assert_eq!(native_directory(&reader), original);
     check(&original);
 
     // A damaged archive must fail whole-object verification before any
@@ -4443,7 +4451,118 @@ fn native_archive_supplies_verified_objects_from_the_provider() {
         .run();
     assert!(server.take_gets().contains(&key(&archive)));
     assert!(!original.exists());
-    let rebuilt = directory(&damaged);
+    let rebuilt = native_directory(&damaged);
     assert_ne!(rebuilt, original);
     check(&rebuilt);
+}
+
+#[cargo_test]
+fn native_headers_from_checked_registry_archive() {
+    use super::provider::{Fault, Server};
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    // Keep one input with the right name and length but different contents.
+    let mut package = native_package_builder(
+        r#"
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let include = out.join("include");
+        fs::create_dir(&include).unwrap();
+        for i in 0..=33 {
+            let name = format!("feature{i}.h");
+            let mut bytes = fs::read(std::path::Path::new("vendor").join(&name)).unwrap();
+            if i == 32 {
+                let pos = bytes.len() - 2;
+                assert_eq!(bytes[pos], b'0');
+                bytes[pos] = b'1';
+            }
+            let file = include.join(name);
+            fs::write(&file, bytes).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        "#,
+    );
+    let header = |i, value| format!("#define FEATURE_{i} {value}\n");
+    for i in 0..=32 {
+        package.file(&format!("vendor/feature{i}.h"), &header(i, 0));
+    }
+    // After 32 matches, the generated header and this unrelated one
+    // exhaust the budget. A later exact match still comes from the provider.
+    package.file("vendor/unused.h", "unused");
+    package.file("vendor/feature33.h", &header(33, 0));
+    let checksum = package.publish();
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("provider"));
+    server.allow_timeout_ms(5000);
+    let seed = native_worktree("seed");
+    assert!(server.take_gets().is_empty());
+    native_provider_build(&seed, &socket)
+        .args(&["--config", "storage.build-cache-wait=10"])
+        .with_stderr_contains(RUN)
+        .run();
+    let original = native_directory(&seed);
+    assert!(seed.read_file("Cargo.lock").contains(&checksum));
+    let [archive] = seed
+        .glob(paths::cargo_home().join("registry/cache/*/generated-1.0.0.crate"))
+        .map(Result::unwrap)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let compressed = fs::read(&archive).unwrap();
+    assert_eq!(compressed, fs::read(package.archive_dst()).unwrap());
+    let key = |bytes: &[u8]| format!("object/{}", blake3::hash(bytes));
+    let check = |out: &Path, gets: &[String], copied: usize, downloaded: usize| {
+        let count = |key: String| gets.iter().filter(|item| **item == key).count();
+        assert_eq!(out, original);
+        assert_eq!(count(key(out.as_os_str().as_encoded_bytes())), downloaded);
+        let include = out.join("include");
+        assert_eq!(fs::read_dir(&include).unwrap().count(), 34);
+        for i in 0..=33 {
+            let path = include.join(format!("feature{i}.h"));
+            let metadata = path.symlink_metadata().unwrap();
+            assert!(metadata.is_file());
+            assert_eq!(metadata.mode() & 0o7777, 0o400);
+            let bytes = header(i, if i == 32 { 1 } else { 0 }).into_bytes();
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let object = key(&bytes);
+            assert_eq!(server.read(&object), bytes);
+            let expected = if i >= 32 { downloaded } else { copied };
+            assert_eq!(count(object), expected, "{path:?}: {gets:?}");
+        }
+        assert_eq!(count(key(header(32, 0).as_bytes())), 0);
+    };
+    check(&original, &server.take_gets(), 0, 0);
+    server.fault(Fault::ReadOnly);
+    seed.build_dir().rm_rf();
+    // Exercise the ordinary fallback first, even on the old implementation.
+    for (name, damaged) in [("fallback", true), ("reader", false)] {
+        paths::cargo_home().join("storage").rm_rf();
+        assert!(!original.exists());
+        let mut cached = compressed.clone();
+        if damaged {
+            // Change only gzip MTIME. The tar stream is identical, but the
+            // archive no longer matches the registry checksum in Cargo.lock.
+            assert_eq!(&compressed[..3], &[0x1f, 0x8b, 8]);
+            assert_eq!(compressed[3] & 2, 0); // no header CRC
+            cached[4] ^= 1;
+        }
+        fs::remove_file(&archive).unwrap();
+        fs::write(&archive, &cached).unwrap();
+        let reader = native_worktree(name);
+        native_provider_build(&reader, &socket)
+            .with_stderr_does_not_contain(RUN)
+            .run();
+        assert_eq!(fs::read(&archive).unwrap(), cached);
+        assert!(reader.read_file("Cargo.lock").contains(&checksum));
+        check(
+            &native_directory(&reader),
+            &server.take_gets(),
+            usize::from(damaged),
+            1,
+        );
+        reader.build_dir().rm_rf();
+    }
 }

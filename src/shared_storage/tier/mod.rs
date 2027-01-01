@@ -10,6 +10,7 @@ mod directory;
 #[cfg(unix)]
 mod ipc;
 mod native;
+pub(super) use native::headers::RegistryArchive;
 #[cfg(target_os = "linux")]
 mod packs;
 mod persistence;
@@ -152,6 +153,12 @@ enum PrefetchStop {
 
 /// A single worker owns the connection. Fetches write only to private files.
 trait Tier {
+    /// A directory provider can read loose files directly. Avoid decoding
+    /// an additional package archive unless it can save round trips.
+    fn prefers_local_sources(&self) -> bool {
+        false
+    }
+
     /// Open an independent connection in the same trust domain. Only
     /// the original worker can start a service.
     fn fork(&self) -> Option<OpenTier> {
@@ -771,6 +778,24 @@ impl Downloads {
         Ok(claim)
     }
 
+    fn install_member(
+        &self,
+        tier: &dyn Tier,
+        local: &SharedStorageLayout,
+        hash: ContentHash,
+        bytes: &[u8],
+    ) -> CargoResult<()> {
+        let blob = Blob::Object(hash);
+        // Use the same claim, staging and verification as a loose download,
+        // including validation of concurrent winners.
+        let _claim = self.claim(tier, blob)?;
+        install(blob, &blob.path(local), |out| {
+            out.write_all(bytes)?;
+            Ok(Fetch::Present)
+        })?;
+        Ok(())
+    }
+
     fn install(
         &self,
         tier: &mut dyn Tier,
@@ -800,10 +825,16 @@ fn fetch(
         tier,
         store,
         key,
-        false,
+        Import::Full,
         interested,
         || {},
     )
+}
+
+enum Import<'a> {
+    Full,
+    Metadata,
+    Registry(&'a RegistryArchive),
 }
 
 /// Make immutable data available first. The caller can then merge the
@@ -813,7 +844,7 @@ fn fetch_shared(
     tier: &mut dyn Tier,
     store: &Store,
     key: LookupKey,
-    metadata_only: bool,
+    import: Import<'_>,
     interested: impl Fn(LookupKey, &Candidate) -> bool,
     receiving: impl FnOnce(),
 ) -> CargoResult<Lookup> {
@@ -834,6 +865,11 @@ fn fetch_shared(
     let mut fetched = Lookup {
         index,
         ..Lookup::default()
+    };
+    let metadata_only = matches!(import, Import::Metadata);
+    let mut package = match import {
+        Import::Registry(archive) => Some(archive),
+        _ => None,
     };
     let mut receiving = Some(receiving);
     'candidate: for candidate in candidates {
@@ -870,6 +906,7 @@ fn fetch_shared(
             continue;
         }
         let manifest = transfer_manifest(local, candidate.entry)?;
+        let headers = package.and_then(|_| native::headers::plan(local, &manifest));
         let archive = if metadata_only {
             None
         } else {
@@ -896,15 +933,19 @@ fn fetch_shared(
             }
             objects.remove(&hash);
             native::recover(tier, &archive.path(local), &mut wanted, |hash, bytes| {
-                let blob = Blob::Object(hash);
-                // Use exactly the same claim, staging and verification as a
-                // loose download, including validation of concurrent winners.
-                let _claim = downloads.claim(tier, blob)?;
-                install(blob, &blob.path(local), |out| {
-                    out.write_all(bytes)?;
-                    Ok(Fetch::Present)
-                })?;
+                downloads.install_member(tier, local, hash, bytes)?;
                 objects.remove(&hash);
+                Ok(())
+            })?;
+        }
+        if let Some(headers) = headers
+            && let Some(package) = package.take()
+        {
+            package.recover(tier, headers, &mut start, |hash, bytes| {
+                if objects.contains(&hash) {
+                    downloads.install_member(tier, local, hash, bytes)?;
+                    objects.remove(&hash);
+                }
                 Ok(())
             })?;
         }

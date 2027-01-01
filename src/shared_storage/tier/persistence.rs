@@ -23,7 +23,7 @@ use itertools::Itertools;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
-use super::{Blob, Fetch, Payload, PrefetchStop, Publication, Root};
+use super::{Blob, Fetch, Import, Payload, PrefetchStop, Publication, RegistryArchive, Root};
 use super::{
     Candidate, ContentHash, Index, LookupKey, MAX_CANDIDATES, MAX_INDEX, SharedStorageLayout, Tier,
     decode_index, fetch_shared, publish_with_hint,
@@ -789,6 +789,8 @@ struct LookupState {
 
 #[derive(Default)]
 struct Consumers {
+    /// Only a single resolved run may supply a local archive for a key.
+    archives: BTreeMap<LookupKey, RegistryArchive>,
     lookups: BTreeMap<LookupKey, LookupState>,
     /// A partial import must never appear in the durable local index.
     metadata: BTreeMap<LookupKey, OnceLock<Vec<u8>>>,
@@ -805,6 +807,9 @@ impl Consumers {
     fn register(&mut self, key: LookupKey) -> bool {
         let count = self.lookups.entry(key).or_default().users.get_mut();
         *count += 1;
+        if *count > 1 {
+            self.archives.remove(&key);
+        }
         *count == 1
     }
 
@@ -1442,7 +1447,9 @@ impl Persistence {
     }
 
     pub(crate) fn prefetch(&self, store: &Store, keys: impl Iterator<Item = LookupKey>) {
-        self.prefetch_matching(store, keys, 1, BTreeSet::new(), |_, _| true);
+        self.prefetch_matching(store, keys, 1, BTreeSet::new(), BTreeMap::new(), |_, _| {
+            true
+        });
     }
 
     /// Recheck local withdrawals and newly published results at admission.
@@ -1476,16 +1483,18 @@ impl Persistence {
 
     /// Filter before moving any payload. The consumer still rechecks all
     /// predicates after local admission, including the ones used here.
-    pub(crate) fn prefetch_matching(
+    pub(in crate::shared_storage) fn prefetch_matching(
         &self,
         store: &Store,
         keys: impl Iterator<Item = LookupKey>,
         jobs: u32,
         metadata: BTreeSet<LookupKey>,
+        archives: BTreeMap<LookupKey, RegistryArchive>,
         interested: impl Fn(LookupKey, &Candidate) -> bool + Send + Sync + 'static,
     ) {
         let deadline = Instant::now() + self.prefetch_timeout;
         let mut consumers = Consumers {
+            archives,
             metadata: metadata
                 .into_iter()
                 .map(|key| (key, OnceLock::new()))
@@ -1763,6 +1772,15 @@ impl Lookups<'_> {
                 totals.retired += 1;
                 continue;
             }
+            let import = if self.consumers.metadata.contains_key(&key) {
+                Import::Metadata
+            } else if tier.prefers_local_sources()
+                && let Some(archive) = self.consumers.archives.get(&key)
+            {
+                Import::Registry(archive)
+            } else {
+                Import::Full
+            };
             let mut transfer = Transfer {
                 tier,
                 totals,
@@ -1777,7 +1795,7 @@ impl Lookups<'_> {
                 &mut transfer,
                 self.store,
                 key,
-                self.consumers.metadata.contains_key(&key),
+                import,
                 self.interested,
                 || {
                     if let Delivery::Background(schedule) = delivery {
@@ -2813,7 +2831,7 @@ mod tests {
                 tier,
                 &local,
                 key,
-                false,
+                Import::Full,
                 |_, _| allow,
                 || schedule.receiving(key),
             )
@@ -2827,7 +2845,7 @@ mod tests {
             &mut tier,
             &local,
             key,
-            false,
+            Import::Full,
             |_, _| true,
             || schedule.receiving(key),
         )?;
@@ -2843,7 +2861,7 @@ mod tests {
             &mut tier,
             &local,
             key,
-            false,
+            Import::Full,
             |_, _| true,
             || panic!("local object"),
         )?;
@@ -2867,14 +2885,21 @@ mod tests {
         let (resume, hold) = mpsc::channel();
         let (started, waiting) = mpsc::channel();
         let hold = Mutex::new(hold);
-        worker.prefetch_matching(&store, keys.into_iter(), 1, BTreeSet::new(), move |_, _| {
-            started.send(()).unwrap();
-            hold.lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
-            true
-        });
+        worker.prefetch_matching(
+            &store,
+            keys.into_iter(),
+            1,
+            BTreeSet::new(),
+            BTreeMap::new(),
+            move |_, _| {
+                started.send(()).unwrap();
+                hold.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                true
+            },
+        );
         waiting.recv_timeout(Duration::from_secs(5))?;
         assert_eq!(worker.reading(last), Some(ReadPhase::Lookup));
         assert!(
@@ -3724,7 +3749,14 @@ mod tests {
             Box::new(remote),
             Duration::from_secs(5),
         )?;
-        worker.prefetch_matching(&store, [key].into_iter(), 1, [key].into(), |_, _| true);
+        worker.prefetch_matching(
+            &store,
+            [key].into_iter(),
+            1,
+            [key].into(),
+            BTreeMap::new(),
+            |_, _| true,
+        );
         assert_eq!(worker.metadata_index(&store, key)?.candidates, [original]);
         assert!(store.current_index(key)?.candidates.is_empty());
         assert!(store.object_present(ContentHash::of_bytes(b"metadata")));
@@ -3771,7 +3803,7 @@ mod tests {
                 remote,
                 &store,
                 key,
-                true,
+                Import::Metadata,
                 |_, _| true,
                 || {},
             )
@@ -3886,7 +3918,14 @@ mod tests {
             };
             let wait = Duration::from_secs(10);
             let worker = Persistence::spawn(store.clone(), path, Box::new(tier), wait)?;
-            worker.prefetch_matching(&store, [key].into_iter(), 1, BTreeSet::new(), |_, _| false);
+            worker.prefetch_matching(
+                &store,
+                [key].into_iter(),
+                1,
+                BTreeSet::new(),
+                BTreeMap::new(),
+                |_, _| false,
+            );
             if case == "race" {
                 publish(&mut remote, &store.layout, key, peer.clone())?;
             }
