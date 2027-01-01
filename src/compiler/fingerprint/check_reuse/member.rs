@@ -120,6 +120,18 @@ impl MemberInputs {
     }
 
     pub(in crate::compiler) fn digest(&self, package: &Path) -> Option<blake3::Hash> {
+        let mut hash = BufWriter::with_capacity(64 << 10, blake3::Hasher::new());
+        self.digest_with(package, &mut hash)
+    }
+
+    /// Use the fresh receipt writer before the outer frame starts. Finish
+    /// this digest independently and leave the writer empty for that frame.
+    /// A failed read aborts the entire receipt.
+    pub(super) fn digest_with(
+        &self,
+        package: &Path,
+        hash: &mut BufWriter<blake3::Hasher>,
+    ) -> Option<blake3::Hash> {
         if !physical(package)
             || self
                 .directories
@@ -128,14 +140,13 @@ impl MemberInputs {
         {
             return None;
         }
-        let mut hash = BufWriter::with_capacity(64 << 10, blake3::Hasher::new());
         hash.write_all(INPUT_DOMAIN).ok()?;
         hash.write_all(self.command.as_bytes()).ok()?;
         hash.write_all(&(self.imports.len() as u64).to_le_bytes())
             .ok()?;
         let mut remaining = MAX_IMPORT_BYTES;
         for path in &self.imports {
-            if !physical(path) || file(&mut hash, path, &mut remaining)? == 0 {
+            if !physical(path) || file(hash, path, &mut remaining)? == 0 {
                 return None;
             }
         }
@@ -144,8 +155,11 @@ impl MemberInputs {
         hash.write_all(root).ok()?;
         let mut entries = MAX_ENTRIES;
         let mut bytes = MAX_SOURCE_BYTES;
-        directory(&mut hash, package, MAX_DEPTH, &mut entries, &mut bytes)?;
-        Some(hash.into_inner().ok()?.finalize())
+        directory(hash, package, MAX_DEPTH, &mut entries, &mut bytes)?;
+        hash.flush().ok()?;
+        let digest = hash.get_ref().finalize();
+        hash.get_mut().reset();
+        Some(digest)
     }
 }
 
@@ -270,6 +284,28 @@ mod tests {
         assert!(inputs.digest(&package).is_none());
         cmd.arg("--extern").arg("proc_macro");
         assert!(MemberInputs::new(&cmd, &build).is_none());
+    }
+
+    #[test]
+    fn member_inputs_leave_a_fresh_receipt_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let package = root.join("member");
+        fs::create_dir(&package).unwrap();
+        let import = root.join("libdep.rmeta");
+        let mut cmd = ProcessBuilder::new("rustc");
+        cmd.cwd(&root)
+            .arg("--extern")
+            .arg(format!("dep={}", import.display()));
+        let inputs = MemberInputs::new(&cmd, &root).unwrap();
+        let mut writer = super::super::verification_buffer();
+        for size in [1, writer.capacity() + 1, 3] {
+            fs::write(&import, vec![42; size]).unwrap();
+            let expected = inputs.digest(&package).unwrap();
+            assert_eq!(inputs.digest_with(&package, &mut writer), Some(expected));
+            assert!(writer.buffer().is_empty());
+            assert_eq!(writer.get_ref().finalize(), blake3::hash(b""));
+        }
     }
 
     #[test]

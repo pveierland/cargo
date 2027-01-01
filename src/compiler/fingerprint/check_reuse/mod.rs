@@ -323,7 +323,7 @@ impl Evidence {
                 hash.write_all(EVIDENCE_DOMAIN).ok()?;
             }
             Source::Member(inputs) => {
-                let current = inputs.digest(&self.package)?;
+                let current = inputs.digest_with(&self.package, hash)?;
                 match product {
                     None => {}
                     Some(LocalProduct::Member(before)) if *before == current => {}
