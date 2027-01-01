@@ -4318,3 +4318,132 @@ fn virtual_native_output_restores_dependency_metadata_from_provider() {
     paths::cargo_home().join("storage").rm_rf();
     assert_eq!(run("second", 0), original);
 }
+
+/// Only the content digest connects a loose object to an archive member.
+/// The archive deliberately assigns every member the wrong loose name.
+#[cargo_test]
+fn native_archive_supplies_verified_objects_from_the_provider() {
+    use super::provider::{Fault, Server};
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    native_package(
+        r#"
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let lib = out.join("lib");
+        fs::create_dir(&lib).unwrap();
+        let mut archive = b"!<arch>\n".to_vec();
+        for i in 0..=16u8 {
+            let bytes = vec![i; 4097];
+            let path = lib.join(format!("piece{i}.o"));
+            fs::write(&path, &bytes).unwrap();
+            let mode = if i % 2 == 0 { 0o600 } else { 0o700 };
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            if i < 16 {
+                // System V short names and odd-length payloads with newline padding.
+                let name = format!("piece{}.o/", i + 1);
+                let header = format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", 0, 0, 0, 100644, bytes.len());
+                assert_eq!(header.len(), 60);
+                archive.extend_from_slice(header.as_bytes());
+                archive.extend_from_slice(&bytes);
+                archive.push(b'\n');
+            }
+        }
+        fs::write(lib.join("libdemo.a"), archive).unwrap();
+        symlink("piece1.o", lib.join("alias")).unwrap();
+        "#,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("provider"));
+    server.allow_timeout_ms(5000);
+    let build = |p: &Project| {
+        let mut cmd = cargo(p, "build");
+        cmd.env(NATIVE, "true")
+            .env("CARGO_STORAGE_ENDPOINT", &socket)
+            .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "10000")
+            .env("CARGO_LOG", "cargo::shared_storage::tier=debug")
+            .args(&["--config", "storage.request-timeout-ms=5000"]);
+        cmd
+    };
+    let directory = |p: &Project| {
+        let stdout = p.process(p.bin("member")).run().stdout;
+        let out = PathBuf::from(std::str::from_utf8(&stdout).unwrap().trim());
+        assert!(folders().contains(&out));
+        out
+    };
+    let seed = native_worktree("seed");
+    build(&seed)
+        .args(&["--config", "storage.build-cache-wait=10"])
+        .with_stderr_contains(RUN)
+        .run();
+    let original = directory(&seed);
+    let archive = fs::read(original.join("lib/libdemo.a")).unwrap();
+    let hash = blake3::hash(&archive);
+    let key = |bytes: &[u8]| format!("object/{}", blake3::hash(bytes));
+    let check = |out: &Path| {
+        let lib = out.join("lib");
+        assert_eq!(fs::read(lib.join("libdemo.a")).unwrap(), archive);
+        assert_eq!(
+            fs::read_link(lib.join("alias")).unwrap(),
+            Path::new("piece1.o")
+        );
+        assert_eq!(fs::read(lib.join("alias")).unwrap(), vec![1; 4097]);
+        for i in 0..=16u8 {
+            let path = lib.join(format!("piece{i}.o"));
+            let metadata = path.symlink_metadata().unwrap();
+            assert!(metadata.is_file());
+            let mode = if i % 2 == 0 { 0o400 } else { 0o500 };
+            assert_eq!(metadata.mode() & 0o7777, mode);
+            assert_eq!(fs::read(path).unwrap(), vec![i; 4097]);
+        }
+    };
+    check(&original);
+    // Keep publication compatible with older clients. Every loose object
+    // must be present even though this client needs to fetch only one.
+    assert_eq!(server.read(&key(&archive)), archive);
+    for i in 0..=16u8 {
+        let bytes = vec![i; 4097];
+        assert_eq!(server.read(&key(&bytes)), bytes);
+    }
+    let evict = |p: &Project| {
+        p.build_dir().rm_rf();
+        paths::cargo_home().join("storage").rm_rf();
+        assert!(!original.exists());
+    };
+    evict(&seed);
+    let reader = native_worktree("reader");
+    server.fault(Fault::ReadOnly);
+    assert!(server.take_gets().is_empty());
+    build(&reader).with_stderr_does_not_contain(RUN).run();
+    let gets = server.take_gets();
+    let count = |key: String| gets.iter().filter(|item| **item == key).count();
+    assert_eq!(count(key(&archive)), 1, "{gets:?}");
+    for i in 0..=16u8 {
+        // piece16.o appears by name in the archive but its bytes do not.
+        assert_eq!(
+            count(key(&vec![i; 4097])),
+            usize::from(i == 16),
+            "piece{i}: {gets:?}"
+        );
+    }
+    assert_eq!(directory(&reader), original);
+    check(&original);
+
+    // A damaged archive must fail whole-object verification before any
+    // restored folder can become visible. A fresh script gets a new folder.
+    evict(&reader);
+    server.fault(Fault::CorruptObject(hash));
+    let damaged = native_worktree("damaged");
+    build(&damaged)
+        .with_stderr_contains("[..]storage lookup failed[..]")
+        .with_stderr_contains(RUN)
+        .run();
+    assert!(server.take_gets().contains(&key(&archive)));
+    assert!(!original.exists());
+    let rebuilt = directory(&damaged);
+    assert_ne!(rebuilt, original);
+    check(&rebuilt);
+}

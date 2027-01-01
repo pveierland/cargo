@@ -9,6 +9,7 @@ pub(crate) use config::check_native_mount;
 mod directory;
 #[cfg(unix)]
 mod ipc;
+mod native;
 #[cfg(target_os = "linux")]
 mod packs;
 mod persistence;
@@ -26,7 +27,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
@@ -518,26 +519,20 @@ fn members(
     layout: &SharedStorageLayout,
     manifest: ContentHash,
 ) -> CargoResult<BTreeSet<ContentHash>> {
-    selected_members(layout, manifest, false)
+    Ok(transfer_manifest(layout, manifest)?.objects().collect())
 }
 
-fn selected_members(
+fn transfer_manifest(
     layout: &SharedStorageLayout,
     manifest: ContentHash,
-    metadata_only: bool,
-) -> CargoResult<BTreeSet<ContentHash>> {
+) -> CargoResult<ManifestFiles> {
     let bytes = read_manifest(&layout.manifest_path(manifest), manifest)?;
     let manifest: ManifestFiles = decode_manifest(&bytes)?;
     ensure!(
         manifest.local_rlib_v1.is_empty(),
         "cannot transfer a local archive recipe"
     );
-    Ok(manifest
-        .files
-        .into_iter()
-        .filter(|(name, _)| !metadata_only || name.extension().is_none_or(|ext| ext != "rlib"))
-        .map(|(_, file)| file.hash)
-        .collect())
+    Ok(manifest)
 }
 
 fn present(tier: &mut dyn Tier, local: &SharedStorageLayout, blob: Blob) -> CargoResult<bool> {
@@ -760,13 +755,7 @@ impl Drop for Download<'_> {
 }
 
 impl Downloads {
-    fn install(
-        &self,
-        tier: &mut dyn Tier,
-        local: &SharedStorageLayout,
-        blob: Blob,
-        receiving: impl FnOnce(),
-    ) -> CargoResult<Fetch> {
+    fn claim(&self, tier: &dyn Tier, blob: Blob) -> CargoResult<Download<'_>> {
         let mut active = self.active.lock().unwrap();
         while !active.insert(blob) {
             // Cancellation and consumer retirement do not send a wakeup.
@@ -777,8 +766,19 @@ impl Downloads {
                 .unwrap();
         }
         drop(active);
-        let _claim = Download(self, blob);
+        let claim = Download(self, blob);
         tier.check_read()?;
+        Ok(claim)
+    }
+
+    fn install(
+        &self,
+        tier: &mut dyn Tier,
+        local: &SharedStorageLayout,
+        blob: Blob,
+        receiving: impl FnOnce(),
+    ) -> CargoResult<Fetch> {
+        let _claim = self.claim(tier, blob)?;
         // Recheck the winner's bytes after waiting. A failed transfer is
         // never cached as an acknowledgement.
         install(blob, &blob.path(local), |out| {
@@ -869,15 +869,47 @@ fn fetch_shared(
             fetched.local += 1;
             continue;
         }
-        for hash in selected_members(local, candidate.entry, metadata_only)? {
-            // Mark only nonlocal objects of a candidate which passed the
-            // initial filters. The worker must still validate the request.
-            let start = || {
-                if let Some(begin) = receiving.take() {
-                    begin();
-                }
-            };
-            if downloads.install(tier, local, Blob::Object(hash), start)? == Fetch::Missing {
+        let manifest = transfer_manifest(local, candidate.entry)?;
+        let archive = if metadata_only {
+            None
+        } else {
+            native::plan(&manifest)
+        };
+        let mut objects: BTreeSet<_> = manifest
+            .files
+            .into_iter()
+            .filter(|(name, _)| !metadata_only || name.extension().is_none_or(|ext| ext != "rlib"))
+            .map(|(_, file)| file.hash)
+            .collect();
+        // Mark only nonlocal objects of a candidate which passed the
+        // initial filters. The worker must still validate the request.
+        let mut start = || {
+            if let Some(begin) = receiving.take() {
+                begin();
+            }
+        };
+        if let Some((hash, mut wanted)) = archive {
+            let archive = Blob::Object(hash);
+            if downloads.install(tier, local, archive, &mut start)? == Fetch::Missing {
+                fetched.incomplete += 1;
+                continue;
+            }
+            objects.remove(&hash);
+            native::recover(tier, &archive.path(local), &mut wanted, |hash, bytes| {
+                let blob = Blob::Object(hash);
+                // Use exactly the same claim, staging and verification as a
+                // loose download, including validation of concurrent winners.
+                let _claim = downloads.claim(tier, blob)?;
+                install(blob, &blob.path(local), |out| {
+                    out.write_all(bytes)?;
+                    Ok(Fetch::Present)
+                })?;
+                objects.remove(&hash);
+                Ok(())
+            })?;
+        }
+        for hash in objects {
+            if downloads.install(tier, local, Blob::Object(hash), &mut start)? == Fetch::Missing {
                 fetched.incomplete += 1;
                 continue 'candidate;
             }

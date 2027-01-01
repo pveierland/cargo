@@ -52,6 +52,7 @@ pub(super) enum Fault {
 struct State {
     max_timeout_ms: Option<u64>,
     requests: BTreeMap<String, usize>,
+    gets: Option<Vec<String>>,
     fault: Option<Fault>,
     pause: Option<PausedGet>,
 }
@@ -65,6 +66,11 @@ struct PausedGet {
 impl State {
     fn request(&mut self, method: &str, key: &str) -> Option<Fault> {
         *self.requests.entry(method.to_string()).or_default() += 1;
+        if method == "Get"
+            && let Some(gets) = &mut self.gets
+        {
+            gets.push(key.to_owned());
+        }
         match self.fault? {
             Fault::WrongService | Fault::ReadOnly | Fault::NoCapabilities => self.fault,
             Fault::BusyOnce if method == "Put" => {
@@ -186,6 +192,18 @@ impl Server {
             resume,
         });
         send
+    }
+
+    /// Start recording GET keys and return the previous recording, if any.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn take_gets(&self) -> Vec<String> {
+        self.repository
+            .state
+            .lock()
+            .unwrap()
+            .gets
+            .replace(Vec::new())
+            .unwrap_or_default()
     }
 
     pub(super) fn count(&self, method: &str) -> usize {
