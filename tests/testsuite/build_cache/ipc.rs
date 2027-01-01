@@ -1303,3 +1303,126 @@ fn combined_wait_reports_source_failure_even_with_fresh_compiler_outputs() {
         .with_stdout_contains(r#"[..]"pending_uploads":0[..]"#)
         .run();
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn manifest_build(project: &Project, socket: &Path) -> Execs {
+    let mut cmd = build(project, socket);
+    cmd.arg("--config")
+        .arg("profile.dev.incremental=false")
+        .arg("--config")
+        .arg("profile.dev.debug=0")
+        .arg("--config")
+        .arg("storage.build-cache-wait=10")
+        .arg("--config")
+        .arg("storage.request-timeout-ms=5000")
+        .env("CARGO_STORAGE_PREFETCH_TIMEOUT_MS", "10000")
+        .env("CARGO_LOG", "cargo::shared_storage::tier=trace")
+        .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture");
+    cmd
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn prefetch_manifest_paths_skip_only_the_other_binary() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("shared"));
+    server.allow_timeout_ms(5000);
+    let binary = |root: &str| {
+        project()
+            .at(root)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/main.rs",
+                r#"
+                // Keep the location in dep-info but no literal source path in the binary.
+                const LENGTH: usize = env!("CARGO_MANIFEST_PATH").len();
+                fn main() {
+                    let manifest = std::env::current_dir().unwrap().join("Cargo.toml");
+                    assert_eq!(LENGTH, manifest.as_os_str().len());
+                }
+            "#,
+            )
+            .build()
+    };
+    let first = binary("first");
+    let second = binary("second");
+    let hash = |p: &Project| blake3::hash(&std::fs::read(p.bin("app")).unwrap());
+    manifest_build(&first, &socket).run();
+    let original = hash(&first);
+    assert!(server.keys().contains(&format!("object/{original}")));
+    evict();
+    // Pre-release the response. The marker records a GET without delaying it.
+    let staged = temp.path().join("first-get");
+    server
+        .pause_object(original, staged.clone())
+        .send(())
+        .unwrap();
+    manifest_build(&second, &socket)
+        .with_stderr_contains("[..]storage lookup missed[..]filtered=1[..]")
+        .with_stderr_contains("[RUNNING] [..]rustc --crate-name app [..]")
+        .run();
+    assert!(!staged.exists());
+    second.process(second.bin("app")).cwd(second.root()).run();
+    let other = hash(&second);
+    assert_ne!(original, other);
+    assert!(server.keys().contains(&format!("object/{other}")));
+    let keys = server.keys();
+    let indexes = keys
+        .iter()
+        .filter(|k| k.starts_with("index/"))
+        .collect::<Vec<_>>();
+    assert_eq!(indexes.len(), 1);
+    let index: serde_json::Value = serde_json::from_slice(&server.read(indexes[0])).unwrap();
+    assert_eq!(index["candidates"].as_array().unwrap().len(), 2);
+
+    first.cargo("clean").run();
+    evict();
+    let staged = temp.path().join("second-get");
+    server.pause_object(other, staged.clone()).send(()).unwrap();
+    manifest_build(&first, &socket)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name app [..]")
+        .run();
+    assert!(!staged.exists());
+    assert_eq!(hash(&first), original);
+    first.process(first.bin("app")).cwd(first.root()).run();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[cargo_test]
+fn prefetch_manifest_paths_preserve_script_override() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let server = Server::start(&socket, &paths::root().join("shared"));
+    server.allow_timeout_ms(5000);
+    let p = project()
+        .at("scripted")
+        .file(
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main(){println!("{}",env!("CARGO_MANIFEST_DIR"));}"#,
+        )
+        .file(
+            "build.rs",
+            r#"fn main(){println!("cargo:rustc-env=CARGO_MANIFEST_DIR=custom");}"#,
+        )
+        .build();
+    manifest_build(&p, &socket).run();
+    let hash = blake3::hash(&std::fs::read(p.bin("app")).unwrap());
+    assert!(server.keys().contains(&format!("object/{hash}")));
+    p.cargo("clean").run();
+    evict();
+    let staged = temp.path().join("override-get");
+    server.pause_object(hash, staged.clone()).send(()).unwrap();
+    manifest_build(&p, &socket)
+        .with_stderr_does_not_contain("[RUNNING] [..]rustc --crate-name app [..]")
+        .run();
+    assert!(staged.exists());
+    p.process(p.bin("app")).with_stdout_data("custom\n").run();
+}

@@ -5,12 +5,16 @@
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, Weak};
 
 use cargo_util::collections::{HashMap, HashSet};
 use cargo_util::paths;
 
-use super::{BuildRunner, CandidateFile, ContentHash, InputDigest, LookupKey, RootedPath, Unit};
+use super::{
+    BuildRunner, BuildScriptOutputs, CandidateEnv, CandidateFile, CompileMode, ContentHash,
+    InputDigest, LookupKey, RootedPath, Unit,
+};
+use crate::compiler::{BuildOutput, UnitHash, UserIntent};
 
 pub(super) struct Planned {
     pub key: LookupKey,
@@ -118,6 +122,83 @@ impl Source {
     }
 }
 
+/// A physical binary can record its own package location in dep-info.
+/// This hint can only save a transfer. Request::lookup still compares every
+/// recorded variable against the actual compiler command.
+pub(super) struct ManifestPaths {
+    pub consumers: usize,
+    directory: ContentHash,
+    manifest: ContentHash,
+    scripts: Vec<UnitHash>,
+}
+
+impl ManifestPaths {
+    pub(super) fn new(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Self> {
+        if !matches!(runner.bcx.build_config.intent, UserIntent::Build)
+            || unit.mode != CompileMode::Build
+            || !unit.target.is_bin()
+            || !unit.is_local()
+            || !runner.bcx.ws.is_member(&unit.pkg)
+            || !runner.build_scripts.contains_key(unit)
+        {
+            return None;
+        }
+        let scripts = match runner.find_build_script_metadatas(unit) {
+            Some(ids) if !ids.is_empty() && unit.pkg.has_custom_build() => ids,
+            None if !unit.pkg.has_custom_build() => Vec::new(),
+            _ => return None,
+        };
+        // Match Compilation::fill_env and env_digest, including the original
+        // path spelling. Environment configuration cannot replace these.
+        Some(Self {
+            consumers: 0,
+            directory: ContentHash::of_bytes(unit.pkg.root().as_os_str().as_encoded_bytes()),
+            manifest: ContentHash::of_bytes(
+                unit.pkg.manifest_path().as_os_str().as_encoded_bytes(),
+            ),
+            scripts,
+        })
+    }
+
+    pub(super) fn matches(
+        &self,
+        env: &[CandidateEnv],
+        scripts: &Weak<Mutex<BuildScriptOutputs>>,
+    ) -> bool {
+        if self.consumers != 1
+            || !env.iter().any(|var| match var.name.as_str() {
+                "CARGO_MANIFEST_DIR" => var.value_hash != Some(self.directory),
+                "CARGO_MANIFEST_PATH" => var.value_hash != Some(self.manifest),
+                _ => false,
+            })
+        {
+            return true;
+        }
+        if self.scripts.is_empty() {
+            return false;
+        }
+        // add_custom_flags can replace these defaults. Read only final,
+        // insert-once outputs and never block the compiler for a prediction.
+        let Some(scripts) = scripts.upgrade() else {
+            return true;
+        };
+        let Ok(outputs) = scripts.try_lock() else {
+            return true;
+        };
+        !defaults_known(self.scripts.iter().map(|id| outputs.get(*id)))
+    }
+}
+
+fn defaults_known<'a>(mut scripts: impl Iterator<Item = Option<&'a BuildOutput>>) -> bool {
+    scripts.all(|output| {
+        output.is_some_and(|output| {
+            !output.env.iter().any(|(name, _)| {
+                matches!(name.as_str(), "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH")
+            })
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +226,44 @@ mod tests {
         assert!(!hint.matches(&[input("lib.rs")]));
         fs::write(&path, vec![0; MAX_SOURCE as usize + 1]).unwrap();
         assert!(source().matches(&[input("lib.rs")]));
+    }
+
+    #[test]
+    fn manifest_paths_filter_only_the_stale_variant_of_one_command() {
+        let digest = |s: &str| ContentHash::of_bytes(s.as_bytes());
+        let mut paths = ManifestPaths {
+            consumers: 1,
+            directory: digest("root"),
+            manifest: digest("root/Cargo.toml"),
+            scripts: vec![],
+        };
+        let var = |name: &str, value: &str| CandidateEnv {
+            name: name.into(),
+            value_hash: Some(digest(value)),
+        };
+        let scripts = Weak::new();
+        let current = var("CARGO_MANIFEST_DIR", "root");
+        let stale = var("CARGO_MANIFEST_PATH", "other/Cargo.toml");
+        assert!(paths.matches(&[], &scripts));
+        assert!(paths.matches(&[current.clone(), var("CARGO_OTHER", "other")], &scripts));
+        assert!(!paths.matches(&[current, stale.clone()], &scripts));
+        assert!(!paths.matches(&[var("CARGO_MANIFEST_DIR", "other")], &scripts));
+        paths.consumers = 2;
+        assert!(paths.matches(&[stale], &scripts));
+    }
+
+    #[test]
+    fn every_script_must_have_finished_without_overriding_manifest_paths() {
+        let mut ordinary = BuildOutput::default();
+        ordinary.env.push(("UNRELATED".into(), "ok".into()));
+        assert!(defaults_known([Some(&ordinary)].into_iter()));
+        assert!(!defaults_known([Some(&ordinary), None].into_iter()));
+        for variable in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"] {
+            let mut custom = BuildOutput::default();
+            custom.env.push((variable.into(), "override".into()));
+            assert!(!defaults_known(
+                [Some(&ordinary), Some(&custom)].into_iter()
+            ));
+        }
     }
 }

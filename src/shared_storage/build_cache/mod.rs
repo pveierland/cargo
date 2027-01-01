@@ -508,10 +508,17 @@ impl UnitCache {
             let mut lookups = BTreeMap::new();
             let mut hints = BTreeMap::new();
             let mut archives = BTreeMap::new();
+            let mut manifests = BTreeMap::new();
             let mut plan = |unit: &Unit| {
                 let key = if let Ok(lookup) = lookup(runner, unit) {
                     if unit.profile.incremental && dwo::supported(unit, lookup.product) {
                         return None;
+                    }
+                    if lookup.product == Product::Executable
+                        && self.virtual_paths.is_none()
+                        && let Some(paths) = prefetch::ManifestPaths::new(runner, unit)
+                    {
+                        manifests.insert(lookup.key, paths);
                     }
                     if let Some(hint) = prefetch::Source::new(unit) {
                         hints.insert(lookup.key, hint);
@@ -584,6 +591,15 @@ impl UnitCache {
                     }
                 }
             }
+            // Account for every consumer, including ones without path hints.
+            if !manifests.is_empty() {
+                for plan in lookups.values() {
+                    if let Some(paths) = manifests.get_mut(&plan.key) {
+                        paths.consumers += 1;
+                    }
+                }
+            }
+            let scripts = Arc::downgrade(&runner.build_script_outputs);
             tier.prefetch_matching(
                 &self.store,
                 keys,
@@ -602,6 +618,9 @@ impl UnitCache {
                     }) && hints
                         .get(&key)
                         .is_none_or(|source| source.matches(&candidate.files))
+                        && manifests
+                            .get(&key)
+                            .is_none_or(|paths| paths.matches(&candidate.env, &scripts))
                 },
             );
             let _ = self.lookups.set(lookups);
