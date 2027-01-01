@@ -733,17 +733,28 @@ fn parked_job_yields_the_only_slot_and_replaces_a_failed_owner() {
 #[cfg(unix)]
 #[cargo_test]
 fn workspace_link_shares_a_cold_compilation() {
-    workspace_link_lease(false);
+    workspace_link_lease("LICENSE", "../LICENSE", "LICENSE", false);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn workspace_link_shares_a_nested_template_compilation() {
+    workspace_link_lease(
+        "views/greeting",
+        "../../templates/greeting",
+        "templates/greeting",
+        false,
+    );
 }
 
 #[cfg(unix)]
 #[cargo_test]
 fn workspace_link_changed_while_waiting_makes_independent_progress() {
-    workspace_link_lease(true);
+    workspace_link_lease("LICENSE", "../LICENSE", "LICENSE", true);
 }
 
 #[cfg(unix)]
-fn workspace_link_lease(change_target: bool) {
+fn workspace_link_lease(link: &str, payload: &str, target: &str, change_target: bool) {
     if !locking_supported() {
         return;
     }
@@ -767,7 +778,7 @@ fn workspace_link_lease(change_target: bool) {
                 "src/main.rs",
                 r#"fn main() { println!("{}", bar::VALUE); }"#,
             )
-            .file("LICENSE", "alpha")
+            .file(target, "alpha")
             .file(
                 "bar/Cargo.toml",
                 r#"
@@ -781,10 +792,12 @@ fn workspace_link_lease(change_target: bool) {
             )
             .file(
                 "bar/lib.rs",
-                r#"pub const VALUE: &str = include_str!("LICENSE");"#,
+                &format!(r#"pub const VALUE: &str = include_str!("{link}");"#),
             )
             .build();
-        std::os::unix::fs::symlink("../LICENSE", p.root().join("bar/LICENSE")).unwrap();
+        let path = p.root().join("bar").join(link);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(payload, path).unwrap();
         p
     };
     let compile = |p: &Project, controls: &WrapperControls| {
@@ -811,7 +824,7 @@ fn workspace_link_lease(change_target: bool) {
     if change_target {
         // Only the bytes outside the member change. The link still names
         // the same file and the owner has not published anything yet.
-        second.change_file("LICENSE", "bravo");
+        second.change_file(target, "bravo");
         waiter.wait_entered("bar");
         assert!(!waiter.stderr().contains("lease wait expired"));
         follower.resume("bar");

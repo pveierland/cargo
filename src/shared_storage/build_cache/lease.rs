@@ -86,39 +86,27 @@ struct Evidence {
     links: BTreeMap<PathBuf, ContentHash>,
 }
 
-/// Only consider a link at the package root naming a plain file at the
-/// workspace root. Bound the extra parent checks on the scheduler thread.
+/// Charge the worker's full workspace walk to the same budget as the
+/// package traversal, including repeated visits through different links.
 fn linked_file(
-    package: &Path,
     path: &Path,
     links: &super::SourceLinks,
+    entries: &mut usize,
     bytes: &mut u64,
 ) -> Option<(ContentHash, ContentHash)> {
     let super::SourceLinks::Workspace { root, .. } = links else {
         return None;
     };
-    let depth = package
-        .strip_prefix(root)
-        .ok()?
-        .components()
-        .take(5)
-        .count();
-    if path.parent()? != package || !(1..=4).contains(&depth) {
-        return None;
-    }
+    let parent = path.parent()?.strip_prefix(root).ok()?;
+    *entries = entries.checked_sub(parent.components().count())?;
+    // Charge the readlink and both canonicalizations in addition to the
+    // path components. Shallow links can otherwise dominate scheduler time.
+    *entries = entries.checked_sub(3)?;
     let target = fs::read_link(path).ok()?;
     let raw = target.as_os_str().as_encoded_bytes();
-    *bytes = bytes.checked_sub(raw.len() as u64)?;
-    let mut expected = PathBuf::new();
-    for _ in 0..depth {
-        expected.push("..");
-    }
-    expected.push(target.file_name()?);
-    if target.as_os_str() != expected.as_os_str() {
-        return None;
-    }
-    // Reuse the worker's workspace, output and link-chain checks. Only
-    // recipes without excluded directories enable this probe.
+    *bytes = bytes.checked_sub(u64::try_from(raw.len()).ok()?)?;
+    *entries = entries.checked_sub(target.components().count())?;
+    // Only recipes without excluded directories enable this probe.
     let file = links.workspace_file(path, &target, &[])?;
     Some((ContentHash::of_bytes(raw), bounded_file(file, bytes)?))
 }
@@ -148,10 +136,8 @@ fn source_evidence<'a>(
             }
             let relative = path.strip_prefix(root).ok()?.to_owned();
             let digest = if kind.is_symlink() {
-                if sources.links.len() >= 4 {
-                    return None;
-                }
-                let (payload, digest) = linked_file(root, &path, (*workspace)?, &mut bytes)?;
+                let (payload, digest) =
+                    linked_file(&path, (*workspace)?, &mut entries, &mut bytes)?;
                 if sources.links.insert(relative.clone(), payload).is_some() {
                     return None;
                 }
@@ -694,42 +680,53 @@ mod tests {
             outputs: BTreeMap::new(),
         };
         let observe = || source_evidence(&package, || Some(&links));
-        let link = package.join("notice");
+        fs::create_dir(package.join("inner")).unwrap();
+        let link = package.join("inner/notice");
         let replace = |target: &str| {
             fs::remove_file(&link).unwrap();
             symlink(target, &link).unwrap();
         };
-        fs::write(root.join("a"), "one").unwrap();
-        fs::write(root.join("b"), "two").unwrap();
-        symlink("../../a", &link).unwrap();
+        fs::create_dir(root.join("templates")).unwrap();
+        let file = root.join("templates/data");
+        fs::write(&file, "one").unwrap();
+        symlink("../../../templates/data", &link).unwrap();
         assert!(source_evidence(&package, || None).is_none());
         let first = observe().unwrap();
-        fs::write(root.join("a"), "two").unwrap();
+        fs::write(&file, "two").unwrap();
         let changed = observe().unwrap();
         assert_eq!(first.links, changed.links);
         assert_ne!(first.files, changed.files);
-        replace("../../b");
+        // Both spellings resolve to the same file.
+        replace("../../../templates/./data");
         let moved = observe().unwrap();
         assert_eq!(changed.files, moved.files);
         assert_ne!(changed.links, moved.links);
 
-        fs::create_dir(package.join("inner")).unwrap();
-        let nested = package.join("inner/notice");
-        symlink("../../../b", &nested).unwrap();
-        assert!(observe().is_none());
-        fs::remove_file(nested).unwrap();
-        symlink("b", root.join("chain")).unwrap();
-        fs::write(root.join("target"), "two").unwrap();
+        symlink("templates/data", root.join("chain")).unwrap();
+        symlink("templates", root.join("alias")).unwrap();
+        for dir in ["target", "build", ".git", "cache"] {
+            fs::create_dir(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("data"), "two").unwrap();
+        }
+        fs::write(root.join("cache/CACHEDIR.TAG"), "").unwrap();
         for target in [
-            "../../chain",
-            "../../target",
-            "../../../b",
-            "../.././b",
-            "../../missing",
+            "../../../chain",
+            "../../../alias/data",
+            "../../../target/data",
+            "../../../build/data",
+            "../../../.git/data",
+            "../../../cache/data",
+            "../../../../templates/data",
+            "../../../templates",
+            "../../../templates/../templates/data",
+            "../../../missing",
         ] {
             replace(target);
             assert!(observe().is_none(), "{target}");
         }
+        fs::remove_file(&link).unwrap();
+        symlink(&file, &link).unwrap();
+        assert!(observe().is_none());
     }
 
     #[cfg(unix)]
@@ -754,11 +751,26 @@ mod tests {
         assert!(observe().is_some());
         fs::write(package.join("src"), "x").unwrap();
         assert!(observe().is_none());
+        fs::remove_file(package.join("src")).unwrap();
+        // Two links consume the same file and payload budget twice.
+        symlink(payload, package.join("second")).unwrap();
+        let half = 128 * 1024 - payload.len();
+        fs::write(root.join("a"), vec![0; half + 1]).unwrap();
+        assert!(observe().is_none());
+        fs::write(root.join("a"), vec![0; half]).unwrap();
+        assert!(observe().is_some());
+
+        // Each link uses four entries for discovery and path components
+        // plus three for reading and resolving it. Two files fill the budget.
         fs::write(root.join("a"), "x").unwrap();
-        for i in 1..=4 {
+        fs::write(package.join("one"), "1").unwrap();
+        fs::write(package.join("two"), "2").unwrap();
+        for i in 3..=18 {
             symlink(payload, package.join(i.to_string())).unwrap();
-            assert_eq!(observe().is_some(), i < 4);
         }
+        assert!(observe().is_some());
+        fs::write(package.join("extra"), "3").unwrap();
+        assert!(observe().is_none());
     }
 
     #[cfg(all(unix, not(target_os = "solaris")))]
