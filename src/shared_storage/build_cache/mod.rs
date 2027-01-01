@@ -43,6 +43,7 @@ mod searches;
 mod sharing;
 pub(crate) use sharing::local_packages;
 mod stage;
+pub(crate) use stage::RestoredReceipt;
 mod toolchain;
 mod verify;
 

@@ -38,7 +38,7 @@ pub(super) fn invocation_env() -> [&'static str; 2] {
 pub(in crate::compiler) enum LocalProduct {
     Compiler,
     /// The original local Build receipt, bound to this exact cache entry.
-    Restored(blake3::Hash),
+    Restored(build_cache::RestoredReceipt),
     Script(Box<ScriptProduct>),
 }
 
@@ -66,6 +66,8 @@ pub(super) struct BuildProof {
     // Only a verified script run can authorize files under this directory.
     out: Option<PathBuf>,
     pub(super) digest: blake3::Hash,
+    // Only a restored run can require an exact match in compiler dep-info.
+    generated: Option<build_cache::runs::Generated>,
 }
 
 type Proof = Arc<OnceLock<BuildProof>>;
@@ -219,7 +221,13 @@ impl Evidence {
         // must reproduce it, including both installed files, the receiving
         // fingerprint, diagnostics and regenerated dep-info.
         let expected = match product {
-            Some(LocalProduct::Restored(expected)) if self.transferable() => Some(*expected),
+            Some(LocalProduct::Restored(receipt)) if self.transferable() => {
+                let files = self
+                    .input
+                    .as_ref()
+                    .and_then(|proof| proof.get()?.generated.as_ref());
+                Some(receipt.expected(files)?)
+            }
             Some(LocalProduct::Restored(_)) => return None,
             Some(LocalProduct::Script(script)) => script
                 .receipt
@@ -250,7 +258,13 @@ impl Evidence {
         hash.write_all(&fingerprint.hash_u64().to_le_bytes()).ok()?;
         if let Some(input) = &self.input {
             hash.write_all(b"script-input").ok()?;
-            hash.write_all(input.get()?.digest.as_bytes()).ok()?;
+            // Only a complete compiler restore supplied the dep-info map
+            // checked above. Avoid certifying a new compilation by accident.
+            let proof = input.get()?;
+            if proof.generated.is_some() && matches!(product, Some(LocalProduct::Compiler)) {
+                return None;
+            }
+            hash.write_all(proof.digest.as_bytes()).ok()?;
         }
         let mut out = None;
         match (&self.output, product) {
@@ -295,7 +309,9 @@ impl Evidence {
             (Output::Run(run), product) => {
                 let (digest, directory) = match product {
                     Some(LocalProduct::Script(script)) => (script.digest, script.out.clone()),
-                    None => run.files.script_digest(&run.folders, None)?,
+                    None => run
+                        .files
+                        .script_digest(&run.folders, build_cache::runs::ScriptFiles::Recorded)?,
                     _ => return None,
                 };
                 out = Some(directory);
@@ -312,13 +328,19 @@ impl Evidence {
         Some(BuildProof {
             digest: actual,
             out,
+            generated: None,
         })
     }
 
     /// Expose the proof to the next job only after the publication marker
     /// was written, or the recorded evidence was checked successfully.
-    pub(super) fn provide(&self, proof: BuildProof) {
+    pub(super) fn provide(
+        &self,
+        mut proof: BuildProof,
+        generated: Option<build_cache::runs::Generated>,
+    ) {
         if let Some(provided) = &self.provided {
+            proof.generated = generated;
             provided.set(proof).expect("script unit visited twice");
         }
     }
@@ -535,6 +557,6 @@ fn verify(runner: &BuildRunner<'_, '_>, unit: &Unit, expected: blake3::Hash) -> 
         .digest(fingerprint, None)
         .context("unavailable build outputs or diagnostics")?;
     ensure!(actual.digest == expected, "build output digest changed");
-    files.provide(actual);
+    files.provide(actual, None);
     Ok(())
 }

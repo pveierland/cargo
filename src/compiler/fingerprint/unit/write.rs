@@ -285,15 +285,16 @@ impl UnitFingerprintPublisher {
         )?;
         if let Some((files, proof)) = self.evidence.zip(evidence) {
             let digest = proof.digest;
-            files.provide(proof);
-            match product {
-                Some(LocalProduct::Compiler) if files.transferable() => return Ok(Some(digest)),
+            let transfer = matches!(product, Some(LocalProduct::Compiler)) && files.transferable();
+            let generated = match product {
                 Some(LocalProduct::Script(script)) => {
-                    if let Some(receipt) = script.receipt {
-                        receipt.publish(digest);
-                    }
+                    script.receipt.and_then(|receipt| receipt.publish(digest))
                 }
-                _ => {}
+                _ => None,
+            };
+            files.provide(proof, generated);
+            if transfer {
+                return Ok(Some(digest));
             }
         }
         Ok(None)

@@ -8,6 +8,48 @@ use super::*;
 
 use crate::shared_storage::store::DirectPaths;
 
+pub(crate) struct RestoredReceipt {
+    digest: blake3::Hash,
+    generated: runs::Generated,
+}
+
+impl RestoredReceipt {
+    /// A full compiler hit can still contain unrelated external inputs.
+    /// Only the verified run of this library can authorize their bytes.
+    pub(crate) fn expected(&self, files: Option<&runs::Generated>) -> Option<blake3::Hash> {
+        // Even unused generated files must not broaden the old eligibility.
+        match files {
+            None if self.generated.is_empty() => Some(self.digest),
+            Some(files) if files == &self.generated => Some(self.digest),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn restored_library_requires_exact_generated_inputs() {
+    let digest = blake3::hash(b"library");
+    let path = std::ffi::OsString::from("/out/private.rs");
+    let hash = ContentHash::of_bytes(b"source");
+    let files = runs::Generated::from([(path.clone(), hash)]);
+    let mut receipt = RestoredReceipt {
+        digest,
+        generated: files.clone(),
+    };
+    assert_eq!(receipt.expected(None), None);
+    assert_eq!(receipt.expected(Some(&files)), Some(digest));
+    for alias in ["/other/private.rs", "/out/./private.rs", "/out//private.rs"] {
+        receipt.generated = runs::Generated::from([(alias.into(), hash)]);
+        assert_eq!(receipt.expected(Some(&files)), None);
+    }
+    receipt.generated.clear();
+    assert_eq!(receipt.expected(Some(&files)), None);
+    receipt
+        .generated
+        .insert(path, ContentHash::of_bytes(b"edited"));
+    assert_eq!(receipt.expected(Some(&files)), None);
+}
+
 pub(crate) struct Staged<'a> {
     direct_paths: Option<DirectPaths<'a>>,
     pub(crate) entry: ContentHash,
@@ -17,7 +59,7 @@ pub(crate) struct Staged<'a> {
     /// Variables that the compiler reported in dep-info.
     pub(super) environment: BTreeSet<String>,
     /// Files outside the package that the compiler reported in dep-info.
-    pub(super) external: Vec<RootedPath>,
+    pub(super) external: Vec<CandidateFile>,
     pub(super) dir: TempDir,
     #[cfg(target_os = "linux")]
     retained: Option<retained::Retained>,
@@ -66,7 +108,7 @@ impl Staged<'_> {
 impl Request {
     /// Only a complete restore can reproduce a local Build receipt.
     /// A staged hit alone is insufficient until installation and comparison.
-    pub(crate) fn local_receipt(&self, staged: &Staged<'_>) -> Option<blake3::Hash> {
+    pub(crate) fn local_receipt(&self, staged: &Staged<'_>) -> Option<RestoredReceipt> {
         #[cfg(target_os = "linux")]
         if self.recipe.registry
             && matches!(self.recipe.product, Product::Library | Product::BuildScript)
@@ -75,9 +117,18 @@ impl Request {
             && !self.retained_debug
             && staged.retained.is_none()
             && !staged.metadata_only
-            && staged.external.is_empty()
+            && (staged.external.is_empty() || self.recipe.product == Product::Library)
         {
-            return authorship::read(&self.recipe.cache.store.layout.root, staged.entry);
+            let digest = authorship::read(&self.recipe.cache.store.layout.root, staged.entry)?;
+            let generated = runs::generated_files(staged.external.iter().map(|input| {
+                let (RootedPath::Absolute(bytes), InputDigest::Blake3(hash)) =
+                    (&input.path, &input.digest)
+                else {
+                    return None;
+                };
+                Some((paths::bytes2path(bytes).ok()?.into_os_string(), *hash))
+            }))?;
+            return Some(RestoredReceipt { digest, generated });
         }
         #[cfg(not(target_os = "linux"))]
         let _ = staged;
@@ -225,7 +276,7 @@ impl Request {
             // As in dep_info, skip already validated absent probes. An
             // immutable linker input of a build-script executable is also
             // independent of the compiler's source dependencies.
-            external: (manifest.inputs.iter())
+            external: (manifest.inputs.into_iter())
                 .filter(|input| {
                     if recipe.product == Product::BuildScript
                         && matches!(input.path, RootedPath::Absolute(_))
@@ -242,9 +293,7 @@ impl Request {
                             }
                     )
                 })
-                .map(|input| &input.path)
-                .filter(|path| matches!(path, RootedPath::Cwd(_) | RootedPath::Absolute(_)))
-                .cloned()
+                .filter(|input| matches!(input.path, RootedPath::Cwd(_) | RootedPath::Absolute(_)))
                 .collect(),
             dir,
             #[cfg(target_os = "linux")]

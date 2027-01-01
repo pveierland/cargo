@@ -988,8 +988,10 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                                     && let Some(receipt) = shared.restored_receipt(&run)
                                     && let Ok(local) = parse(run.output.stdout.as_bytes())
                                     && parsed.preserves_check_inputs(&local)
-                                    && let Some(verified) =
-                                        run_files.script_digest(folders, Some(&run.output))
+                                    && let Some(verified) = run_files.script_digest(
+                                        folders,
+                                        runs::ScriptFiles::Restored(&run.output),
+                                    )
                                 {
                                     proof = Some(fingerprint::LocalProduct::script(
                                         verified,
@@ -1360,7 +1362,8 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                             && output.stderr.is_empty()
                             && placed.stderr.is_empty()
                             && parsed.preserves_check_inputs(&parsed_output)
-                            && let Some(verified) = run_files.script_digest(folders, Some(&placed))
+                            && let Some(verified) = run_files
+                                .script_digest(folders, runs::ScriptFiles::Produced(&placed))
                         {
                             proof = Some(fingerprint::LocalProduct::script(verified, receipt));
                         }
@@ -2298,10 +2301,11 @@ impl BuildScriptRunFiles {
     pub(super) fn script_digest(
         &self,
         folders: &Folders,
-        expected: Option<&crate::shared_storage::build_cache::runs::ScriptOutput>,
+        source: crate::shared_storage::build_cache::runs::ScriptFiles<'_>,
     ) -> Option<(blake3::Hash, PathBuf)> {
         use crate::shared_storage::build_cache::runs;
 
+        let expected = source.expected();
         let path = Self::read_for_check(&self.root_output)?;
         let out = paths::bytes2path(&path).ok()?;
         let name = folders.name(&out)?;
@@ -2315,7 +2319,7 @@ impl BuildScriptRunFiles {
         {
             return None;
         }
-        let files = runs::verified_script_files(&out, expected)?;
+        let files = runs::verified_script_files(&out, source)?;
         let mut hash = blake3::Hasher::new();
         hash.update(b"cargo-check-script-v1");
         hash.update(&(path.len() as u64).to_le_bytes());

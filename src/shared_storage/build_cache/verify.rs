@@ -383,8 +383,8 @@ impl Request {
             }
         }
         // An absolute path leads to the same file.
-        for path in &restored.external {
-            let RootedPath::Cwd(relative) = path else {
+        for input in &restored.external {
+            let RootedPath::Cwd(relative) = &input.path else {
                 continue;
             };
             let relative = paths::bytes2path(relative)?;

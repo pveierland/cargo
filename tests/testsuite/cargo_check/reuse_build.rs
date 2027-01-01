@@ -1911,9 +1911,14 @@ mod shared_cache {
         }
 
         fn command(p: &Project, action: &str, target: &str) -> Execs {
+            let mut cmd = unflagged(p, action, target);
+            cmd.arg(REUSE);
+            cmd
+        }
+
+        fn unflagged(p: &Project, action: &str, target: &str) -> Execs {
             let mut cmd = cached(p, action);
-            cmd.arg(REUSE)
-                .args(&["--target-dir", target])
+            cmd.args(&["--target-dir", target])
                 .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
                 .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all");
             cmd
@@ -2023,6 +2028,79 @@ mod shared_cache {
             }
         }
 
+        fn generated_inputs(built: &BTreeMap<String, Value>) -> (Vec<u8>, String) {
+            let fingerprint = metadata_path(&built["scripted"])
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("fingerprint");
+            let record: Value =
+                serde_json::from_slice(&fs::read(fingerprint.join("lib-scripted.json")).unwrap())
+                    .unwrap();
+            let digest = record["check_reuse_build_v1"].as_str().unwrap();
+            assert_eq!(digest.len(), 64);
+            (
+                fs::read(fingerprint.join("dep-lib-scripted")).unwrap(),
+                digest.to_owned(),
+            )
+        }
+
+        #[cargo_test]
+        fn generated_include_rechecks_restored_bytes() {
+            let p = generated_source();
+            let seed = artifacts(&mut command(&p, "build", "seed"));
+            let (inputs, proof) = generated_inputs(&seed);
+            p.root().join("seed").rm_rf();
+
+            let built = restore(&mut command(&p, "build", "target"));
+            let mut files = p.glob("target/debug/build/scripted/*/run/root-output");
+            let out = fs::read_to_string(files.next().unwrap().unwrap()).unwrap();
+            assert!(files.next().is_none());
+            let path = Path::new(&out).join("number.rs");
+            assert!(String::from_utf8_lossy(&inputs).contains(path.to_str().unwrap()));
+            assert_eq!(generated_inputs(&built), (inputs, proof));
+            check_generated_source(&p, &built, path, || command(&p, "check", "target"));
+        }
+
+        #[cargo_test]
+        fn generated_include_requires_flagged_producer() {
+            let p = generated_source();
+            unflagged(&p, "build", "seed").run();
+            p.root().join("seed").rm_rf();
+            restore(&mut command(&p, "build", "target"));
+            // A missing base receipt would also block selection. Ensure the
+            // run and owner did not acquire evidence from a cache hit alone.
+            for pattern in ["run-build-script-*", "lib-scripted"] {
+                let mut files = p.glob(format!(
+                    "target/debug/build/scripted/*/fingerprint/{pattern}.json"
+                ));
+                let path = files.next().unwrap().unwrap();
+                assert!(files.next().is_none());
+                let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert!(record.get("check_reuse_build_v1").is_none());
+            }
+            let check = artifacts(&mut command(&p, "check", "target"));
+            for name in ["base", "scripted", "app"] {
+                checked(&check[name], false);
+            }
+        }
+
+        // Remove exactly one manifest, keeping the index, objects, local
+        // receipts, command, paths and all source bytes unchanged.
+        fn remove_manifest(p: &Project, output: &str) {
+            let mut manifests = p
+                .glob(paths::cargo_home().join("storage/v2/manifests/*/*"))
+                .map(Result::unwrap)
+                .filter(|path| {
+                    let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                    record["payload"]["files"][output].is_object()
+                });
+            let path = manifests.next().unwrap();
+            assert!(manifests.next().is_none());
+            fs::remove_file(path).unwrap();
+        }
+
         #[cargo_test]
         fn invocation_inputs_withhold_compiled_and_restored_evidence() {
             Package::new("base", "1.0.0")
@@ -2068,13 +2146,75 @@ mod shared_cache {
             }
         }
 
+        fn script_record(p: &Project, target: &str, name: &str) -> Value {
+            let mut files = p.glob(format!(
+                "{target}/debug/build/scripted/*/fingerprint/{name}.json"
+            ));
+            let path = files.next().unwrap().unwrap();
+            assert!(files.next().is_none());
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        }
+
+        fn mixed_generated_check(p: &Project, built: &BTreeMap<String, Value>) {
+            // Only the receiving owner should lack evidence. Its host and
+            // run must reproduce the complete original script proof.
+            let original = script_record(p, "seed", "lib-scripted");
+            assert!(original["check_reuse_build_v1"].is_string());
+            let seed = script_record(p, "seed", "run-build-script-*");
+            let run = script_record(p, "target", "run-build-script-*");
+            let proof = seed["check_reuse_build_v1"].as_str().unwrap();
+            assert_eq!(run["check_reuse_build_v1"], proof);
+            let owner = || script_record(p, "target", "lib-scripted");
+            assert!(owner().get("check_reuse_build_v1").is_none());
+
+            // A fully fresh Build cannot repair the missing proof either.
+            let fresh = artifacts(command(p, "build", "target").with_stderr_contains(
+                r#"[..]"outcome":"fresh"[..]"mode":"run-custom-build","package":"scripted"[..]"#,
+            ));
+            assert_reused(&built["scripted"], &fresh["scripted"]);
+            assert!(owner().get("check_reuse_build_v1").is_none());
+            let check = artifacts(&mut command(p, "check", "target"));
+            assert_reused(&built["base"], &check["base"]);
+            checked(&check["scripted"], false);
+            checked(&check["app"], false);
+        }
+
+        #[cargo_test]
+        fn restored_generated_run_does_not_certify_compiled_owner() {
+            let p = generated_source();
+            let seed = artifacts(&mut command(&p, "build", "seed"));
+            let metadata = metadata_path(&seed["scripted"]).file_name().unwrap();
+            remove_manifest(&p, metadata.to_str().unwrap());
+            let built = artifacts(
+                command(&p, "build", "target")
+                    .with_stderr_contains(r#"[..]"outcome":"installed"[..]"mode":"build","package":"scripted","target":"build-script-build"[..]"#)
+                    .with_stderr_contains(r#"[..]"outcome":"installed"[..]"mode":"run-custom-build","package":"scripted"[..]"#)
+                    .with_stderr_contains(r#"[..]"outcome":"miss"[..]"mode":"build","package":"scripted","target":"scripted"[..]"#),
+            );
+            mixed_generated_check(&p, &built);
+        }
+
+        #[cargo_test]
+        fn local_generated_run_does_not_certify_restored_owner() {
+            let p = generated_source();
+            command(&p, "build", "seed").run();
+            remove_manifest(&p, "number.rs");
+            let built = artifacts(
+                command(&p, "build", "target")
+                    .with_stderr_contains(r#"[..]"outcome":"installed"[..]"mode":"build","package":"scripted","target":"build-script-build"[..]"#)
+                    .with_stderr_contains(r#"[..]"outcome":"miss"[..]"mode":"run-custom-build","package":"scripted"[..]"#)
+                    .with_stderr_contains(r#"[..]"outcome":"installed"[..]"mode":"build","package":"scripted","target":"scripted"[..]"#),
+            );
+            mixed_generated_check(&p, &built);
+        }
+
         #[cargo_test]
         fn nonempty_run_stays_on_check() {
             let p = fixture(true);
             let seed = artifacts(&mut command(&p, "build", "seed"));
             let selected = artifacts(&mut command(&p, "check", "seed"));
             assert_reused(&seed["scripted"], &selected["scripted"]);
-            // Even an unconsumed generated file excludes the restored run.
+            // The external source list must cover every generated file.
             let built = restore(&mut command(&p, "build", "target"));
             let mut files = p.glob("target/debug/build/scripted/*/run/root-output");
             let out = fs::read_to_string(files.next().unwrap().unwrap()).unwrap();
@@ -2397,18 +2537,30 @@ mod shared_cache {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[cargo_test]
     fn generated_source_requires_unchanged_installed_bytes() {
-        use std::os::unix::fs::PermissionsExt;
-
         let p = generated_source();
         let mut generated = None;
         let built = artifacts_with_scripts(cached(&p, "build").arg(REUSE), |out| {
             assert!(generated.replace(out.join("number.rs")).is_none());
         });
-        let selected = artifacts(cached(&p, "check").arg(REUSE));
+        check_generated_source(&p, &built, generated.unwrap(), || {
+            let mut cmd = cached(&p, "check");
+            cmd.arg(REUSE);
+            cmd
+        });
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn check_generated_source(
+        p: &Project,
+        built: &BTreeMap<String, Value>,
+        path: std::path::PathBuf,
+        check: impl Fn() -> Execs,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let selected = artifacts(&mut check());
         assert_reused(&built["scripted"], &selected["scripted"]);
         checked(&selected["app"], false);
-
-        let path = generated.unwrap();
         assert!(path.starts_with(paths::cargo_home().join("storage")));
         let metadata = path.metadata().unwrap();
         assert!(metadata.permissions().readonly());
@@ -2423,10 +2575,13 @@ mod shared_cache {
             .set_modified(metadata.modified().unwrap())
             .unwrap();
         fs::set_permissions(&path, metadata.permissions()).unwrap();
+        let damaged = path.metadata().unwrap();
+        assert_eq!(damaged.permissions(), metadata.permissions());
+        assert_eq!(damaged.modified().unwrap(), metadata.modified().unwrap());
         // The fallback Check must consume the regenerated bytes. The damaged
         // shared copy can still be in use by another target.
         let mut local = None;
-        let partial = artifacts_with_scripts(cached(&p, "check").arg(REUSE), |out| {
+        let partial = artifacts_with_scripts(&mut check(), |out| {
             assert!(local.replace(out.join("number.rs")).is_none());
         });
         let local = local.unwrap();

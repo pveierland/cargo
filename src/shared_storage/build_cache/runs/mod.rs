@@ -397,22 +397,47 @@ pub(crate) struct Finished {
 /// fingerprint write can certify what the observed run actually installed.
 pub(crate) struct Receipt(Origin);
 
+/// Path comparisons must preserve repeated separators and dot components.
+pub(crate) type Generated = BTreeMap<OsString, ContentHash>;
+
+/// Joining a common directory to many small names can amplify the
+/// manifest. Charge each full name and record against the store budget.
+pub(super) fn generated_files(
+    files: impl Iterator<Item = Option<(OsString, ContentHash)>>,
+) -> Option<Generated> {
+    let mut remaining = crate::shared_storage::store::MAX_MANIFEST as usize;
+    let mut generated = Generated::new();
+    for file in files {
+        let (path, hash) = file?;
+        remaining = remaining
+            .checked_sub(size_of::<(OsString, ContentHash)>())?
+            .checked_sub(path.len())?;
+        if generated.insert(path, hash).is_some() {
+            return None;
+        }
+    }
+    Some(generated)
+}
+
 enum Origin {
     Pending(std::sync::Arc<super::UnitCache>, ContentHash),
-    Restored(blake3::Hash),
+    Restored(blake3::Hash, Option<Generated>),
 }
 
 impl Receipt {
     pub(crate) fn expected(&self) -> Option<blake3::Hash> {
         match &self.0 {
             Origin::Pending(..) => None,
-            Origin::Restored(digest) => Some(*digest),
+            Origin::Restored(digest, _) => Some(*digest),
         }
     }
 
-    pub(crate) fn publish(self, digest: blake3::Hash) {
-        let Origin::Pending(cache, key) = self.0 else {
-            return;
+    /// Pass generated inputs to the consumer only after a proven restore.
+    /// A new local run publishes its receipt and keeps its usual semantics.
+    pub(crate) fn publish(self, digest: blake3::Hash) -> Option<Generated> {
+        let (cache, key) = match self.0 {
+            Origin::Restored(_, files) => return files,
+            Origin::Pending(cache, key) => (cache, key),
         };
         #[cfg(target_os = "linux")]
         {
@@ -423,6 +448,7 @@ impl Receipt {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (cache, key, digest);
+        None
     }
 }
 
@@ -437,14 +463,27 @@ pub(crate) struct ScriptOutput {
     tree: Tree,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ScriptFiles<'a> {
+    Recorded,
+    Produced(&'a ScriptOutput),
+    Restored(&'a ScriptOutput),
+}
+
+impl<'a> ScriptFiles<'a> {
+    pub(crate) fn expected(self) -> Option<&'a ScriptOutput> {
+        match self {
+            Self::Recorded => None,
+            Self::Produced(output) | Self::Restored(output) => Some(output),
+        }
+    }
+}
+
 /// Bind a retained, content-named folder to the files actually installed.
 /// Only the producing run can supply the expected manifest. A later Check
 /// compares the same digest with the one recorded by the producer.
 #[cfg(target_os = "linux")]
-pub(crate) fn verified_script_files(
-    out: &Path,
-    expected: Option<&ScriptOutput>,
-) -> Option<blake3::Hash> {
+pub(crate) fn verified_script_files(out: &Path, source: ScriptFiles<'_>) -> Option<blake3::Hash> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -458,6 +497,13 @@ pub(crate) fn verified_script_files(
             && a.ctime_nsec() == b.ctime_nsec()
     }
 
+    // Bound the additional hashing on a cache hit. Preserve local producers
+    // and existing Check evidence regardless of the size of their outputs.
+    let mut remaining = match source {
+        ScriptFiles::Restored(_) => crate::shared_storage::store::MAX_MANIFEST,
+        _ => u64::MAX,
+    };
+    let expected = source.expected();
     if expected.is_some_and(|run| {
         run.out.as_os_str() != out.as_os_str()
             || run.folder.has_parent()
@@ -504,13 +550,14 @@ pub(crate) fn verified_script_files(
     for name in names {
         let path = pinned.join(&name);
         let (file, len) = crate::shared_storage::open_regular_with_len(&path).ok()?;
+        remaining = remaining.checked_sub(len)?;
         let metadata = file.metadata().ok()?;
         let mode = metadata.mode() & 0o7777;
         if metadata.nlink() != 1 || mode & 0o7222 != 0 {
             return None;
         }
         let buffer = buffer.get_or_insert_with(|| vec![0; 64 * 1024]);
-        let bytes = super::hash_input(file, buffer)?;
+        let bytes = super::hash_input(std::io::Read::take(file, len.checked_add(1)?), buffer)?;
         if bytes.count() != len || !unchanged(&metadata, &path.symlink_metadata().ok()?) {
             return None;
         }
@@ -535,7 +582,7 @@ pub(crate) fn verified_script_files(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn verified_script_files(_: &Path, _: Option<&ScriptOutput>) -> Option<blake3::Hash> {
+pub(crate) fn verified_script_files(_: &Path, _: ScriptFiles<'_>) -> Option<blake3::Hash> {
     None
 }
 
@@ -673,7 +720,6 @@ impl Request {
         if !cfg!(target_os = "linux")
             || self.recipe.surroundings.cache.verifying()
             || output.folder.has_parent()
-            || !output.files.is_empty()
             || !output.tree.directories.is_empty()
             || !output.tree.links.is_empty()
             || !output.stderr.is_empty()
@@ -712,7 +758,21 @@ impl Request {
             let _ = key;
             None
         };
-        digest.map(|hash| Receipt(Origin::Restored(hash)))
+        let digest = digest?;
+        let output = &run.output;
+        if !output.out.is_absolute() {
+            return None;
+        }
+        let files = generated_files(output.files.iter().map(|(name, file)| {
+            if name.file_name()? != name.as_os_str() {
+                return None;
+            }
+            Some((output.out.join(name).into_os_string(), file.hash))
+        }))?;
+        Some(Receipt(Origin::Restored(
+            digest,
+            (!files.is_empty()).then_some(files),
+        )))
     }
 
     fn destination(&self) -> Option<&directory::Destination> {
@@ -1761,6 +1821,16 @@ mod tests {
     use super::*;
     use crate::shared_storage::store::{OutputDigest, encode_manifest};
 
+    #[test]
+    fn generated_records_cannot_drop_duplicate_or_ineligible_inputs() {
+        let input = Some((
+            OsString::from("/out/private.rs"),
+            ContentHash::of_bytes(b""),
+        ));
+        assert!(generated_files([input.clone(), input.clone()].into_iter()).is_none());
+        assert!(generated_files([input, None].into_iter()).is_none());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn installed_script_files_must_match_the_flat_manifest() -> CargoResult<()> {
@@ -1787,14 +1857,23 @@ mod tests {
             tree: Tree::default(),
         };
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
-        let verify = |expected| -> CargoResult<_> {
+        let verify = |expected: Option<&ScriptOutput>| -> CargoResult<_> {
             fs::set_permissions(&out, fs::Permissions::from_mode(0o555))?;
-            let digest = verified_script_files(&out, expected);
+            let digest = verified_script_files(
+                &out,
+                expected.map_or(ScriptFiles::Recorded, ScriptFiles::Produced),
+            );
             fs::set_permissions(&out, fs::Permissions::from_mode(0o755))?;
             Ok(digest)
         };
         let proof = verify(Some(&run))?.unwrap();
         assert_eq!(verify(None)?, Some(proof));
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o555))?;
+        assert_eq!(
+            verified_script_files(&out, ScriptFiles::Restored(&run)),
+            Some(proof)
+        );
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o755))?;
         let extra = out.join("extra");
         fs::write(&extra, b"")?;
         fs::set_permissions(&extra, fs::Permissions::from_mode(0o444))?;
