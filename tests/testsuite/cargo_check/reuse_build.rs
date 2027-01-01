@@ -1871,6 +1871,242 @@ mod shared_cache {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod restored_scripts {
+        use super::*;
+
+        fn fixture(generated: bool) -> Project {
+            Package::new("base", "1.0.0").publish();
+            let write = if generated {
+                r#"let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                   std::fs::write(out.join("unused"), "data").unwrap();"#
+            } else {
+                ""
+            };
+            Package::new("scripted", "1.0.0")
+                .file(
+                    "build.rs",
+                    &format!(
+                        r#"fn main() {{
+                        println!("cargo:rerun-if-changed=build.rs");
+                        println!("cargo:rustc-check-cfg=cfg(wide)");
+                        println!("cargo:rustc-cfg=wide");
+                        {write}
+                    }}"#
+                    ),
+                )
+                .file(
+                    "src/lib.rs",
+                    "pub const SIZE: usize = if cfg!(wide) { 2 } else { 1 };",
+                )
+                .publish();
+            Package::new("layer", "1.0.0")
+                .edition("2021")
+                .dep("scripted", "1")
+                .file("src/lib.rs", "pub use scripted::SIZE;")
+                .publish();
+            app(
+                "layer = '1'\nbase = '1'",
+                r#"fn main() { let _: [(); 2] = [(); layer::SIZE]; println!("{}", layer::SIZE); }"#,
+            )
+        }
+
+        fn command(p: &Project, action: &str, target: &str) -> Execs {
+            let mut cmd = cached(p, action);
+            cmd.arg(REUSE)
+                .args(&["--target-dir", target])
+                .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
+                .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all");
+            cmd
+        }
+
+        fn restore(cmd: &mut Execs) -> BTreeMap<String, Value> {
+            artifacts(
+                cmd.with_stderr_contains(r#"[..]"outcome":"installed"[..]"mode":"build","package":"scripted","target":"build-script-build"[..]"#)
+                    .with_stderr_contains(r#"[..]"outcome":"installed"[..]"mode":"run-custom-build","package":"scripted"[..]"#)
+                    .with_stderr_contains(r#"[..]"outcome":"installed"[..]"mode":"build","package":"scripted","target":"scripted"[..]"#),
+            )
+        }
+
+        fn partial(p: &Project, target: &str, built: &BTreeMap<String, Value>) {
+            let check = artifacts(&mut command(p, "check", target));
+            assert_reused(&built["base"], &check["base"]);
+            for name in ["scripted", "layer", "app"] {
+                checked(&check[name], false);
+            }
+        }
+
+        #[cargo_test]
+        fn requires_intact_installed_streams() {
+            let p = fixture(false);
+            command(&p, "build", "seed").run();
+            p.root().join("seed").rm_rf();
+            let built = restore(&mut command(&p, "build", "target"));
+            p.process(p.bin("app")).with_stdout_data("2\n").run();
+            let check = artifacts(&mut command(&p, "check", "target"));
+            for name in ["base", "scripted", "layer"] {
+                assert_reused(&built[name], &check[name]);
+            }
+            checked(&check["app"], false);
+
+            // Stderr is not covered by the folder receipt. Check must
+            // revalidate it even when all compiler outputs remain fresh.
+            let mut paths = p.glob("target/debug/build/scripted/*/run/stderr");
+            let stderr = paths.next().unwrap().unwrap();
+            assert!(paths.next().is_none());
+            assert!(fs::read(&stderr).unwrap().is_empty());
+            fs::write(&stderr, "unexpected").unwrap();
+            partial(&p, "target", &built);
+            fs::write(&stderr, "").unwrap();
+            let again = artifacts(&mut command(&p, "check", "target"));
+            assert_reused(&built["scripted"], &again["scripted"]);
+
+            // A changed directive must not reach a new compilation. The
+            // application type-checks only with the original value.
+            let stdout = stderr.with_file_name("stdout");
+            let saved = fs::read_to_string(&stdout).unwrap();
+            let changed = saved.replace("rustc-cfg=wide", "rustc-cfg=tiny");
+            assert_ne!(changed, saved);
+            let mtime = stdout.metadata().unwrap().modified().unwrap();
+            fs::write(&stdout, changed).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&stdout)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            p.change_file(
+                "src/main.rs",
+                "fn main() { let _: [(); 2] = [(); layer::SIZE]; }",
+            );
+            let repaired = artifacts(&mut command(&p, "check", "target"));
+            assert_reused(&built["base"], &repaired["base"]);
+            checked(&repaired["app"], false);
+            assert_eq!(fs::read_to_string(stdout).unwrap(), saved);
+        }
+
+        #[cargo_test]
+        fn each_stage_needs_its_own_author() {
+            let p = fixture(false);
+            command(&p, "build", "seed").run();
+            let root = paths::cargo_home().join("storage/v2/.check-build-v1");
+            for (target, pattern) in [
+                ("host", "build-script-*"),
+                ("run", "run-build-script-*"),
+                ("owner", "lib-scripted"),
+            ] {
+                let glob = format!("seed/debug/build/scripted/*/fingerprint/{pattern}.json");
+                let mut files = p.glob(glob);
+                let marker = files.next().unwrap().unwrap();
+                assert!(files.next().is_none());
+                let record: Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+                let proof = record["check_reuse_build_v1"].as_str().unwrap().as_bytes();
+                assert_eq!(proof.len(), 64);
+                // Locate the original digest without assuming a unique slot.
+                // Leave any other receipt sharing the same file intact.
+                let mut matches = fs::read_dir(&root).unwrap().filter_map(|entry| {
+                    let path = entry.unwrap().path();
+                    let bytes = fs::read(&path).unwrap();
+                    let offset = bytes.windows(proof.len()).position(|part| part == proof)?;
+                    Some((path, bytes, offset))
+                });
+                let (path, saved, offset) = matches.next().unwrap();
+                assert!(matches.next().is_none());
+                let mut damaged = saved.clone();
+                damaged[offset] ^= 1;
+                fs::write(&path, &damaged).unwrap();
+                let built = restore(&mut command(&p, "build", target));
+                assert_eq!(fs::read(&path).unwrap(), damaged);
+                fs::write(&path, saved).unwrap();
+                // Restoring the private record after Build cannot backfill
+                // the receiving fingerprint on Check.
+                partial(&p, target, &built);
+            }
+        }
+
+        #[cargo_test]
+        fn invocation_inputs_withhold_compiled_and_restored_evidence() {
+            Package::new("base", "1.0.0")
+                .file(
+                    "src/lib.rs",
+                    r#"pub const PRIMARY: bool = option_env!("CARGO_PRIMARY_PACKAGE").is_some();"#,
+                )
+                .publish();
+            Package::new("scripted", "1.0.0")
+                .file(
+                    "build.rs",
+                    r#"fn main() {
+                        assert!(option_env!("CARGO_PRIMARY_PACKAGE").is_none());
+                        println!("cargo:rerun-if-changed=build.rs");
+                    }"#,
+                )
+                .file("src/lib.rs", "pub fn call() {}")
+                .publish();
+            Package::new("kept", "1.0.0")
+                .file("src/lib.rs", "pub fn call() {}")
+                .publish();
+            let p = app(
+                "base = '1'\nscripted = '1'\nkept = '1'",
+                "fn main() { assert!(!base::PRIMARY); scripted::call(); kept::call(); }",
+            );
+            for target in ["seed", "target"] {
+                let mut build = command(&p, "build", target);
+                build.env_remove("CARGO_PRIMARY_PACKAGE");
+                if target == "target" {
+                    build.with_stderr_contains(BASE_INSTALLED)
+                        .with_stderr_contains(r#"[..]"outcome":"installed"[..]"mode":"build","package":"scripted","target":"build-script-build"[..]"#);
+                }
+                let built = artifacts(&mut build);
+                assert_no_evidence(&p, target, "base", "lib-base");
+                assert_no_evidence(&p, target, "scripted", "build-script-*");
+                assert_no_evidence(&p, target, "scripted", "lib-scripted");
+                let checked_units =
+                    artifacts(command(&p, "check", target).env_remove("CARGO_PRIMARY_PACKAGE"));
+                assert_reused(&built["kept"], &checked_units["kept"]);
+                for name in ["base", "scripted", "app"] {
+                    checked(&checked_units[name], false);
+                }
+            }
+        }
+
+        #[cargo_test]
+        fn nonempty_run_stays_on_check() {
+            let p = fixture(true);
+            let seed = artifacts(&mut command(&p, "build", "seed"));
+            let selected = artifacts(&mut command(&p, "check", "seed"));
+            assert_reused(&seed["scripted"], &selected["scripted"]);
+            // Even an unconsumed generated file excludes the restored run.
+            let built = restore(&mut command(&p, "build", "target"));
+            let mut files = p.glob("target/debug/build/scripted/*/run/root-output");
+            let out = fs::read_to_string(files.next().unwrap().unwrap()).unwrap();
+            assert!(files.next().is_none());
+            assert_eq!(fs::read(Path::new(&out).join("unused")).unwrap(), b"data");
+            partial(&p, "target", &built);
+        }
+
+        #[cargo_test]
+        fn provider_import_cannot_supply_authorship() {
+            let p = fixture(false);
+            let shared = paths::root().join("shared");
+            let provider = |action, target: &str| {
+                let mut cmd = command(&p, action, target);
+                cmd.env("CARGO_STORAGE_DIR", &shared)
+                    .args(&["--config", "storage.build-cache-wait=15"])
+                    .args(&["--config", "storage.prefetch-timeout-ms=5000"]);
+                cmd
+            };
+            provider("build", "seed").run();
+            p.root().join("seed").rm_rf();
+            paths::cargo_home().join("storage").rm_rf();
+            restore(provider("build", "target").with_stderr_contains(BASE_INSTALLED));
+            p.process(p.bin("app")).with_stdout_data("2\n").run();
+            let checked_only = artifacts(&mut provider("check", "target"));
+            for name in ["base", "scripted", "layer", "app"] {
+                checked(&checked_only[name], false);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[cargo_test]
     fn restored_host_only_excludes_its_script_and_consumers() {
         Package::new("seeded", "1.0.0")
@@ -1896,11 +2132,11 @@ mod shared_cache {
             "fn main() { layer::call(); kept::accept(base::Token); }",
         );
 
-        // Keep the scripted package a dependency in both targets. Selecting
-        // it directly as a non-workspace root bypasses compiler publication.
+        // An unflagged producer cannot transfer evidence. Select the parent
+        // because a non-workspace root bypasses compiler publication.
         p.cargo("build -p layer --target-dir seed")
-            .masquerade_as_nightly_cargo(&["build-cache", "check-reuse-build"])
-            .args(&["-Zbuild-cache", REUSE])
+            .masquerade_as_nightly_cargo(&["build-cache"])
+            .arg("-Zbuild-cache")
             .env("CARGO_STORAGE_BUILD_CACHE_HOST_LINK_ID", "fixture")
             .env("CARGO_PROFILE_DEV_TRIM_PATHS", "all")
             .env("CARGO_LOG", "cargo::build_cache_report=debug")
@@ -2271,7 +2507,10 @@ mod shared_cache {
     #[cargo_test]
     fn rebuilding_an_owner_does_not_certify_a_fresh_or_restored_script() {
         Package::new("scripted", "1.0.0")
-            .file("build.rs", "fn main() {}")
+            .file(
+                "build.rs",
+                r#"fn main() { println!("cargo:rerun-if-env-changed=SCRIPT_RUN_KEY"); }"#,
+            )
             .file(
                 "src/lib.rs",
                 r#"pub const KEY: &str = env!("SCRIPT_OWNER_KEY");"#,
@@ -2282,6 +2521,7 @@ mod shared_cache {
             let mut cmd = cached(&p, action);
             cmd.arg(REUSE)
                 .args(&["--target-dir", target])
+                .env_remove("SCRIPT_RUN_KEY")
                 .env("SCRIPT_OWNER_KEY", key);
             cmd
         };
@@ -2303,10 +2543,15 @@ mod shared_cache {
             false,
         );
 
-        // A cache hit for the script in a new target cannot create local
-        // evidence either, even though the library itself recompiles.
+        // A distinct run published without the flag cannot supply a new
+        // owner's proof even though the library itself recompiles.
+        cached(&p, "build")
+            .args(&["--target-dir", "unflagged"])
+            .env("SCRIPT_RUN_KEY", "other")
+            .env("SCRIPT_OWNER_KEY", "unflagged")
+            .run();
         let remote = artifacts(
-            cmd("build", "other", "three")
+            cmd("build", "other", "three").env("SCRIPT_RUN_KEY", "other")
                 .with_stderr_contains(
                     r#"[..]"outcome":"installed"[..]"mode":"run-custom-build"[..]"package":"scripted"[..]"#,
                 )
@@ -2314,7 +2559,7 @@ mod shared_cache {
         );
         assert_eq!(remote["scripted"]["fresh"], false);
         checked(
-            &artifacts(&mut cmd("check", "other", "three"))["scripted"],
+            &artifacts(cmd("check", "other", "three").env("SCRIPT_RUN_KEY", "other"))["scripted"],
             false,
         );
     }

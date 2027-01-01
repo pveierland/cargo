@@ -64,12 +64,12 @@ impl Staged<'_> {
 }
 
 impl Request {
-    /// Only a complete library restore can reproduce a local Build receipt.
+    /// Only a complete restore can reproduce a local Build receipt.
     /// A staged hit alone is insufficient until installation and comparison.
     pub(crate) fn local_receipt(&self, staged: &Staged<'_>) -> Option<blake3::Hash> {
         #[cfg(target_os = "linux")]
         if self.recipe.registry
-            && self.recipe.product == Product::Library
+            && matches!(self.recipe.product, Product::Library | Product::BuildScript)
             && !self.recipe.cache.verifying()
             && self.local_turn.is_none()
             && !self.retained_debug
@@ -222,10 +222,17 @@ impl Request {
             metadata_only,
             local_registry: key != recipe.key,
             environment: manifest.env.iter().map(|env| env.name.clone()).collect(),
-            // As in dep_info, an absent remap or linker probe has
-            // already been validated and is not an external source.
+            // As in dep_info, skip already validated absent probes. An
+            // immutable linker input of a build-script executable is also
+            // independent of the compiler's source dependencies.
             external: (manifest.inputs.iter())
                 .filter(|input| {
+                    if recipe.product == Product::BuildScript
+                        && matches!(input.path, RootedPath::Absolute(_))
+                        && matches!(input.digest, InputDigest::Immutable(_))
+                    {
+                        return false;
+                    }
                     !matches!(
                         input.digest,
                         InputDigest::Absent

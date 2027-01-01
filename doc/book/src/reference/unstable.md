@@ -726,9 +726,13 @@ an entry from a provider alone cannot supply it. If the record is absent
 or no longer matches, Cargo checks the affected libraries as usual.
 
 On x86-64 Linux, `-Zbuild-cache` also allows a library with one observed build
-script without dependencies or a `links` key. The same flagged build must
-compile the script, run it and compile the library locally. Cargo verifies
-the executable, script output and all files in the shared output directory.
+script without dependencies or a `links` key. Cargo verifies the executable,
+script output and all files in the shared output directory. Cargo can
+recover local records for the script executable and library. It can
+recover a script run only if the shared directory is empty. A script
+that generates files must run during the flagged build, even if its
+executable was restored. Each recovered record must come from an earlier
+flagged local producer and match the evidence for its prerequisites.
 The directory must be empty or contain only regular files at its top level.
 The script may emit cfg, check-cfg and rerun instructions. Linker options,
 environment settings, metadata, warnings and stderr prevent reuse.

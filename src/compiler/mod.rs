@@ -793,9 +793,16 @@ fn rustc(
         && (fingerprint::eligible_build_library(unit)
             || (unit.target.is_custom_build() && build_runner.bcx.can_reuse_observed_scripts()));
     let recover_receipt = build_runner.record_build_metadata
-        && !scripted
         && unit.pkg.manifest().links().is_none()
-        && fingerprint::eligible_build_library(unit);
+        && if unit.target.is_custom_build() {
+            build_runner.bcx.can_reuse_observed_scripts()
+                && unit.mode == CompileMode::Build
+                && unit.pkg.package_id().source_id().is_registry()
+                && build_runner.unit_deps(unit).is_empty()
+        } else {
+            fingerprint::eligible_build_library(unit)
+                && (!scripted || build_runner.bcx.can_reuse_observed_scripts())
+        };
     if seed.is_some() && build_runner.files().physical_seeds.is_some() {
         // Bubblewrap always sets PWD after changing directory, even with
         // --unsetenv. Match the actual process for lookup and dep-info.
@@ -1006,7 +1013,7 @@ fn rustc(
                     if recover_receipt && receipt.is_none() {
                         tracing::debug!(
                             target: "cargo::check_reuse", %package_id,
-                            "restored library has no eligible local build receipt"
+                            "restored output has no eligible local build receipt"
                         );
                     }
                     if let Some(digest) = receipt.filter(|_| can_record) {

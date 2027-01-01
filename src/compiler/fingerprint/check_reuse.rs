@@ -39,10 +39,26 @@ pub(in crate::compiler) enum LocalProduct {
     Compiler,
     /// The original local Build receipt, bound to this exact cache entry.
     Restored(blake3::Hash),
-    Script {
-        digest: blake3::Hash,
-        out: PathBuf,
-    },
+    Script(Box<ScriptProduct>),
+}
+
+pub(in crate::compiler) struct ScriptProduct {
+    out: PathBuf,
+    digest: blake3::Hash,
+    pub(super) receipt: Option<build_cache::runs::Receipt>,
+}
+
+impl LocalProduct {
+    pub(in crate::compiler) fn script(
+        (digest, out): (blake3::Hash, PathBuf),
+        receipt: Option<build_cache::runs::Receipt>,
+    ) -> Self {
+        Self::Script(Box::new(ScriptProduct {
+            out,
+            digest,
+            receipt,
+        }))
+    }
 }
 
 #[derive(Debug)]
@@ -188,21 +204,27 @@ impl Evidence {
     }
 
     pub(super) fn transferable(&self) -> bool {
-        self.cache && matches!(self.output, Output::Library(_)) && self.input.is_none()
+        // A scripted library additionally needs the proof of its own run,
+        // which in turn requires its host. See the input check in digest.
+        self.cache && matches!(self.output, Output::Library(_) | Output::Host(_))
     }
 
     /// A missing product is used for the read-only Check probe.
     pub(super) fn digest(
         &self,
         fingerprint: &Fingerprint,
-        product: Option<LocalProduct>,
+        product: Option<&LocalProduct>,
     ) -> Option<BuildProof> {
         // Only the original compiler can supply new evidence. A cache hit
         // must reproduce it, including both installed files, the receiving
         // fingerprint, diagnostics and regenerated dep-info.
-        let expected = match &product {
+        let expected = match product {
             Some(LocalProduct::Restored(expected)) if self.transferable() => Some(*expected),
             Some(LocalProduct::Restored(_)) => return None,
+            Some(LocalProduct::Script(script)) => script
+                .receipt
+                .as_ref()
+                .and_then(|receipt| receipt.expected()),
             _ => None,
         };
         // Buffer headers and file contents together so BLAKE3 usually
@@ -256,7 +278,10 @@ impl Evidence {
                 digest_file(&mut hash, archive)?;
                 self.compiler_inputs(&mut hash)?;
             }
-            (Output::Host(program), None | Some(LocalProduct::Compiler)) => {
+            (
+                Output::Host(program),
+                None | Some(LocalProduct::Compiler | LocalProduct::Restored(_)),
+            ) => {
                 let [executable] = fingerprint.outputs.as_slice() else {
                     return None;
                 };
@@ -269,7 +294,7 @@ impl Evidence {
             }
             (Output::Run(run), product) => {
                 let (digest, directory) = match product {
-                    Some(LocalProduct::Script { digest, out }) => (digest, out),
+                    Some(LocalProduct::Script(script)) => (script.digest, script.out.clone()),
                     None => run.files.script_digest(&run.folders, None)?,
                     _ => return None,
                 };

@@ -393,6 +393,39 @@ pub(crate) struct Finished {
     pub(crate) missing_programs: BTreeSet<String>,
 }
 
+/// A run publishes its manifest before installation. Only the later
+/// fingerprint write can certify what the observed run actually installed.
+pub(crate) struct Receipt(Origin);
+
+enum Origin {
+    Pending(std::sync::Arc<super::UnitCache>, ContentHash),
+    Restored(blake3::Hash),
+}
+
+impl Receipt {
+    pub(crate) fn expected(&self) -> Option<blake3::Hash> {
+        match &self.0 {
+            Origin::Pending(..) => None,
+            Origin::Restored(digest) => Some(*digest),
+        }
+    }
+
+    pub(crate) fn publish(self, digest: blake3::Hash) {
+        let Origin::Pending(cache, key) = self.0 else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let attempt = cache.admission.read().unwrap();
+            if matches!(*attempt, super::pipeline::Attempt::Active) && !cache.verifying() {
+                super::authorship::record(&cache.store.layout.root, key, digest);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (cache, key, digest);
+    }
+}
+
 /// The output of a script whose files have a permanent folder.
 pub(crate) struct ScriptOutput {
     pub(crate) stdout: String,
@@ -635,6 +668,53 @@ impl Verdict {
 }
 
 impl Request {
+    fn receipt_key(&self, run: &Finished) -> Option<ContentHash> {
+        let output = &run.output;
+        if !cfg!(target_os = "linux")
+            || self.recipe.surroundings.cache.verifying()
+            || output.folder.has_parent()
+            || !output.files.is_empty()
+            || !output.tree.directories.is_empty()
+            || !output.tree.links.is_empty()
+            || !output.stderr.is_empty()
+        {
+            return None;
+        }
+        let mut key = KeyHasher::new("cargo-local-check-script-receipt-v1");
+        key.hash_field("manifest", b"", run.entry);
+        Some(key.finish_hash())
+    }
+
+    pub(crate) fn pending_receipt(
+        &self,
+        run: &Finished,
+        status: PublicationStatus,
+    ) -> Option<Receipt> {
+        // Even a failed upload queue leaves the local index updated.
+        if !matches!(
+            status,
+            PublicationStatus::Local | PublicationStatus::Submitted | PublicationStatus::QueueError
+        ) {
+            return None;
+        }
+        let key = self.receipt_key(run)?;
+        let cache = self.recipe.surroundings.cache.clone();
+        Some(Receipt(Origin::Pending(cache, key)))
+    }
+
+    pub(crate) fn restored_receipt(&self, run: &Finished) -> Option<Receipt> {
+        let key = self.receipt_key(run)?;
+        #[cfg(target_os = "linux")]
+        let digest =
+            super::authorship::read(&self.recipe.surroundings.cache.store.layout.root, key);
+        #[cfg(not(target_os = "linux"))]
+        let digest = {
+            let _ = key;
+            None
+        };
+        digest.map(|hash| Receipt(Origin::Restored(hash)))
+    }
+
     fn destination(&self) -> Option<&directory::Destination> {
         self.directory.as_ref()?.as_deref().ok()
     }

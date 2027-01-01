@@ -981,7 +981,24 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                                 environment.request_programs(&id.name(), &run.missing_programs);
                                 tracing::trace!(%id, "reused the run of a build script");
                                 show(&run.output.stdout, run.output.stderr.as_bytes())?;
-                                return finish(parsed);
+                                // Only the installed candidate can reproduce its producer's
+                                // proof. Failure to do so does not invalidate the cache hit.
+                                let mut proof = None;
+                                if let Some(folders) = &proof_folders
+                                    && let Some(receipt) = shared.restored_receipt(&run)
+                                    && let Ok(local) = parse(run.output.stdout.as_bytes())
+                                    && parsed.preserves_check_inputs(&local)
+                                    && let Some(verified) =
+                                        run_files.script_digest(folders, Some(&run.output))
+                                {
+                                    proof = Some(fingerprint::LocalProduct::script(
+                                        verified,
+                                        Some(receipt),
+                                    ));
+                                }
+                                finish(parsed)?;
+                                state.local_product.set(proof);
+                                return Ok(());
                             }
                             Err(error) => {
                                 tracing::debug!(%error, "ignoring the shared run of a build script");
@@ -1277,8 +1294,12 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                 tracing::debug!(%error, "failed to release a build script");
             }
             let observed = observed && matches!(verdict, Ok(Verdict::Shared(..)));
+            let mut receipt = None;
             let placed = match verdict {
                 Ok(Verdict::Shared(run, status)) => {
+                    if observed {
+                        receipt = shared.pending_receipt(&run, status);
+                    }
                     if let Some(report) = &state.measurement {
                         report.entry.set(Some(run.entry));
                         report.publication.set(Some(status));
@@ -1339,8 +1360,9 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
                             && output.stderr.is_empty()
                             && placed.stderr.is_empty()
                             && parsed.preserves_check_inputs(&parsed_output)
+                            && let Some(verified) = run_files.script_digest(folders, Some(&placed))
                         {
-                            proof = run_files.script_digest(folders, Some(&placed));
+                            proof = Some(fingerprint::LocalProduct::script(verified, receipt));
                         }
                         parsed_output = parsed;
                     }
@@ -1385,10 +1407,8 @@ pub(super) fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) ->
             }
         }
         finish(parsed_output)?;
-        if let Some((digest, out)) = proof {
-            state
-                .local_product
-                .set(Some(fingerprint::LocalProduct::Script { digest, out }));
+        if let Some(proof) = proof {
+            state.local_product.set(Some(proof));
         }
         Ok(())
     });

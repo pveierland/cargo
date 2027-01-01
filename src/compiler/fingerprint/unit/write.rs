@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 
-use super::super::check_reuse::Evidence;
+use super::super::check_reuse::{Evidence, LocalProduct};
 use super::super::{DirtyReason, Fingerprint, UnitFingerprintUpdate, write_fingerprint};
 use super::UnitPreparation;
 use super::storage::{UnitStorageMutation, UnitStoragePublisher};
@@ -269,18 +269,14 @@ impl UnitFingerprintPublisher {
         }
     }
 
-    fn publish(
-        self,
-        product: Option<super::super::LocalProduct>,
-    ) -> CargoResult<Option<blake3::Hash>> {
-        let compiled = matches!(product, Some(super::super::LocalProduct::Compiler));
+    fn publish(self, product: Option<LocalProduct>) -> CargoResult<Option<blake3::Hash>> {
         if let Some(update) = self.update {
             update(&self.fingerprint)?;
         }
         let evidence = self
             .evidence
             .as_deref()
-            .zip(product)
+            .zip(product.as_ref())
             .and_then(|(files, product)| files.digest(&self.fingerprint, Some(product)));
         write_fingerprint(
             &self.hash_path,
@@ -290,8 +286,14 @@ impl UnitFingerprintPublisher {
         if let Some((files, proof)) = self.evidence.zip(evidence) {
             let digest = proof.digest;
             files.provide(proof);
-            if compiled && files.transferable() {
-                return Ok(Some(digest));
+            match product {
+                Some(LocalProduct::Compiler) if files.transferable() => return Ok(Some(digest)),
+                Some(LocalProduct::Script(script)) => {
+                    if let Some(receipt) = script.receipt {
+                        receipt.publish(digest);
+                    }
+                }
+                _ => {}
             }
         }
         Ok(None)
