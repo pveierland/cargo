@@ -808,14 +808,14 @@ fn rustc(
         cache_recipe.is_ok() && (package_id.source_id().is_registry() || seed.is_some());
     let scripted = unit.pkg.has_custom_build();
     // Local compiler evidence is independent of cache publication.
-    let check_member_inputs =
-        build_runner.record_build_metadata && fingerprint::member_library(build_runner, unit);
+    let record = fingerprint::record_build_metadata(build_runner, unit);
+    let check_member_inputs = record && fingerprint::member_library(build_runner, unit);
     let check_local_inputs = check_member_inputs
-        || (build_runner.record_build_metadata
+        || (record
             && (fingerprint::eligible_build_library(unit)
                 || (unit.target.is_custom_build()
                     && build_runner.bcx.can_reuse_observed_scripts())));
-    let recover_receipt = build_runner.record_build_metadata
+    let recover_receipt = record
         && unit.pkg.manifest().links().is_none()
         && if unit.target.is_custom_build() {
             build_runner

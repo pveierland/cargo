@@ -1242,7 +1242,7 @@ fn proc_macro_shares_a_normal_dependency() {
     assert!(next.values().all(|a| a["fresh"] == true));
 }
 
-fn mode_dependent_macro() -> Project {
+fn publish_mode_macro() {
     Package::new("mode", "1.0.0")
         .edition("2021")
         .proc_macro(true)
@@ -1261,6 +1261,10 @@ fn mode_dependent_macro() -> Project {
             "##,
         )
         .publish();
+}
+
+fn mode_dependent_macro() -> Project {
+    publish_mode_macro();
     Package::new("consumer", "1.0.0")
         .edition("2021")
         .dep("mode", "1")
@@ -1280,6 +1284,27 @@ fn check_cannot_skip_mode_dependent_macro_expansion() {
         .with_status(101)
         .with_stderr_contains("[ERROR] mode-dependent expansion")
         .run();
+}
+
+#[cargo_test]
+fn build_script_macro_does_not_disqualify_the_library() {
+    publish_mode_macro();
+    Package::new("scripted", "1.0.0")
+        .edition("2021")
+        .build_dep("mode", "1")
+        .file(
+            "build.rs",
+            "fn main() { let _: usize = mode::require_link!(); }",
+        )
+        .file("src/lib.rs", "pub const N: usize = 1;")
+        .publish();
+    let p = app(
+        "scripted = '1'",
+        "fn main() { let _: [(); 1] = [(); scripted::N]; }",
+    );
+    let built = artifacts(&mut reuse(&p, "build"));
+    let first = artifacts(&mut reuse(&p, "check"));
+    assert_reused(&built["scripted"], &first["scripted"]);
 }
 
 #[cargo_test]
@@ -1316,6 +1341,8 @@ fn macro_consumers_and_dependents_stay_in_check_mode() {
         "fn main() { let _: [(); 1] = [(); wrapper::N + base::OFFSET]; }",
     );
     let built = artifacts(reuse(&p, "build").env("REUSE_SIZE", "1"));
+    assert_no_evidence(&p, "target", "consumer", "lib-consumer");
+    assert_no_evidence(&p, "target", "wrapper", "lib-wrapper");
     let first = artifacts(reuse(&p, "check").env("REUSE_SIZE", "1"));
     for name in ["make", "base"] {
         assert_eq!(first[name]["fresh"], true);
@@ -3251,6 +3278,7 @@ mod shared_cache {
     fn shared_check_cannot_skip_mode_dependent_macro_expansion() {
         let p = mode_dependent_macro();
         cached(&p, "build").arg(REUSE).run();
+        assert_no_evidence(&p, "target", "consumer", "lib-consumer");
         cached(&p, "check")
             .arg(REUSE)
             .with_status(101)

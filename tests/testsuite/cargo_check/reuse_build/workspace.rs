@@ -335,6 +335,39 @@ fn workspace_roots_are_not_producers_or_consumers_of_member_proof() {
 }
 
 #[cargo_test]
+fn member_macro_reachability_is_specific_to_the_built_features() {
+    publish_mode_macro();
+    let p = members();
+    let manifest = p
+        .read_file("leaf/Cargo.toml")
+        .replace("extra = []", "extra = ['dep:mode']");
+    p.change_file(
+        "leaf/Cargo.toml",
+        &format!("{manifest}\nmode = {{ version = '1', optional = true }}\n"),
+    );
+    p.change_file(
+        "leaf/src/lib.rs",
+        r#"#[cfg(feature = "extra")]
+        pub const N: usize = base::N + mode::require_link!();
+        #[cfg(not(feature = "extra"))]
+        pub const N: usize = base::N + 1;"#,
+    );
+    trial(&p, "build --bin app --features bridge/extra").run();
+    assert_no_evidence(&p, "target", "leaf", "lib-leaf");
+    assert_no_evidence(&p, "target", "middle", "lib-middle");
+    trial(&p, "check --bin app --features bridge/extra")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] mode-dependent expansion")
+        .run();
+
+    let built = build(&p);
+    let selected = artifacts(&mut trial(&p, "check --bin app"));
+    for name in ["base", "leaf", "middle"] {
+        assert_reused(&built[name], &selected[name]);
+    }
+}
+
+#[cargo_test]
 fn different_member_features_require_check() {
     let p = members();
     let built = build(&p);

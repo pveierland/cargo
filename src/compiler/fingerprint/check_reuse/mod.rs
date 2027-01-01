@@ -146,9 +146,25 @@ pub(super) struct Evidence {
     provided: Option<Proof>,
 }
 
+/// Check cannot substitute a library whose ordinary dependencies reach
+/// a procedural macro. That chain is part of the recursive fingerprint,
+/// even if a later Check selects different roots. A script run stops
+/// propagation, so macros used only by build scripts do not count.
+pub(in crate::compiler) fn record_build_metadata(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> bool {
+    runner.record_build_metadata
+        && !(unit.target.is_lib()
+            && runner
+                .fingerprints
+                .get(unit)
+                .is_some_and(|fp| fp.macros == super::Macros::Reachable))
+}
+
 impl Evidence {
     pub(super) fn for_build(runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Box<Self>> {
-        if !runner.record_build_metadata {
+        if !record_build_metadata(runner, unit) {
             return None;
         }
         Some(Box::new(Self::paths(runner, unit)?))
