@@ -265,11 +265,35 @@ impl Evidence {
         self.cache && matches!(self.output, Output::Library(_) | Output::Host(..))
     }
 
-    /// A missing product is used for the read-only Check probe.
     pub(super) fn digest(
         &self,
         fingerprint: &Fingerprint,
         product: Option<&LocalProduct>,
+    ) -> Option<BuildProof> {
+        let mut hash = BufWriter::with_capacity(64 * 1024, blake3::Hasher::new());
+        self.digest_into(fingerprint, product, &mut hash)
+    }
+
+    fn verification_digest(
+        &self,
+        fingerprint: &Fingerprint,
+        hash: &mut BufWriter<blake3::Hasher>,
+    ) -> Option<BuildProof> {
+        // Success flushed the entire previous frame. An early return
+        // aborts the traversal, so never accept a writer with pending bytes.
+        if !hash.buffer().is_empty() {
+            return None;
+        }
+        hash.get_mut().reset();
+        self.digest_into(fingerprint, None, hash)
+    }
+
+    /// A missing product is used for the read-only Check probe.
+    fn digest_into(
+        &self,
+        fingerprint: &Fingerprint,
+        product: Option<&LocalProduct>,
+        hash: &mut BufWriter<blake3::Hasher>,
     ) -> Option<BuildProof> {
         // Only the original compiler can supply new evidence. A cache hit
         // must reproduce it, including both installed files, the receiving
@@ -291,7 +315,6 @@ impl Evidence {
         };
         // Buffer headers and file contents together so BLAKE3 usually
         // receives large, aligned updates.
-        let mut hash = BufWriter::with_capacity(64 * 1024, blake3::Hasher::new());
         match &self.source {
             Source::Registry(_) => {
                 if matches!(product, Some(LocalProduct::Member(_))) {
@@ -362,9 +385,9 @@ impl Evidence {
                 if metadata.extension()? != "rmeta" || archive.extension()? != "rlib" {
                     return None;
                 }
-                digest_file(&mut hash, metadata)?;
-                digest_file(&mut hash, archive)?;
-                self.compiler_inputs(&mut hash)?;
+                digest_file(hash, metadata)?;
+                digest_file(hash, archive)?;
+                self.compiler_inputs(hash)?;
             }
             (
                 Output::Host(program, helper),
@@ -384,8 +407,8 @@ impl Evidence {
                     hash.write_all(&(name.len() as u64).to_le_bytes()).ok()?;
                     hash.write_all(name.as_bytes()).ok()?;
                 }
-                digest_file(&mut hash, executable)?;
-                self.compiler_inputs(&mut hash)?;
+                digest_file(hash, executable)?;
+                self.compiler_inputs(hash)?;
             }
             (Output::Run(run), product) => {
                 let (digest, directory) = match product {
@@ -401,7 +424,8 @@ impl Evidence {
             }
             _ => return None,
         }
-        let actual = hash.into_inner().ok()?.finalize();
+        hash.flush().ok()?;
+        let actual = hash.get_ref().finalize();
         if expected.is_some_and(|digest| digest != actual) {
             tracing::debug!(target: "cargo::check_reuse", "restored build receipt changed");
             return None;
@@ -555,13 +579,20 @@ pub(super) fn serialize(
     })
 }
 
+/// Each Check traversal has its own writer. Only reuse the allocation,
+/// never the hash state or a proof from a previous attempt.
+fn verification_buffer() -> BufWriter<blake3::Hasher> {
+    BufWriter::with_capacity(256 * 1024, blake3::Hasher::new())
+}
+
 /// Called only after the ordinary freshness check, under the same lock.
 pub(in crate::compiler) fn reuse_build_metadata(
     runner: &BuildRunner<'_, '_>,
     unit: &Unit,
 ) -> CargoResult<()> {
     let expected = read_receipt(runner, unit)?.context("missing local build evidence")?;
-    verify(runner, unit, expected)
+    let mut hash = BufWriter::with_capacity(64 * 1024, blake3::Hasher::new());
+    verify(runner, unit, expected, &mut hash)
 }
 
 /// Local scripts are covered by the producer's own evidence. Read every
@@ -612,8 +643,9 @@ pub(in crate::compiler) fn verify_local_inputs<'a>(
         // damaged dependent that would disappear from the smaller graph.
         receipts.retain(|(unit, _)| missing.contains(&unit.pkg.package_id()));
     }
+    let mut hash = verification_buffer();
     for (unit, expected) in receipts {
-        verify(runner, unit, expected)
+        verify(runner, unit, expected, &mut hash)
             .with_context(|| format!("checking build evidence for {}", unit.pkg))?;
     }
     Ok(missing)
@@ -671,18 +703,19 @@ pub(in crate::compiler) fn verify_shared_inputs<'a>(
     }
     // A single helper can serve several hosts and also be an ordinary
     // producer. The traversal includes it only once.
+    let mut hash = verification_buffer();
     for (unit, expected) in helpers {
-        verify(runner, unit, expected)
+        verify(runner, unit, expected, &mut hash)
             .with_context(|| format!("checking build dependency evidence for {}", unit.pkg))?;
     }
     for (unit, expected) in hosts {
-        verify(runner, unit, expected)
+        verify(runner, unit, expected, &mut hash)
             .with_context(|| format!("checking host evidence for {}", unit.pkg))?;
     }
     if missing.is_empty() {
         // Libraries consume the proofs of their own script runs.
         for (unit, expected) in runs.into_iter().chain(libraries) {
-            verify(runner, unit, expected)
+            verify(runner, unit, expected, &mut hash)
                 .with_context(|| format!("checking build evidence for {}", unit.pkg))?;
         }
     }
@@ -731,13 +764,72 @@ fn read_receipt(runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Option
         .transpose()?)
 }
 
-fn verify(runner: &BuildRunner<'_, '_>, unit: &Unit, expected: blake3::Hash) -> CargoResult<()> {
+fn verify(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    expected: blake3::Hash,
+    hash: &mut BufWriter<blake3::Hasher>,
+) -> CargoResult<()> {
     let fingerprint = &runner.fingerprints[unit];
     let files = Evidence::paths(runner, unit).context("unsupported build dependency")?;
     let actual = files
-        .digest(fingerprint, None)
+        .verification_digest(fingerprint, hash)
         .context("unavailable build outputs or diagnostics")?;
     ensure!(actual.digest == expected, "build output digest changed");
     files.provide(actual, None);
     Ok(())
+}
+
+#[test]
+fn verification_buffer_isolates_receipts() {
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let files = Evidence {
+        cache: false,
+        layout: None,
+        source: Source::Registry("a".repeat(64)),
+        build: root.to_owned(),
+        workspace: root.to_owned(),
+        package: root.to_owned(),
+        dep_info: root.join("dep-lib"),
+        messages: root.join("output-lib"),
+        output: Output::Library(Vec::new()),
+        input: None,
+        provided: None,
+    };
+    let mut fingerprint = Fingerprint::new();
+    let metadata = root.join("lib.rmeta");
+    let archive = root.join("lib.rlib");
+    fingerprint.outputs = vec![metadata.clone(), archive.clone()];
+    fs::write(
+        &files.dep_info,
+        EncodedDepInfo::default().serialize().unwrap(),
+    )
+    .unwrap();
+    fs::write(&archive, b"archive").unwrap();
+
+    let mut hash = verification_buffer();
+    for size in [1, hash.capacity() + 1, 3] {
+        fs::write(&metadata, vec![42; size]).unwrap();
+        let expected = files
+            .digest(&fingerprint, Some(&LocalProduct::Compiler))
+            .unwrap();
+        let actual = files.verification_digest(&fingerprint, &mut hash).unwrap();
+        assert_eq!(actual.digest, expected.digest);
+        assert!(hash.buffer().is_empty());
+    }
+
+    // Failure after reading metadata leaves a partial frame. Never roll
+    // its bytes into the next receipt, even if the missing file returns.
+    fs::remove_file(&archive).unwrap();
+    assert!(files.verification_digest(&fingerprint, &mut hash).is_none());
+    fs::write(&archive, b"archive").unwrap();
+    assert!(files.verification_digest(&fingerprint, &mut hash).is_none());
+    assert!(
+        files
+            .verification_digest(&fingerprint, &mut verification_buffer())
+            .is_some()
+    );
 }
